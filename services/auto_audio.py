@@ -39,7 +39,7 @@ _AUTO_AUDIO_TELEMETRY_LAST_EMITTED: dict[tuple[int, str, str, str], float] = {}
 
 
 def _telemetry_fingerprint(meta: dict[str, object]) -> str:
-    for key in ("reason", "error_type", "scheduled_at", "next_allowed_at"):
+    for key in ("reason", "error_type"):
         value = meta.get(key)
         if value not in (None, ""):
             return f"{key}={value}"
