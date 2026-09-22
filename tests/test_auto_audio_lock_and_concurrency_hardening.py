@@ -310,3 +310,41 @@ async def test_auto_audio_unexpected_integrity_error_remains_observable(
             {"slot": "morning", "channel": "max", "error_type": "IntegrityError"},
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_auto_audio_duplicate_lock_telemetry_is_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict]] = []
+    auto_audio._AUTO_AUDIO_TELEMETRY_LAST_EMITTED.clear()
+    monkeypatch.setenv("AUTO_AUDIO_TELEMETRY_WINDOW_SEC", "3600")
+    monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
+    monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
+    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: False)
+    monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
+    monkeypatch.setattr(
+        auto_audio,
+        "acquire_delivery_lock",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            acquired=False,
+            stale_reclaimed=False,
+            reason="duplicate_fresh_lock",
+        ),
+    )
+    monkeypatch.setattr(
+        auto_audio,
+        "log_event",
+        lambda _uid, name, meta: events.append((name, dict(meta))),
+    )
+
+    for _ in range(2):
+        await auto_audio._process_due_candidate(
+            object(),
+            _candidate(),
+            now_utc=auto_audio.datetime(2026, 9, 23, 8, 31, tzinfo=auto_audio.timezone.utc),
+            senders=SimpleNamespace(),
+        )
+
+    assert [name for name, _meta in events] == ["idempotency_skip"]
+    auto_audio._AUTO_AUDIO_TELEMETRY_LAST_EMITTED.clear()
