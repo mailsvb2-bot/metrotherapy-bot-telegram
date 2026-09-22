@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 from zoneinfo import ZoneInfo
@@ -33,6 +34,45 @@ from services.mood import create_session
 from services.progress import get_index
 
 log = logging.getLogger(__name__)
+
+_AUTO_AUDIO_TELEMETRY_LAST_EMITTED: dict[tuple[int, str, str, str], float] = {}
+
+
+def _telemetry_fingerprint(meta: dict[str, object]) -> str:
+    for key in ("reason", "error_type", "scheduled_at", "next_allowed_at"):
+        value = meta.get(key)
+        if value not in (None, ""):
+            return f"{key}={value}"
+    return ""
+
+
+def _log_event_rate_limited(
+    user_id: int,
+    name: str,
+    meta: dict[str, object],
+    *,
+    slot: str,
+) -> bool:
+    """Persist repetitive auto-audio telemetry at a bounded rate.
+
+    The scheduler evaluates due candidates every second. Expected lock misses,
+    quiet-hour blocks and provider failures must stay observable without turning
+    the analytics table into a per-tick error log.
+    """
+    window_sec = env_int(
+        "AUTO_AUDIO_TELEMETRY_WINDOW_SEC",
+        3600,
+        minimum=60,
+        maximum=86_400,
+    )
+    key = (int(user_id), str(name), str(slot), _telemetry_fingerprint(meta))
+    now = time.monotonic()
+    previous = _AUTO_AUDIO_TELEMETRY_LAST_EMITTED.get(key)
+    if previous is not None and now - previous < window_sec:
+        return False
+    _AUTO_AUDIO_TELEMETRY_LAST_EMITTED[key] = now
+    log_event(int(user_id), str(name), meta)
+    return True
 
 
 class DueCandidate(TypedDict):
@@ -228,7 +268,7 @@ async def _process_due_candidate(
     slot = str(item["slot"])
     policy = item["policy"]
     if policy.blocked_by_quiet_hours:
-        log_event(
+        _log_event_rate_limited(
             uid,
             "auto_audio_quiet_hours_block",
             {
@@ -240,6 +280,7 @@ async def _process_due_candidate(
                     policy.next_allowed_at.isoformat() if policy.next_allowed_at else None
                 ),
             },
+            slot=slot,
         )
         return
 
@@ -266,7 +307,7 @@ async def _process_due_candidate(
         final_stage="pre_score",
     )
     if not lock.acquired:
-        log_event(
+        _log_event_rate_limited(
             uid,
             "idempotency_skip",
             {
@@ -275,6 +316,7 @@ async def _process_due_candidate(
                 "scheduled_at": scheduled_at,
                 "reason": lock.reason,
             },
+            slot=slot,
         )
         return
     if lock.stale_reclaimed:
@@ -331,7 +373,7 @@ async def _process_due_candidate(
     except sqlite3.IntegrityError as exc:
         if await asyncio.to_thread(_has_pending_auto_session, uid, anchor.anchor):
             return
-        log_event(
+        _log_event_rate_limited(
             uid,
             "auto_audio_error",
             {
@@ -339,9 +381,10 @@ async def _process_due_candidate(
                 "channel": policy.resolved_channel,
                 **_safe_error_meta(exc),
             },
+            slot=slot,
         )
     except TELEGRAM_API_ERROR as exc:
-        log_event(
+        _log_event_rate_limited(
             uid,
             "auto_audio_telegram_delivery_error",
             {
@@ -349,9 +392,10 @@ async def _process_due_candidate(
                 "channel": policy.resolved_channel,
                 **_safe_error_meta(exc),
             },
+            slot=slot,
         )
     except (sqlite3.Error, RuntimeError, ValueError, TypeError, OSError, asyncio.TimeoutError) as exc:  # validator: allow-wide-except
-        log_event(
+        _log_event_rate_limited(
             uid,
             "auto_audio_error",
             {
@@ -359,6 +403,7 @@ async def _process_due_candidate(
                 "channel": policy.resolved_channel,
                 **_safe_error_meta(exc),
             },
+            slot=slot,
         )
     finally:
         await _unmark_pre_score_lock(uid, kind, scheduled_at)
