@@ -308,8 +308,12 @@ def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     message = _dict_or_empty(payload.get("message"))
     body = _dict_or_empty(message.get("body"))
     callback = _dict_or_empty(payload.get("callback") or payload.get("button") or payload.get("payload"))
+    user = _dict_or_empty(payload.get("user"))
 
-    sender = _dict_or_empty(message.get("sender") or payload.get("sender") or callback.get("sender"))
+    # Official MAX bot_started updates carry the user under top-level "user"
+    # while chat_id identifies the dialog. Prefer the real user identity so
+    # outbound replies can use POST /messages?user_id=<user_id>.
+    sender = _dict_or_empty(message.get("sender") or payload.get("sender") or callback.get("sender") or user)
 
     user_id = _first_int_from_dict(
         {"message": message, "sender": sender, "payload": payload, "callback": callback, "body": body},
