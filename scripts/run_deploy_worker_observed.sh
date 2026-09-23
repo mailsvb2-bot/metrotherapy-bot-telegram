@@ -51,6 +51,33 @@ classify_production_gate_substage() {
   printf '%s\n' "$substage"
 }
 
+classify_restore_drill_reason() {
+  local segment="$1"
+  local reason="unknown"
+  if printf '%s\n' "$segment" | grep -Fq 'No Postgres backups found in '; then
+    reason="no_backup"
+  elif printf '%s\n' "$segment" | grep -Eq 'METRO_RESTORE_DRILL_DATABASE_URL is required|Restore drill target database name is empty'; then
+    reason="target_config"
+  elif printf '%s\n' "$segment" | grep -Eq 'Restore drill target equals DATABASE_URL|Restore drill target database name matches production database'; then
+    reason="target_matches_production"
+  elif printf '%s\n' "$segment" | grep -Fq 'Restore drill target database name is forbidden:'; then
+    reason="target_forbidden"
+  elif printf '%s\n' "$segment" | grep -Fq 'Restore drill target database name must clearly be non-production'; then
+    reason="target_name_invalid"
+  elif printf '%s\n' "$segment" | grep -Fq 'RESTORE_DRILL_FAILED missing tables:'; then
+    reason="missing_tables"
+  elif printf '%s\n' "$segment" | grep -Eq 'pg_restore: error:|psql: error:|could not connect to server|connection to server .* failed'; then
+    reason="restore_command_failed"
+  elif printf '%s\n' "$segment" | grep -Eq 'required executable not found:|No such file or directory.*(psql|pg_restore|gzip)'; then
+    reason="restore_tool_missing"
+  elif printf '%s\n' "$segment" | grep -Fq 'Backup file not found:'; then
+    reason="backup_missing"
+  elif printf '%s\n' "$segment" | grep -Fq 'Unsupported backup format:'; then
+    reason="backup_format"
+  fi
+  printf '%s\n' "$reason"
+}
+
 read_cached_yookassa_result() {
   local line=""
   [ -f "$YOOKASSA_GUARD_STATUS_FILE" ] || return 1
@@ -72,6 +99,7 @@ publish_deploy_failure_result() {
   local inner_code="$1"
   local stage="unknown"
   local gate_substage="not_applicable"
+  local gate_reason="not_applicable"
   local bounded_code="$inner_code"
   local segment=""
   local matched=""
@@ -91,6 +119,9 @@ publish_deploy_failure_result() {
   if printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED command=mandatory production backup, restore and readiness gate code='; then
     stage="production_gate_failed"
     gate_substage="$(printf '%s\n' "$segment" | classify_production_gate_substage)"
+    if [ "$gate_substage" = "postgres_restore_drill" ]; then
+      gate_reason="$(classify_restore_drill_reason "$segment")"
+    fi
     matched="$(printf '%s\n' "$segment" | grep -F 'IMMUTABLE_DEPLOY_FAILED command=mandatory production backup, restore and readiness gate code=' | tail -1)"
   elif printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED command=candidate strict validator and expand migrations code='; then
     stage="candidate_validator_failed"
@@ -151,7 +182,7 @@ publish_deploy_failure_result() {
   case "$inner_code" in ''|*[!0-9]*) inner_code="1" ;; esac
 
   if [ "$stage" = "production_gate_failed" ]; then
-    message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage gate_substage=$gate_substage code=$bounded_code worker_code=$inner_code"
+    message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage gate_substage=$gate_substage gate_reason=$gate_reason code=$bounded_code worker_code=$inner_code"
   else
     message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage code=$bounded_code worker_code=$inner_code"
   fi
