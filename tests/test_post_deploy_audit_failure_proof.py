@@ -157,3 +157,47 @@ def test_result_commits_remain_non_recursive_deploy_triggers() -> None:
     assert '[ops-live-proof-result]' in guard
     assert '[deploy-failure-result]' in guard
     assert "exit 0" in guard
+
+
+def test_restore_drill_reason_classifier_is_allowlisted_and_secret_safe() -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    source = WORKER.read_text(encoding="utf-8")
+    start = source.index("classify_restore_drill_reason()")
+    end = source.index("\nread_cached_yookassa_result()", start)
+    function = source[start:end]
+    completed = subprocess.run(
+        [bash, "-c", function + "\nclassify_restore_drill_reason \"$INPUT\""],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            "INPUT": (
+                "==> postgres restore drill\n"
+                "RESTORE_DRILL_FAILED missing tables: payments, deliveries\n"
+                "postgresql://secret-user:secret-password@db.example/restore_test\n"
+            )
+        },
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "missing_tables"
+    assert "secret" not in completed.stdout
+    assert "payments" not in completed.stdout
+
+
+def test_production_gate_failure_includes_only_allowlisted_restore_reason() -> None:
+    source = WORKER.read_text(encoding="utf-8")
+    function = source[
+        source.index("publish_deploy_failure_result()") : source.index("publish_post_deploy_failure_result()")
+    ]
+    message_line = next(
+        line
+        for line in function.splitlines()
+        if "gate_reason=$gate_reason" in line and "[deploy-failure-result]" in line
+    )
+    assert "gate_substage=$gate_substage" in message_line
+    assert "gate_reason=$gate_reason" in message_line
+    assert "$segment" not in message_line
+    assert "$matched" not in message_line
