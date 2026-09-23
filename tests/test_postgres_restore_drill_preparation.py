@@ -62,3 +62,11 @@ def test_post_deploy_restore_drill_prepares_database_first() -> None:
 
     assert prepare_index < restore_index < cleanup_index
     assert "finally:" in source[restore_index:cleanup_index]
+
+
+def test_cleanup_script_bootstraps_project_root_for_direct_execution() -> None:
+    source = (ROOT / "scripts" / "postgres_restore_drill_cleanup.py").read_text(encoding="utf-8")
+    root_index = source.index("ROOT = Path(__file__).resolve().parents[1]")
+    path_index = source.index("sys.path.insert(0, str(ROOT))")
+    import_index = source.index("from scripts.postgres_restore_drill import")
+    assert root_index < path_index < import_index
