@@ -175,11 +175,16 @@ fi
 # Repair mandatory non-secret payment flags before candidate validation. The
 # migrator is atomic, keeps an on-host backup, preserves unrelated env content,
 # and fails closed on ambiguous duplicate assignments.
+echo "=== deploy pre-immutable stage=payment_guard ==="
 "$SYSTEM_PYTHON" "$PAYMENT_GUARD_MIGRATOR" --env-file "$ENV_FILE"
 
+echo "=== deploy pre-immutable stage=runtime_write_guard ==="
 bash "$WRITE_GUARD_SCRIPT" enforce
+echo "=== deploy pre-immutable stage=current_release_recovery ==="
 bash "$RECOVERY_SCRIPT" repair "$SOURCE_DIR"
+echo "=== deploy pre-immutable stage=candidate_prepare ==="
 bash "$CANDIDATE_PREPARER" "$SOURCE_DIR"
+echo "=== deploy pre-immutable stage=immutable_deploy ==="
 if bash "$SOURCE_DIR/scripts/immutable_deploy.sh" "$@"; then
   bash "$RECOVERY_SCRIPT" cleanup "$SOURCE_DIR"
 else

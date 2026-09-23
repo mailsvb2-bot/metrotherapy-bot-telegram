@@ -128,6 +128,17 @@ publish_deploy_failure_result() {
     stage="bootstrap_guard_failed"
   fi
 
+  if [ "$stage" = "unknown" ]; then
+    last_preimmutable_stage="$(printf '%s\n' "$segment" | sed -n 's/^=== deploy pre-immutable stage=\([a-z_][a-z_]*\) ===$/\1/p' | tail -1)"
+    case "$last_preimmutable_stage" in
+      payment_guard) stage="payment_guard_failed" ;;
+      runtime_write_guard) stage="runtime_write_guard_failed" ;;
+      current_release_recovery) stage="current_release_recovery_failed" ;;
+      candidate_prepare) stage="candidate_preparation_failed" ;;
+      immutable_deploy) stage="immutable_deploy_failed" ;;
+    esac
+  fi
+
   if [ -n "$matched" ]; then
     case "$matched" in
       *' code='*)
