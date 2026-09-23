@@ -338,7 +338,8 @@ async def test_background_loop_schedules_all_owners(monkeypatch: pytest.MonkeyPa
         await scheduler._background_loop(SimpleNamespace())
     assert set(names) == {
         "SelfHealingEngine.tick", "auto_audio.tick", "engine.tick", "RewardEngine.tick",
-        "GrowthConversionBridge.tick", "PaymentReconciliationRetry.tick", "UXGuard.tick",
+        "GrowthConversionBridge.tick", "PaymentReconciliationRetry.tick",
+        "TechnicalEventRetention.tick", "UXGuard.tick",
     }
 
 
