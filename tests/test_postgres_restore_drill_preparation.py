@@ -58,5 +58,7 @@ def test_post_deploy_restore_drill_prepares_database_first() -> None:
     source = (ROOT / "scripts" / "post_deploy_verify.py").read_text(encoding="utf-8")
     prepare_index = source.index('"scripts/postgres_prepare_restore_drill_db.py"')
     restore_index = source.index('"scripts/postgres_restore_drill.py"')
+    cleanup_index = source.index('"scripts/postgres_restore_drill_cleanup.py"')
 
-    assert prepare_index < restore_index
+    assert prepare_index < restore_index < cleanup_index
+    assert "finally:" in source[restore_index:cleanup_index]
