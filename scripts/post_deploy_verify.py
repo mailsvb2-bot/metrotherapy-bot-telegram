@@ -435,7 +435,11 @@ def main() -> int:
                 )
             )
         print("==> postgres restore drill", flush=True)
-        print(_run([sys.executable, "scripts/postgres_restore_drill.py", "--latest"], env=service_env))
+        try:
+            print(_run([sys.executable, "scripts/postgres_restore_drill.py", "--latest"], env=service_env))
+        finally:
+            print("==> postgres restore drill cleanup", flush=True)
+            print(_run([sys.executable, "scripts/postgres_restore_drill_cleanup.py"], env=service_env))
 
     print("==> health", flush=True)
     health, health_url = _http_json_any(_alias_urls(str(args.health_url), aliases=("/health", "/healthz")))

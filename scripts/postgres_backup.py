@@ -151,7 +151,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Create a pg_dump backup for Metrotherapy Postgres")
     parser.add_argument("--env-file", default=os.getenv("METROTHERAPY_ENV_FILE", str(DEFAULT_ENV_FILE)))
     parser.add_argument("--backup-dir", default=str(DEFAULT_BACKUP_DIR))
-    parser.add_argument("--keep", type=int, default=int(os.getenv("METRO_POSTGRES_BACKUP_KEEP", "14")))
+    parser.add_argument("--keep", type=int, default=int(os.getenv("METRO_POSTGRES_BACKUP_KEEP", "3")))
     args = parser.parse_args()
 
     _apply_env(_load_env_file(args.env_file))
