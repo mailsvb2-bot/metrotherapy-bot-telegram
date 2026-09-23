@@ -228,10 +228,13 @@ publish_max_provider_audit_if_requested() {
   local audit_output
   local audit_code
   local audit_message
+  local sync_output=""
+  local sync_code=0
+  local sync_summary="sync=not_requested"
 
   request_message="$TRIGGER_MESSAGE"
   case "$request_message" in
-    *"[max-provider-audit-request]"*) ;;
+    *"[max-provider-audit-request]"*|*"[max-webhook-sync-request]"*) ;;
     *) return 0 ;;
   esac
 
@@ -243,14 +246,55 @@ publish_max_provider_audit_if_requested() {
     # shellcheck disable=SC1090
     . "$ENV_FILE"
     set +a
-    if audit_output="$("$PYTHON" "$APP_DIR/scripts/max_provider_audit.py" 2>&1)"; then
-      audit_code=0
-    else
-      audit_code="$?"
+
+    case "$request_message" in
+      *"[max-webhook-sync-request]"*)
+        if sync_output="$("$PYTHON" "$APP_DIR/scripts/register_max_webhook.py" --apply 2>&1)"; then
+          sync_code=0
+        else
+          sync_code="$?"
+        fi
+        sync_summary="$(
+          printf '%s' "$sync_output" | "$PYTHON" -c '
+import json
+import re
+import sys
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    print("sync=error error=SYNC_REPORT_INVALID")
+    raise SystemExit(0)
+if payload.get("ok") is True:
+    refreshed = 1 if payload.get("refreshed_existing") is True else 0
+    active = 1 if payload.get("active_after") is True else 0
+    created = 1 if payload.get("created") is True else 0
+    print(f"sync=ok refreshed_existing={refreshed} created={created} active_after={active}")
+else:
+    raw = str(payload.get("error_code") or "SYNC_FAILED")
+    safe = re.sub(r"[^A-Za-z0-9_.:-]+", "_", raw)[:120].strip("_") or "SYNC_FAILED"
+    print(f"sync=error error={safe}")
+'
+        )"
+        sync_summary="$(sanitize_result "$sync_summary")"
+        if [ "$sync_code" -ne 0 ] || printf '%s' "$sync_summary" | grep -Fq 'sync=error'; then
+          audit_output="status=error stage=webhook_sync bot=unknown code=$sync_code $sync_summary"
+          audit_code="$sync_code"
+          [ "$audit_code" -ne 0 ] || audit_code=2
+        fi
+        ;;
+    esac
+
+    if [ -z "${audit_output:-}" ]; then
+      if audit_output="$("$PYTHON" "$APP_DIR/scripts/max_provider_audit.py" 2>&1)"; then
+        audit_code=0
+      else
+        audit_code="$?"
+      fi
+      audit_output="$sync_summary $audit_output"
     fi
   fi
 
-  audit_output="$(printf '%s' "$audit_output" | tr '\r\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g' | cut -c1-220)"
+  audit_output="$(sanitize_result "$audit_output")"
   if [ -z "$audit_output" ]; then
     audit_output="status=error stage=runner bot=unknown code=$audit_code error=EMPTY_AUDIT_RESULT"
   fi
