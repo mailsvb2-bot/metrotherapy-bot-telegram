@@ -114,6 +114,18 @@ publish_deploy_failure_result() {
     stage="health_failed"
   elif printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED dirty source worktree'; then
     stage="dirty_source_failed"
+  elif printf '%s\n' "$segment" | grep -Fq 'REMOTE_TOPOLOGY_FAILED'; then
+    stage="remote_topology_failed"
+  elif printf '%s\n' "$segment" | grep -Fq 'PAYMENT_GUARD_ENV_MIGRATION_FAILED:'; then
+    stage="payment_guard_env_failed"
+  elif printf '%s\n' "$segment" | grep -Fq 'RUNTIME_WRITE_GUARD_FAILED'; then
+    stage="runtime_write_guard_failed"
+  elif printf '%s\n' "$segment" | grep -Fq 'CURRENT_RELEASE_RECOVERY_FAILED'; then
+    stage="current_release_recovery_failed"
+  elif printf '%s\n' "$segment" | grep -Eq 'IMMUTABLE_DEPLOY_FAILED (candidate preparation|candidate path|candidate target|refusing to remove referenced invalid candidate|invalid candidate removal)'; then
+    stage="candidate_preparation_failed"
+  elif printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED bootstrap SHA mismatch'; then
+    stage="bootstrap_guard_failed"
   fi
 
   if [ -n "$matched" ]; then
