@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ENV_FILE = Path("/etc/metrotherapy/metrotherapy.env")
@@ -130,6 +130,31 @@ def _alias_urls(url: str, *, aliases: tuple[str, ...]) -> list[str]:
         if candidate not in urls:
             urls.append(candidate)
     return urls
+
+
+def _configured_restore_target(env: Mapping[str, str]) -> str:
+    return str(
+        env.get("METRO_RESTORE_DRILL_DATABASE_URL")
+        or env.get("RESTORE_DATABASE_URL")
+        or ""
+    ).strip()
+
+
+def _database_name_from_url(value: str) -> str:
+    return unquote(urlsplit(str(value or "")).path.lstrip("/")).strip()
+
+
+def _same_database_server(left: str, right: str) -> bool:
+    left_parts = urlsplit(str(left or ""))
+    right_parts = urlsplit(str(right or ""))
+    if not left_parts.hostname or not right_parts.hostname:
+        return False
+    left_port = left_parts.port or 5432
+    right_port = right_parts.port or 5432
+    return (
+        left_parts.hostname.casefold() == right_parts.hostname.casefold()
+        and int(left_port) == int(right_port)
+    )
 
 
 def _http_json(url: str) -> dict:
@@ -384,6 +409,31 @@ def main() -> int:
         print(json.dumps(_verify_telegram_live_smoke(_parse_command_json(command_name="Telegram live smoke", output=telegram_output)), ensure_ascii=False))
 
     if args.restore_drill:
+        restore_target = _configured_restore_target(service_env)
+        production_target = str(
+            service_env.get("DATABASE_URL")
+            or service_env.get("METRO_DATABASE_URL")
+            or ""
+        ).strip()
+        if restore_target and production_target and _same_database_server(restore_target, production_target):
+            target_db = _database_name_from_url(restore_target)
+            if not target_db:
+                raise SystemExit("POST_DEPLOY_VERIFY_FAILED restore drill target database name is empty")
+            print("==> prepare postgres restore drill database", flush=True)
+            print(
+                _run(
+                    [
+                        sys.executable,
+                        "scripts/postgres_prepare_restore_drill_db.py",
+                        "--env-file",
+                        str(args.env_file),
+                        "--target-db",
+                        target_db,
+                        "--json",
+                    ],
+                    env=service_env,
+                )
+            )
         print("==> postgres restore drill", flush=True)
         print(_run([sys.executable, "scripts/postgres_restore_drill.py", "--latest"], env=service_env))
 
