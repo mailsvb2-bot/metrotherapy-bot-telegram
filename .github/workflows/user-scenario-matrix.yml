@@ -46,8 +46,10 @@ jobs:
 
       - name: Upload scenario evidence
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: all-user-scenario-log
+          retention-days: 3
           path: ${{ runner.temp }}/all-user-scenarios.log
           if-no-files-found: error

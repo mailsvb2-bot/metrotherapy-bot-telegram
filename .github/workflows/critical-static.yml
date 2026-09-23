@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   critical-static:
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, Linux, X64, metrotherapy-ci]
     timeout-minutes: 20
     name: expanded mypy, Bandit and deploy governance / py3.12
     env:
@@ -54,9 +54,11 @@ jobs:
 
       - name: Upload expanded static evidence
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: expanded-critical-static-logs
+          retention-days: 3
           path: |
             ${{ runner.temp }}/critical-mypy.log
             ${{ runner.temp }}/critical-bandit.log
