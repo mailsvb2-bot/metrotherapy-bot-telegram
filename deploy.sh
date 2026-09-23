@@ -106,6 +106,18 @@ acquire_deploy_lock() {
   echo "=== deploy entrypoint lock acquired pid=$$ ==="
 }
 
+same_git_tree() {
+  local left_commit="${1:-}"
+  local right_commit="${2:-}"
+  local left_tree=""
+  local right_tree=""
+
+  [ -n "$left_commit" ] && [ -n "$right_commit" ] || return 1
+  left_tree="$(git -C "$SOURCE_DIR" rev-parse "$left_commit^{tree}" 2>/dev/null || true)"
+  right_tree="$(git -C "$SOURCE_DIR" rev-parse "$right_commit^{tree}" 2>/dev/null || true)"
+  [ -n "$left_tree" ] && [ "$left_tree" = "$right_tree" ]
+}
+
 restore_runtime_after_failure() {
   local recovered_release=""
   if ! bash "$RECOVERY_SCRIPT" repair "$SOURCE_DIR"; then
@@ -152,8 +164,12 @@ if [ "$BEFORE_SHA" != "$AFTER_SHA" ]; then
 fi
 
 if [ -n "$BOOTSTRAPPED_SHA" ] && [ "$BOOTSTRAPPED_SHA" != "$AFTER_SHA" ]; then
-  echo "IMMUTABLE_DEPLOY_FAILED bootstrap SHA mismatch expected=$BOOTSTRAPPED_SHA actual=$AFTER_SHA" >&2
-  exit 4
+  if same_git_tree "$BOOTSTRAPPED_SHA" "$AFTER_SHA"; then
+    echo "=== deploy wrapper accepted tree-identical main advance expected=$BOOTSTRAPPED_SHA actual=$AFTER_SHA ==="
+  else
+    echo "IMMUTABLE_DEPLOY_FAILED bootstrap SHA mismatch expected=$BOOTSTRAPPED_SHA actual=$AFTER_SHA" >&2
+    exit 4
+  fi
 fi
 
 # Repair mandatory non-secret payment flags before candidate validation. The
