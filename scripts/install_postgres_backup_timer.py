@@ -37,6 +37,7 @@ WorkingDirectory={ROOT}
 EnvironmentFile={ENV_FILE}
 ExecStart={PYTHON} scripts/postgres_backup.py --env-file {ENV_FILE}
 ExecStart={PYTHON} scripts/postgres_restore_drill.py --latest
+ExecStopPost={PYTHON} scripts/postgres_restore_drill_cleanup.py
 """
     timer = """[Unit]
 Description=Run Metrotherapy Postgres backup and restore drill daily

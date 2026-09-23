@@ -143,6 +143,15 @@ def restore_drill(*, dump_path: Path) -> None:
     print("POSTGRES_RESTORE_DRILL_OK tables=" + ",".join(sorted(tables)))
 
 
+def restore_drill_with_cleanup(*, dump_path: Path) -> None:
+    target = _target_url()
+    try:
+        restore_drill(dump_path=dump_path)
+    finally:
+        _reset_target_database(target)
+        print("POSTGRES_RESTORE_DRILL_CLEANUP_OK")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Restore a pg_dump backup into a non-production drill database and verify core tables")
     parser.add_argument("dump_path", nargs="?", help="Path to a .dump, .sql, or .sql.gz file. Use --latest to restore the newest backup.")
@@ -152,7 +161,7 @@ def main() -> int:
     dump = latest_backup(backup_dir=Path(args.backup_dir)) if args.latest else Path(args.dump_path or "")
     if not str(dump):
         raise SystemExit("dump_path is required unless --latest is used")
-    restore_drill(dump_path=dump)
+    restore_drill_with_cleanup(dump_path=dump)
     return 0
 
 
