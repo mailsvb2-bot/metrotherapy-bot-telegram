@@ -51,7 +51,7 @@ def test_default_cli_is_network_free_dry_run(
     assert "webhook_secret-1" not in serialized
 
 
-def test_apply_skips_duplicate_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_apply_refreshes_existing_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = _config()
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -71,6 +71,8 @@ def test_apply_skips_duplicate_subscription(monkeypatch: pytest.MonkeyPatch) -> 
                 200,
                 {"user_id": 1, "username": "metrotherapy", "is_bot": True},
             )
+        if method == "POST":
+            return registration.MaxApiResponse(200, {"success": True})
         return registration.MaxApiResponse(
             200,
             {"subscriptions": [{"url": cfg.webhook_url}]},
@@ -84,8 +86,16 @@ def test_apply_skips_duplicate_subscription(monkeypatch: pytest.MonkeyPatch) -> 
     assert report.applied is True
     assert report.was_already_present is True
     assert report.created is False
+    assert report.refreshed_existing is True
     assert report.active_after is True
-    assert all(method != "POST" for _url, method, _payload in calls)
+    post_calls = [payload for _url, method, payload in calls if method == "POST"]
+    assert post_calls == [
+        {
+            "url": cfg.webhook_url,
+            "update_types": list(registration.MAX_WEBHOOK_UPDATE_TYPES),
+            "secret": cfg.secret,
+        }
+    ]
 
 
 def test_apply_posts_secret_only_in_request_and_never_in_report(
@@ -143,6 +153,7 @@ def test_apply_posts_secret_only_in_request_and_never_in_report(
         }
     ]
     assert report.created is True
+    assert report.refreshed_existing is False
     assert report.active_after is True
     assert cfg.token not in serialized
     assert cfg.secret not in serialized
@@ -218,7 +229,7 @@ def test_success_false_is_not_accepted_as_registration(
 
     with pytest.raises(
         registration.MaxWebhookRegistrationError,
-        match="subscription_create_rejected",
+        match="subscription_apply_rejected",
     ):
         registration._apply_registration(cfg, timeout_sec=30)
 
