@@ -243,3 +243,21 @@ def test_deploy_worker_migrates_and_audits_max_api2() -> None:
     assert "[max-provider-audit-request]" in source
     assert "[max-provider-audit-result]" in source
     assert "max_provider_audit.py" in source
+
+
+def test_deploy_worker_supports_explicit_max_webhook_sync_request() -> None:
+    source = (ROOT / "scripts" / "run_deploy_worker.sh").read_text(encoding="utf-8")
+    start = source.index("publish_max_provider_audit_if_requested()")
+    end = source.index("\npublish_vk_provider_audit_if_requested()", start)
+    function = source[start:end]
+
+    assert '[max-webhook-sync-request]' in function
+    assert '"$APP_DIR/scripts/register_max_webhook.py" --apply' in function
+    assert 'sync=ok refreshed_existing=' in function
+    assert 'stage=webhook_sync' in function
+    assert '[max-provider-audit-result]' in function
+    assert 'sanitize_result "$sync_summary"' in function
+
+    marker_index = function.index('[max-webhook-sync-request]')
+    apply_index = function.index('"$APP_DIR/scripts/register_max_webhook.py" --apply')
+    assert marker_index < apply_index
