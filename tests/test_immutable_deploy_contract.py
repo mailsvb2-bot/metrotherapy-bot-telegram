@@ -73,6 +73,54 @@ def test_deploy_bootstrap_sentinel_is_bound_to_current_reexec_pid() -> None:
     assert 'DEPLOY_BOOTSTRAP_PID="$$"' in wrapper
 
 
+def test_deploy_bootstrap_allows_only_tree_identical_commit_drift(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    git = shutil.which("git")
+    assert bash is not None
+    assert git is not None
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run([git, "init", "-q"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.name", "Metrotherapy Test"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+
+    tracked = repo / "tracked.txt"
+    tracked.write_text("stable\n", encoding="utf-8")
+    subprocess.run([git, "add", "tracked.txt"], cwd=repo, check=True)
+    subprocess.run([git, "commit", "-qm", "base"], cwd=repo, check=True)
+    base = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    subprocess.run([git, "commit", "--allow-empty", "-qm", "audit"], cwd=repo, check=True)
+    audit = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    tracked.write_text("changed\n", encoding="utf-8")
+    subprocess.run([git, "commit", "-qam", "code change"], cwd=repo, check=True)
+    changed = subprocess.check_output([git, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    wrapper = _text("deploy.sh")
+    start = wrapper.index("same_git_tree() {")
+    end = wrapper.index("\n}\n", start) + len("\n}")
+    helper = wrapper[start:end]
+
+    script = (
+        f'SOURCE_DIR="{repo}"; {helper}; '
+        f'same_git_tree "{base}" "{audit}"; same=$?; '
+        f'if same_git_tree "{audit}" "{changed}"; then changed_same=0; else changed_same=$?; fi; '
+        'printf "%s %s" "$same" "$changed_same"'
+    )
+    completed = subprocess.run(
+        [bash, "-c", script],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "0 1"
+
+
 def test_immutable_deploy_governance_is_closed() -> None:
     assert deploy_governance_problems() == []
 
