@@ -125,3 +125,59 @@ def test_process_and_persist_keeps_raw_text_out_of_events_and_outbox_action(
     assert outbox[0]["action"] == "text"
     assert raw_text not in str(event_meta)
     assert raw_text not in str(outbox[0]["action"])
+
+
+def test_max_bot_started_user_id_flows_to_reply_outbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "update_type": "bot_started",
+        "timestamp": 1_793_000_000_000,
+        "chat_id": 990001,
+        "user": {
+            "user_id": 920001,
+            "first_name": "Иван",
+            "username": "ivan_test",
+        },
+        "payload": "site",
+    }
+    extracted = messenger_ingress.extract_max_message(payload)
+    assert extracted is not None
+    assert extracted["user_id"] == 920001
+    assert extracted["external_user_id"] == "920001"
+
+    routed: dict[str, Any] = {}
+    outbox: list[dict[str, Any]] = []
+    monkeypatch.setattr(messenger_ingress, "claim_inbound_event", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(messenger_ingress, "log_payload_normalized", lambda **_kwargs: None)
+    monkeypatch.setattr(messenger_ingress, "_claim_replies_if_needed", lambda **_kwargs: None)
+
+    def _handle(user_id: int, **kwargs: Any) -> tuple[int, list[MessengerReply]]:
+        routed["user_id"] = user_id
+        routed.update(kwargs)
+        return 920001, [MessengerReply(text="Главное меню")]
+
+    monkeypatch.setattr(messenger_ingress, "handle_incoming_text", _handle)
+    monkeypatch.setattr(messenger_ingress, "log_event", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        messenger_ingress,
+        "persist_reply_bundle",
+        lambda **kwargs: outbox.append(dict(kwargs)) or True,
+    )
+
+    processed, canonical_user_id, replies = messenger_ingress._process_and_persist(
+        platform="max",
+        event_key="max-start-event",
+        payload=payload,
+        extracted=extracted,
+        normalized_text=extracted["text"],
+        event_type="bot_started",
+    )
+
+    assert processed is True
+    assert canonical_user_id == 920001
+    assert replies == 1
+    assert routed["user_id"] == 920001
+    assert routed["external_user_id"] == "920001"
+    assert outbox[0]["external_user_id"] == "920001"
+    assert outbox[0]["canonical_user_id"] == 920001
