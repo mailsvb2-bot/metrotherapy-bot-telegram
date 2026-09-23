@@ -68,6 +68,7 @@ class MaxWebhookReport:
     ca_bundle_configured: bool
     was_already_present: bool | None = None
     created: bool | None = None
+    refreshed_existing: bool | None = None
     active_after: bool | None = None
     bot: dict[str, Any] | None = None
     provider_statuses: dict[str, int] | None = None
@@ -321,29 +322,30 @@ def _apply_registration(cfg: MaxWebhookConfig, *, timeout_sec: int) -> MaxWebhoo
     existing_urls = _subscription_urls(before.payload)
     already_present = cfg.webhook_url.rstrip("/") in existing_urls
 
-    created = False
-    create_status = 0
-    if not already_present:
-        create = _json_request(
-            cfg.api_base_url + "/subscriptions",
-            token=cfg.token,
-            method="POST",
-            payload={
-                "url": cfg.webhook_url,
-                "update_types": list(MAX_WEBHOOK_UPDATE_TYPES),
-                "secret": cfg.secret,
-            },
-            ca_bundle=cfg.ca_bundle,
-            timeout_sec=timeout_sec,
+    # POST /subscriptions is the provider's update/upsert operation. Apply it
+    # even when the URL already exists so the configured secret and update
+    # types are refreshed instead of silently preserving stale provider state.
+    apply_response = _json_request(
+        cfg.api_base_url + "/subscriptions",
+        token=cfg.token,
+        method="POST",
+        payload={
+            "url": cfg.webhook_url,
+            "update_types": list(MAX_WEBHOOK_UPDATE_TYPES),
+            "secret": cfg.secret,
+        },
+        ca_bundle=cfg.ca_bundle,
+        timeout_sec=timeout_sec,
+    )
+    apply_status = int(apply_response.status)
+    _require_success(apply_response, stage="subscription_apply")
+    if apply_response.payload.get("success") is False:
+        raise MaxWebhookRegistrationError(
+            "subscription_apply_rejected",
+            network_called=True,
         )
-        create_status = int(create.status)
-        _require_success(create, stage="subscription_create")
-        if create.payload.get("success") is False:
-            raise MaxWebhookRegistrationError(
-                "subscription_create_rejected",
-                network_called=True,
-            )
-        created = True
+    created = not already_present
+    refreshed_existing = already_present
 
     after = _json_request(
         cfg.api_base_url + "/subscriptions",
@@ -371,12 +373,13 @@ def _apply_registration(cfg: MaxWebhookConfig, *, timeout_sec: int) -> MaxWebhoo
         ca_bundle_configured=bool(cfg.ca_bundle),
         was_already_present=already_present,
         created=created,
+        refreshed_existing=refreshed_existing,
         active_after=active_after,
         bot=_safe_bot_summary(me.payload, cfg=cfg),
         provider_statuses={
             "me": int(me.status),
             "subscriptions_before": int(before.status),
-            "subscription_create": create_status,
+            "subscription_apply": apply_status,
             "subscriptions_after": int(after.status),
         },
     )
@@ -413,7 +416,7 @@ def _error_report(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Plan or apply the official MAX webhook subscription")
-    parser.add_argument("--apply", action="store_true", help="Contact MAX and create/verify the subscription")
+    parser.add_argument("--apply", action="store_true", help="Contact MAX and create/refresh/verify the subscription")
     parser.add_argument("--timeout-sec", type=int, default=30)
     args = parser.parse_args()
 
