@@ -355,6 +355,19 @@ async def _run_growth_conversion_bridge_tick() -> None:
         log.warning("Growth conversion bridge degraded: %s", result.error)
 
 
+async def _run_event_retention_tick() -> None:
+    from services.event_retention import prune_technical_events
+
+    result = await asyncio.to_thread(prune_technical_events)
+    if result.total_deleted:
+        log.info(
+            "Event retention tick deleted=%s expired=%s capped=%s",
+            result.total_deleted,
+            result.expired_deleted,
+            result.capped_deleted,
+        )
+
+
 async def _run_payment_reconciliation_retry_tick() -> None:
     from services.payments.retry_queue import run_payment_retry_batch
 
@@ -410,6 +423,12 @@ async def _background_loop(bot: "Bot") -> None:
         minimum=5.0,
         maximum=86_400.0,
     )
+    event_retention_interval = env_float(
+        "TECHNICAL_EVENT_RETENTION_INTERVAL_SEC",
+        900.0,
+        minimum=300.0,
+        maximum=86_400.0,
+    )
     ux_guard_interval = env_float(
         "UX_GUARD_INTERVAL_SEC",
         60.0 if app_env == "prod" else 10.0,
@@ -435,6 +454,7 @@ async def _background_loop(bot: "Bot") -> None:
     last_reward = 0.0
     last_growth_conversion_bridge = 0.0
     last_payment_reconciliation_retry = 0.0
+    last_event_retention = 0.0
 
     while True:
         await asyncio.sleep(1)
@@ -477,6 +497,13 @@ async def _background_loop(bot: "Bot") -> None:
             _start_owner_tick(
                 "PaymentReconciliationRetry.tick",
                 _run_payment_reconciliation_retry_tick,
+            )
+
+        if now_m - last_event_retention >= event_retention_interval:
+            last_event_retention = now_m
+            _start_owner_tick(
+                "TechnicalEventRetention.tick",
+                _run_event_retention_tick,
             )
 
         if now_m - last_ux_guard >= ux_guard_interval:
