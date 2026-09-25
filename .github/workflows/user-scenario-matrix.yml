@@ -34,6 +34,11 @@ jobs:
           python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/pytest-tmp" "$RUNNER_TEMP/metro-data"
+          export TMPDIR="$RUNNER_TEMP/pytest-tmp"
+          export METRO_DATA_DIR="$RUNNER_TEMP/metro-data"
+          echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
+          echo "METRO_DATA_DIR=$METRO_DATA_DIR" >> "$GITHUB_ENV"
 
       - name: Install hash-locked dependencies
         run: |
