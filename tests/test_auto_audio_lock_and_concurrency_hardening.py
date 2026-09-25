@@ -26,7 +26,7 @@ def _candidate(uid: int = 1) -> auto_audio.DueCandidate:
 
 
 @pytest.mark.asyncio
-async def test_auto_audio_releases_lock_after_transport_os_error(
+async def test_auto_audio_keeps_short_recovery_lock_after_transport_os_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     released: list[tuple[int, str, str]] = []
@@ -71,7 +71,7 @@ async def test_auto_audio_releases_lock_after_transport_os_error(
 
 
 @pytest.mark.asyncio
-async def test_auto_audio_releases_lock_and_propagates_cancellation(
+async def test_auto_audio_keeps_recovery_lock_and_propagates_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     released: list[int] = []
@@ -105,7 +105,7 @@ async def test_auto_audio_releases_lock_and_propagates_cancellation(
             senders=SimpleNamespace(),
         )
 
-    assert released == [1]
+    assert released == []
 
 
 @pytest.mark.asyncio
@@ -345,7 +345,7 @@ async def test_auto_audio_integrity_race_becomes_quiet_idempotency(
         senders=SimpleNamespace(),
     )
 
-    assert released == [1]
+    assert released == []
     assert events == []
 
 
@@ -383,7 +383,7 @@ async def test_auto_audio_unexpected_integrity_error_remains_observable(
         senders=SimpleNamespace(),
     )
 
-    assert released == [1]
+    assert released == []
     assert events == [
         (
             "auto_audio_error",
