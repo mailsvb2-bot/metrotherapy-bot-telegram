@@ -170,6 +170,13 @@ def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_file_is_available(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
 def _load_env_file(path: Path) -> dict[str, str]:
     loaded: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -202,7 +209,7 @@ def _is_live_prod_host() -> bool:
         return False
     if _truthy(os.getenv(FULL_GATE_PROD_OVERRIDE)):
         return False
-    if not PROD_ENV_FILE.exists():
+    if not _env_file_is_available(PROD_ENV_FILE):
         return False
 
     try:
@@ -262,10 +269,10 @@ def _run(step: GateStep) -> int:
     env = os.environ.copy()
     env.update(BASE_ENV)
     if step.env_file is not None:
-        if not step.env_file.exists():
+        if not _env_file_is_available(step.env_file):
             if step.skip_if_missing_env_file:
                 print(f"==> {step.name}", flush=True)
-                print(f"skipped: env file not found: {step.env_file}", flush=True)
+                print(f"skipped: env file unavailable: {step.env_file}", flush=True)
                 return 0
             print(f"REGRESSION_GATE_FAILED step={step.name!r} missing_env_file={step.env_file}", flush=True)
             return 2
