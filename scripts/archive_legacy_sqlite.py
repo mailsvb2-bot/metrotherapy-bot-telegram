@@ -73,10 +73,17 @@ class _SourceIdentity:
 
 
 def _load_env_file(path: Path | None) -> dict[str, str]:
-    if path is None or not path.exists():
+    if path is None:
         return {}
+    try:
+        if not path.is_file() or not os.access(path, os.R_OK):
+            return {}
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
     loaded: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
