@@ -229,25 +229,11 @@ jobs:
     runs-on: [self-hosted, Linux, X64, metrotherapy-ci]
     timeout-minutes: 20
     name: postgres / payment and concurrency
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: metrotherapy_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d metrotherapy_ci"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     env:
       APP_ENV: test
       LOAD_DOTENV: '0'
       METRO_DB_ENGINE: postgres
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/metrotherapy_ci
+      DATABASE_URL: postgresql://postgres@127.0.0.1:55432/metrotherapy_ci
       POSTGRES_REUSE_CONNECTIONS: '1'
       POSTGRES_CI_SMOKE: '1'
       TELEGRAM_STARS_ENABLED: '1'
@@ -266,6 +252,19 @@ jobs:
           python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/pytest-tmp" "$RUNNER_TEMP/metro-data"
+
+      - name: Start isolated PostgreSQL 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          PG_BIN=/usr/lib/postgresql/16/bin
+          test -x "$PG_BIN/initdb"
+          test -x "$PG_BIN/pg_ctl"
+          rm -rf "$RUNNER_TEMP/pgdata"
+          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pgdata" --username=postgres --auth-local=trust --auth-host=trust
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -o "-F -h 127.0.0.1 -p 55432" -w start
+          "$PG_BIN/createdb" -h 127.0.0.1 -p 55432 -U postgres metrotherapy_ci
 
       - name: Install hash-locked dependencies
         run: |
@@ -283,7 +282,7 @@ jobs:
         run: |
           python - <<'PY'
           import psycopg
-          with psycopg.connect('postgresql://postgres:postgres@127.0.0.1:5432/postgres', autocommit=True) as conn:
+          with psycopg.connect('postgresql://postgres@127.0.0.1:55432/postgres', autocommit=True) as conn:
               conn.execute('DROP DATABASE IF EXISTS metrotherapy_ci WITH (FORCE)')
               conn.execute('CREATE DATABASE metrotherapy_ci')
           PY
@@ -304,6 +303,15 @@ jobs:
           set -o pipefail
           python scripts/probe_postgres_messenger_outbox.py --allow-live-db-mutation \
             2>&1 | tee "$RUNNER_TEMP/postgres-messenger-outbox.log"
+
+      - name: Stop isolated PostgreSQL
+        if: always()
+        shell: bash
+        run: |
+          PG_BIN=/usr/lib/postgresql/16/bin
+          if [ -f "$RUNNER_TEMP/pgdata/postmaster.pid" ]; then
+            "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -m fast -w stop
+          fi
 
       - name: Upload Postgres probe logs
         if: always()
