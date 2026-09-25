@@ -44,7 +44,10 @@ jobs:
           python -m ruff check services/auto_audio.py tests/test_auto_audio_lock_and_concurrency_hardening.py
 
       - name: Run audio delivery regression tests
+        env:
+          TMPDIR: ${{ runner.temp }}/audio-delivery-pytest
         run: |
+          mkdir -p "$TMPDIR"
           python -m pytest -q \
             tests/test_auto_audio_lock_and_concurrency_hardening.py \
             tests/test_fast_send_audio_contract.py
