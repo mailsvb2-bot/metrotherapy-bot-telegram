@@ -224,37 +224,55 @@ def _safe_error_meta(exc: BaseException) -> dict[str, str]:
     return {"error_type": type(exc).__name__}
 
 
-def _has_pending_auto_session(user_id: int, anchor_id: int) -> bool:
-    """Return whether this user/anchor already has an unfinished auto journey.
+class PendingAutoSession(TypedDict):
+    id: int
+    pre_score: int | None
 
-    The database intentionally keeps only one unfinished auto/settings session per
-    user and audio anchor. Scheduler ticks are much more frequent than user
-    responses, so an existing pending session is normal steady state, not an
-    error. Treat it as idempotent work already in flight.
+
+def _pending_auto_session(user_id: int, anchor_id: int) -> PendingAutoSession | None:
+    """Return the unfinished paid session that owns this user/audio anchor.
+
+    A pending row is not automatically proof that the current scheduler work is
+    finished. In particular, a process/provider failure may happen after the row
+    is created but before the PRE prompt is delivered. Keep the unique
+    user/anchor invariant, but expose the existing session so the scheduler can
+    resume the same journey instead of suppressing it forever.
     """
 
     try:
         uid = int(user_id)
         anchor = int(anchor_id)
     except (TypeError, ValueError):
-        return False
+        return None
     try:
         with db() as conn:
             row = conn.execute(
                 """
-                SELECT 1
+                SELECT id, pre_score
                 FROM mood_sessions
                 WHERE user_id=?
                   AND anchor_id=?
-                  AND COALESCE(audio_sent,0)=0
+                  AND audio_sent=0
                   AND source IN ('auto','settings')
+                ORDER BY id DESC
                 LIMIT 1
                 """.strip(),
                 (uid, anchor),
             ).fetchone()
     except sqlite3.Error:
-        return False
-    return row is not None
+        return None
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "pre_score": int(row["pre_score"]) if row["pre_score"] is not None else None,
+    }
+
+
+def _has_pending_auto_session(user_id: int, anchor_id: int) -> bool:
+    """Compatibility predicate for focused probes and race handling."""
+
+    return _pending_auto_session(user_id, anchor_id) is not None
 
 
 async def _process_due_candidate(
@@ -289,13 +307,18 @@ async def _process_due_candidate(
     anchor = pick_for_slot(slot, idx)
     if not anchor:
         return
-    if await asyncio.to_thread(_has_pending_auto_session, uid, anchor.anchor):
-        return
 
     local_day = now_utc.astimezone(ZoneInfo(tz_name)).date().isoformat()
     scheduled_at = for_pre_score(uid, local_day, slot)
     kind = "work" if slot == "morning" else "home"
     if await asyncio.to_thread(was_delivered, uid, kind, "pre_score", scheduled_at):
+        return
+
+    pending = await asyncio.to_thread(_pending_auto_session, uid, anchor.anchor)
+    # If PRE was already recorded, the session has advanced to the actual audio
+    # delivery step. Do not create another session or emit another PRE prompt;
+    # the same callback/session remains retryable through mood_text_flow.
+    if pending is not None and pending["pre_score"] is not None:
         return
 
     lock = await asyncio.to_thread(
@@ -305,6 +328,12 @@ async def _process_due_candidate(
         "pre_score_lock",
         scheduled_at,
         final_stage="pre_score",
+        stale_after_seconds=env_int(
+            "AUTO_AUDIO_PROMPT_RETRY_SECONDS",
+            60,
+            minimum=5,
+            maximum=3600,
+        ),
     )
     if not lock.acquired:
         _log_event_rate_limited(
@@ -326,17 +355,21 @@ async def _process_due_candidate(
             {"stage": "pre_score_lock", "slot": slot, "scheduled_at": scheduled_at},
         )
 
+    prompt_delivered = False
     try:
-        session_id = await asyncio.to_thread(
-            create_session,
-            uid,
-            kind=kind,
-            source="auto",
-            day=local_day,
-            slot=slot,
-            scheduled_at=scheduled_at,
-            anchor_id=anchor.anchor,
-        )
+        if pending is not None:
+            session_id = int(pending["id"])
+        else:
+            session_id = await asyncio.to_thread(
+                create_session,
+                uid,
+                kind=kind,
+                source="auto",
+                day=local_day,
+                slot=slot,
+                scheduled_at=scheduled_at,
+                anchor_id=anchor.anchor,
+            )
         await _send_pre_prompt(
             bot,
             uid,
@@ -345,6 +378,7 @@ async def _process_due_candidate(
             senders=senders,
         )
         await asyncio.to_thread(mark_delivery_once, uid, kind, "pre_score", scheduled_at)
+        prompt_delivered = True
         log_event(
             uid,
             "auto_audio_prompted",
@@ -406,7 +440,12 @@ async def _process_due_candidate(
             slot=slot,
         )
     finally:
-        await _unmark_pre_score_lock(uid, kind, scheduled_at)
+        # Keep a failed prompt lock until its short stale timeout. Without this,
+        # the one-second scheduler would immediately hammer Telegram/provider
+        # again. A successful prompt can release the lock immediately because the
+        # final PRE marker is already authoritative.
+        if prompt_delivered:
+            await _unmark_pre_score_lock(uid, kind, scheduled_at)
 
 
 async def _run_candidate_workers(
