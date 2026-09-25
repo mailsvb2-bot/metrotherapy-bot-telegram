@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-TEST_ROOT = Path(tempfile.gettempdir()) / "metrotherapy_pytest"
+TEST_ROOT = Path(tempfile.gettempdir()) / f"metrotherapy_pytest_{os.getuid()}"
 TEST_ROOT.mkdir(parents=True, exist_ok=True)
 
 # Pytest must never inherit production DB/messenger/webhook state from systemd/.env.
