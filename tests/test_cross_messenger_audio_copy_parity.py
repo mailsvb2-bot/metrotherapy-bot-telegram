@@ -65,3 +65,57 @@ def test_vk_confirmation_sync_appends_missing_value() -> None:
     )
     assert replaced is False
     assert updated.endswith("VK_CONFIRMATION_TOKEN=new-secret\n")
+
+
+def test_vk_confirmation_sync_updates_env_atomically(monkeypatch, tmp_path) -> None:
+    from scripts import sync_vk_confirmation_token as sync
+
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text(
+        "VK_GROUP_TOKEN=token\nVK_GROUP_ID=123\nVK_API_VERSION=5.199\nVK_CONFIRMATION_TOKEN=old\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        sync,
+        "_api_call",
+        lambda token, version, method, params: ({"response": {"code": "fresh"}}, 200),
+    )
+
+    changed, backup = sync.sync_confirmation_token(env_file)
+
+    assert changed is True
+    assert backup.is_file()
+    assert "VK_CONFIRMATION_TOKEN=fresh" in env_file.read_text(encoding="utf-8")
+    assert "VK_CONFIRMATION_TOKEN=old" in backup.read_text(encoding="utf-8")
+
+
+def test_vk_confirmation_sync_is_idempotent_when_value_matches(monkeypatch, tmp_path) -> None:
+    from scripts import sync_vk_confirmation_token as sync
+
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text(
+        "VK_GROUP_TOKEN=token\nVK_GROUP_ID=123\nVK_CONFIRMATION_TOKEN=fresh\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sync,
+        "_api_call",
+        lambda token, version, method, params: ({"response": {"code": "fresh"}}, 200),
+    )
+
+    changed, marker = sync.sync_confirmation_token(env_file)
+
+    assert changed is False
+    assert marker == env_file
+
+
+def test_vk_confirmation_sync_rejects_missing_config(tmp_path) -> None:
+    import pytest
+    from scripts import sync_vk_confirmation_token as sync
+
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text("VK_GROUP_ID=123\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="vk_config_missing"):
+        sync.sync_confirmation_token(env_file)
