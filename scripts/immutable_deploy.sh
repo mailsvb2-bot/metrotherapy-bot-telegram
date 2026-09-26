@@ -203,19 +203,36 @@ require_telegram_polling_contract() {
 }
 
 require_single_local_main_branch() {
-  local branch branch_list branch_count
-  while IFS= read -r branch; do
-    [ -n "$branch" ] || continue
-    if [ "$branch" != "main" ]; then
-      git branch -D "$branch"
-    fi
-  done < <(git for-each-ref --format='%(refname:short)' refs/heads)
-  branch_list="$(git for-each-ref --format='%(refname:short)' refs/heads)"
-  branch_count="$(printf '%s\n' "$branch_list" | sed '/^$/d' | wc -l | tr -d ' ')"
-  [ "$branch_count" = "1" ] && [ "$branch_list" = "main" ] || {
-    echo "IMMUTABLE_DEPLOY_FAILED production Git topology is not 1/main" >&2
+  local branch current_branch worktree_path
+
+  current_branch="$(git branch --show-current)"
+  [ "$current_branch" = "main" ] || {
+    echo "IMMUTABLE_DEPLOY_FAILED production checkout is not on main" >&2
     return 1
   }
+  git show-ref --verify --quiet refs/heads/main || {
+    echo "IMMUTABLE_DEPLOY_FAILED local main branch is missing" >&2
+    return 1
+  }
+
+  git worktree prune
+  while IFS= read -r branch; do
+    [ -n "$branch" ] || continue
+    [ "$branch" = "main" ] && continue
+
+    worktree_path="$(
+      git worktree list --porcelain | awk -v ref="refs/heads/$branch" '
+        $1 == "worktree" { path = $2 }
+        $1 == "branch" && $2 == ref { print path; exit }
+      '
+    )"
+    if [ -n "$worktree_path" ]; then
+      echo "IMMUTABLE_DEPLOY_LOCAL_BRANCH_IN_USE branch=$branch worktree=$worktree_path; leaving ref" >&2
+      continue
+    fi
+
+    git branch -D "$branch"
+  done < <(git for-each-ref --format='%(refname:short)' refs/heads)
 }
 
 sync_deploy_webhook_service() {
