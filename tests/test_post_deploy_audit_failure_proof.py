@@ -157,6 +157,10 @@ def test_result_commits_remain_non_recursive_deploy_triggers() -> None:
     assert '[ops-live-proof-result]' in guard
     assert '[deploy-failure-result]' in guard
     assert '[deploy-success-result]' in guard
+    assert '[max-trust-install-result]' in guard
+    assert '[stars-provider-audit-result]' in guard
+    assert '[max-provider-audit-result]' in guard
+    assert '[vk-provider-audit-result]' in guard
     assert "exit 0" in guard
 
 
