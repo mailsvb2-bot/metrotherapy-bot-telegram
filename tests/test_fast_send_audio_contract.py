@@ -38,7 +38,7 @@ async def test_send_audio_cached_passes_protect_content_for_cached_file_id(monke
             return SimpleNamespace(audio=SimpleNamespace(file_id="cached-file-id"))
 
     monkeypatch.setattr(mod, "get_db", _dummy_get_db)
-    monkeypatch.setattr(mod, "get_file_id", lambda _conn, _key: "cached-file-id")
+    monkeypatch.setattr(mod, "get_cached_file_id", lambda _conn, _key: "cached-file-id")
     monkeypatch.setattr(mod, "safe", _direct_safe)
 
     await mod.send_audio_cached(
@@ -70,12 +70,12 @@ async def test_send_audio_cached_passes_protect_content_for_upload_and_caches_fi
             calls.append(kwargs)
             return SimpleNamespace(audio=SimpleNamespace(file_id="new-file-id"))
 
-    def _set_file_id(_conn, key: str, file_id: str) -> None:
+    def _save_cached_file_id(_conn, key: str, file_id: str) -> None:
         cached.append((key, file_id))
 
     monkeypatch.setattr(mod, "get_db", _dummy_get_db)
-    monkeypatch.setattr(mod, "get_file_id", lambda _conn, _key: None)
-    monkeypatch.setattr(mod, "set_file_id", _set_file_id)
+    monkeypatch.setattr(mod, "get_cached_file_id", lambda _conn, _key: None)
+    monkeypatch.setattr(mod, "save_cached_file_id", _save_cached_file_id)
     monkeypatch.setattr(mod, "safe", _direct_safe)
     monkeypatch.setattr(mod, "FSInputFile", _FakeFSInputFile)
 
@@ -94,3 +94,23 @@ async def test_send_audio_cached_passes_protect_content_for_upload_and_caches_fi
     assert calls[0]["audio"].path == str(Path(file_path))
     assert calls[0]["protect_content"] is True
     assert cached == [("track.m4a", "new-file-id")]
+
+
+@pytest.mark.asyncio
+async def test_send_audio_cached_uses_real_audio_cache_compat_api(monkeypatch, tmp_path):
+    class Bot:
+        async def send_audio(self, **kwargs):
+            return SimpleNamespace(audio=SimpleNamespace(file_id="real-cache-file-id"))
+
+    monkeypatch.setattr(mod, "safe", _direct_safe)
+    monkeypatch.setattr(mod, "FSInputFile", _FakeFSInputFile)
+
+    file_path = tmp_path / "track-real.m4a"
+    await mod.send_audio_cached(
+        Bot(),
+        chat_id=789,
+        key="demo:track-real.m4a",
+        file_path=file_path,
+        caption="real cache",
+        protect_content=False,
+    )
