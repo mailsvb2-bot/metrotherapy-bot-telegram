@@ -40,3 +40,28 @@ def test_audio_audit_bootstraps_repository_root_before_project_imports() -> None
     bootstrap = source.index("sys.path.insert(0, str(ROOT))")
     runtime_import = source.index("from runtime.messenger_max_sender import MaxBotSender")
     assert bootstrap < runtime_import
+
+
+def test_vk_confirmation_sync_replaces_value_without_leaking_old_assignment() -> None:
+    from scripts.sync_vk_confirmation_token import _replace_env_assignment
+
+    updated, replaced = _replace_env_assignment(
+        "A=1\nVK_CONFIRMATION_TOKEN=old-secret\nB=2\n",
+        "VK_CONFIRMATION_TOKEN",
+        "new-secret",
+    )
+    assert replaced is True
+    assert "VK_CONFIRMATION_TOKEN=new-secret" in updated
+    assert "old-secret" not in updated
+
+
+def test_vk_confirmation_sync_appends_missing_value() -> None:
+    from scripts.sync_vk_confirmation_token import _replace_env_assignment
+
+    updated, replaced = _replace_env_assignment(
+        "A=1\nB=2\n",
+        "VK_CONFIRMATION_TOKEN",
+        "new-secret",
+    )
+    assert replaced is False
+    assert updated.endswith("VK_CONFIRMATION_TOKEN=new-secret\n")
