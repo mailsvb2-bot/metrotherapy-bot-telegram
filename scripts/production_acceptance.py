@@ -29,10 +29,14 @@ DEFAULT_ENV_FILE = "/etc/metrotherapy/metrotherapy.env"
 
 def _load_env_file(path: str) -> dict[str, str]:
     env_path = Path(path)
-    if not env_path.is_file():
+    try:
+        if not env_path.is_file():
+            return {}
+        raw_text = env_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return {}
     loaded: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
