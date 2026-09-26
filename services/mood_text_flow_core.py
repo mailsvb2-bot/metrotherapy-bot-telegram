@@ -91,19 +91,10 @@ def find_pending_post_session_id(user_id: int) -> int | None:
     return int(row["id"]) if row else None
 
 
-def _after_audio_controls_text(platform: str, item: AudioProgressItem) -> str:
-    platform_title = (
-        "MAX"
-        if platform == MessengerPlatform.MAX.value
-        else "ВКонтакте"
-        if platform == MessengerPlatform.VK.value
-        else platform
-    )
+def _after_audio_controls_text(score: int) -> str:
     return (
-        f"✅ Аудио №{item.anchor} — {item.title} отправлено прямо в {platform_title}.\n\n"
-        "Когда прослушаете — нажмите кнопку «✅ Прослушал» ниже "
-        "или отправьте done / готово / прослушал.\n\n"
-        "После этого я покажу шкалу состояния ПОСЛЕ от −10 до +10."
+        f"✅ Оценку {score:+d} сохранил. Первое аудио уже отправил.\n\n"
+        "После прослушивания нажмите кнопку «Прослушал» — и я покажу шкалу ПОСЛЕ."
     )
 
 
@@ -411,18 +402,13 @@ async def complete_pre_score_and_send(
         register_touch(int(user_id), "morning" if session.kind == "work" else "evening")
         advance(int(user_id), "morning" if session.kind == "work" else "evening")
 
-    if transport == "telegram_audio_pending":
-        message = (
-            f"✅ Оценку {score:+d} сохранил. Первое аудио уже отправил.\n\n"
-            "После прослушивания нажмите кнопку «Прослушал» — и я покажу шкалу ПОСЛЕ."
-        )
-        prompt_done = True
-    elif transport in {
+    if transport in {
+        "telegram_audio_pending",
         "max_native_audio_pending",
         "vk_native_audio_pending",
         "vk_audio_access_link_pending",
     }:
-        message = _after_audio_controls_text(plan.platform, item)
+        message = _after_audio_controls_text(int(score))
         prompt_done = True
     else:
         message = ""

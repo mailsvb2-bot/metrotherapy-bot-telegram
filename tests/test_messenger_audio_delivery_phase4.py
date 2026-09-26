@@ -53,9 +53,14 @@ def test_audio_delivery_text_and_keyboard_helpers() -> None:
     assert delivery._platform_name("other") == "other"
 
     done = snapshot(last_anchor=5, last_title="Final")
-    assert "ВКонтакте" in delivery._queue_finished_message("vk", done)
-    assert "MAX" in delivery._queue_finished_message("max", done)
-    assert "Последний подтверждённый" in delivery._queue_finished_message("telegram", done)
+    vk_done = delivery._queue_finished_message("vk", done)
+    max_done = delivery._queue_finished_message("max", done)
+    telegram_done = delivery._queue_finished_message("telegram", done)
+    assert vk_done == max_done == telegram_done
+    assert "📊 Прогресс" in vk_done
+    assert "🧾 История" in vk_done
+    assert "🎧 Получить аудио" in vk_done
+    assert "Последний подтверждённый" in telegram_done
     assert "Последний подтверждённый" not in delivery._queue_finished_message("telegram", snapshot())
 
     keyboard = json.loads(delivery._vk_post_audio_keyboard_json())

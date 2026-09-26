@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -233,7 +233,6 @@ jobs:
       APP_ENV: test
       LOAD_DOTENV: '0'
       METRO_DB_ENGINE: postgres
-      DATABASE_URL: postgresql://postgres@127.0.0.1:55432/metrotherapy_ci
       POSTGRES_REUSE_CONNECTIONS: '1'
       POSTGRES_CI_SMOKE: '1'
       TELEGRAM_STARS_ENABLED: '1'
@@ -263,9 +262,18 @@ jobs:
           test -x "$PG_BIN/pg_ctl"
           rm -rf "$RUNNER_TEMP/pgdata" "$RUNNER_TEMP/pgsocket"
           mkdir -p "$RUNNER_TEMP/pgsocket"
+          PGPORT="$(python3 - <<'PY'
+          import socket
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+              sock.bind(("127.0.0.1", 0))
+              print(sock.getsockname()[1])
+          PY
+          )"
+          echo "PGPORT=$PGPORT" >> "$GITHUB_ENV"
+          echo "DATABASE_URL=postgresql://postgres@127.0.0.1:${PGPORT}/metrotherapy_ci" >> "$GITHUB_ENV"
           "$PG_BIN/initdb" -D "$RUNNER_TEMP/pgdata" --username=postgres --auth-local=trust --auth-host=trust
-          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -o "-F -h 127.0.0.1 -k $RUNNER_TEMP/pgsocket -p 55432" -w start
-          "$PG_BIN/createdb" -h 127.0.0.1 -p 55432 -U postgres metrotherapy_ci
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -o "-F -h 127.0.0.1 -k $RUNNER_TEMP/pgsocket -p $PGPORT" -w start
+          "$PG_BIN/createdb" -h 127.0.0.1 -p "$PGPORT" -U postgres metrotherapy_ci
 
       - name: Install hash-locked dependencies
         run: |
@@ -282,8 +290,11 @@ jobs:
       - name: Reset Postgres smoke database
         run: |
           python - <<'PY'
+          import os
           import psycopg
-          with psycopg.connect('postgresql://postgres@127.0.0.1:55432/postgres', autocommit=True) as conn:
+          app_url = os.environ["DATABASE_URL"]
+          admin_url = app_url.rsplit("/", 1)[0] + "/postgres"
+          with psycopg.connect(admin_url, autocommit=True) as conn:
               conn.execute('DROP DATABASE IF EXISTS metrotherapy_ci WITH (FORCE)')
               conn.execute('CREATE DATABASE metrotherapy_ci')
           PY

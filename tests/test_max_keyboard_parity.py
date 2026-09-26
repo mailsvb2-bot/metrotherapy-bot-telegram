@@ -116,4 +116,5 @@ def test_max_text_surfaces_are_not_vk_only() -> None:
         prepared = max_ui.prepare_text(text, has_native_keyboard=True)
         assert "внутри ВКонтакте" not in prepared
         assert "во ВКонтакте" not in prepared
-        assert "в этот мессенджер" in prepared or "в этом мессенджере" in prepared or "MAX и ВКонтакте" in prepared
+        assert "как в Telegram" not in prepared
+        assert "Telegram для этого не нужен" not in prepared

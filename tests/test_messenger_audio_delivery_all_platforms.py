@@ -206,7 +206,8 @@ def test_vk_audio_delivery_falls_back_to_access_link_when_native_upload_fails(mo
     assert vk_sender.audio_calls
     assert vk_sender.text_calls
     assert "https://example.test/media/audio/access/" in vk_sender.text_calls[0][1]
-    assert "✅ Прослушал" in vk_sender.text_calls[0][1]
+    assert "Прослушал" in vk_sender.text_calls[0][1]
+    assert "done / готово / прослушал" not in vk_sender.text_calls[0][1]
     snapshot = get_progress_snapshot(user_id)
     assert snapshot.pending_item is not None
     assert snapshot.pending_item.anchor == 16
