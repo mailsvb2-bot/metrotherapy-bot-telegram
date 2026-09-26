@@ -16,6 +16,8 @@ import re
 import sys
 from pathlib import Path
 
+from core.runtime_paths import writable_root
+
 SKIP_DIRS = {'.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -393,7 +395,12 @@ def run() -> tuple[list[str], list[str]]:
             errors.append(f"HTTP ingress port and health port collide on {ingress_host}:{ingress_port}")
 
     configured_data_dir = (os.getenv("METRO_DATA_DIR") or "").strip()
-    data_dir = Path(configured_data_dir).expanduser() if configured_data_dir else ROOT / "data"
+    if configured_data_dir:
+        data_dir = Path(configured_data_dir).expanduser()
+    elif prod:
+        data_dir = writable_root() / "data"
+    else:
+        data_dir = ROOT / "data"
     required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", data_dir]
     for path in required_paths:
         if path.exists():
