@@ -14,14 +14,21 @@ esac
 [ "$GIT_NETWORK_TIMEOUT_SECONDS" -gt 0 ] || exit 2
 [ -x "$TIMEOUT_BIN" ] || { echo "REMOTE_TOPOLOGY_FAILED timeout utility missing" >&2; exit 3; }
 
-branches="$($TIMEOUT_BIN --signal=TERM --kill-after=10s "$GIT_NETWORK_TIMEOUT_SECONDS" \
-  git -C "$SOURCE_DIR" ls-remote --heads origin \
-  | awk '{ref=$2; sub("^refs/heads/", "", ref); print ref}' \
-  | sort)"
-count="$(printf '%s\n' "$branches" | sed '/^$/d' | wc -l | tr -d ' ')"
-if [ "$count" != "1" ] || [ "$branches" != "main" ]; then
-  echo "REMOTE_TOPOLOGY_FAILED expected=1/main count=$count branches=$branches" >&2
+main_ref="$($TIMEOUT_BIN --signal=TERM --kill-after=10s "$GIT_NETWORK_TIMEOUT_SECONDS" \
+  git -C "$SOURCE_DIR" ls-remote --heads origin refs/heads/main)"
+main_count="$(printf '%s\n' "$main_ref" | sed '/^$/d' | wc -l | tr -d ' ')"
+main_sha="$(printf '%s\n' "$main_ref" | awk 'NR == 1 {print $1}')"
+main_name="$(printf '%s\n' "$main_ref" | awk 'NR == 1 {print $2}')"
+
+case "$main_sha" in
+  ''|*[!0-9a-f]*)
+    echo "REMOTE_TOPOLOGY_FAILED invalid origin/main sha" >&2
+    exit 4
+    ;;
+esac
+if [ "$main_count" != "1" ] || [ "${#main_sha}" -ne 40 ] || [ "$main_name" != "refs/heads/main" ]; then
+  echo "REMOTE_TOPOLOGY_FAILED expected=origin/main count=$main_count ref=$main_name" >&2
   exit 4
 fi
 
-echo "REMOTE_TOPOLOGY_OK count=1 branches=main"
+echo "REMOTE_TOPOLOGY_OK origin_main=$main_sha"
