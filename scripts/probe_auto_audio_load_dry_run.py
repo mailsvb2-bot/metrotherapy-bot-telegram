@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +17,7 @@ from services.probe_safety import (
     ProbeMutationAuthorizationRequired,
     mutation_authorized,
     require_live_db_mutation,
+    safe_probe_error_code,
 )
 from services.schema import init_db
 
@@ -60,13 +61,25 @@ def run_load_probe(
             ): user_id
             for user_id in user_ids
         }
-        for future in as_completed(futures, timeout=max(60, users * 2)):
-            user_id = futures[future]
-            try:
-                result = future.result()
-                rows_touched += int(result.rows_touched)
-            except SystemExit as exc:
-                failures.append(f"user_id={user_id} error={type(exc).__name__}:{exc}")
+        try:
+            for future in as_completed(futures, timeout=max(60, users * 2)):
+                user_id = futures[future]
+                try:
+                    result = future.result()
+                    rows_touched += int(result.rows_touched)
+                except SystemExit as exc:
+                    failures.append(
+                        f"user_id={user_id} error_code={safe_probe_error_code(exc)}"
+                    )
+                except Exception as exc:  # validator: allow-wide-except
+                    # Worker failures are converted to bounded, secret-safe evidence so
+                    # one broken synthetic user cannot bypass the aggregate probe report.
+                    failures.append(
+                        f"user_id={user_id} error_code={safe_probe_error_code(exc)}"
+                    )
+        except FuturesTimeoutError:
+            pending = sum(1 for future in futures if not future.done())
+            failures.append(f"load_timeout pending={pending}")
 
     elapsed = round(time.monotonic() - started, 3)
     payload = {
