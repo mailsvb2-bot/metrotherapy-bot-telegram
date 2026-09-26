@@ -11,6 +11,15 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
+DIAGNOSTICS_HEADER = "X-Metrotherapy-Diagnostics-Token"
+DIAGNOSTICS_ENV = "HEALTHCHECK_DIAGNOSTICS_TOKEN"
+
+
+def _diagnostics_headers() -> dict[str, str]:
+    token = (os.getenv(DIAGNOSTICS_ENV) or "").strip()
+    return {DIAGNOSTICS_HEADER: token} if token else {}
+
+
 @dataclass(frozen=True)
 class CheckResult:
     name: str
@@ -29,7 +38,8 @@ def _run(cmd: list[str], *, timeout: float = 10) -> tuple[int, str]:
 
 def _http_json(url: str, *, timeout: float = 5) -> tuple[bool, str, dict[str, Any] | None]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        request = urllib.request.Request(url, headers=_diagnostics_headers(), method="GET")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             status = getattr(response, "status", 0)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
