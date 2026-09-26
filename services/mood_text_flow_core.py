@@ -413,8 +413,8 @@ async def complete_pre_score_and_send(
 
     if transport == "telegram_audio_pending":
         message = (
-            f"✅ Оценку {score:+d} сохранил. Отправил аудио №{item.anchor} — {item.title}.\n\n"
-            "Когда дослушаете, напишите: done / готово / прослушал — и я покажу шкалу ПОСЛЕ."
+            f"✅ Оценку {score:+d} сохранил. Первое аудио уже отправил.\n\n"
+            "После прослушивания нажмите кнопку «Прослушал» — и я покажу шкалу ПОСЛЕ."
         )
         prompt_done = True
     elif transport in {
