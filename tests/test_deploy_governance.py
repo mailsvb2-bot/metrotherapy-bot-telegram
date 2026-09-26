@@ -36,9 +36,9 @@ def test_deploy_governance_requires_remote_read_only_evidence(tmp_path: Path) ->
 
     problems = deploy_governance_problems(wrapper, immutable, remote)
 
-    assert "read-only remote branch audit is missing" in problems
+    assert "read-only origin/main audit is missing" in problems
     assert "remote topology evidence marker is missing" in problems
-    assert "remote topology does not require exactly main" in problems
+    assert "remote topology does not require canonical origin/main" in problems
 
 
 def test_deploy_governance_rejects_mutable_rollback(tmp_path: Path) -> None:
@@ -51,8 +51,8 @@ def test_deploy_governance_rejects_mutable_rollback(tmp_path: Path) -> None:
     )
     immutable.write_text("git reset --hard old-sha\n", encoding="utf-8")
     remote.write_text(
-        'git -C "$SOURCE_DIR" ls-remote --heads origin\n'
-        'if [ "$branches" != "main" ]; then exit 1; fi\n'
+        'git -C "$SOURCE_DIR" ls-remote --heads origin refs/heads/main\n'
+        'if [ "$main_name" != "refs/heads/main" ]; then exit 1; fi\n'
         "REMOTE_TOPOLOGY_OK\n",
         encoding="utf-8",
     )
