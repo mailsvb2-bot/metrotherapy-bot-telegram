@@ -75,7 +75,7 @@ def test_runtime_observability_uses_diagnostics_token(monkeypatch) -> None:
     assert result.ok is True
 
 
-def test_production_acceptance_scopes_live_probe_mutation_authorization(monkeypatch) -> None:
+def test_production_acceptance_scopes_probe_mutation_authorization(monkeypatch) -> None:
     calls: list[tuple[str, dict[str, str] | None]] = []
 
     def fake_run(name, cmd, *, timeout=120, extra_env=None):
