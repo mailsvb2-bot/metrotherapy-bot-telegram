@@ -11,7 +11,7 @@ from aiogram.types import FSInputFile
 
 from services.db import get_db
 from services.safe_send import safe
-from services.audio_cache import get_file_id, set_file_id
+from services.audio_cache import get_cached_file_id, save_cached_file_id
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ async def send_audio_cached(
 ):
     """Send audio using cached Telegram file_id to keep latency < 1s after first send."""
     with get_db() as conn:
-        fid = get_file_id(conn, key)
+        fid = get_cached_file_id(conn, key)
 
     async def _send_by_id():
         return await bot.send_audio(
@@ -48,7 +48,7 @@ async def send_audio_cached(
             new_fid = msg.audio.file_id if msg.audio else None
             if new_fid:
                 with get_db() as conn:
-                    set_file_id(conn, key, new_fid)
+                    save_cached_file_id(conn, key, new_fid)
                     conn.commit()
         except (sqlite3.Error, AttributeError, TypeError):
             log.exception("failed to cache file_id for %s", key)
