@@ -412,6 +412,60 @@ def _record_payment_fact(
             return PaymentFactWriteResult(inserted=True)
 
 
+def _reconcile_refunds_waiting_for_payment(payment_id: str) -> PaymentLedgerState | None:
+    """Replay verified refund facts that arrived before their payment fact.
+
+    The refund webhook is persisted before the payment exists. Once the payment
+    fact arrives, replay those stored provider facts through the canonical refund
+    processor before any entitlement grant can happen.
+    """
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT provider_raw
+            FROM yookassa_refunds
+            WHERE payment_id=? AND problem='payment_not_found'
+            ORDER BY id ASC
+            """.strip(),
+            (payment_id,),
+        ).fetchall()
+    if not rows:
+        return None
+
+    from services.payments.yookassa_refunds import record_yookassa_refund
+
+    for row in rows:
+        raw = _row_value(row, "provider_raw", 0)
+        try:
+            payload = json.loads(str(raw or "{}"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            log.exception("Stored YooKassa refund payload is invalid: payment_id=%s", payment_id)
+            continue
+        if isinstance(payload, dict):
+            record_yookassa_refund(payload)
+
+    synthetic_charge_id = f"yookassa:{payment_id}"
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT provider_status, processing_status, problem, processing_error
+            FROM payments
+            WHERE provider_charge_id=? OR telegram_charge_id=?
+            LIMIT 1
+            """.strip(),
+            (payment_id, synthetic_charge_id),
+        ).fetchone()
+    if not row:
+        return None
+    state = PaymentLedgerState(
+        provider_status=str(_row_value(row, "provider_status", 0) or ""),
+        processing_status=str(_row_value(row, "processing_status", 1) or ""),
+        problem=str(_row_value(row, "problem", 2) or ""),
+        processing_error=str(_row_value(row, "processing_error", 3) or ""),
+    )
+    return state if _refund_state(state.provider_status, state.processing_status) else None
+
+
 def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
     """Record a YooKassa webhook as an idempotent provider-ledger fact.
 
@@ -477,6 +531,15 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
             state=fact_write.preserved_refund,
         )
     inserted = fact_write.inserted
+
+    early_refund_state = _reconcile_refunds_waiting_for_payment(payment_id)
+    if early_refund_state is not None:
+        return _preserved_refund_result(
+            payment_id=payment_id,
+            event=event,
+            incoming_status=status,
+            state=early_refund_state,
+        )
 
     grant_problem = _grant_practices_if_needed(
         event=event,
