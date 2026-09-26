@@ -131,3 +131,74 @@ def test_prod_readiness_honors_external_writable_data_dir(monkeypatch, tmp_path:
 
     errors, _warnings = prod_readiness_check.run()
     assert not [error for error in errors if error.startswith("Required path missing:")]
+
+
+
+def test_production_acceptance_accepts_public_redacted_ready_payload(monkeypatch) -> None:
+    monkeypatch.delenv("HEALTHCHECK_DIAGNOSTICS_TOKEN", raising=False)
+    monkeypatch.setenv("TELEGRAM_TRANSPORT", "polling")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_ENABLED", "0")
+
+    def fake_urlopen(request, timeout=0):
+        del request, timeout
+        return _FakeResponse({"ok": True, "service": "metrotherapy", "probe": "readiness"})
+
+    monkeypatch.setattr(production_acceptance.urllib.request, "urlopen", fake_urlopen)
+    result = production_acceptance._http_json(
+        "ready",
+        "http://127.0.0.1:8082/readyz",
+        readiness=True,
+        require_telegram_polling=True,
+    )
+    assert result.ok is True
+
+
+def test_runtime_observability_accepts_public_redacted_health_payload(monkeypatch) -> None:
+    monkeypatch.delenv("HEALTHCHECK_DIAGNOSTICS_TOKEN", raising=False)
+
+    def fake_urlopen(request, timeout=0):
+        del request, timeout
+        return _FakeResponse({"ok": True, "service": "metrotherapy", "probe": "health"})
+
+    monkeypatch.setattr(runtime_observability_check.urllib.request, "urlopen", fake_urlopen)
+    result = runtime_observability_check._health_check()
+    assert result.ok is True
+
+
+def test_runtime_observability_checks_actual_service_environment(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_observability_check, "_main_pid", lambda service: "123")
+    monkeypatch.setattr(
+        runtime_observability_check,
+        "_process_environment",
+        lambda pid: (
+            {
+                "METRO_DB_ENGINE": "postgres",
+                "TELEGRAM_TRANSPORT": "polling",
+                "TELEGRAM_WEBHOOK_ENABLED": "0",
+            },
+            None,
+        ),
+    )
+    result = runtime_observability_check._runtime_contract_check()
+    assert result.ok is True
+    assert "db_engine=postgres" in result.detail
+
+
+def test_runtime_observability_rejects_webhook_runtime_drift(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_observability_check, "_main_pid", lambda service: "123")
+    monkeypatch.setattr(
+        runtime_observability_check,
+        "_process_environment",
+        lambda pid: (
+            {
+                "METRO_DB_ENGINE": "postgres",
+                "TELEGRAM_TRANSPORT": "webhook",
+                "TELEGRAM_WEBHOOK_ENABLED": "1",
+            },
+            None,
+        ),
+    )
+    result = runtime_observability_check._runtime_contract_check()
+    assert result.ok is False
+    assert "telegram_transport=webhook" in result.detail
+    assert "telegram_webhook_enabled=true" in result.detail
