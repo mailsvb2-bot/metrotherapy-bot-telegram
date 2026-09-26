@@ -17,7 +17,7 @@ if [ -n "$TRIGGER_SHA" ]; then
   TRIGGER_MESSAGE="$(git -C "$APP_DIR" show -s --format=%B "$TRIGGER_SHA" 2>/dev/null || true)"
 fi
 case "$TRIGGER_MESSAGE" in
-  *"[ops-live-proof-result]"*|*"_ops-live-proof-result_"*|*"[deploy-failure-result]"*|*"[deploy-success-result]"*)
+  *"[ops-live-proof-result]"*|*"_ops-live-proof-result_"*|*"[deploy-failure-result]"*|*"[deploy-success-result]"*|*"[max-trust-install-result]"*|*"[stars-provider-audit-result]"*|*"[max-provider-audit-result]"*|*"[vk-provider-audit-result]"*)
     printf '=== observed audit result trigger skipped=%s: %s ===\n' "$TRIGGER_SHA" "$(date -Is)" >> "$LOG_FILE"
     exit 0
     ;;
@@ -256,7 +256,7 @@ publish_deploy_success_result() {
 
   printf 'ERROR: unable to publish secret-safe deploy success evidence trigger=%s\n' \
     "$TRIGGER_SHA" >> "$LOG_FILE"
-  return 0
+  return 44
 }
 
 publish_post_deploy_failure_result() {
@@ -355,5 +355,5 @@ case "$TRIGGER_MESSAGE" in
   *"[yookassa-refund-live-proof-request]"*) run_post_deploy_audit "yookassa_refund" "$YOOKASSA_REFUND_DRILL" 42 ;;
 esac
 
-printf '=== deploy worker completed trigger=%s: %s ===\n' "$TRIGGER_SHA" "$(date -Is)" >> "$LOG_FILE"
 publish_deploy_success_result
+printf '=== deploy worker completed trigger=%s: %s ===\n' "$TRIGGER_SHA" "$(date -Is)" >> "$LOG_FILE"
