@@ -83,8 +83,8 @@ def _ownership_where(
         if relation.parent_key not in parent_columns or not selected_parent:
             return None
         parent_clause = " OR ".join(f"{column}=?" for column in selected_parent)
-        clause = (  # nosec B608 - identifiers come from validated code-owned manifest
-            f"{relation.child_column} IN (SELECT {relation.parent_key} FROM "
+        clause = (
+            f"{relation.child_column} IN (SELECT {relation.parent_key} FROM "  # nosec B608 - validated manifest identifiers
             f"{relation.parent_table} WHERE {parent_clause})"
         )
         return clause, tuple(int(user_id) for _ in selected_parent)
