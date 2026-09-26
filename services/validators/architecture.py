@@ -154,10 +154,11 @@ def validate_public_payment_base_url(*, strict: bool = True) -> None:
             raise ValidationError(msg)
 
 
-def validate_single_decision_core(*, strict: bool = True) -> None:
+def validate_single_decision_core(*, strict: bool = True, py_files: list[Path] | None = None) -> None:
     classes: list[str] = []
     direct_runners: list[str] = []
-    for p in _py_files():
+    files = py_files if py_files is not None else _py_files()
+    for p in files:
         rel = str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
         try:
             tree = ast.parse(p.read_text(encoding="utf-8"))
@@ -180,9 +181,10 @@ def validate_single_decision_core(*, strict: bool = True) -> None:
             raise ValidationError(msg)
 
 
-def validate_no_duplicate_fsm_states(*, strict: bool = True) -> None:
+def validate_no_duplicate_fsm_states(*, strict: bool = True, py_files: list[Path] | None = None) -> None:
     state_classes: dict[str, list[str]] = {}
-    for p in _py_files():
+    files = py_files if py_files is not None else _py_files()
+    for p in files:
         rel = str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
         if rel.startswith("tests/"):
             continue
@@ -204,14 +206,15 @@ def validate_no_duplicate_fsm_states(*, strict: bool = True) -> None:
             raise ValidationError(msg)
 
 
-def validate_runtime_has_no_raw_network(*, strict: bool = True) -> None:
+def validate_runtime_has_no_raw_network(*, strict: bool = True, py_files: list[Path] | None = None) -> None:
     """Runtime ingress/senders must not own raw network provider calls.
 
     Provider HTTP clients belong in service/effects layers, so runtime files stay
     thin: parse request, verify auth, dispatch to canonical services/senders.
     """
     violations: list[str] = []
-    for p in _py_files():
+    files = py_files if py_files is not None else _py_files()
+    for p in files:
         rel = str(p.relative_to(PROJECT_ROOT)).replace("\\", "/")
         if not rel.startswith("runtime/"):
             continue
@@ -284,9 +287,10 @@ def validate_engine_job_dispatch_contract(*, strict: bool = True) -> None:
 
 
 def validate_architecture_contracts(*, strict: bool = True) -> None:
+    py_files = _py_files()
     validate_no_embedded_secrets(strict=strict)
     validate_public_payment_base_url(strict=strict)
-    validate_single_decision_core(strict=strict)
-    validate_no_duplicate_fsm_states(strict=strict)
-    validate_runtime_has_no_raw_network(strict=strict)
+    validate_single_decision_core(strict=strict, py_files=py_files)
+    validate_no_duplicate_fsm_states(strict=strict, py_files=py_files)
+    validate_runtime_has_no_raw_network(strict=strict, py_files=py_files)
     validate_engine_job_dispatch_contract(strict=strict)

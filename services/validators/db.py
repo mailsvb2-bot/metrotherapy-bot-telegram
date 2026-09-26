@@ -151,8 +151,9 @@ def validate_schema_decomposition(strict: bool = True) -> None:
     import_re = re.compile(
         r"^\s*(from\s+services\.schema_tables\s+import\b|import\s+services\.schema_tables\b)"
     )
+    project_files = [path for path in base_dir.rglob("*.py") if not _is_excluded_scan_path(path, base_dir)]
     bad_imports: list[str] = []
-    for path in base_dir.rglob("*.py"):
+    for path in project_files:
         rel = str(path.relative_to(base_dir)).replace("\\", "/")
         if _is_excluded_scan_path(path, base_dir):
             continue
@@ -194,10 +195,8 @@ def validate_schema_decomposition(strict: bool = True) -> None:
         re.IGNORECASE,
     )
     bad_sql: list[str] = []
-    for path in base_dir.rglob("*.py"):
+    for path in project_files:
         rel = str(path.relative_to(base_dir)).replace("\\", "/")
-        if _is_excluded_scan_path(path, base_dir):
-            continue
         if rel.startswith("services/validators/") or rel.startswith("tests/"):
             continue
         if (

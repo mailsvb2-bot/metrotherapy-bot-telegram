@@ -89,9 +89,10 @@ def validate_single_scheduler(strict: bool = True) -> None:
     - scheduled_jobs must not be read/written outside schema migration / deprecated module
     - jobs pipeline must not rely on unix-int run_at/time.time/datetime.now
     """
+    project_files = list(_project_py_files())
     bad_imports: list[str] = []
     import_re = re.compile(r"^\s*(from\s+services\.session_timers\s+import\b|import\s+services\.session_timers\b)")
-    for p, rel in _project_py_files():
+    for p, rel in project_files:
         if rel in {"services/session_timers.py"}:
             continue
         try:
@@ -116,7 +117,7 @@ def validate_single_scheduler(strict: bool = True) -> None:
     }
     bad_scheduled: list[str] = []
     sql_re = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|CREATE)\b[^\n;]*\bscheduled_jobs\b", re.IGNORECASE)
-    for p, rel in _project_py_files():
+    for p, rel in project_files:
         if rel in allow:
             continue
         try:
@@ -135,7 +136,7 @@ def validate_single_scheduler(strict: bool = True) -> None:
     jobs_pipeline = {"services/jobs.py", "core/engine.py"}
     unix_markers = ["time.time(", "datetime.now(", "run_at INTEGER", "run_at  INTEGER"]
     bad_unix: list[str] = []
-    for p, rel in _project_py_files():
+    for p, rel in project_files:
         if rel not in jobs_pipeline:
             continue
         try:
