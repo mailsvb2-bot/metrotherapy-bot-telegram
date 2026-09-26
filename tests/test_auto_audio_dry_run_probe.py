@@ -87,3 +87,44 @@ def test_auto_audio_probe_can_keep_artifacts_for_manual_inspection() -> None:
         assert subscription_row is not None
     finally:
         probe_module._cleanup_probe_rows(user_id=user_id)
+
+
+
+def test_auto_audio_probe_cli_can_skip_schema_init_for_isolated_load_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run_probe(**kwargs: object) -> probe_module.AutoAudioProbeResult:
+        captured.update(kwargs)
+        return probe_module.AutoAudioProbeResult(
+            user_id=int(kwargs["user_id"]),
+            slot=str(kwargs["slot"]),
+            session_id=1,
+            run_id="test-run",
+            cleanup_status="clean",
+            residual_rows=0,
+            rows_touched=3,
+        )
+
+    monkeypatch.setattr(probe_module, "run_probe", fake_run_probe)
+    monkeypatch.setattr(
+        probe_module.sys,
+        "argv",
+        [
+            "probe_auto_audio_dry_run.py",
+            "--user-id",
+            "-910000304",
+            "--slot",
+            "morning",
+            "--skip-schema-init",
+            "--allow-live-db-mutation",
+            "--json",
+        ],
+    )
+
+    assert probe_module.main() == 0
+    assert captured["initialize_schema"] is False
+    assert captured["allow_live_db_mutation"] is True
+    assert '"ok": true' in capsys.readouterr().out
