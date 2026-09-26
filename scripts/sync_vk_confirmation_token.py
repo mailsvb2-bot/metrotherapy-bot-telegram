@@ -129,7 +129,13 @@ def main() -> int:
 
     try:
         changed, backup = sync_confirmation_token(Path(args.env_file))
-    except (OSError, RuntimeError, ValueError) as exc:
+    except OSError as exc:
+        print(f"VK_CONFIRMATION_SYNC_FAILED reason={type(exc).__name__}:{exc}")
+        return 1
+    except RuntimeError as exc:
+        print(f"VK_CONFIRMATION_SYNC_FAILED reason={type(exc).__name__}:{exc}")
+        return 1
+    except ValueError as exc:
         print(f"VK_CONFIRMATION_SYNC_FAILED reason={type(exc).__name__}:{exc}")
         return 1
 
