@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 Disposition = Literal["erase", "retain", "anonymize"]
-MANIFEST_VERSION = "2026-07-26.v5"
+MANIFEST_VERSION = "2026-09-26.v6"
 
 OWNERSHIP_COLUMN_CANDIDATES = frozenset(
     {
@@ -34,6 +34,14 @@ OWNERSHIP_COLUMN_CANDIDATES = frozenset(
 
 
 @dataclass(frozen=True)
+class PrivacyOwnershipRelation:
+    child_column: str
+    parent_table: str
+    parent_key: str
+    parent_ownership_columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class PrivacyPolicy:
     table: str
     ownership_columns: tuple[str, ...]
@@ -42,6 +50,7 @@ class PrivacyPolicy:
     anonymize_columns: tuple[str, ...] = ()
     anonymize_literals: tuple[tuple[str, str], ...] = ()
     required: bool = False
+    ownership_relation: PrivacyOwnershipRelation | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +71,7 @@ def _policy(
     anonymize: tuple[str, ...] = (),
     literals: tuple[tuple[str, str], ...] = (),
     required: bool = False,
+    relation: PrivacyOwnershipRelation | None = None,
 ) -> PrivacyPolicy:
     return PrivacyPolicy(
         table=table,
@@ -71,6 +81,7 @@ def _policy(
         anonymize_columns=anonymize,
         anonymize_literals=literals,
         required=required,
+        ownership_relation=relation,
     )
 
 
@@ -175,6 +186,14 @@ _RETAINED: tuple[tuple[str, tuple[str, ...], str, bool], ...] = (
     ("privacy_erasure_log", ("user_id",), "compliance evidence that erasure occurred", True),
 )
 
+_SALES_LEAD_RELATION = PrivacyOwnershipRelation(
+    child_column="lead_id",
+    parent_table="sales_leads",
+    parent_key="id",
+    parent_ownership_columns=("user_id", "account_id"),
+)
+
+
 _POLICIES = (
     _policy(
         "users",
@@ -221,6 +240,30 @@ _POLICIES = (
         anonymize=("username", "campaign", "creative", "closed_reason"),
         literals=(("display_name", "[deleted user]"),),
         required=True,
+    ),
+    _policy(
+        "sales_lead_notes",
+        (),
+        "erase",
+        "user-owned sales notes via sales_leads",
+        required=True,
+        relation=_SALES_LEAD_RELATION,
+    ),
+    _policy(
+        "sales_lead_audit",
+        (),
+        "erase",
+        "user-owned sales audit payloads via sales_leads",
+        required=True,
+        relation=_SALES_LEAD_RELATION,
+    ),
+    _policy(
+        "sales_outbound_messages",
+        (),
+        "erase",
+        "user-owned outbound sales message bodies via sales_leads",
+        required=True,
+        relation=_SALES_LEAD_RELATION,
     ),
     _policy(
         "growth_apply_requests",
@@ -275,6 +318,9 @@ def discovered_user_owned_tables(conn: Any) -> dict[str, tuple[str, ...]]:
         ownership = tuple(sorted(columns & OWNERSHIP_COLUMN_CANDIDATES))
         if ownership:
             discovered[table] = ownership
+            continue
+        if "lead_id" in columns:
+            discovered[table] = ("lead_id",)
     return discovered
 
 
@@ -297,7 +343,20 @@ def validate_privacy_manifest(conn: Any, *, strict: bool = True) -> PrivacyManif
             column for column in policy.ownership_columns if column in columns
         )
         discovered_columns = discovered.get(table, ())
-        if not declared_present:
+        relation = policy.ownership_relation
+        if relation is not None:
+            parent_columns = table_columns(conn, relation.parent_table)
+            if relation.child_column not in columns:
+                invalid.append(f"{table}:missing_relation_child_column={relation.child_column}")
+            if relation.parent_key not in parent_columns:
+                invalid.append(f"{table}:missing_relation_parent_key={relation.parent_key}")
+            missing_parent_owners = set(relation.parent_ownership_columns) - parent_columns
+            if missing_parent_owners:
+                invalid.append(
+                    f"{table}:missing_relation_parent_ownership="
+                    f"{','.join(sorted(missing_parent_owners))}"
+                )
+        elif not declared_present:
             invalid.append(f"{table}:missing_declared_ownership_column")
         elif set(discovered_columns) - set(policy.ownership_columns):
             invalid.append(
