@@ -4,6 +4,7 @@ import argparse
 import os
 # Reviewed: operator restore-drill script invokes fixed Postgres tools against validated non-production target.
 import subprocess  # nosec B404
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -16,6 +17,7 @@ REQUIRED_TABLES = (
     "deliveries",
 )
 DEFAULT_BACKUP_DIR = Path(os.getenv("METRO_POSTGRES_BACKUP_DIR", "/var/backups/metrotherapy/postgres"))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUPPORTED_SUFFIXES = (".dump", ".sql", ".sql.gz")
 FORBIDDEN_DRILL_DB_NAMES = {"postgres", "template0", "template1"}
 
@@ -129,6 +131,53 @@ def _restore_backup(*, dump_path: Path, target: str) -> None:
     raise SystemExit(f"Unsupported backup format: {dump_path}")
 
 
+def _validate_restored_runtime_contract(target: str) -> None:
+    """Verify the restored database against the application's live schema/privacy contract.
+
+    A fresh subprocess is intentional: services.db caches its runtime configuration at import
+    time, so the drill must prove that the restored target itself is compatible instead of
+    accidentally reusing a production connection from the operator process.
+    """
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "METRO_DB_ENGINE": "postgres",
+            "DATABASE_URL": target,
+            "METRO_DATABASE_URL": target,
+            "LOAD_DOTENV": "0",
+            "APP_ENV": "test",
+            "VALIDATOR_RELEASE_MODE": "0",
+            "VALIDATOR_GUARDRAILS_STRICT": "0",
+        }
+    )
+    code = (
+        "from services.validators.privacy import validate_privacy_schema; "
+        "from services.db.schema.readiness import schema_readiness; "
+        "validate_privacy_schema(strict=True); "
+        "ok,error=schema_readiness(); "
+        "assert ok, error; "
+        "print('RESTORE_RUNTIME_CONTRACT_OK')"
+    )
+    proc = subprocess.run(  # nosec B603
+        [sys.executable, "-c", code],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if len(detail) > 2000:
+            detail = detail[-2000:]
+        raise SystemExit(
+            "RESTORE_DRILL_FAILED restored database violates runtime/privacy contract"
+            + (f": {detail}" if detail else "")
+        )
+    print("POSTGRES_RESTORE_RUNTIME_CONTRACT_OK")
+
+
 def restore_drill(*, dump_path: Path) -> None:
     if not dump_path.exists():
         raise SystemExit(f"Backup file not found: {dump_path}")
@@ -140,6 +189,7 @@ def restore_drill(*, dump_path: Path) -> None:
     missing = [table for table in REQUIRED_TABLES if table not in tables]
     if missing:
         raise SystemExit("RESTORE_DRILL_FAILED missing tables: " + ", ".join(missing))
+    _validate_restored_runtime_contract(target)
     print("POSTGRES_RESTORE_DRILL_OK tables=" + ",".join(sorted(tables)))
 
 
