@@ -201,3 +201,14 @@ def test_production_gate_failure_includes_only_allowlisted_restore_reason() -> N
     assert "gate_reason=$gate_reason" in message_line
     assert "$segment" not in message_line
     assert "$matched" not in message_line
+
+
+
+def test_deploy_failure_proof_classifies_auto_audio_load_reason() -> None:
+    source = Path("scripts/run_deploy_worker_observed.sh").read_text(encoding="utf-8")
+    assert "classify_auto_audio_load_reason()" in source
+    assert 'reason="load_timeout"' in source
+    assert 'reason="worker_failure"' in source
+    assert 'reason="probe_failed"' in source
+    assert '[ "$gate_substage" = "auto_audio_load_dry_run" ]' in source
+    assert 'gate_reason="$(classify_auto_audio_load_reason "$segment")"' in source
