@@ -144,7 +144,7 @@ def _pending_caption(platform: str, item: AudioProgressItem, *, replay: bool = F
     return (
         f"🎧 Аудио №{item.anchor}: {item.title}\n\n"
         f"{prefix} прямо в {_platform_name(platform)}.\n"
-        "Когда дослушаете, нажмите «✅ Прослушал» или отправьте done / готово / прослушал."
+        "После прослушивания нажмите кнопку «Прослушал»."
     )
 
 
@@ -156,9 +156,8 @@ def _post_audio_controls_text(platform: str, item: AudioProgressItem, *, replay:
     )
     return (
         f"{head}\n\n"
-        "Когда прослушаете — нажмите кнопку «✅ Прослушал» ниже "
-        "или отправьте done / готово / прослушал.\n\n"
-        "После этого я покажу шкалу состояния от −10 до +10, как в Telegram.\n\n"
+        "После прослушивания нажмите кнопку «Прослушал».\n\n"
+        "После этого я покажу шкалу состояния ПОСЛЕ от −10 до +10.\n\n"
         "Для проверки результата можно нажать «📊 Прогресс» или «🧾 История». "
         "Telegram для этого не нужен — этот сценарий исполняется внутри текущего мессенджера."
     )
@@ -388,7 +387,7 @@ async def _send_non_telegram_native(
             f"🎧 Повторно отправил аудио в {_platform_name(platform)}: №{item.anchor} — {item.title}.\n\n"
             if replay
             else f"🎧 Отправил аудио в {_platform_name(platform)}: №{item.anchor} — {item.title}.\n\n"
-        ) + "Когда дослушаете, напишите: done / готово / прослушал.",
+        ) + "После прослушивания нажмите кнопку «Прослушал».",
     )
 
 
