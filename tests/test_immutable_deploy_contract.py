@@ -273,3 +273,61 @@ def test_deploy_wrapper_reexecutes_after_fast_forward() -> None:
     reexec = wrapper.index("re-exec updated wrapper", merge)
     immutable = wrapper.index("scripts/immutable_deploy.sh", reexec)
     assert topology < fetch < merge < reexec < immutable
+
+
+def test_local_branch_cleanup_does_not_fail_on_worktree_bound_branch(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    git = shutil.which("git")
+    assert bash is not None
+    assert git is not None
+
+    repo = tmp_path / "repo"
+    linked = tmp_path / "linked"
+    repo.mkdir()
+    subprocess.run([git, "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.name", "Metrotherapy Test"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+    (repo / "tracked.txt").write_text("stable\n", encoding="utf-8")
+    subprocess.run([git, "add", "tracked.txt"], cwd=repo, check=True)
+    subprocess.run([git, "commit", "-qm", "base"], cwd=repo, check=True)
+    subprocess.run([git, "branch", "scratch"], cwd=repo, check=True)
+    subprocess.run([git, "worktree", "add", "-q", str(linked), "scratch"], cwd=repo, check=True)
+
+    deploy = _text("scripts/immutable_deploy.sh")
+    start = deploy.index("require_single_local_main_branch() {")
+    end = deploy.index("\n}\n", start) + len("\n}")
+    helper = deploy[start:end]
+
+    first = subprocess.run(
+        [bash, "-c", f"cd {repo!s}; {helper}; require_single_local_main_branch"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert first.returncode == 0, first.stderr
+    assert "IMMUTABLE_DEPLOY_LOCAL_BRANCH_IN_USE branch=scratch" in first.stderr
+    branches = subprocess.check_output(
+        [git, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        cwd=repo,
+        text=True,
+    ).split()
+    assert set(branches) == {"main", "scratch"}
+
+    subprocess.run([git, "worktree", "remove", "--force", str(linked)], cwd=repo, check=True)
+    second = subprocess.run(
+        [bash, "-c", f"cd {repo!s}; {helper}; require_single_local_main_branch"],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert second.returncode == 0, second.stderr
+    branches = subprocess.check_output(
+        [git, "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        cwd=repo,
+        text=True,
+    ).split()
+    assert branches == ["main"]
