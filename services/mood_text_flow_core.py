@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from runtime.messenger_transport_errors import MessengerTransportError
@@ -57,7 +59,23 @@ def _native_audio_failure_meta(exc: BaseException) -> str:
     )
 
 
+def _implicit_mood_context_max_age_hours() -> int:
+    raw = (os.getenv("MOOD_IMPLICIT_CONTEXT_MAX_AGE_HOURS") or "24").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 24
+    return min(168, max(1, value))
+
+
+def implicit_mood_context_cutoff_iso() -> str:
+    return (
+        utc_now() - timedelta(hours=_implicit_mood_context_max_age_hours())
+    ).replace(microsecond=0).isoformat()
+
+
 def find_pending_pre_session_id(user_id: int) -> int | None:
+    cutoff = implicit_mood_context_cutoff_iso()
     with db() as conn:
         row = conn.execute(
             """
@@ -66,15 +84,17 @@ def find_pending_pre_session_id(user_id: int) -> int | None:
             WHERE user_id=? AND COALESCE(audio_sent,0)=0
               AND COALESCE(source,'') IN ('auto','settings','demo')
               AND COALESCE(kind,'') IN ('work','home')
+              AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ORDER BY id DESC
             LIMIT 1
             """.strip(),
-            (int(user_id),),
+            (int(user_id), cutoff),
         ).fetchone()
     return int(row["id"]) if row else None
 
 
 def find_pending_post_session_id(user_id: int) -> int | None:
+    cutoff = implicit_mood_context_cutoff_iso()
     with db() as conn:
         row = conn.execute(
             """
@@ -83,10 +103,11 @@ def find_pending_post_session_id(user_id: int) -> int | None:
             WHERE user_id=? AND pre_score IS NOT NULL AND post_score IS NULL AND COALESCE(audio_sent,0)=1
               AND COALESCE(source,'') IN ('auto','settings','demo')
               AND COALESCE(kind,'') IN ('work','home')
+              AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ORDER BY id DESC
             LIMIT 1
             """.strip(),
-            (int(user_id),),
+            (int(user_id), cutoff),
         ).fetchone()
     return int(row["id"]) if row else None
 

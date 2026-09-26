@@ -24,7 +24,12 @@ from services.messenger.package_payment_ui import gift_package_text, gift_recipi
 from services.messenger.preferences import get_channel_snapshot, set_preferred_platform
 from services.messenger.audio_progress import get_progress_snapshot, SEQUENCE_FULL_SERIES, confirm_pending_audio_delivery, get_audio_item_by_anchor
 from services.messenger.timeline import get_recent_audio_timeline
-from services.mood_text_flow import parse_score_text, find_pending_pre_session_id, find_pending_post_session_id
+from services.mood_text_flow import (
+    parse_score_text,
+    find_pending_pre_session_id,
+    find_pending_post_session_id,
+    implicit_mood_context_cutoff_iso,
+)
 from services.mood import create_session
 from services.pending import set_pending, peek_pending, pop_pending
 from services.bonuses import compute_bonus_stats, paid_referrals_count, gift_grants_count, gift_days_granted
@@ -453,6 +458,7 @@ def _platform_changed_text(user_id: int, platform: str) -> str:
 
 
 def _pending_score_stage(user_id: int) -> str | None:
+    cutoff = implicit_mood_context_cutoff_iso()
     with db() as conn:
         row = conn.execute(
             """
@@ -463,17 +469,19 @@ def _pending_score_stage(user_id: int) -> str | None:
                 WHERE user_id=? AND pre_score IS NULL AND COALESCE(audio_sent,0)=0
                   AND COALESCE(source,'') IN ('auto','settings','demo')
                   AND COALESCE(kind,'') IN ('work','home')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
                 UNION ALL
                 SELECT id, 'post' AS stage
                 FROM mood_sessions
                 WHERE user_id=? AND pre_score IS NOT NULL AND post_score IS NULL AND COALESCE(audio_sent,0)=1
                   AND COALESCE(source,'') IN ('auto','settings','demo')
                   AND COALESCE(kind,'') IN ('work','home')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ) pending_scores
             ORDER BY id DESC
             LIMIT 1
             """.strip(),
-            (int(user_id), int(user_id)),
+            (int(user_id), cutoff, int(user_id), cutoff),
         ).fetchone()
     return str(row["stage"]) if row else None
 
