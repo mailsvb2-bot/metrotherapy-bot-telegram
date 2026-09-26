@@ -19,6 +19,16 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
+DIAGNOSTICS_HEADER = "X-Metrotherapy-Diagnostics-Token"
+DIAGNOSTICS_ENV = "HEALTHCHECK_DIAGNOSTICS_TOKEN"
+PROBE_MUTATION_AUTH_ENV = "METRO_PROBE_ALLOW_LIVE_DB_MUTATION"
+
+
+def _diagnostics_headers() -> dict[str, str]:
+    token = (os.getenv(DIAGNOSTICS_ENV) or "").strip()
+    return {DIAGNOSTICS_HEADER: token} if token else {}
+
+
 @dataclass(frozen=True)
 class AcceptanceResult:
     name: str
@@ -56,7 +66,7 @@ def _run(name: str, cmd: list[str], *, timeout: int = 120, extra_env: dict[str, 
 
 def _http_json(name: str, url: str, *, readiness: bool = False, require_telegram_polling: bool = False) -> AcceptanceResult:
     try:
-        request = urllib.request.Request(url, method="GET")
+        request = urllib.request.Request(url, headers=_diagnostics_headers(), method="GET")
         with urllib.request.urlopen(request, timeout=10) as response:
             status = int(getattr(response, "status", 0) or 0)
             raw = response.read().decode("utf-8", "replace")
@@ -155,7 +165,14 @@ def collect_results(*, include_pytest: bool = False) -> list[AcceptanceResult]:
         )
     results.append(_run("prod_readiness", [sys.executable, "scripts/prod_readiness_check.py"], timeout=120))
     results.append(_run("runtime_observability", [sys.executable, "scripts/runtime_observability_check.py"], timeout=60))
-    results.append(_run("user_scenario_gate:prod", [sys.executable, "scripts/user_scenario_gate.py", "--mode", "prod"], timeout=120))
+    results.append(
+        _run(
+            "user_scenario_gate:prod",
+            [sys.executable, "scripts/user_scenario_gate.py", "--mode", "prod"],
+            timeout=120,
+            extra_env={PROBE_MUTATION_AUTH_ENV: "1"},
+        )
+    )
     results.append(_http_json("http:local_health", "http://127.0.0.1:8082/healthz", require_telegram_polling=True))
     results.append(_http_json("http:local_ready", "http://127.0.0.1:8082/readyz", readiness=True))
     results.append(_http_json("http:local_webhook_health", "http://127.0.0.1:8081/healthz"))
