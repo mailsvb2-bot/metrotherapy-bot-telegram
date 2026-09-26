@@ -392,10 +392,17 @@ def run() -> tuple[list[str], list[str]]:
         if same_host and ingress_port == health_port:
             errors.append(f"HTTP ingress port and health port collide on {ingress_host}:{ingress_port}")
 
-    required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", ROOT / "data"]
+    configured_data_dir = (os.getenv("METRO_DATA_DIR") or "").strip()
+    data_dir = Path(configured_data_dir).expanduser() if configured_data_dir else ROOT / "data"
+    required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", data_dir]
     for path in required_paths:
-        if not path.exists():
-            errors.append(f"Required path missing: {path.relative_to(ROOT)}")
+        if path.exists():
+            continue
+        try:
+            display_path = str(path.relative_to(ROOT))
+        except ValueError:
+            display_path = str(path)
+        errors.append(f"Required path missing: {display_path}")
 
     forbidden = _collect_release_artifacts()
     if forbidden:
