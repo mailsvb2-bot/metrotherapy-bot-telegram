@@ -99,3 +99,53 @@ def test_main_fails_closed_without_authorization(
     output = capsys.readouterr().out
     assert '"database_touched": false' in output
     assert "probe_mutation_authorization_required" in output
+
+
+
+def test_load_probe_converts_worker_exception_to_bounded_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(load_probe, "init_db", lambda: None)
+    monkeypatch.setattr(
+        load_probe,
+        "run_probe",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("sensitive database detail")),
+    )
+
+    with pytest.raises(SystemExit, match="AUTO_AUDIO_LOAD_DRY_RUN_FAILED") as exc:
+        load_probe.run_load_probe(
+            users=1,
+            concurrency=1,
+            slot="morning",
+            allow_live_db_mutation=True,
+        )
+
+    message = str(exc.value)
+    assert "error_code=" in message
+    assert "sensitive database detail" not in message
+
+
+def test_load_probe_reports_executor_timeout_as_bounded_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(load_probe, "init_db", lambda: None)
+
+    def fake_as_completed(_futures, timeout):
+        assert timeout >= 60
+        raise load_probe.FuturesTimeoutError()
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(load_probe, "as_completed", fake_as_completed)
+    monkeypatch.setattr(
+        load_probe,
+        "run_probe",
+        lambda **_kwargs: SimpleNamespace(rows_touched=0),
+    )
+
+    with pytest.raises(SystemExit, match="load_timeout pending="):
+        load_probe.run_load_probe(
+            users=1,
+            concurrency=1,
+            slot="morning",
+            allow_live_db_mutation=True,
+        )
