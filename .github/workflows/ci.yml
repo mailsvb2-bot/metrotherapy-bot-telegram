@@ -261,9 +261,10 @@ jobs:
           PG_BIN=/usr/lib/postgresql/16/bin
           test -x "$PG_BIN/initdb"
           test -x "$PG_BIN/pg_ctl"
-          rm -rf "$RUNNER_TEMP/pgdata"
+          rm -rf "$RUNNER_TEMP/pgdata" "$RUNNER_TEMP/pgsocket"
+          mkdir -p "$RUNNER_TEMP/pgsocket"
           "$PG_BIN/initdb" -D "$RUNNER_TEMP/pgdata" --username=postgres --auth-local=trust --auth-host=trust
-          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -o "-F -h 127.0.0.1 -p 55432" -w start
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -o "-F -h 127.0.0.1 -k $RUNNER_TEMP/pgsocket -p 55432" -w start
           "$PG_BIN/createdb" -h 127.0.0.1 -p 55432 -U postgres metrotherapy_ci
 
       - name: Install hash-locked dependencies
