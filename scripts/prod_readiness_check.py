@@ -397,15 +397,22 @@ def run() -> tuple[list[str], list[str]]:
             errors.append(f"HTTP ingress port and health port collide on {ingress_host}:{ingress_port}")
 
     configured_data_dir = (os.getenv("METRO_DATA_DIR") or "").strip()
+    local_data_dir = ROOT / "data"
     if configured_data_dir:
         data_dir = Path(configured_data_dir).expanduser()
+    elif local_data_dir.exists():
+        data_dir = local_data_dir
     elif prod:
         data_dir = writable_root() / "data"
     else:
-        data_dir = ROOT / "data"
+        data_dir = local_data_dir
     required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", data_dir]
     for path in required_paths:
-        if path.exists():
+        try:
+            exists = path.exists()
+        except OSError:
+            exists = False
+        if exists:
             continue
         try:
             display_path = str(path.relative_to(ROOT))
