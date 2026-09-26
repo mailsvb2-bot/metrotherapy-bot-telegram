@@ -16,11 +16,13 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from core.runtime_paths import writable_root
 
 SKIP_DIRS = {'.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def _truthy(name: str, default: str = "0") -> bool:
