@@ -16,9 +16,13 @@ import re
 import sys
 from pathlib import Path
 
-SKIP_DIRS = {'.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.runtime_paths import writable_root
+
+SKIP_DIRS = {'.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 
 
 def _truthy(name: str, default: str = "0") -> bool:
@@ -392,10 +396,29 @@ def run() -> tuple[list[str], list[str]]:
         if same_host and ingress_port == health_port:
             errors.append(f"HTTP ingress port and health port collide on {ingress_host}:{ingress_port}")
 
-    required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", ROOT / "data"]
+    configured_data_dir = (os.getenv("METRO_DATA_DIR") or "").strip()
+    local_data_dir = ROOT / "data"
+    if configured_data_dir:
+        data_dir = Path(configured_data_dir).expanduser()
+    elif local_data_dir.exists():
+        data_dir = local_data_dir
+    elif prod:
+        data_dir = writable_root() / "data"
+    else:
+        data_dir = local_data_dir
+    required_paths = [ROOT / "audio" / "demo", ROOT / "audio" / "full", data_dir]
     for path in required_paths:
-        if not path.exists():
-            errors.append(f"Required path missing: {path.relative_to(ROOT)}")
+        try:
+            exists = path.exists()
+        except OSError:
+            exists = False
+        if exists:
+            continue
+        try:
+            display_path = str(path.relative_to(ROOT))
+        except ValueError:
+            display_path = str(path)
+        errors.append(f"Required path missing: {display_path}")
 
     forbidden = _collect_release_artifacts()
     if forbidden:

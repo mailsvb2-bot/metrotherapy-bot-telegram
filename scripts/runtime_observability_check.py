@@ -11,6 +11,15 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
+DIAGNOSTICS_HEADER = "X-Metrotherapy-Diagnostics-Token"
+DIAGNOSTICS_ENV = "HEALTHCHECK_DIAGNOSTICS_TOKEN"
+
+
+def _diagnostics_headers() -> dict[str, str]:
+    token = (os.getenv(DIAGNOSTICS_ENV) or "").strip()
+    return {DIAGNOSTICS_HEADER: token} if token else {}
+
+
 @dataclass(frozen=True)
 class CheckResult:
     name: str
@@ -29,7 +38,8 @@ def _run(cmd: list[str], *, timeout: float = 10) -> tuple[int, str]:
 
 def _http_json(url: str, *, timeout: float = 5) -> tuple[bool, str, dict[str, Any] | None]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        request = urllib.request.Request(url, headers=_diagnostics_headers(), method="GET")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             status = getattr(response, "status", 0)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -90,13 +100,50 @@ def _health_check() -> CheckResult:
     problems: list[str] = []
     if payload.get("ok") is not True:
         problems.append("ok=false")
-    if payload.get("db_engine") != "postgres":
+    if "db_engine" in payload and payload.get("db_engine") != "postgres":
         problems.append(f"db_engine={payload.get('db_engine')}")
-    if payload.get("telegram_transport") != "polling":
+    if "telegram_transport" in payload and payload.get("telegram_transport") != "polling":
         problems.append(f"telegram_transport={payload.get('telegram_transport')}")
-    if payload.get("telegram_webhook_enabled") is not False:
+    if "telegram_webhook_enabled" in payload and payload.get("telegram_webhook_enabled") is not False:
         problems.append("telegram_webhook_enabled=true")
     return CheckResult("healthz", not problems, ";".join(problems) if problems else detail)
+
+
+def _process_environment(pid: str) -> tuple[dict[str, str], str | None]:
+    if not pid or pid == "0":
+        return {}, "main_pid_unavailable"
+    try:
+        raw = open(f"/proc/{pid}/environ", "rb").read()
+    except OSError as exc:
+        return {}, f"{type(exc).__name__}:{exc}"
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if b"=" not in item:
+            continue
+        key, value = item.split(b"=", 1)
+        env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env, None
+
+
+def _runtime_contract_check() -> CheckResult:
+    pid = _main_pid("metrotherapy.service")
+    env, error = _process_environment(pid)
+    if error is not None:
+        return CheckResult("runtime:contract", False, error)
+    engine = str(env.get("METRO_DB_ENGINE") or "").strip().lower()
+    transport = str(env.get("TELEGRAM_TRANSPORT") or env.get("RUN_MODE") or "polling").strip().lower()
+    webhook = str(env.get("TELEGRAM_WEBHOOK_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+    problems: list[str] = []
+    if engine not in {"postgres", "postgresql", "pg"}:
+        problems.append(f"db_engine={engine or 'missing'}")
+    if transport != "polling":
+        problems.append(f"telegram_transport={transport or 'missing'}")
+    if webhook:
+        problems.append("telegram_webhook_enabled=true")
+    detail = f"pid={pid} db_engine={engine or 'missing'} telegram={transport or 'missing'} webhook={int(webhook)}"
+    if problems:
+        detail += " problems=" + ",".join(problems)
+    return CheckResult("runtime:contract", not problems, detail)
 
 
 def _runtime_memory_check() -> CheckResult:
@@ -112,6 +159,7 @@ def _collect() -> list[CheckResult]:
         _service_active("metrotherapy.service"),
         _service_disabled("metrotherapy-bot.service"),
         _health_check(),
+        _runtime_contract_check(),
         _runtime_memory_check(),
     ]
 
