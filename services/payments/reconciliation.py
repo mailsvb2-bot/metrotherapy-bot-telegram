@@ -425,7 +425,7 @@ def _reconcile_refunds_waiting_for_payment(payment_id: str) -> PaymentLedgerStat
             SELECT provider_raw
             FROM yookassa_refunds
             WHERE payment_id=? AND problem='payment_not_found'
-            ORDER BY id ASC
+            ORDER BY created_at ASC, refund_id ASC
             """.strip(),
             (payment_id,),
         ).fetchall()
