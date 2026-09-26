@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from scripts import probe_auto_audio_load_dry_run as load_probe
@@ -25,19 +23,20 @@ def test_load_probe_rejects_unauthorized_mutation_before_db_access(
     assert touched == []
 
 
-def test_load_probe_forwards_explicit_mutation_authorization_to_workers(
+def test_load_probe_runs_workers_in_bounded_isolated_processes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     initialized: list[bool] = []
     calls: list[dict[str, object]] = []
 
     monkeypatch.setattr(load_probe, "init_db", lambda: initialized.append(True))
+    monkeypatch.setenv("AUTO_AUDIO_WORKER_TIMEOUT_SECONDS", "17")
 
-    def fake_run_probe(**kwargs: object) -> SimpleNamespace:
+    def fake_isolated_probe(**kwargs: object) -> int:
         calls.append(dict(kwargs))
-        return SimpleNamespace(rows_touched=4)
+        return 4
 
-    monkeypatch.setattr(load_probe, "run_probe", fake_run_probe)
+    monkeypatch.setattr(load_probe, "_run_isolated_probe", fake_isolated_probe)
 
     result = load_probe.run_load_probe(
         users=3,
@@ -50,10 +49,9 @@ def test_load_probe_forwards_explicit_mutation_authorization_to_workers(
     assert result["ok"] is True
     assert result["users"] == 3
     assert result["rows_touched"] == 12
+    assert result["worker_timeout_seconds"] == 17
     assert len(calls) == 3
-    assert all(call["allow_live_db_mutation"] is True for call in calls)
-    assert all(call["initialize_schema"] is False for call in calls)
-    assert all(call["keep_artifacts"] is False for call in calls)
+    assert all(call["timeout_seconds"] == 17 for call in calls)
     assert all(call["slot"] == "evening" for call in calls)
 
 
@@ -105,12 +103,14 @@ def test_main_fails_closed_without_authorization(
 def test_load_probe_converts_worker_exception_to_bounded_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    cleaned: list[int] = []
     monkeypatch.setattr(load_probe, "init_db", lambda: None)
     monkeypatch.setattr(
         load_probe,
-        "run_probe",
+        "_run_isolated_probe",
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("sensitive database detail")),
     )
+    monkeypatch.setattr(load_probe, "_cleanup_failed_worker", lambda user_id: cleaned.append(int(user_id)))
 
     with pytest.raises(SystemExit, match="AUTO_AUDIO_LOAD_DRY_RUN_FAILED") as exc:
         load_probe.run_load_probe(
@@ -121,31 +121,62 @@ def test_load_probe_converts_worker_exception_to_bounded_failure(
         )
 
     message = str(exc.value)
-    assert "error_code=" in message
+    assert "probe_failure:RuntimeError" in message
     assert "sensitive database detail" not in message
+    assert cleaned == [load_probe.BASE_SYNTHETIC_USER_ID]
 
 
-def test_load_probe_reports_executor_timeout_as_bounded_failure(
+def test_load_probe_reports_hard_worker_timeout_and_cleans_synthetic_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    cleaned: list[int] = []
     monkeypatch.setattr(load_probe, "init_db", lambda: None)
-
-    def fake_as_completed(_futures, timeout):
-        assert timeout >= 60
-        raise load_probe.FuturesTimeoutError()
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(load_probe, "as_completed", fake_as_completed)
     monkeypatch.setattr(
         load_probe,
-        "run_probe",
-        lambda **_kwargs: SimpleNamespace(rows_touched=0),
+        "_run_isolated_probe",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            load_probe.subprocess.TimeoutExpired(cmd=["probe"], timeout=5)
+        ),
     )
+    monkeypatch.setattr(load_probe, "_cleanup_failed_worker", lambda user_id: cleaned.append(int(user_id)))
 
-    with pytest.raises(SystemExit, match="load_timeout pending="):
+    with pytest.raises(SystemExit, match="probe_failure:TimeoutExpired"):
         load_probe.run_load_probe(
             users=1,
             concurrency=1,
             slot="morning",
             allow_live_db_mutation=True,
         )
+
+    assert cleaned == [load_probe.BASE_SYNTHETIC_USER_ID]
+
+
+def test_isolated_probe_uses_hard_subprocess_timeout_and_no_schema_reinit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class Result:
+        returncode = 0
+        stdout = '{"ok": true, "rows_touched": 9}\n'
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured.update(kwargs)
+        return Result()
+
+    monkeypatch.setattr(load_probe.subprocess, "run", fake_run)
+
+    rows = load_probe._run_isolated_probe(
+        user_id=load_probe.BASE_SYNTHETIC_USER_ID,
+        slot="morning",
+        timeout_seconds=23,
+    )
+
+    assert rows == 9
+    assert captured["timeout"] == 23
+    cmd = captured["cmd"]
+    assert "--skip-schema-init" in cmd
+    assert "--allow-live-db-mutation" in cmd
+    assert "--json" in cmd
