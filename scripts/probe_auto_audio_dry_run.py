@@ -358,6 +358,7 @@ def main() -> int:
     parser.add_argument("--user-id", type=int, default=None)
     parser.add_argument("--slot", choices=("morning", "evening"), default=DEFAULT_SLOT)
     parser.add_argument("--keep-artifacts", action="store_true")
+    parser.add_argument("--skip-schema-init", action="store_true")
     parser.add_argument("--allow-live-db-mutation", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
@@ -368,6 +369,7 @@ def main() -> int:
             user_id=user_id,
             slot=str(args.slot),
             keep_artifacts=bool(args.keep_artifacts),
+            initialize_schema=not bool(args.skip_schema_init),
             allow_live_db_mutation=mutation_authorized(bool(args.allow_live_db_mutation)),
         )
     except ProbeMutationAuthorizationRequired as exc:
