@@ -240,7 +240,7 @@ def test_deploy_success_proof_runs_only_after_successful_deploy_and_audits() -> 
     inner = source.index('/usr/bin/bash "$INNER_WORKER"')
     failure = source.index('if [ "$INNER_CODE" -ne 0 ]')
     yookassa = source.index('[yookassa-refund-live-proof-request]')
-    completion = source.index("deploy worker completed trigger=%s")
-    success_publish = source.index("publish_deploy_success_result", completion)
+    success_publish = source.rindex("publish_deploy_success_result")
+    completion = source.index("deploy worker completed trigger=%s", success_publish)
 
-    assert inner < failure < yookassa < completion < success_publish
+    assert inner < failure < yookassa < success_publish < completion
