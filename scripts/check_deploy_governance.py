@@ -48,9 +48,9 @@ def deploy_governance_problems(
             problems.append(message)
 
     remote_required = {
-        "git -C \"$SOURCE_DIR\" ls-remote --heads origin": "read-only remote branch audit is missing",
+        "git -C \"$SOURCE_DIR\" ls-remote --heads origin refs/heads/main": "read-only origin/main audit is missing",
         "REMOTE_TOPOLOGY_OK": "remote topology evidence marker is missing",
-        'branches" != "main"': "remote topology does not require exactly main",
+        'main_name" != "refs/heads/main"': "remote topology does not require canonical origin/main",
     }
     for needle, message in remote_required.items():
         if needle not in remote:
