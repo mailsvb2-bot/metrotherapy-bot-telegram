@@ -11,10 +11,12 @@ the live host; use --include-pytest only in an approved maintenance window.
 import argparse
 import json
 import os
+import shlex
 import subprocess  # nosec B404 - fixed local acceptance commands without shell
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -22,10 +24,37 @@ from typing import Any
 DIAGNOSTICS_HEADER = "X-Metrotherapy-Diagnostics-Token"
 DIAGNOSTICS_ENV = "HEALTHCHECK_DIAGNOSTICS_TOKEN"
 PROBE_MUTATION_AUTH_ENV = "METRO_PROBE_ALLOW_LIVE_DB_MUTATION"
+DEFAULT_ENV_FILE = "/etc/metrotherapy/metrotherapy.env"
+
+
+def _load_env_file(path: str) -> dict[str, str]:
+    env_path = Path(path)
+    if not env_path.is_file():
+        return {}
+    loaded: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        try:
+            parts = shlex.split(value, posix=True)
+            loaded[key] = parts[0] if len(parts) == 1 else value.strip('"').strip("'")
+        except ValueError:
+            loaded[key] = value.strip('"').strip("'")
+    return loaded
 
 
 def _diagnostics_headers() -> dict[str, str]:
-    token = (os.getenv(DIAGNOSTICS_ENV) or "").strip()
+    token = (_merged_env().get(DIAGNOSTICS_ENV) or "").strip()
     return {DIAGNOSTICS_HEADER: token} if token else {}
 
 
@@ -37,7 +66,9 @@ class AcceptanceResult:
 
 
 def _merged_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env_file = (os.getenv("METROTHERAPY_ENV_FILE") or DEFAULT_ENV_FILE).strip()
+    env = _load_env_file(env_file)
+    env.update(os.environ)
     env.setdefault("APP_ENV", "prod")
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     if extra:
@@ -86,12 +117,27 @@ def _http_json(name: str, url: str, *, readiness: bool = False, require_telegram
         return AcceptanceResult(name=name, ok=False, detail=f"payload_ok_false:{payload}")
     if readiness:
         required_true = ["db_ready", "schema_ready", "scheduler_ready", "webhook_ready"]
-        missing = [key for key in required_true if payload.get(key) is not True]
+        present = [key for key in required_true if key in payload]
+        if present and len(present) != len(required_true):
+            missing_fields = [key for key in required_true if key not in payload]
+            return AcceptanceResult(
+                name=name,
+                ok=False,
+                detail=f"partial_readiness_diagnostics missing={missing_fields} payload={payload}",
+            )
+        missing = [key for key in required_true if key in payload and payload.get(key) is not True]
         if missing:
             return AcceptanceResult(name=name, ok=False, detail=f"missing_true={missing} payload={payload}")
     if require_telegram_polling:
-        telegram_transport = str(payload.get("telegram_transport") or "").strip().lower()
-        telegram_webhook_enabled = payload.get("telegram_webhook_enabled")
+        if "telegram_transport" in payload or "telegram_webhook_enabled" in payload:
+            telegram_transport = str(payload.get("telegram_transport") or "").strip().lower()
+            telegram_webhook_enabled = payload.get("telegram_webhook_enabled")
+        else:
+            env = _merged_env()
+            telegram_transport = str(env.get("TELEGRAM_TRANSPORT") or env.get("RUN_MODE") or "polling").strip().lower()
+            telegram_webhook_enabled = str(env.get("TELEGRAM_WEBHOOK_ENABLED") or "").strip().lower() in {
+                "1", "true", "yes", "on"
+            }
         if telegram_transport != "polling" or telegram_webhook_enabled is True:
             return AcceptanceResult(
                 name=name,
