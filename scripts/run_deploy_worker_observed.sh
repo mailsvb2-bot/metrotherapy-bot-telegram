@@ -17,7 +17,7 @@ if [ -n "$TRIGGER_SHA" ]; then
   TRIGGER_MESSAGE="$(git -C "$APP_DIR" show -s --format=%B "$TRIGGER_SHA" 2>/dev/null || true)"
 fi
 case "$TRIGGER_MESSAGE" in
-  *"[ops-live-proof-result]"*|*"_ops-live-proof-result_"*|*"[deploy-failure-result]"*)
+  *"[ops-live-proof-result]"*|*"_ops-live-proof-result_"*|*"[deploy-failure-result]"*|*"[deploy-success-result]"*)
     printf '=== observed audit result trigger skipped=%s: %s ===\n' "$TRIGGER_SHA" "$(date -Is)" >> "$LOG_FILE"
     exit 0
     ;;
@@ -220,6 +220,45 @@ publish_deploy_failure_result() {
   return 0
 }
 
+publish_deploy_success_result() {
+  local parent_sha=""
+  local tree_sha=""
+  local result_sha=""
+  local message=""
+  local attempt=""
+
+  [ -n "$TRIGGER_SHA" ] || return 0
+  message="[deploy-success-result] trigger=${TRIGGER_SHA:0:12} status=ok stage=worker_completed code=0"
+
+  for attempt in 1 2 3; do
+    git -C "$APP_DIR" fetch origin main >/dev/null 2>&1 || true
+    parent_sha="$(git -C "$APP_DIR" rev-parse origin/main 2>/dev/null || true)"
+    if [ "$parent_sha" != "$TRIGGER_SHA" ]; then
+      printf '=== deploy success evidence skipped main advanced trigger=%s current=%s: %s ===\n' \
+        "$TRIGGER_SHA" "$parent_sha" "$(date -Is)" >> "$LOG_FILE"
+      return 0
+    fi
+    tree_sha="$(git -C "$APP_DIR" rev-parse "$TRIGGER_SHA^{tree}" 2>/dev/null || true)"
+    if [ -z "$tree_sha" ]; then
+      sleep "$attempt"
+      continue
+    fi
+    result_sha="$(printf '%s\n' "$message" | git -C "$APP_DIR" \
+      -c user.name="Metrotherapy Deploy Success Audit" \
+      -c user.email="deploy-success-audit@metrotherapy.local" \
+      commit-tree "$tree_sha" -p "$TRIGGER_SHA" -F - 2>/dev/null || true)"
+    if [ -n "$result_sha" ] && git -C "$APP_DIR" push origin "$result_sha:refs/heads/main" >/dev/null 2>&1; then
+      printf '=== %s ===\n' "$message" >> "$LOG_FILE"
+      return 0
+    fi
+    sleep "$attempt"
+  done
+
+  printf 'ERROR: unable to publish secret-safe deploy success evidence trigger=%s\n' \
+    "$TRIGGER_SHA" >> "$LOG_FILE"
+  return 0
+}
+
 publish_post_deploy_failure_result() {
   local audit="$1"
   local audit_code="$2"
@@ -317,3 +356,4 @@ case "$TRIGGER_MESSAGE" in
 esac
 
 printf '=== deploy worker completed trigger=%s: %s ===\n' "$TRIGGER_SHA" "$(date -Is)" >> "$LOG_FILE"
+publish_deploy_success_result
