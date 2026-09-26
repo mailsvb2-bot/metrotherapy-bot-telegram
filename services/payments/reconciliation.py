@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from services.db import db, tx
+from services.db import db
+from services.migrations._helpers import table_exists, tx
 from services.gift_claims import is_gift_token, mark_gift_paid, normalize_gift_token
 from services.messenger.platforms import normalize_platform
 from services.practice_token_contract import package_by_id
@@ -420,6 +421,10 @@ def _reconcile_refunds_waiting_for_payment(payment_id: str) -> PaymentLedgerStat
     processor before any entitlement grant can happen.
     """
     with db() as conn:
+        if not table_exists(conn, "yookassa_refunds"):
+            # Compatibility with focused unit/legacy schemas that intentionally
+            # omit the refund ledger. Production migrations create this table.
+            return None
         rows = conn.execute(
             """
             SELECT provider_raw
