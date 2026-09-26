@@ -202,3 +202,19 @@ def test_runtime_observability_rejects_webhook_runtime_drift(monkeypatch) -> Non
     assert result.ok is False
     assert "telegram_transport=webhook" in result.detail
     assert "telegram_webhook_enabled=true" in result.detail
+
+
+
+def test_production_acceptance_treats_unreadable_env_file_as_unavailable(monkeypatch, tmp_path: Path) -> None:
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text("APP_ENV=prod\n", encoding="utf-8")
+
+    original_read_text = Path.read_text
+
+    def guarded_read_text(self: Path, *args, **kwargs):
+        if self == env_file:
+            raise PermissionError("denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read_text)
+    assert production_acceptance._load_env_file(str(env_file)) == {}
