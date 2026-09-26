@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from services.db import db
-from services.migrations._helpers import table_exists, tx
+from services.db import db, tx
+from services.migrations._helpers import table_exists
 from services.gift_claims import is_gift_token, mark_gift_paid, normalize_gift_token
 from services.messenger.platforms import normalize_platform
 from services.practice_token_contract import package_by_id
