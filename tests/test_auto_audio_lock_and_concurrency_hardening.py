@@ -26,7 +26,7 @@ def _candidate(uid: int = 1) -> auto_audio.DueCandidate:
 
 
 @pytest.mark.asyncio
-async def test_auto_audio_releases_lock_after_transport_os_error(
+async def test_auto_audio_keeps_short_recovery_lock_after_transport_os_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     released: list[tuple[int, str, str]] = []
@@ -34,6 +34,7 @@ async def test_auto_audio_releases_lock_after_transport_os_error(
 
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor="a1"))
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: None)
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
     monkeypatch.setattr(
         auto_audio,
@@ -63,20 +64,21 @@ async def test_auto_audio_releases_lock_after_transport_os_error(
         senders=SimpleNamespace(),
     )
 
-    assert len(released) == 1
+    assert released == []
     assert events[-1][0] == "auto_audio_error"
     assert events[-1][1]["error_type"] == "OSError"
     assert "must-not-be-recorded" not in str(events)
 
 
 @pytest.mark.asyncio
-async def test_auto_audio_releases_lock_and_propagates_cancellation(
+async def test_auto_audio_keeps_recovery_lock_and_propagates_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     released: list[int] = []
 
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor="a1"))
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: None)
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
     monkeypatch.setattr(
         auto_audio,
@@ -103,7 +105,7 @@ async def test_auto_audio_releases_lock_and_propagates_cancellation(
             senders=SimpleNamespace(),
         )
 
-    assert released == [1]
+    assert released == []
 
 
 @pytest.mark.asyncio
@@ -156,6 +158,8 @@ def test_pending_auto_session_helper_is_fail_safe(monkeypatch: pytest.MonkeyPatc
 
         def execute(self, query, params):
             assert "mood_sessions" in query
+            assert "audio_sent=0" in query
+            assert "COALESCE(audio_sent,0)" not in query
             assert params == (1, 7)
             return Result(self.row)
 
@@ -169,11 +173,15 @@ def test_pending_auto_session_helper_is_fail_safe(monkeypatch: pytest.MonkeyPatc
         def __exit__(self, *_args):
             return False
 
-    monkeypatch.setattr(auto_audio, "db", lambda: DbCtx(object()))
+    row = {"id": 41, "pre_score": None}
+    monkeypatch.setattr(auto_audio, "db", lambda: DbCtx(row))
+    assert auto_audio._pending_auto_session(1, 7) == {"id": 41, "pre_score": None}
     assert auto_audio._has_pending_auto_session(1, 7) is True
+
     monkeypatch.setattr(auto_audio, "db", lambda: DbCtx(None))
+    assert auto_audio._pending_auto_session(1, 7) is None
     assert auto_audio._has_pending_auto_session(1, 7) is False
-    assert auto_audio._has_pending_auto_session(1, "not-an-anchor") is False
+    assert auto_audio._pending_auto_session(1, "not-an-anchor") is None
 
     class BrokenDb:
         def __enter__(self):
@@ -183,30 +191,102 @@ def test_pending_auto_session_helper_is_fail_safe(monkeypatch: pytest.MonkeyPatc
             return False
 
     monkeypatch.setattr(auto_audio, "db", BrokenDb)
-    assert auto_audio._has_pending_auto_session(1, 7) is False
+    assert auto_audio._pending_auto_session(1, 7) is None
 
 
 @pytest.mark.asyncio
-async def test_auto_audio_pending_session_is_quietly_idempotent(
+async def test_auto_audio_resumes_existing_session_when_pre_prompt_was_not_delivered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: list[tuple[str, dict]] = []
+    sent_sessions: list[int] = []
+    marked: list[tuple] = []
+    released: list[int] = []
+
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
-    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: True)
-    monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: (_ for _ in ()).throw(AssertionError("must not query final marker")))
-    monkeypatch.setattr(auto_audio, "acquire_delivery_lock", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not lock")))
-    monkeypatch.setattr(auto_audio, "create_session", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not insert")))
-    monkeypatch.setattr(auto_audio, "log_event", lambda _uid, name, meta: events.append((name, dict(meta))))
+    monkeypatch.setattr(
+        auto_audio,
+        "_pending_auto_session",
+        lambda *_args: {"id": 77, "pre_score": None},
+    )
+    monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
+    monkeypatch.setattr(
+        auto_audio,
+        "acquire_delivery_lock",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            acquired=True, stale_reclaimed=False, reason=""
+        ),
+    )
+    monkeypatch.setattr(
+        auto_audio,
+        "create_session",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("must resume existing session, not create another")
+        ),
+    )
+
+    async def send_prompt(_bot, _uid, *, session_id, channel, senders) -> None:
+        assert channel == "max"
+        assert senders is not None
+        sent_sessions.append(int(session_id))
+
+    async def release(uid: int, _kind: str, _scheduled_at: str) -> None:
+        released.append(uid)
+
+    monkeypatch.setattr(auto_audio, "_send_pre_prompt", send_prompt)
+    monkeypatch.setattr(
+        auto_audio,
+        "mark_delivery_once",
+        lambda *args: marked.append(args) or True,
+    )
+    monkeypatch.setattr(auto_audio, "_unmark_pre_score_lock", release)
+    monkeypatch.setattr(auto_audio, "log_event", lambda *_args, **_kwargs: None)
 
     await auto_audio._process_due_candidate(
         object(),
         _candidate(),
-        now_utc=auto_audio.datetime(2026, 8, 27, 20, 0, tzinfo=auto_audio.timezone.utc),
+        now_utc=auto_audio.datetime(2026, 9, 25, 8, 31, tzinfo=auto_audio.timezone.utc),
         senders=SimpleNamespace(),
     )
 
-    assert events == []
+    assert sent_sessions == [77]
+    assert len(marked) == 1
+    assert released == [1]
+
+
+@pytest.mark.asyncio
+async def test_auto_audio_pre_scored_unsent_session_is_not_reprompted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
+    monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
+    monkeypatch.setattr(
+        auto_audio,
+        "_pending_auto_session",
+        lambda *_args: {"id": 77, "pre_score": 3},
+    )
+    monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
+    monkeypatch.setattr(
+        auto_audio,
+        "acquire_delivery_lock",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("pre-scored session belongs to audio delivery flow")
+        ),
+    )
+    monkeypatch.setattr(
+        auto_audio,
+        "_send_pre_prompt",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("must not send duplicate PRE prompt")
+        ),
+    )
+
+    await auto_audio._process_due_candidate(
+        object(),
+        _candidate(),
+        now_utc=auto_audio.datetime(2026, 9, 25, 8, 31, tzinfo=auto_audio.timezone.utc),
+        senders=SimpleNamespace(),
+    )
 
 
 @pytest.mark.asyncio
@@ -216,7 +296,7 @@ async def test_auto_audio_final_marker_skip_does_not_emit_event_storm(
     events: list[tuple[str, dict]] = []
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
-    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: False)
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: None)
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: True)
     monkeypatch.setattr(auto_audio, "acquire_delivery_lock", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not lock")))
     monkeypatch.setattr(auto_audio, "log_event", lambda _uid, name, meta: events.append((name, dict(meta))))
@@ -235,12 +315,12 @@ async def test_auto_audio_final_marker_skip_does_not_emit_event_storm(
 async def test_auto_audio_integrity_race_becomes_quiet_idempotency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pending_checks = iter([False, True])
+    pending_checks = iter([None, {"id": 9, "pre_score": None}])
     released: list[int] = []
     events: list[tuple[str, dict]] = []
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
-    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: next(pending_checks))
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: next(pending_checks))
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
     monkeypatch.setattr(
         auto_audio,
@@ -265,7 +345,7 @@ async def test_auto_audio_integrity_race_becomes_quiet_idempotency(
         senders=SimpleNamespace(),
     )
 
-    assert released == [1]
+    assert released == []
     assert events == []
 
 
@@ -273,12 +353,12 @@ async def test_auto_audio_integrity_race_becomes_quiet_idempotency(
 async def test_auto_audio_unexpected_integrity_error_remains_observable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pending_checks = iter([False, False])
+    pending_checks = iter([None, None])
     released: list[int] = []
     events: list[tuple[str, dict]] = []
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
-    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: next(pending_checks))
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: next(pending_checks))
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
     monkeypatch.setattr(
         auto_audio,
@@ -303,7 +383,7 @@ async def test_auto_audio_unexpected_integrity_error_remains_observable(
         senders=SimpleNamespace(),
     )
 
-    assert released == [1]
+    assert released == []
     assert events == [
         (
             "auto_audio_error",
@@ -321,7 +401,7 @@ async def test_auto_audio_duplicate_lock_telemetry_is_rate_limited(
     monkeypatch.setenv("AUTO_AUDIO_TELEMETRY_WINDOW_SEC", "3600")
     monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
     monkeypatch.setattr(auto_audio, "pick_for_slot", lambda *_args: SimpleNamespace(anchor=7))
-    monkeypatch.setattr(auto_audio, "_has_pending_auto_session", lambda *_args: False)
+    monkeypatch.setattr(auto_audio, "_pending_auto_session", lambda *_args: None)
     monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
     monkeypatch.setattr(
         auto_audio,
