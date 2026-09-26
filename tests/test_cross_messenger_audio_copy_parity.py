@@ -125,21 +125,21 @@ def test_command_parser_falls_through_malformed_mood_callback() -> None:
     from services.messenger.text_ui import _parse_command
 
     command, argument = _parse_command("mood:pre")
-    assert command == "unknown"
-    assert argument == "mood:pre"
+    assert command == "menu"
+    assert argument is None
 
 
 def test_command_parser_falls_through_unknown_mood_stage() -> None:
     from services.messenger.text_ui import _parse_command
 
     command, argument = _parse_command("mood:unexpected:value:7")
-    assert command == "unknown"
-    assert argument == "mood:unexpected:value:7"
+    assert command == "menu"
+    assert argument is None
 
 
 def test_command_parser_falls_through_malformed_state_rating_callback() -> None:
     from services.messenger.text_ui import _parse_command
 
     command, argument = _parse_command("state:rate:7:extra")
-    assert command == "unknown"
-    assert argument == "state:rate:7:extra"
+    assert command == "menu"
+    assert argument is None
