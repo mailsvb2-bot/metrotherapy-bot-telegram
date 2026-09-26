@@ -230,8 +230,9 @@ def test_release_marker_is_a_canonical_hygiene_artifact() -> None:
 def test_remote_topology_gate_is_read_only_and_exact() -> None:
     topology = _text("scripts/check_remote_main_topology.sh")
 
-    assert "ls-remote --heads origin" in topology
-    assert 'branches" != "main"' in topology
+    assert "ls-remote --heads origin refs/heads/main" in topology
+    assert 'main_name" != "refs/heads/main"' in topology
+    assert '"${#main_sha}" -ne 40' in topology
     assert "REMOTE_TOPOLOGY_OK" in topology
     assert "git push" not in topology
     assert "deleteRef" not in topology
