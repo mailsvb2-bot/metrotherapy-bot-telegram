@@ -279,3 +279,65 @@ def test_refund_provider_verification_checks_payment_amount_and_currency(monkeyp
         assert "payment_id_mismatch" in str(exc)
     else:
         raise AssertionError("mismatched refund payment_id must be rejected")
+
+
+def test_refund_arriving_before_payment_is_replayed_before_access_grant() -> None:
+    user_id = 883009
+    payment_id = "yk-refund-before-payment-883009"
+    refund = _refund(refund_id="refund-before-payment-883009", payment_id=payment_id, amount="2499.00")
+
+    first = record_yookassa_refund(refund)
+    assert first.processing_status == "refund_action_required"
+    assert first.problem == "payment_not_found"
+    assert get_wallet(user_id).available_tokens == 0
+
+    payment = record_yookassa_webhook(
+        _payment(
+            payment_id=payment_id,
+            user_id=user_id,
+            package_id="practice_start_7",
+            amount="2499.00",
+        )
+    )
+
+    assert payment.processing_status == "refunded"
+    assert payment.side_effects_done is True
+    assert get_wallet(user_id).available_tokens == 0
+    with db() as conn:
+        grant = conn.execute(
+            "SELECT COUNT(*) AS n FROM payment_token_grants WHERE provider='yookassa' AND provider_payment_id=?",
+            (payment_id,),
+        ).fetchone()
+        state = conn.execute(
+            "SELECT status, problem FROM yookassa_refunds WHERE refund_id=?",
+            ("refund-before-payment-883009",),
+        ).fetchone()
+    assert int(grant["n"]) == 0
+    assert state["status"] == "completed"
+    assert state["problem"] == ""
+
+
+def test_partial_refund_before_payment_blocks_full_entitlement_grant() -> None:
+    user_id = 883010
+    payment_id = "yk-partial-before-payment-883010"
+    refund = _refund(refund_id="refund-partial-before-payment-883010", payment_id=payment_id, amount="1000.00")
+    assert record_yookassa_refund(refund).problem == "payment_not_found"
+
+    payment = record_yookassa_webhook(
+        _payment(
+            payment_id=payment_id,
+            user_id=user_id,
+            package_id="practice_start_7",
+            amount="2499.00",
+        )
+    )
+
+    assert payment.processing_status == "refund_partial_recorded"
+    assert payment.problem == "partial_refund_requires_manual_policy"
+    assert get_wallet(user_id).available_tokens == 0
+    with db() as conn:
+        grant = conn.execute(
+            "SELECT COUNT(*) AS n FROM payment_token_grants WHERE provider='yookassa' AND provider_payment_id=?",
+            (payment_id,),
+        ).fetchone()
+    assert int(grant["n"]) == 0

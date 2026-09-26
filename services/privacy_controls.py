@@ -72,6 +72,23 @@ def _ownership_where(
     user_id: int,
 ) -> tuple[str, tuple[int, ...]] | None:
     available = table_columns(conn, policy.table)
+    relation = policy.ownership_relation
+    if relation is not None:
+        if relation.child_column not in available:
+            return None
+        parent_columns = table_columns(conn, relation.parent_table)
+        selected_parent = tuple(
+            column for column in relation.parent_ownership_columns if column in parent_columns
+        )
+        if relation.parent_key not in parent_columns or not selected_parent:
+            return None
+        parent_clause = " OR ".join(f"{column}=?" for column in selected_parent)
+        clause = (
+            f"{relation.child_column} IN (SELECT {relation.parent_key} FROM "  # nosec B608 - validated manifest identifiers
+            f"{relation.parent_table} WHERE {parent_clause})"
+        )
+        return clause, tuple(int(user_id) for _ in selected_parent)
+
     selected = tuple(
         column
         for column in policy.ownership_columns

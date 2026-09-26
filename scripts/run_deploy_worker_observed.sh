@@ -51,6 +51,21 @@ classify_production_gate_substage() {
   printf '%s\n' "$substage"
 }
 
+classify_auto_audio_load_reason() {
+  local segment="$1"
+  local reason="unknown"
+  if printf '%s\n' "$segment" | grep -Fq 'AUTO_AUDIO_LOAD_DRY_RUN_FAILED'; then
+    if printf '%s\n' "$segment" | grep -Fq 'load_timeout pending='; then
+      reason="load_timeout"
+    elif printf '%s\n' "$segment" | grep -Fq 'error_code='; then
+      reason="worker_failure"
+    else
+      reason="probe_failed"
+    fi
+  fi
+  printf '%s\n' "$reason"
+}
+
 classify_restore_drill_reason() {
   local segment="$1"
   local reason="unknown"
@@ -121,6 +136,8 @@ publish_deploy_failure_result() {
     gate_substage="$(printf '%s\n' "$segment" | classify_production_gate_substage)"
     if [ "$gate_substage" = "postgres_restore_drill" ]; then
       gate_reason="$(classify_restore_drill_reason "$segment")"
+    elif [ "$gate_substage" = "auto_audio_load_dry_run" ]; then
+      gate_reason="$(classify_auto_audio_load_reason "$segment")"
     fi
     matched="$(printf '%s\n' "$segment" | grep -F 'IMMUTABLE_DEPLOY_FAILED command=mandatory production backup, restore and readiness gate code=' | tail -1)"
   elif printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED command=candidate strict validator and expand migrations code='; then
