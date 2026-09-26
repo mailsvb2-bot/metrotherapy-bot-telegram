@@ -50,7 +50,7 @@ The complete tree digest covers relative paths, file types, permission bits, sym
 
 `scripts/immutable_deploy.sh` performs this sequence:
 
-1. Verify remote Git topology is exactly `1/main` without writing to GitHub.
+1. Verify canonical `origin/main` exists and resolves to one valid 40-character SHA without mutating GitHub; temporary reviewed PR branches may coexist.
 2. Fast-forward the source checkout.
 3. On the first rollout, build the previously deployed SHA and point `current` to it.
 4. Install the systemd override that executes `/var/lib/metrotherapy/runtime/current/.venv/bin/python`.
