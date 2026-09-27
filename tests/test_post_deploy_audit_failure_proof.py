@@ -156,6 +156,11 @@ def test_result_commits_remain_non_recursive_deploy_triggers() -> None:
 
     assert '[ops-live-proof-result]' in guard
     assert '[deploy-failure-result]' in guard
+    assert '[deploy-success-result]' in guard
+    assert '[max-trust-install-result]' in guard
+    assert '[stars-provider-audit-result]' in guard
+    assert '[max-provider-audit-result]' in guard
+    assert '[vk-provider-audit-result]' in guard
     assert "exit 0" in guard
 
 
@@ -212,3 +217,30 @@ def test_deploy_failure_proof_classifies_auto_audio_load_reason() -> None:
     assert 'reason="probe_failed"' in source
     assert '[ "$gate_substage" = "auto_audio_load_dry_run" ]' in source
     assert 'gate_reason="$(classify_auto_audio_load_reason "$segment")"' in source
+
+
+def test_deploy_success_proof_is_fail_closed_and_secret_safe() -> None:
+    source = WORKER.read_text(encoding="utf-8")
+    function = source[
+        source.index("publish_deploy_success_result()") :
+        source.index("publish_post_deploy_failure_result()")
+    ]
+
+    assert '[deploy-success-result]' in function
+    assert 'status=ok stage=worker_completed code=0' in function
+    assert 'if [ "$parent_sha" != "$TRIGGER_SHA" ]' in function
+    assert 'commit-tree "$tree_sha" -p "$TRIGGER_SHA"' in function
+    assert 'push origin "$result_sha:refs/heads/main"' in function
+    assert "stderr" not in function.lower()
+    assert "traceback" not in function.lower()
+
+
+def test_deploy_success_proof_runs_only_after_successful_deploy_and_audits() -> None:
+    source = WORKER.read_text(encoding="utf-8")
+    inner = source.index('/usr/bin/bash "$INNER_WORKER"')
+    failure = source.index('if [ "$INNER_CODE" -ne 0 ]')
+    yookassa = source.index('[yookassa-refund-live-proof-request]')
+    success_publish = source.rindex("publish_deploy_success_result")
+    completion = source.index("deploy worker completed trigger=%s", success_publish)
+
+    assert inner < failure < yookassa < success_publish < completion
