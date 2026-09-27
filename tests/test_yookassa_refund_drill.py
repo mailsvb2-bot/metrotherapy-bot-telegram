@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,41 @@ from services.probe_ledger import is_synthetic_user_id
 ROOT = Path(__file__).resolve().parents[1]
 DRILL = ROOT / "scripts" / "yookassa_refund_drill.py"
 WORKER = ROOT / "scripts" / "run_deploy_worker_observed.sh"
+
+
+_DRILL_ENV_KEYS = (
+    "APP_ENV",
+    "YOOKASSA_SHOP_ID",
+    "YOOKASSA_SECRET_KEY",
+    "YOOKASSA_TEST_SHOP_ID",
+    "YOOKASSA_TEST_SECRET_KEY",
+    "YOOKASSA_RECEIPT_EMAIL",
+    "PAYMENT_RECEIPT_EMAIL",
+    "ADMIN_EMAIL",
+    "YOOKASSA_TAX_SYSTEM_CODE",
+    "YOOKASSA_VAT_CODE",
+    "YOOKASSA_PAYMENT_SUBJECT",
+    "YOOKASSA_PAYMENT_MODE",
+    "YOOKASSA_PROVIDER_VERIFICATION_REQUIRED",
+    "DATABASE_URL",
+    "METRO_DB_ENGINE",
+    "LOAD_DOTENV",
+    "YOOKASSA_DRILL_CREDENTIAL_SOURCE",
+)
+_ABSENT = object()
+
+
+@pytest.fixture(autouse=True)
+def _restore_drill_environment():
+    snapshot = {name: os.environ.get(name, _ABSENT) for name in _DRILL_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for name, value in snapshot.items():
+            if value is _ABSENT:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = str(value)
 
 
 def _load_drill():
