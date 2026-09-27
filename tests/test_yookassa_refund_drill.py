@@ -155,3 +155,82 @@ def test_drill_source_exercises_public_webhook_and_provider_refund_get() -> None
     assert "refund_partial_recorded" in source
     assert "refund_action_required" in source
     assert "pending_premium_not_revoked" in source
+
+
+def _env_selection(**overrides: str) -> dict[str, str]:
+    base = {
+        "APP_ENV": "production",
+        "YOOKASSA_SHOP_ID": "prod-shop",
+        "YOOKASSA_SECRET_KEY": "prod-secret",
+        "YOOKASSA_TEST_SHOP_ID": "",
+        "YOOKASSA_TEST_SECRET_KEY": "",
+        "YOOKASSA_PROVIDER_VERIFICATION_REQUIRED": "1",
+        "YOOKASSA_RECEIPT_EMAIL": "",
+        "PAYMENT_RECEIPT_EMAIL": "",
+        "ADMIN_EMAIL": "",
+        "YOOKASSA_TAX_SYSTEM_CODE": "",
+        "YOOKASSA_VAT_CODE": "",
+        "YOOKASSA_PAYMENT_SUBJECT": "",
+        "YOOKASSA_PAYMENT_MODE": "",
+        "DATABASE_URL": "postgresql://example.invalid/db",
+        "METRO_DB_ENGINE": "postgres",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_refund_drill_prefers_dedicated_test_shop_credentials(monkeypatch) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(
+        module,
+        "_load_env",
+        lambda _names: _env_selection(
+            YOOKASSA_TEST_SHOP_ID="test-shop",
+            YOOKASSA_TEST_SECRET_KEY="test-secret",
+        ),
+    )
+
+    module._prepare_environment()
+
+    assert module.os.environ["YOOKASSA_SHOP_ID"] == "test-shop"
+    assert module.os.environ["YOOKASSA_SECRET_KEY"] == "test-secret"
+    assert module.os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] == "test"
+
+
+def test_refund_drill_falls_back_to_primary_credentials_when_test_pair_absent(
+    monkeypatch,
+) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(module, "_load_env", lambda _names: _env_selection())
+
+    module._prepare_environment()
+
+    assert module.os.environ["YOOKASSA_SHOP_ID"] == "prod-shop"
+    assert module.os.environ["YOOKASSA_SECRET_KEY"] == "prod-secret"
+    assert module.os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] == "production"
+
+
+@pytest.mark.parametrize(
+    ("shop_id", "secret_key"),
+    [("test-shop", ""), ("", "test-secret")],
+)
+def test_refund_drill_rejects_incomplete_test_shop_pair(
+    monkeypatch,
+    shop_id: str,
+    secret_key: str,
+) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(
+        module,
+        "_load_env",
+        lambda _names: _env_selection(
+            YOOKASSA_TEST_SHOP_ID=shop_id,
+            YOOKASSA_TEST_SECRET_KEY=secret_key,
+        ),
+    )
+
+    with pytest.raises(
+        module.RefundDrillError,
+        match="yookassa_test_credentials_incomplete",
+    ):
+        module._prepare_environment()
