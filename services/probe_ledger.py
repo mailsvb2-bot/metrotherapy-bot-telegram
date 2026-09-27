@@ -28,9 +28,14 @@ class ProbeRun:
     evidence: dict[str, Any]
 
 
+def is_synthetic_user_id(user_id: int) -> bool:
+    value = int(user_id)
+    return SYNTHETIC_USER_ID_MIN <= value <= SYNTHETIC_USER_ID_MAX
+
+
 def assert_synthetic_user_id(user_id: int) -> None:
     value = int(user_id)
-    if not (SYNTHETIC_USER_ID_MIN <= value <= SYNTHETIC_USER_ID_MAX):
+    if not is_synthetic_user_id(value):
         raise ValueError(
             "probe synthetic user_id must be in reserved namespace "
             f"[{SYNTHETIC_USER_ID_MIN}, {SYNTHETIC_USER_ID_MAX}], got {value}"
