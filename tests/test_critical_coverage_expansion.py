@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from runtime import messenger_telegram_sender, messenger_transport_errors
-from services import audio_dispatcher, auto_audio_entitlement, premium_delivery
+from services import audio_dispatcher, auto_audio_entitlement, premium_delivery, probe_ledger
 from services.messenger import delivery_health
 from services.payments import common as payment_common
 from services.payments import gift, subscription
@@ -728,9 +728,9 @@ def test_gift_helpers_and_share_keyboard(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_auto_audio_reserved_probe_range_is_exact() -> None:
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(-999_999_999) is True
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(-900_000_000) is True
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(-910_001_061) is True
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(-1_000_000_000) is False
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(-899_999_999) is False
-    assert auto_audio_entitlement._is_reserved_synthetic_user_id(1) is False
+    assert probe_ledger.is_synthetic_user_id(-999_999_999) is True
+    assert probe_ledger.is_synthetic_user_id(-900_000_000) is True
+    assert probe_ledger.is_synthetic_user_id(-910_001_061) is True
+    assert probe_ledger.is_synthetic_user_id(-1_000_000_000) is False
+    assert probe_ledger.is_synthetic_user_id(-899_999_999) is False
+    assert probe_ledger.is_synthetic_user_id(1) is False
