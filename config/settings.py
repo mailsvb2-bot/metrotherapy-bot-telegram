@@ -330,6 +330,12 @@ def _fail_fast_prod_config() -> None:
             missing.append('YOOKASSA_SHOP_ID')
         if not _first_env('YOOKASSA_SECRET_KEY'):
             missing.append('YOOKASSA_SECRET_KEY')
+        test_shop = _first_env('YOOKASSA_TEST_SHOP_ID')
+        test_secret = _first_env('YOOKASSA_TEST_SECRET_KEY')
+        if bool(test_shop) != bool(test_secret):
+            raise SystemExit(
+                'YOOKASSA_TEST_SHOP_ID and YOOKASSA_TEST_SECRET_KEY must be configured together'
+            )
         if not _first_env('PAYMENT_CHECKOUT_SIGNING_KEY', 'CHECKOUT_SIGNING_KEY'):
             missing.append('PAYMENT_CHECKOUT_SIGNING_KEY')
 
