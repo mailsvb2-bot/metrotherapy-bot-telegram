@@ -96,3 +96,35 @@ def test_worker_prefers_validated_cached_result_over_generic_code() -> None:
     generic = function.index('message="[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=error')
 
     assert read_cache < cached_assignment < generic
+
+
+def test_worker_accepts_credential_tagged_current_trigger_cache(tmp_path: Path) -> None:
+    status = tmp_path / "guard.status"
+    trigger = "c" * 40
+    message = (
+        "[ops-live-proof-result] trigger=cccccccccccc status=blocked "
+        "yookassa_refund=blocked credential_source=test "
+        "reason=provider_http_403_payments"
+    )
+    status.write_text(message + "\n", encoding="utf-8")
+
+    completed = _run_reader(status, trigger)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == message
+
+
+def test_worker_rejects_unapproved_credential_source(tmp_path: Path) -> None:
+    status = tmp_path / "guard.status"
+    trigger = "d" * 40
+    status.write_text(
+        "[ops-live-proof-result] trigger=dddddddddddd status=blocked "
+        "yookassa_refund=blocked credential_source=evil "
+        "reason=provider_error\n",
+        encoding="utf-8",
+    )
+
+    completed = _run_reader(status, trigger)
+
+    assert completed.returncode != 0
+    assert completed.stdout == ""
