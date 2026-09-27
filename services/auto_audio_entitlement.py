@@ -5,7 +5,7 @@ import sqlite3
 
 from services.db import db
 from services.practice_tokens import enforcement_mode, token_economy_enabled
-from services.probe_ledger import SYNTHETIC_USER_ID_MAX, SYNTHETIC_USER_ID_MIN
+from services.probe_ledger import is_synthetic_user_id
 from services.subscription import has_access
 
 log = logging.getLogger(__name__)
@@ -57,11 +57,6 @@ def practice_wallet_user_ids() -> list[int]:
         return []
 
 
-def _is_reserved_synthetic_user_id(user_id: int) -> bool:
-    uid = int(user_id)
-    return int(SYNTHETIC_USER_ID_MIN) <= uid <= int(SYNTHETIC_USER_ID_MAX)
-
-
 def eligible_user_ids(slot: str) -> list[int]:
     """Bulk source of truth for automatic PRE prompts.
 
@@ -74,7 +69,7 @@ def eligible_user_ids(slot: str) -> list[int]:
         source = practice_wallet_user_ids()
     else:
         source = subscription_user_ids(slot)
-    return sorted({int(uid) for uid in source if not _is_reserved_synthetic_user_id(int(uid))})
+    return sorted({int(uid) for uid in source if not is_synthetic_user_id(int(uid))})
 
 
 def has_entitlement(user_id: int, slot: str) -> bool:
