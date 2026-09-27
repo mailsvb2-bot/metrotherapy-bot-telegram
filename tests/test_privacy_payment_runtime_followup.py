@@ -15,6 +15,8 @@ _PAYMENT_ENV_NAMES = (
     "PAYMENT_HTTP_ENABLED",
     "YOOKASSA_SHOP_ID",
     "YOOKASSA_SECRET_KEY",
+    "YOOKASSA_TEST_SHOP_ID",
+    "YOOKASSA_TEST_SECRET_KEY",
     "PAYMENT_CHECKOUT_SIGNING_KEY",
     "CHECKOUT_SIGNING_KEY",
     "MESSENGER_PUBLIC_BASE_URL",
@@ -205,3 +207,19 @@ async def test_max_sender_uploads_privacy_export_as_file(
         "caption": "private",
         "notify": False,
     }
+
+
+def test_prod_config_rejects_incomplete_optional_yookassa_test_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_telegram_only_prod(monkeypatch)
+    monkeypatch.setenv("PAYMENT_HTTP_ENABLED", "1")
+    monkeypatch.setenv("YOOKASSA_SHOP_ID", "prod-shop")
+    monkeypatch.setenv("YOOKASSA_SECRET_KEY", "prod-secret")
+    monkeypatch.setenv("PAYMENT_CHECKOUT_SIGNING_KEY", "signing-key")
+    monkeypatch.setenv("PAYMENT_PUBLIC_BASE_URL", "https://payments.example.test")
+    monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "test-shop")
+    monkeypatch.delenv("YOOKASSA_TEST_SECRET_KEY", raising=False)
+
+    with pytest.raises(SystemExit, match="must be configured together"):
+        cfg._fail_fast_prod_config()
