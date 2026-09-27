@@ -244,3 +244,29 @@ def test_deploy_success_proof_runs_only_after_successful_deploy_and_audits() -> 
     completion = source.index("deploy worker completed trigger=%s", success_publish)
 
     assert inner < failure < yookassa < success_publish < completion
+
+
+def test_auto_audio_load_reason_classifier_handles_large_pipefail_segment() -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    source = WORKER.read_text(encoding="utf-8")
+    start = source.index("classify_auto_audio_load_reason()")
+    end = source.index("\nclassify_restore_drill_reason()", start)
+    function = source[start:end]
+    noise = "x" * 200_000
+    segment = (
+        "AUTO_AUDIO_LOAD_DRY_RUN_FAILED "
+        '{"failures":["user_id=-910001001 error_code=probe_invariant:session_user_mismatch"]}\n'
+        + noise
+    )
+    completed = subprocess.run(
+        [bash, "-o", "pipefail", "-c", function + '\nclassify_auto_audio_load_reason "$INPUT"'],
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"INPUT": segment},
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "worker_failure"
