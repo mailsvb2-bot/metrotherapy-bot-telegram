@@ -39,7 +39,10 @@ def _base_prod_env() -> dict[str, str]:
         "METRO_DB_ENGINE": "postgres",
         "DATABASE_URL": "postgresql:///metrotherapy_test",
     }
-    return {**os.environ, **env}
+    merged = {**os.environ, **env}
+    merged.pop("YOOKASSA_TEST_SHOP_ID", None)
+    merged.pop("YOOKASSA_TEST_SECRET_KEY", None)
+    return merged
 
 
 def _import_settings(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
