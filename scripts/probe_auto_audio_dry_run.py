@@ -381,6 +381,15 @@ def main() -> int:
             )
         )
         return 2
+    except RuntimeError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "applied": True, "database_touched": True, "error_code": safe_probe_error_code(exc)},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 1
 
     if args.json:
         print(json.dumps({"ok": True, "applied": True, **asdict(result)}, ensure_ascii=False, sort_keys=True))
