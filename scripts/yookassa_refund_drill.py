@@ -744,9 +744,13 @@ def main() -> int:
         result = run_drill()
     except RefundDrillError as exc:
         reason = _safe_fragment(str(exc), limit=160)
+        source = _safe_fragment(
+            os.getenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE") or "unknown",
+            limit=16,
+        )
         _publish_result(
             f"{RESULT_MARKER} trigger={TRIGGER_SHA[:12] or 'NONE'} status=blocked "
-            f"yookassa_refund=blocked reason={reason}"
+            f"yookassa_refund=blocked credential_source={source} reason={reason}"
         )
         return 2
     _publish_result(result)
