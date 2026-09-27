@@ -54,10 +54,10 @@ classify_production_gate_substage() {
 classify_auto_audio_load_reason() {
   local segment="$1"
   local reason="unknown"
-  if printf '%s\n' "$segment" | grep -Fq 'AUTO_AUDIO_LOAD_DRY_RUN_FAILED'; then
-    if printf '%s\n' "$segment" | grep -Fq 'load_timeout pending='; then
+  if grep -Fq 'AUTO_AUDIO_LOAD_DRY_RUN_FAILED' <<<"$segment"; then
+    if grep -Fq 'load_timeout pending=' <<<"$segment"; then
       reason="load_timeout"
-    elif printf '%s\n' "$segment" | grep -Fq 'error_code='; then
+    elif grep -Fq 'error_code=' <<<"$segment"; then
       reason="worker_failure"
     else
       reason="probe_failed"
