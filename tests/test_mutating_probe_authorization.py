@@ -57,3 +57,13 @@ def test_production_gate_scopes_mutation_authorization_after_restore_preflight()
     assert restore_check < authorization < post_deploy
     assert 'env=gate_env' in source[post_deploy : post_deploy + 500]
     assert "os.environ[PROBE_MUTATION_AUTH_ENV]" not in source
+
+
+def test_safe_probe_error_code_exposes_only_allowlisted_invariant() -> None:
+    known = probe_safety.ProbeInvariantError("session_user_mismatch")
+    unknown = probe_safety.ProbeInvariantError("secret=must-not-leak")
+
+    assert probe_safety.safe_probe_error_code(known) == "probe_invariant:session_user_mismatch"
+    assert probe_safety.safe_probe_error_code(unknown) == "probe_failure:ProbeInvariantError"
+    assert probe_safety.is_safe_probe_error_code("probe_invariant:session_user_mismatch") is True
+    assert probe_safety.is_safe_probe_error_code("probe_invariant:secret=must-not-leak") is False

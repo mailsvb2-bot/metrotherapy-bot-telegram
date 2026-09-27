@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 from scripts.probe_auto_audio_dry_run import _cleanup_probe_rows
 from services.probe_safety import (
     ProbeMutationAuthorizationRequired,
+    is_safe_probe_error_code,
     mutation_authorized,
     require_live_db_mutation,
     safe_probe_error_code,
@@ -26,6 +27,12 @@ DEFAULT_USERS = 150
 DEFAULT_CONCURRENCY = 16
 DEFAULT_WORKER_TIMEOUT_SECONDS = 45
 BASE_SYNTHETIC_USER_ID = -910_001_000
+
+
+class IsolatedProbeFailure(RuntimeError):
+    def __init__(self, error_code: str) -> None:
+        self.error_code = str(error_code)
+        super().__init__(self.error_code)
 
 
 def _bounded_worker_timeout() -> int:
@@ -61,9 +68,6 @@ def _run_isolated_probe(*, user_id: int, slot: str, timeout_seconds: int) -> int
         check=False,
         timeout=int(timeout_seconds),
     )
-    if proc.returncode != 0:
-        raise RuntimeError(f"isolated_probe_exit_{int(proc.returncode)}")
-
     payload: dict | None = None
     for raw_line in reversed((proc.stdout or "").splitlines()):
         line = raw_line.strip()
@@ -76,6 +80,13 @@ def _run_isolated_probe(*, user_id: int, slot: str, timeout_seconds: int) -> int
         if isinstance(candidate, dict):
             payload = candidate
             break
+
+    if proc.returncode != 0:
+        error_code = str((payload or {}).get("error_code") or "")
+        if is_safe_probe_error_code(error_code):
+            raise IsolatedProbeFailure(error_code)
+        raise RuntimeError(f"isolated_probe_exit_{int(proc.returncode)}")
+
     if not payload or payload.get("ok") is not True:
         raise RuntimeError("isolated_probe_invalid_result")
     return max(0, int(payload.get("rows_touched") or 0))
@@ -132,6 +143,11 @@ def run_load_probe(
                 _cleanup_failed_worker(user_id)
                 failures.append(
                     f"user_id={user_id} error_code={safe_probe_error_code(exc)}"
+                )
+            except IsolatedProbeFailure as exc:
+                _cleanup_failed_worker(user_id)
+                failures.append(
+                    f"user_id={user_id} error_code={exc.error_code}"
                 )
             except Exception as exc:  # validator: allow-wide-except
                 _cleanup_failed_worker(user_id)

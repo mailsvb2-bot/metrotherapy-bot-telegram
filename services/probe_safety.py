@@ -22,6 +22,22 @@ class ProbeInvariantError(RuntimeError):
     """Raised when a synthetic probe observes a broken production invariant."""
 
 
+SAFE_PROBE_INVARIANT_CODES = frozenset(
+    {
+        "canonical_token_grant_not_persisted",
+        "paid_access_not_visible",
+        "anchored_audio_missing",
+        "pre_score_idempotency_duplicate",
+        "pre_score_idempotency_missing",
+        "mood_session_missing",
+        "session_user_mismatch",
+        "session_slot_mismatch",
+        "session_anchor_mismatch",
+        "cleanup_residual_rows",
+    }
+)
+
+
 def mutation_authorized(explicit: bool) -> bool:
     return bool(explicit) or (os.getenv(PROBE_MUTATION_AUTH_ENV) or "").strip() == "1"
 
@@ -40,4 +56,21 @@ def new_synthetic_user_id() -> int:
 
 
 def safe_probe_error_code(exc: BaseException) -> str:
+    if isinstance(exc, ProbeInvariantError):
+        invariant = str(exc).strip()
+        if invariant in SAFE_PROBE_INVARIANT_CODES:
+            return f"probe_invariant:{invariant}"
     return f"probe_failure:{type(exc).__name__}"
+
+
+def is_safe_probe_error_code(value: object) -> bool:
+    code = str(value or "").strip()
+    if code.startswith("probe_invariant:"):
+        return code.removeprefix("probe_invariant:") in SAFE_PROBE_INVARIANT_CODES
+    return code in {
+        "probe_failure:ProbeInvariantError",
+        "probe_failure:RuntimeError",
+        "probe_failure:TimeoutExpired",
+        "probe_failure:OperationalError",
+        "probe_failure:IntegrityError",
+    }
