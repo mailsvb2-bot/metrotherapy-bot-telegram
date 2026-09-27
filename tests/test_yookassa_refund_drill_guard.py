@@ -151,11 +151,30 @@ def test_operation_guards_reduce_payment_create_system_exit_to_operation() -> No
     assert "91" not in str(exc_info.value)
 
 
+def test_operation_guards_preserve_nested_payment_stage_detail() -> None:
+    module = _load_inner()
+    impl = module._load_impl()
+
+    def fail_payload(*, user_id: int, package_id: str):
+        del user_id, package_id
+        raise SystemExit(92)
+
+    impl._payment_payload = fail_payload
+    module._install_operation_guards(impl)
+
+    with pytest.raises(impl.RefundDrillError, match="^unexpected_payment_payload_SystemExit$") as exc_info:
+        impl._create_test_payment(user_id=-9138001, package_id="practice_antistress_60")
+    assert "92" not in str(exc_info.value)
+
+
 def test_operation_guard_wiring_covers_provider_and_db_boundaries() -> None:
     source = INNER.read_text(encoding="utf-8")
 
     for stage in (
         "amount",
+        "payment_payload",
+        "provider_request",
+        "payment_provider_wait",
         "payment_create",
         "payment_webhook",
         "db_count",
