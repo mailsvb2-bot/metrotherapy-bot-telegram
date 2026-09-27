@@ -373,3 +373,94 @@ def test_provider_does_not_fallback_to_test_shop_for_transient_primary_error(
         provider.fetch_yookassa_payment("payment")
 
     assert calls == ["primary"]
+
+
+def test_test_credential_pair_contract_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("YOOKASSA_TEST_SHOP_ID", raising=False)
+    monkeypatch.delenv("YOOKASSA_TEST_SECRET_KEY", raising=False)
+
+    with pytest.raises(
+        provider.YooKassaProviderVerificationError,
+        match="missing_yookassa_test_credentials",
+    ):
+        provider._credential_pair("test")
+
+    monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "test-shop")
+    with pytest.raises(
+        provider.YooKassaProviderVerificationError,
+        match="incomplete_yookassa_test_credentials",
+    ):
+        provider._credential_pair("test")
+
+    monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "test-secret")
+    assert provider._credential_pair("test") == ("test-shop", "test-secret")
+    assert provider._test_credentials_available() is True
+
+
+def test_test_shop_payment_fallback_rejects_wrong_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "test-shop")
+    monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "test-secret")
+
+    def fetch(path: str, *, object_kind: str, credential_source: str = "primary") -> dict[str, Any]:
+        if credential_source == "primary":
+            raise provider.YooKassaProviderVerificationError("provider_http_404")
+        payment = _synthetic_test_payment()
+        payment["metadata"] = dict(payment["metadata"])
+        payment["metadata"]["project"] = "other-project"
+        return payment
+
+    monkeypatch.setattr(provider, "_fetch_provider_object", fetch)
+
+    with pytest.raises(
+        provider.YooKassaProviderVerificationError,
+        match="test_payment_project_mismatch",
+    ):
+        provider.fetch_yookassa_payment("test-payment")
+
+
+def test_refund_test_fallback_rejects_missing_linked_payment_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "test-shop")
+    monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "test-secret")
+
+    def fetch(path: str, *, object_kind: str, credential_source: str = "primary") -> dict[str, Any]:
+        if credential_source == "primary":
+            raise provider.YooKassaProviderVerificationError("provider_http_404")
+        return {
+            "id": "test-refund",
+            "status": "succeeded",
+            "amount": {"value": "10.00", "currency": "RUB"},
+        }
+
+    monkeypatch.setattr(provider, "_fetch_provider_object", fetch)
+
+    with pytest.raises(
+        provider.YooKassaProviderVerificationError,
+        match="test_refund_payment_id_missing",
+    ):
+        provider.fetch_yookassa_refund("test-refund")
+
+
+def test_primary_404_is_not_hidden_when_test_credentials_are_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("YOOKASSA_TEST_SHOP_ID", raising=False)
+    monkeypatch.delenv("YOOKASSA_TEST_SECRET_KEY", raising=False)
+    calls: list[str] = []
+
+    def fetch(path: str, *, object_kind: str, credential_source: str = "primary") -> dict[str, Any]:
+        calls.append(credential_source)
+        raise provider.YooKassaProviderVerificationError("provider_http_404")
+
+    monkeypatch.setattr(provider, "_fetch_provider_object", fetch)
+
+    with pytest.raises(
+        provider.YooKassaProviderVerificationError,
+        match="provider_http_404",
+    ):
+        provider.fetch_yookassa_payment("missing-payment")
+
+    assert calls == ["primary"]
