@@ -201,6 +201,9 @@ def _install_operation_guards(impl: Any) -> None:
 
     for name, stage in (
         ("_amount_value", "amount"),
+        ("_payment_payload", "payment_payload"),
+        ("_provider_request", "provider_request"),
+        ("_wait_provider_payment", "payment_provider_wait"),
         ("_create_test_payment", "payment_create"),
         ("_wait_payment_webhook", "payment_webhook"),
         ("_count", "db_count"),
