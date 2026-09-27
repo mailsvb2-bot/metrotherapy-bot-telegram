@@ -101,6 +101,9 @@ read_cached_yookassa_result() {
   [ "${#line}" -le 900 ] || return 1
   case "$line" in
     "[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=blocked yookassa_refund=blocked reason="*) ;;
+    "[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=blocked yookassa_refund=blocked credential_source=test reason="*) ;;
+    "[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=blocked yookassa_refund=blocked credential_source=production reason="*) ;;
+    "[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=blocked yookassa_refund=blocked credential_source=unknown reason="*) ;;
     "[ops-live-proof-result] trigger=${TRIGGER_SHA:0:12} status=ok "*) ;;
     *) return 1 ;;
   esac

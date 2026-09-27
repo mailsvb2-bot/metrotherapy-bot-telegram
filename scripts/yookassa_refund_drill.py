@@ -59,9 +59,9 @@ _TEST_CARD_EXPIRY_MONTH = "12"
 _TEST_CARD_EXPIRY_YEAR = "2030"
 _TEST_CARD_CSC = "123"
 
-_FULL_USER_ID = -9_138_001
-_PARTIAL_USER_ID = -9_138_002
-_RESERVED_USER_ID = -9_138_003
+_FULL_USER_ID = -913_800_001
+_PARTIAL_USER_ID = -913_800_002
+_RESERVED_USER_ID = -913_800_003
 _FULL_PACKAGE = "practice_antistress_60"
 _PARTIAL_PACKAGE = "practice_start_7"
 _RESERVED_PACKAGE = "practice_start_7"
@@ -220,6 +220,8 @@ def _prepare_environment() -> None:
         "APP_ENV",
         "YOOKASSA_SHOP_ID",
         "YOOKASSA_SECRET_KEY",
+        "YOOKASSA_TEST_SHOP_ID",
+        "YOOKASSA_TEST_SECRET_KEY",
         "YOOKASSA_RECEIPT_EMAIL",
         "PAYMENT_RECEIPT_EMAIL",
         "ADMIN_EMAIL",
@@ -240,8 +242,18 @@ def _prepare_environment() -> None:
     os.environ["LOAD_DOTENV"] = "0"
     if (selected.get("APP_ENV") or "").strip().lower() not in {"prod", "production"}:
         raise RefundDrillError("authoritative_env_not_production")
-    if not selected.get("YOOKASSA_SHOP_ID") or not selected.get("YOOKASSA_SECRET_KEY"):
-        raise RefundDrillError("yookassa_credentials_missing")
+    test_shop_id = (selected.get("YOOKASSA_TEST_SHOP_ID") or "").strip()
+    test_secret_key = (selected.get("YOOKASSA_TEST_SECRET_KEY") or "").strip()
+    if bool(test_shop_id) != bool(test_secret_key):
+        raise RefundDrillError("yookassa_test_credentials_incomplete")
+    if test_shop_id and test_secret_key:
+        os.environ["YOOKASSA_SHOP_ID"] = test_shop_id
+        os.environ["YOOKASSA_SECRET_KEY"] = test_secret_key
+        os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] = "test"
+    else:
+        if not selected.get("YOOKASSA_SHOP_ID") or not selected.get("YOOKASSA_SECRET_KEY"):
+            raise RefundDrillError("yookassa_credentials_missing")
+        os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] = "production"
     if (selected.get("YOOKASSA_PROVIDER_VERIFICATION_REQUIRED") or "").strip().lower() not in {
         "1",
         "true",
@@ -721,6 +733,7 @@ def run_drill() -> str:
     reserved = _run_reserved_scenario()
     return (
         f"{RESULT_MARKER} trigger={TRIGGER_SHA[:12]} status=ok yookassa_refund=ok "
+        f"credential_source={_safe_fragment(os.getenv('YOOKASSA_DRILL_CREDENTIAL_SOURCE') or 'unknown', limit=16)} "
         f"provider_test=true provider_get_refund=ok webhook_refund_succeeded=observed "
         f"deployed={TRIGGER_SHA} {full} {partial} {reserved}"
     )
@@ -731,9 +744,13 @@ def main() -> int:
         result = run_drill()
     except RefundDrillError as exc:
         reason = _safe_fragment(str(exc), limit=160)
+        source = _safe_fragment(
+            os.getenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE") or "unknown",
+            limit=16,
+        )
         _publish_result(
             f"{RESULT_MARKER} trigger={TRIGGER_SHA[:12] or 'NONE'} status=blocked "
-            f"yookassa_refund=blocked reason={reason}"
+            f"yookassa_refund=blocked credential_source={source} reason={reason}"
         )
         return 2
     _publish_result(result)

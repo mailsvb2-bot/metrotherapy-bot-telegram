@@ -60,12 +60,13 @@ def test_outer_guard_reduces_uncaught_exception_to_class_only(tmp_path: Path, mo
     monkeypatch.setenv("YOOKASSA_REFUND_INNER_GUARD", str(inner))
     monkeypatch.setenv("YOOKASSA_GUARD_STATUS_FILE", str(status_file))
     monkeypatch.setenv("DEPLOY_TRIGGER_SHA", "a" * 40)
+    monkeypatch.delenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE", raising=False)
 
     assert module.main() == 2
     saved = status_file.read_text(encoding="utf-8").strip()
     assert saved == (
         "[ops-live-proof-result] trigger=aaaaaaaaaaaa status=blocked "
-        "yookassa_refund=blocked reason=unexpected_bootstrap_ValueError"
+        "yookassa_refund=blocked credential_source=unknown reason=unexpected_bootstrap_ValueError"
     )
     assert "secret provider payload" not in saved
 
@@ -322,3 +323,37 @@ def test_outer_guard_uses_stdlib_only_import_surface() -> None:
     assert "scripts.yookassa_refund_drill" not in source
     assert "runpy.run_path" in source
     assert "except BaseException" in source
+
+def test_inner_guard_blocked_result_preserves_test_credential_source(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    module = _load_inner()
+    impl = module._load_impl()
+    status_file = tmp_path / "guard.status"
+    impl.TRIGGER_SHA = "f" * 40
+    monkeypatch.setenv("YOOKASSA_GUARD_STATUS_FILE", str(status_file))
+    monkeypatch.setenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE", "test")
+    monkeypatch.setattr(module, "_load_impl", lambda: impl)
+    monkeypatch.setattr(
+        impl,
+        "run_drill",
+        lambda: (_ for _ in ()).throw(
+            impl.RefundDrillError("provider_http_403:payments")
+        ),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_publish_result",
+        lambda _message: (_ for _ in ()).throw(
+            impl.RefundDrillError("result_publish_race")
+        ),
+    )
+
+    assert module.main() == 2
+    saved = status_file.read_text(encoding="utf-8").strip()
+    assert saved == (
+        "[ops-live-proof-result] trigger=ffffffffffff status=blocked "
+        "yookassa_refund=blocked credential_source=test "
+        "reason=provider_http_403:payments"
+    )

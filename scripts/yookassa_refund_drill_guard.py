@@ -20,6 +20,10 @@ _DEFAULT_STATUS_FILE = Path(
 _TRIGGER_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_RESULT_RE = re.compile(r"^[A-Za-z0-9_.:=,/\[\] -]+$")
 
+def _credential_source() -> str:
+    source = (os.getenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE") or "").strip().lower()
+    return source if source in {"test", "production"} else "unknown"
+
 
 def _inner_guard_path() -> Path:
     raw = (os.getenv("YOOKASSA_REFUND_INNER_GUARD") or "").strip()
@@ -58,7 +62,7 @@ def _record_failure(reason: str) -> bool:
     reason_safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(reason))[:120] or "unknown"
     message = (
         f"[ops-live-proof-result] trigger={_trigger_fragment()} status=blocked "
-        f"yookassa_refund=blocked reason={reason_safe}"
+        f"yookassa_refund=blocked credential_source={_credential_source()} reason={reason_safe}"
     )
     if not _is_safe_result(message):
         return False

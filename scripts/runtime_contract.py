@@ -172,6 +172,12 @@ def run() -> tuple[list[str], list[str]]:
         for name in ("YOOKASSA_SHOP_ID", "YOOKASSA_SECRET_KEY"):
             if not _value(name):
                 errors.append(f"{name} is required in prod")
+        test_shop = _value("YOOKASSA_TEST_SHOP_ID")
+        test_secret = _value("YOOKASSA_TEST_SECRET_KEY")
+        if bool(test_shop) != bool(test_secret):
+            errors.append(
+                "YOOKASSA_TEST_SHOP_ID and YOOKASSA_TEST_SECRET_KEY must be configured together"
+            )
         if not _first_value("PAYMENT_CHECKOUT_SIGNING_KEY", "CHECKOUT_SIGNING_KEY"):
             errors.append("PAYMENT_CHECKOUT_SIGNING_KEY is required in prod")
         payment_base = _payment_public_base_url()

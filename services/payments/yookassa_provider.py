@@ -9,6 +9,8 @@ import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
+from services.probe_ledger import is_synthetic_user_id
+
 log = logging.getLogger(__name__)
 
 _GRANT_KINDS = {"tokens", "practices", "practice_package"}
@@ -40,20 +42,44 @@ def provider_verification_required() -> bool:
     return _truthy(raw) if raw is not None else False
 
 
-def _auth_header() -> str:
+def _credential_pair(source: str = "primary") -> tuple[str, str]:
+    if source == "test":
+        shop_id = (os.getenv("YOOKASSA_TEST_SHOP_ID") or "").strip()
+        api_key = (os.getenv("YOOKASSA_TEST_SECRET_KEY") or "").strip()
+        if bool(shop_id) != bool(api_key):
+            raise YooKassaProviderVerificationError("incomplete_yookassa_test_credentials")
+        if not shop_id:
+            raise YooKassaProviderVerificationError("missing_yookassa_test_credentials")
+        return shop_id, api_key
     shop_id = (os.getenv("YOOKASSA_SHOP_ID") or "").strip()
     api_key = (os.getenv("YOOKASSA_SECRET_KEY") or "").strip()
     if not shop_id or not api_key:
         raise YooKassaProviderVerificationError("missing_yookassa_credentials")
+    return shop_id, api_key
+
+
+def _test_credentials_available() -> bool:
+    shop_id = (os.getenv("YOOKASSA_TEST_SHOP_ID") or "").strip()
+    api_key = (os.getenv("YOOKASSA_TEST_SECRET_KEY") or "").strip()
+    return bool(shop_id and api_key)
+
+
+def _auth_header(source: str = "primary") -> str:
+    shop_id, api_key = _credential_pair(source)
     encoded = base64.b64encode(f"{shop_id}:{api_key}".encode("utf-8")).decode("ascii")
     return f"Basic {encoded}"
 
 
-def _fetch_provider_object(path: str, *, object_kind: str) -> dict[str, Any]:
+def _fetch_provider_object(
+    path: str,
+    *,
+    object_kind: str,
+    credential_source: str = "primary",
+) -> dict[str, Any]:
     req = urllib.request.Request(
         f"https://api.yookassa.ru/v3/{path.lstrip('/')}",
         method="GET",
-        headers={"Authorization": _auth_header(), "Accept": "application/json"},
+        headers={"Authorization": _auth_header(credential_source), "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as response:
@@ -78,18 +104,87 @@ def _fetch_provider_object(path: str, *, object_kind: str) -> dict[str, Any]:
     return payload
 
 
+def _fallback_allowed(exc: YooKassaProviderVerificationError) -> bool:
+    return str(exc) in {"provider_http_403", "provider_http_404"}
+
+
+def _provider_metadata_user_id(provider: dict[str, Any]) -> int:
+    metadata = _metadata(provider)
+    for key in ("external_user_id", "user_id", "telegram_user_id"):
+        raw = str(metadata.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw, 10)
+        except ValueError:
+            continue
+        if str(value) == raw and value != 0:
+            return value
+    return 0
+
+
+def _assert_safe_test_payment(provider: dict[str, Any]) -> None:
+    if provider.get("test") is not True:
+        raise YooKassaProviderVerificationError("test_credentials_returned_non_test_payment")
+    if str(_metadata(provider).get("project") or "").strip() != "metrotherapy":
+        raise YooKassaProviderVerificationError("test_payment_project_mismatch")
+    user_id = _provider_metadata_user_id(provider)
+    if not is_synthetic_user_id(user_id):
+        raise YooKassaProviderVerificationError("test_payment_user_not_synthetic")
+
+
+def _fetch_payment_with_test_fallback(payment_id: str) -> dict[str, Any]:
+    path = f"payments/{payment_id}"
+    try:
+        return _fetch_provider_object(path, object_kind="payment")
+    except YooKassaProviderVerificationError as exc:
+        if not _test_credentials_available() or not _fallback_allowed(exc):
+            raise
+    provider = _fetch_provider_object(
+        path,
+        object_kind="payment",
+        credential_source="test",
+    )
+    _assert_safe_test_payment(provider)
+    return provider
+
+
+def _fetch_refund_with_test_fallback(refund_id: str) -> dict[str, Any]:
+    path = f"refunds/{refund_id}"
+    try:
+        return _fetch_provider_object(path, object_kind="refund")
+    except YooKassaProviderVerificationError as exc:
+        if not _test_credentials_available() or not _fallback_allowed(exc):
+            raise
+    refund = _fetch_provider_object(
+        path,
+        object_kind="refund",
+        credential_source="test",
+    )
+    payment_id = str(refund.get("payment_id") or "").strip()
+    if not payment_id:
+        raise YooKassaProviderVerificationError("test_refund_payment_id_missing")
+    payment = _fetch_provider_object(
+        f"payments/{payment_id}",
+        object_kind="payment",
+        credential_source="test",
+    )
+    _assert_safe_test_payment(payment)
+    return refund
+
+
 def fetch_yookassa_payment(payment_id: str) -> dict[str, Any]:
     payment_id = (payment_id or "").strip()
     if not payment_id:
         raise YooKassaProviderVerificationError("missing_provider_payment_id")
-    return _fetch_provider_object(f"payments/{payment_id}", object_kind="payment")
+    return _fetch_payment_with_test_fallback(payment_id)
 
 
 def fetch_yookassa_refund(refund_id: str) -> dict[str, Any]:
     refund_id = (refund_id or "").strip()
     if not refund_id:
         raise YooKassaProviderVerificationError("missing_provider_refund_id")
-    return _fetch_provider_object(f"refunds/{refund_id}", object_kind="refund")
+    return _fetch_refund_with_test_fallback(refund_id)
 
 
 def _minor(amount: dict[str, Any] | None) -> int:

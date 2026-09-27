@@ -1,14 +1,52 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
+
+from services.probe_ledger import is_synthetic_user_id
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DRILL = ROOT / "scripts" / "yookassa_refund_drill.py"
 WORKER = ROOT / "scripts" / "run_deploy_worker_observed.sh"
+
+
+_DRILL_ENV_KEYS = (
+    "APP_ENV",
+    "YOOKASSA_SHOP_ID",
+    "YOOKASSA_SECRET_KEY",
+    "YOOKASSA_TEST_SHOP_ID",
+    "YOOKASSA_TEST_SECRET_KEY",
+    "YOOKASSA_RECEIPT_EMAIL",
+    "PAYMENT_RECEIPT_EMAIL",
+    "ADMIN_EMAIL",
+    "YOOKASSA_TAX_SYSTEM_CODE",
+    "YOOKASSA_VAT_CODE",
+    "YOOKASSA_PAYMENT_SUBJECT",
+    "YOOKASSA_PAYMENT_MODE",
+    "YOOKASSA_PROVIDER_VERIFICATION_REQUIRED",
+    "DATABASE_URL",
+    "METRO_DB_ENGINE",
+    "LOAD_DOTENV",
+    "YOOKASSA_DRILL_CREDENTIAL_SOURCE",
+)
+_ABSENT = object()
+
+
+@pytest.fixture(autouse=True)
+def _restore_drill_environment():
+    snapshot = {name: os.environ.get(name, _ABSENT) for name in _DRILL_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for name, value in snapshot.items():
+            if value is _ABSENT:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = str(value)
 
 
 def _load_drill():
@@ -103,9 +141,9 @@ def test_documented_test_card_is_assembled_not_stored_as_contiguous_pan() -> Non
 
     assert "5555555555554444" not in source
     assert module._TEST_CARD_NUMBER == "5555555555554444"
-    assert module._FULL_USER_ID < 0
-    assert module._PARTIAL_USER_ID < 0
-    assert module._RESERVED_USER_ID < 0
+    assert is_synthetic_user_id(module._FULL_USER_ID) is True
+    assert is_synthetic_user_id(module._PARTIAL_USER_ID) is True
+    assert is_synthetic_user_id(module._RESERVED_USER_ID) is True
 
 
 def test_drill_result_requires_all_three_provider_backed_scenarios(monkeypatch) -> None:
@@ -155,3 +193,82 @@ def test_drill_source_exercises_public_webhook_and_provider_refund_get() -> None
     assert "refund_partial_recorded" in source
     assert "refund_action_required" in source
     assert "pending_premium_not_revoked" in source
+
+
+def _env_selection(**overrides: str) -> dict[str, str]:
+    base = {
+        "APP_ENV": "production",
+        "YOOKASSA_SHOP_ID": "prod-shop",
+        "YOOKASSA_SECRET_KEY": "prod-secret",
+        "YOOKASSA_TEST_SHOP_ID": "",
+        "YOOKASSA_TEST_SECRET_KEY": "",
+        "YOOKASSA_PROVIDER_VERIFICATION_REQUIRED": "1",
+        "YOOKASSA_RECEIPT_EMAIL": "",
+        "PAYMENT_RECEIPT_EMAIL": "",
+        "ADMIN_EMAIL": "",
+        "YOOKASSA_TAX_SYSTEM_CODE": "",
+        "YOOKASSA_VAT_CODE": "",
+        "YOOKASSA_PAYMENT_SUBJECT": "",
+        "YOOKASSA_PAYMENT_MODE": "",
+        "DATABASE_URL": "postgresql://example.invalid/db",
+        "METRO_DB_ENGINE": "postgres",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_refund_drill_prefers_dedicated_test_shop_credentials(monkeypatch) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(
+        module,
+        "_load_env",
+        lambda _names: _env_selection(
+            YOOKASSA_TEST_SHOP_ID="test-shop",
+            YOOKASSA_TEST_SECRET_KEY="test-secret",
+        ),
+    )
+
+    module._prepare_environment()
+
+    assert module.os.environ["YOOKASSA_SHOP_ID"] == "test-shop"
+    assert module.os.environ["YOOKASSA_SECRET_KEY"] == "test-secret"
+    assert module.os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] == "test"
+
+
+def test_refund_drill_falls_back_to_primary_credentials_when_test_pair_absent(
+    monkeypatch,
+) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(module, "_load_env", lambda _names: _env_selection())
+
+    module._prepare_environment()
+
+    assert module.os.environ["YOOKASSA_SHOP_ID"] == "prod-shop"
+    assert module.os.environ["YOOKASSA_SECRET_KEY"] == "prod-secret"
+    assert module.os.environ["YOOKASSA_DRILL_CREDENTIAL_SOURCE"] == "production"
+
+
+@pytest.mark.parametrize(
+    ("shop_id", "secret_key"),
+    [("test-shop", ""), ("", "test-secret")],
+)
+def test_refund_drill_rejects_incomplete_test_shop_pair(
+    monkeypatch,
+    shop_id: str,
+    secret_key: str,
+) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(
+        module,
+        "_load_env",
+        lambda _names: _env_selection(
+            YOOKASSA_TEST_SHOP_ID=shop_id,
+            YOOKASSA_TEST_SECRET_KEY=secret_key,
+        ),
+    )
+
+    with pytest.raises(
+        module.RefundDrillError,
+        match="yookassa_test_credentials_incomplete",
+    ):
+        module._prepare_environment()

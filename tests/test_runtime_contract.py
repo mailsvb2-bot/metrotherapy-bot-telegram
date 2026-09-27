@@ -28,6 +28,15 @@ def _run(monkeypatch, **env):
         "DATABASE_URL",
         "METRO_DB_PATH",
         "LOG_PATH",
+        "BOT_TOKEN",
+        "ADMIN_IDS",
+        "ADMIN_ID",
+        "YOOKASSA_SHOP_ID",
+        "YOOKASSA_SECRET_KEY",
+        "YOOKASSA_TEST_SHOP_ID",
+        "YOOKASSA_TEST_SECRET_KEY",
+        "PAYMENT_CHECKOUT_SIGNING_KEY",
+        "CHECKOUT_SIGNING_KEY",
     }:
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
@@ -162,3 +171,32 @@ def test_runtime_contract_rejects_insecure_privacy_url_and_bad_ttl(monkeypatch):
 
     assert any("https://" in error for error in errors)
     assert any("PRIVACY_EXPORT_TOKEN_TTL_MINUTES" in error for error in errors)
+
+
+def test_runtime_contract_rejects_incomplete_yookassa_test_credentials(monkeypatch):
+    errors, _warnings = _run(
+        monkeypatch,
+        APP_ENV="prod",
+        BOT_TOKEN="bot-token",
+        ADMIN_IDS="1",
+        TELEGRAM_TRANSPORT="polling",
+        TELEGRAM_WEBHOOK_ENABLED="0",
+        PAYMENT_HTTP_ENABLED="1",
+        PAYMENT_PUBLIC_BASE_URL="https://payments.example.invalid",
+        PRIVACY_EXPORT_HTTP_ENABLED="1",
+        PRIVACY_EXPORT_PUBLIC_BASE_URL="https://privacy.example.invalid",
+        PRIVACY_EXPORT_TOKEN_TTL_MINUTES="10",
+        YOOKASSA_SHOP_ID="prod-shop",
+        YOOKASSA_SECRET_KEY="prod-secret",
+        YOOKASSA_TEST_SHOP_ID="test-shop",
+        PAYMENT_CHECKOUT_SIGNING_KEY="signing-key",
+        METRO_DB_ENGINE="postgres",
+        DATABASE_URL="postgresql:///metrotherapy_test",
+        LOG_PATH="/tmp/metrotherapy.log",
+        HEALTHCHECK_ENABLED="1",
+    )
+
+    assert any(
+        "YOOKASSA_TEST_SHOP_ID" in error and "configured together" in error
+        for error in errors
+    )
