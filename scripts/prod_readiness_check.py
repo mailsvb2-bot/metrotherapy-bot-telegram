@@ -194,6 +194,12 @@ def _validate_payment_runtime(prod: bool, errors: list[str]) -> None:
         return
     for name in ("YOOKASSA_SHOP_ID", "YOOKASSA_SECRET_KEY"):
         _require_env(name, errors)
+    test_shop = (os.getenv("YOOKASSA_TEST_SHOP_ID") or "").strip()
+    test_secret = (os.getenv("YOOKASSA_TEST_SECRET_KEY") or "").strip()
+    if bool(test_shop) != bool(test_secret):
+        errors.append(
+            "YOOKASSA_TEST_SHOP_ID and YOOKASSA_TEST_SECRET_KEY must be configured together"
+        )
     if not _first_env("PAYMENT_CHECKOUT_SIGNING_KEY", "CHECKOUT_SIGNING_KEY"):
         errors.append("PAYMENT_CHECKOUT_SIGNING_KEY is missing or placeholder")
     public_base = _payment_public_base_url()
