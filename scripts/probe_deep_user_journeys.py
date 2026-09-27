@@ -140,7 +140,8 @@ def run_probe(*, user_id: int = DEFAULT_SYNTHETIC_USER_ID) -> DeepJourneyProbeRe
         concurrency_uid = uid - 1
         race_uid = uid - 2
         demo_external_uid = abs(uid) + 1000
-        for candidate in (uid, concurrency_uid, race_uid):
+        runtime_wallet_uid = abs(uid) + 2000
+        for candidate in (uid, concurrency_uid, race_uid, runtime_wallet_uid):
             _ensure_user(db, candidate)
 
         full_first = pick_for_slot("morning", 0)
@@ -384,7 +385,26 @@ def run_probe(*, user_id: int = DEFAULT_SYNTHETIC_USER_ID) -> DeepJourneyProbeRe
         _record(checks, problems, "wallet_unlocks_evening_settings", has_access(uid, "evening"))
         _record(checks, problems, "wallet_unlocks_both_scope", has_access(uid, "both"))
         _record(checks, problems, "paid_wallet_suppresses_sales", should_skip_sales(uid))
-        _record(checks, problems, "wallet_user_is_auto_audio_eligible", uid in eligible_user_ids("morning"))
+        _record(
+            checks,
+            problems,
+            "synthetic_wallet_user_is_not_auto_audio_eligible",
+            uid not in eligible_user_ids("morning"),
+        )
+        grant_tokens(
+            runtime_wallet_uid,
+            package_id="practice_start_7",
+            amount=1,
+            provider="probe",
+            provider_payment_id="deep-runtime-wallet-route",
+            source="deep_probe",
+        )
+        _record(
+            checks,
+            problems,
+            "wallet_user_is_auto_audio_eligible",
+            runtime_wallet_uid in eligible_user_ids("morning"),
+        )
 
         canonical_demo_uid, demo_replies = handle_incoming_text(
             demo_external_uid,

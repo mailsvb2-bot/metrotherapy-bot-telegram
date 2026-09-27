@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from runtime import messenger_telegram_sender, messenger_transport_errors
-from services import audio_dispatcher, auto_audio_entitlement, premium_delivery
+from services import audio_dispatcher, auto_audio_entitlement, premium_delivery, probe_ledger
 from services.messenger import delivery_health
 from services.payments import common as payment_common
 from services.payments import gift, subscription
@@ -196,11 +196,24 @@ def test_auto_audio_entitlement_bulk_sources_and_failures(
     )
     assert auto_audio_entitlement.practice_wallet_user_ids() == []
 
-    monkeypatch.setattr(auto_audio_entitlement, "practice_wallet_user_ids", lambda: [9, 7, 9])
-    assert auto_audio_entitlement.eligible_user_ids("morning") == [7, 9]
+    monkeypatch.setattr(
+        auto_audio_entitlement,
+        "practice_wallet_user_ids",
+        lambda: [9, -910_001_061, -1_000_000_000, -899_999_999, 7, 9],
+    )
+    assert auto_audio_entitlement.eligible_user_ids("morning") == [
+        -1_000_000_000,
+        -899_999_999,
+        7,
+        9,
+    ]
 
     monkeypatch.setattr(auto_audio_entitlement, "token_economy_enabled", lambda: False)
-    monkeypatch.setattr(auto_audio_entitlement, "subscription_user_ids", lambda _slot: [4, 2, 4])
+    monkeypatch.setattr(
+        auto_audio_entitlement,
+        "subscription_user_ids",
+        lambda _slot: [4, -910_001_111, 2, 4],
+    )
     assert auto_audio_entitlement.eligible_user_ids("evening") == [2, 4]
 
 
@@ -712,3 +725,12 @@ def test_gift_helpers_and_share_keyboard(monkeypatch: pytest.MonkeyPatch) -> Non
     assert keyboard[0][0]["text"] == "🎁 Отправить в Telegram"
     assert keyboard[1][0]["text"] == "🎁 Отправить в MAX"
     assert keyboard[-1][0]["callback_data"] == "menu:main"
+
+
+def test_auto_audio_reserved_probe_range_is_exact() -> None:
+    assert probe_ledger.is_synthetic_user_id(-999_999_999) is True
+    assert probe_ledger.is_synthetic_user_id(-900_000_000) is True
+    assert probe_ledger.is_synthetic_user_id(-910_001_061) is True
+    assert probe_ledger.is_synthetic_user_id(-1_000_000_000) is False
+    assert probe_ledger.is_synthetic_user_id(-899_999_999) is False
+    assert probe_ledger.is_synthetic_user_id(1) is False
