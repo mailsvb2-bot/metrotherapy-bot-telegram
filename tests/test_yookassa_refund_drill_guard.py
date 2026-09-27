@@ -135,7 +135,7 @@ def test_inner_guard_reduces_system_exit_to_stage_without_exit_code() -> None:
     assert "77" not in str(exc_info.value)
 
 
-def test_operation_guards_reduce_payment_create_system_exit_to_operation() -> None:
+def test_operation_guards_reduce_payment_create_system_exit_to_operation(monkeypatch) -> None:
     module = _load_inner()
     impl = module._load_impl()
 
@@ -143,7 +143,7 @@ def test_operation_guards_reduce_payment_create_system_exit_to_operation() -> No
         del user_id, package_id
         raise SystemExit(91)
 
-    impl._create_test_payment = fail
+    monkeypatch.setattr(impl, "_create_test_payment", fail)
     module._install_operation_guards(impl)
 
     with pytest.raises(impl.RefundDrillError, match="^unexpected_payment_create_SystemExit$") as exc_info:
@@ -151,7 +151,7 @@ def test_operation_guards_reduce_payment_create_system_exit_to_operation() -> No
     assert "91" not in str(exc_info.value)
 
 
-def test_operation_guards_preserve_nested_payment_stage_detail() -> None:
+def test_operation_guards_preserve_nested_payment_stage_detail(monkeypatch) -> None:
     module = _load_inner()
     impl = module._load_impl()
 
@@ -159,7 +159,7 @@ def test_operation_guards_preserve_nested_payment_stage_detail() -> None:
         del user_id, package_id
         raise SystemExit(92)
 
-    impl._payment_payload = fail_payload
+    monkeypatch.setattr(impl, "_payment_payload", fail_payload)
     module._install_operation_guards(impl)
 
     with pytest.raises(impl.RefundDrillError, match="^unexpected_payment_payload_SystemExit$") as exc_info:
