@@ -180,3 +180,44 @@ def test_isolated_probe_uses_hard_subprocess_timeout_and_no_schema_reinit(
     assert "--skip-schema-init" in cmd
     assert "--allow-live-db-mutation" in cmd
     assert "--json" in cmd
+
+
+def test_isolated_probe_preserves_allowlisted_child_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Result:
+        returncode = 1
+        stdout = '{"ok": false, "error_code": "probe_invariant:session_user_mismatch"}\n'
+        stderr = "secret traceback that must not be surfaced"
+
+    monkeypatch.setattr(load_probe.subprocess, "run", lambda *_args, **_kwargs: Result())
+
+    with pytest.raises(load_probe.IsolatedProbeFailure) as exc:
+        load_probe._run_isolated_probe(
+            user_id=load_probe.BASE_SYNTHETIC_USER_ID,
+            slot="morning",
+            timeout_seconds=23,
+        )
+
+    assert exc.value.error_code == "probe_invariant:session_user_mismatch"
+    assert "secret traceback" not in str(exc.value)
+
+
+def test_isolated_probe_rejects_untrusted_child_error_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Result:
+        returncode = 1
+        stdout = '{"ok": false, "error_code": "probe_invariant:secret=must-not-leak"}\n'
+        stderr = "postgresql://user:password@example.invalid/db"
+
+    monkeypatch.setattr(load_probe.subprocess, "run", lambda *_args, **_kwargs: Result())
+
+    with pytest.raises(RuntimeError, match="isolated_probe_exit_1") as exc:
+        load_probe._run_isolated_probe(
+            user_id=load_probe.BASE_SYNTHETIC_USER_ID,
+            slot="morning",
+            timeout_seconds=23,
+        )
+
+    assert "password" not in str(exc.value)
