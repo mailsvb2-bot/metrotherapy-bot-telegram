@@ -60,6 +60,7 @@ def test_outer_guard_reduces_uncaught_exception_to_class_only(tmp_path: Path, mo
     monkeypatch.setenv("YOOKASSA_REFUND_INNER_GUARD", str(inner))
     monkeypatch.setenv("YOOKASSA_GUARD_STATUS_FILE", str(status_file))
     monkeypatch.setenv("DEPLOY_TRIGGER_SHA", "a" * 40)
+    monkeypatch.delenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE", raising=False)
 
     assert module.main() == 2
     saved = status_file.read_text(encoding="utf-8").strip()
