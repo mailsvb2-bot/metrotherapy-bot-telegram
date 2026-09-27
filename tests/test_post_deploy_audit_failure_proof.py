@@ -260,12 +260,18 @@ def test_auto_audio_load_reason_classifier_handles_large_pipefail_segment() -> N
         + noise
     )
     completed = subprocess.run(
-        [bash, "-o", "pipefail", "-c", function + '\nclassify_auto_audio_load_reason "$INPUT"'],
+        [
+            bash,
+            "-o",
+            "pipefail",
+            "-c",
+            function + '\nsegment="$(cat)"\nclassify_auto_audio_load_reason "$segment"',
+        ],
         cwd=ROOT,
         check=False,
         capture_output=True,
         text=True,
-        env={"INPUT": segment},
+        input=segment,
         timeout=10,
     )
     assert completed.returncode == 0, completed.stderr
