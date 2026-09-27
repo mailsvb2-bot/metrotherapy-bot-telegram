@@ -33,6 +33,10 @@ _PROVIDER_PARAMETER_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,160}$")
 _PROVIDER_RESOURCE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _YOOKASSA_IDEMPOTENCE_KEY_MAX = 64
 
+def _credential_source() -> str:
+    source = (os.getenv("YOOKASSA_DRILL_CREDENTIAL_SOURCE") or "").strip().lower()
+    return source if source in {"test", "production"} else "unknown"
+
 
 def _status_file() -> Path:
     raw = (os.getenv("YOOKASSA_GUARD_STATUS_FILE") or "").strip()
@@ -231,7 +235,7 @@ def _record_import_failure(exc: BaseException) -> int:
     reason = f"unexpected_import_{type(exc).__name__}"
     message = (
         f"[ops-live-proof-result] trigger={_trigger_fragment()} "
-        f"status=blocked yookassa_refund=blocked reason={reason}"
+        f"status=blocked yookassa_refund=blocked credential_source={_credential_source()} reason={reason}"
     )
     _record_safe_result(message)
     return 2
@@ -257,7 +261,7 @@ def main() -> int:
         reason = impl._safe_fragment(str(exc), limit=160)
         message = (
             f"{impl.RESULT_MARKER} trigger={impl.TRIGGER_SHA[:12] or 'NONE'} "
-            f"status=blocked yookassa_refund=blocked reason={reason}"
+            f"status=blocked yookassa_refund=blocked credential_source={_credential_source()} reason={reason}"
         )
         return _publish_with_fallback(
             impl,
@@ -268,7 +272,7 @@ def main() -> int:
     except SystemExit:
         message = (
             f"{impl.RESULT_MARKER} trigger={impl.TRIGGER_SHA[:12] or 'NONE'} "
-            f"status=blocked yookassa_refund=blocked reason=unexpected_entry_SystemExit"
+            f"status=blocked yookassa_refund=blocked credential_source={_credential_source()} reason=unexpected_entry_SystemExit"
         )
         return _publish_with_fallback(
             impl,
@@ -280,7 +284,7 @@ def main() -> int:
         reason = f"unexpected_entry_{type(exc).__name__}"
         message = (
             f"{impl.RESULT_MARKER} trigger={impl.TRIGGER_SHA[:12] or 'NONE'} "
-            f"status=blocked yookassa_refund=blocked reason={reason}"
+            f"status=blocked yookassa_refund=blocked credential_source={_credential_source()} reason={reason}"
         )
         return _publish_with_fallback(
             impl,
