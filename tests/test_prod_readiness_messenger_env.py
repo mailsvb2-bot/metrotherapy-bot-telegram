@@ -17,6 +17,11 @@ def _run(monkeypatch, **env):
         "MESSENGER_PUBLIC_BASE_URL",
         "PAYMENT_HTTP_ENABLED",
         "PAYMENT_PUBLIC_BASE_URL",
+        "YOOKASSA_SHOP_ID",
+        "YOOKASSA_SECRET_KEY",
+        "YOOKASSA_TEST_SHOP_ID",
+        "YOOKASSA_TEST_SECRET_KEY",
+        "PAYMENT_CHECKOUT_SIGNING_KEY",
         "PRIVACY_EXPORT_HTTP_ENABLED",
         "PRIVACY_EXPORT_PUBLIC_BASE_URL",
         "PRIVACY_EXPORT_TOKEN_TTL_MINUTES",
@@ -161,3 +166,25 @@ def test_readiness_rejects_invalid_privacy_export_contract(monkeypatch):
 
     assert any("full http(s) URL" in error for error in errors)
     assert any("PRIVACY_EXPORT_TOKEN_TTL_MINUTES" in error for error in errors)
+
+
+def test_readiness_rejects_incomplete_optional_yookassa_test_credentials(monkeypatch):
+    errors, _warnings = _run(
+        monkeypatch,
+        APP_ENV="prod",
+        HEALTHCHECK_ENABLED="1",
+        PAYMENT_HTTP_ENABLED="1",
+        PAYMENT_PUBLIC_BASE_URL="https://metrotherapy.ru",
+        PRIVACY_EXPORT_HTTP_ENABLED="1",
+        PRIVACY_EXPORT_PUBLIC_BASE_URL="https://metrotherapy.ru",
+        PRIVACY_EXPORT_TOKEN_TTL_MINUTES="10",
+        YOOKASSA_SHOP_ID="prod-shop",
+        YOOKASSA_SECRET_KEY="prod-secret",
+        YOOKASSA_TEST_SHOP_ID="test-shop",
+        PAYMENT_CHECKOUT_SIGNING_KEY="signing-key",
+        METRO_DB_ENGINE="postgres",
+        DATABASE_URL="postgresql://example.invalid/db",
+        ADMIN_IDS="1",
+    )
+
+    assert any("YOOKASSA_TEST_SHOP_ID" in error and "configured together" in error for error in errors)
