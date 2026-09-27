@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from services.probe_ledger import is_synthetic_user_id
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DRILL = ROOT / "scripts" / "yookassa_refund_drill.py"
@@ -103,9 +105,9 @@ def test_documented_test_card_is_assembled_not_stored_as_contiguous_pan() -> Non
 
     assert "5555555555554444" not in source
     assert module._TEST_CARD_NUMBER == "5555555555554444"
-    assert module._FULL_USER_ID < 0
-    assert module._PARTIAL_USER_ID < 0
-    assert module._RESERVED_USER_ID < 0
+    assert is_synthetic_user_id(module._FULL_USER_ID) is True
+    assert is_synthetic_user_id(module._PARTIAL_USER_ID) is True
+    assert is_synthetic_user_id(module._RESERVED_USER_ID) is True
 
 
 def test_drill_result_requires_all_three_provider_backed_scenarios(monkeypatch) -> None:
