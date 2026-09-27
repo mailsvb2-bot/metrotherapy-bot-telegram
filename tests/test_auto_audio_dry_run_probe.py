@@ -128,3 +128,34 @@ def test_auto_audio_probe_cli_can_skip_schema_init_for_isolated_load_worker(
     assert captured["initialize_schema"] is False
     assert captured["allow_live_db_mutation"] is True
     assert '"ok": true' in capsys.readouterr().out
+
+
+def test_auto_audio_probe_cli_emits_safe_invariant_code(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        probe_module,
+        "run_probe",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            probe_module.ProbeInvariantError("session_user_mismatch")
+        ),
+    )
+    monkeypatch.setattr(
+        probe_module.sys,
+        "argv",
+        [
+            "probe_auto_audio_dry_run.py",
+            "--user-id",
+            "-910000305",
+            "--slot",
+            "morning",
+            "--allow-live-db-mutation",
+            "--json",
+        ],
+    )
+
+    assert probe_module.main() == 1
+    output = capsys.readouterr().out
+    assert '"error_code": "probe_invariant:session_user_mismatch"' in output
+    assert '"ok": false' in output
