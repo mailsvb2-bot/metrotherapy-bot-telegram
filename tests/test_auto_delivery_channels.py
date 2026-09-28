@@ -4,7 +4,7 @@ from services.db import db
 from services.migrations import apply_all_migrations
 from services.messenger.preferences import record_channel_identity
 from services.messenger.text_ui import handle_incoming_text
-from services.mood import create_session
+from services.mood import create_session, find_pending_paid_session
 from services.auto_audio import _is_due_for_user
 from services.mood_text_flow import parse_score_text, find_pending_pre_session_id
 
@@ -54,3 +54,45 @@ def test_is_due_for_user_respects_quiet_hours_block():
     assert hm == '08:30'
     assert tz_name == 'UTC'
     assert due is False
+
+
+def test_pending_paid_session_expires_with_context_window(monkeypatch):
+    _migrate()
+    monkeypatch.setenv("MOOD_IMPLICIT_CONTEXT_MAX_AGE_HOURS", "24")
+    sid = create_session(
+        1801,
+        kind="work",
+        source="auto",
+        day="2026-09-28",
+        slot="morning",
+        scheduled_at="d:1801:2026-09-28:morning:pre_score",
+        anchor_id=1,
+    )
+    pending = find_pending_paid_session(1801)
+    assert pending is not None
+    assert pending.id == sid
+
+    with db() as conn:
+        conn.execute(
+            "UPDATE mood_sessions SET created_at_utc=?, updated_at_utc=NULL WHERE id=?",
+            ("2000-01-01T00:00:00+00:00", sid),
+        )
+
+    assert find_pending_paid_session(1801) is None
+
+
+def test_pending_paid_session_ignores_completed_audio(monkeypatch):
+    _migrate()
+    monkeypatch.setenv("MOOD_IMPLICIT_CONTEXT_MAX_AGE_HOURS", "168")
+    sid = create_session(
+        1802,
+        kind="home",
+        source="settings",
+        day="2026-09-28",
+        slot="evening",
+        scheduled_at="settings",
+        anchor_id=2,
+    )
+    with db() as conn:
+        conn.execute("UPDATE mood_sessions SET audio_sent=1 WHERE id=?", (sid,))
+    assert find_pending_paid_session(1802) is None
