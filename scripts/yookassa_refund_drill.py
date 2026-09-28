@@ -574,7 +574,12 @@ def _post_replay(refund: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _assert_full_refund(payment: dict[str, Any], refund: dict[str, Any]) -> str:
+def _assert_full_refund(
+    payment: dict[str, Any],
+    refund: dict[str, Any],
+    *,
+    wallet_before_refund: dict[str, Any],
+) -> str:
     payment_id = str(payment.get("id") or "")
     refund_id = str(refund.get("id") or "")
     state = _wait_refund_state(refund_id, "completed")
@@ -585,9 +590,17 @@ def _assert_full_refund(payment: dict[str, Any], refund: dict[str, Any]) -> str:
         raise RefundDrillError("full_payment_not_refunded")
     lot_available = lot.get("available_tokens")
     wallet_available = wallet.get("available_tokens")
+    before_available = wallet_before_refund.get("available_tokens")
+    before_refunded = wallet_before_refund.get("refunded_tokens")
     if lot_available is None or int(lot_available) != 0 or int(lot.get("refunded_tokens") or 0) != 60:
         raise RefundDrillError("full_lot_not_revoked")
-    if wallet_available is None or int(wallet_available) != 0 or int(wallet.get("refunded_tokens") or 0) < 60:
+    if before_available is None or before_refunded is None or int(before_available) < 60:
+        raise RefundDrillError("full_wallet_baseline_invalid")
+    if (
+        wallet_available is None
+        or int(wallet_available) != int(before_available) - 60
+        or int(wallet.get("refunded_tokens") or 0) != int(before_refunded) + 60
+    ):
         raise RefundDrillError("full_wallet_not_revoked")
     if int(state.get("tokens_affected") or 0) != 60 or int(state.get("debt_tokens") or 0) != 0:
         raise RefundDrillError("full_refund_state_invalid")
@@ -645,8 +658,13 @@ def _run_full_scenario() -> str:
         (f"premium_delivery:yookassa:{payment_id}:%",),
     ):
         raise RefundDrillError("premium_delivery_raced_to_sent")
+    wallet_before_refund = _wallet_state(_FULL_USER_ID)
     refund = _create_refund(payment, amount)
-    return _assert_full_refund(payment, refund)
+    return _assert_full_refund(
+        payment,
+        refund,
+        wallet_before_refund=wallet_before_refund,
+    )
 
 
 def _run_partial_scenario() -> str:
