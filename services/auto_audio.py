@@ -30,7 +30,7 @@ from services.delivery_preferences import DeliveryPolicyDecision, build_delivery
 from services.events import log_event
 from services.idempotency_keys import for_pre_score
 from services.messenger.outbound import SenderRegistry, build_delivery_plan
-from services.mood import create_session
+from services.mood import create_session, find_pending_paid_session
 from services.progress import get_index
 
 log = logging.getLogger(__name__)
@@ -314,11 +314,44 @@ async def _process_due_candidate(
     if await asyncio.to_thread(was_delivered, uid, kind, "pre_score", scheduled_at):
         return
 
-    pending = await asyncio.to_thread(_pending_auto_session, uid, anchor.anchor)
+    journey_lock = await asyncio.to_thread(
+        acquire_delivery_lock,
+        uid,
+        "journey",
+        "pre_prompt_lock",
+        "active",
+        final_stage=None,
+        stale_after_seconds=env_int(
+            "AUTO_AUDIO_PROMPT_RETRY_SECONDS",
+            60,
+            minimum=5,
+            maximum=3600,
+        ),
+    )
+    if not journey_lock.acquired:
+        return
+
+    pending_any = await asyncio.to_thread(find_pending_paid_session, uid)
+    if pending_any is not None and int(pending_any.anchor_id or 0) != int(anchor.anchor):
+        await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
+        _log_event_rate_limited(
+            uid,
+            "auto_audio_pending_pre_suppressed",
+            {"slot": slot, "pending_session_id": pending_any.id},
+            slot=slot,
+        )
+        return
+
+    pending = (
+        {"id": int(pending_any.id), "pre_score": pending_any.pre_score}
+        if pending_any is not None
+        else None
+    )
     # If PRE was already recorded, the session has advanced to the actual audio
     # delivery step. Do not create another session or emit another PRE prompt;
     # the same callback/session remains retryable through mood_text_flow.
     if pending is not None and pending["pre_score"] is not None:
+        await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
         return
 
     lock = await asyncio.to_thread(
@@ -336,6 +369,7 @@ async def _process_due_candidate(
         ),
     )
     if not lock.acquired:
+        await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
         _log_event_rate_limited(
             uid,
             "idempotency_skip",
@@ -446,6 +480,7 @@ async def _process_due_candidate(
         # final PRE marker is already authoritative.
         if prompt_delivered:
             await _unmark_pre_score_lock(uid, kind, scheduled_at)
+        await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
 
 
 async def _run_candidate_workers(
