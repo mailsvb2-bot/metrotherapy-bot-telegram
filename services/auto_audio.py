@@ -353,11 +353,11 @@ async def _process_due_candidate(
         )
         return
 
-    pending = (
-        {"id": int(pending_any.id), "pre_score": pending_any.pre_score}
-        if pending_any is not None
-        else await asyncio.to_thread(_pending_auto_session, uid, anchor.anchor)
-    )
+    pending: PendingAutoSession | None
+    if pending_any is not None:
+        pending = {"id": int(pending_any.id), "pre_score": pending_any.pre_score}
+    else:
+        pending = await asyncio.to_thread(_pending_auto_session, uid, anchor.anchor)
     # If PRE was already recorded, the session has advanced to the actual audio
     # delivery step. Do not create another session or emit another PRE prompt;
     # the same callback/session remains retryable through mood_text_flow.
