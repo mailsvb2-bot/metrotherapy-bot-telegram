@@ -68,18 +68,18 @@ async def test_demo_send_other_validates_callback(monkeypatch: pytest.MonkeyPatc
 async def test_demo_send_other_blocks_free_repeats(monkeypatch: pytest.MonkeyPatch) -> None:
     install(monkeypatch)
     monkeypatch.setattr(demo, "can_repeat_demo_for_user", lambda _uid: False)
-    monkeypatch.setattr(demo, "kb_sales_offer", lambda uid: ("sales", uid))
+    monkeypatch.setattr(demo, "kb_tariffs", lambda uid: ("tariffs", uid))
 
     monkeypatch.setattr(demo, "demo_sent_kinds", lambda _uid: {"work", "home"})
     both = FakeCallback("demo:other:work")
     await demo.demo_send_other(both)
     assert "оба доступных демо-аудио" in both.message.answers[0][0]\n    assert "Для продолжения выберите пакет" in both.message.answers[0][0]
-    assert both.message.answers[0][1]["reply_markup"] == ("sales", 7)
+    assert both.message.answers[0][1]["reply_markup"] == ("tariffs", 7)
 
     monkeypatch.setattr(demo, "demo_sent_kinds", lambda _uid: {"work"})
     repeated = FakeCallback("demo:other:work")
     await demo.demo_send_other(repeated)
-    assert "уже послушали это демо-аудио" in repeated.message.answers[0][0]\n    assert "Для продолжения выберите пакет" in repeated.message.answers[0][0]\n    assert repeated.message.answers[0][1]["reply_markup"] == ("sales", 7)
+    assert "уже послушали это демо-аудио" in repeated.message.answers[0][0]\n    assert "Для продолжения выберите пакет" in repeated.message.answers[0][0]\n    assert repeated.message.answers[0][1]["reply_markup"] == ("tariffs", 7)
 
 
 @pytest.mark.asyncio
