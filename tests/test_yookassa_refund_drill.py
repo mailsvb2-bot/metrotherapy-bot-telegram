@@ -213,8 +213,13 @@ def test_full_refund_assert_accepts_zero_available_balances(monkeypatch) -> None
         "_payment_state",
         lambda _payment_id: {"processing_status": "refunded"},
     )
-    monkeypatch.setattr(module, "_count", lambda *_args, **_kwargs: 1 if "COUNT(*)" in _args[0] else 0)
-    monkeypatch.setattr(module, "_post_replay", lambda _refund: {"ok": True})
+    def count(sql: str, _params=()):
+        if "status!='revoked'" in sql or "status!='cancelled'" in sql:
+            return 0
+        return 1
+
+    monkeypatch.setattr(module, "_count", count)
+    monkeypatch.setattr(module, "_post_replay", lambda _refund: {"ok": True, "inserted": False})
 
     result = module._assert_full_refund(
         {"id": "payment-id"},
