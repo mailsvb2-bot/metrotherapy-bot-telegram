@@ -20,6 +20,8 @@ _ALLOWED_PLATFORMS = ("vk", "max")
 
 _pool_task: asyncio.Task | None = None
 _pool_stop: asyncio.Event | None = None
+_pool_loop: asyncio.AbstractEventLoop | None = None
+_platform_wake_queues: dict[str, asyncio.Queue[None]] = {}
 _worker_tasks: list[asyncio.Task] = []
 _metrics_lock = threading.Lock()
 _metrics: dict[str, int | str] = {
@@ -126,6 +128,29 @@ def _metric_add(name: str, amount: int = 1) -> None:
 def _metric_set(name: str, value: int | str) -> None:
     with _metrics_lock:
         _metrics[name] = value
+
+
+def notify_delivery_ready(platform: str) -> bool:
+    """Wake the platform delivery pool after a committed outbox insert.
+
+    persist_reply_bundle runs in a worker thread, so the notification crosses
+    back to the owning asyncio loop with call_soon_threadsafe. If the pool is
+    not running yet, returning False is safe because workers retain the bounded
+    polling fallback for startup, shutdown and recovery.
+    """
+
+    normalized = str(platform or "").strip().lower()
+    if normalized not in _ALLOWED_PLATFORMS:
+        return False
+    loop = _pool_loop
+    queue = _platform_wake_queues.get(normalized)
+    if loop is None or queue is None or loop.is_closed():
+        return False
+    try:
+        loop.call_soon_threadsafe(queue.put_nowait, None)
+    except RuntimeError:
+        return False
+    return True
 
 
 def _claimed_from_row(row: Any, token: str) -> delivery_outbox.ClaimedDelivery:
@@ -363,8 +388,15 @@ async def _platform_worker(
                 lock_ttl_sec=lock_ttl,
             )
             if item is None:
+                wake_queue = _platform_wake_queues.get(platform)
+                if wake_queue is None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=idle_sleep)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=idle_sleep)
+                    await asyncio.wait_for(wake_queue.get(), timeout=idle_sleep)
                 except asyncio.TimeoutError:
                     pass
                 continue
@@ -402,8 +434,10 @@ async def _cleanup_loop(stop_event: asyncio.Event) -> None:
 
 
 async def _pool_main(stop_event: asyncio.Event) -> None:
-    global _worker_tasks
+    global _pool_loop, _platform_wake_queues, _worker_tasks
     counts = configured_worker_counts()
+    _pool_loop = asyncio.get_running_loop()
+    _platform_wake_queues = {platform: asyncio.Queue() for platform in _ALLOWED_PLATFORMS}
     tasks: list[asyncio.Task] = []
     for platform in _ALLOWED_PLATFORMS:
         for worker_no in range(1, counts[platform] + 1):
@@ -432,6 +466,8 @@ async def _pool_main(stop_event: asyncio.Event) -> None:
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         _worker_tasks = []
+        _platform_wake_queues = {}
+        _pool_loop = None
 
 
 def start_delivery_worker() -> asyncio.Task:
