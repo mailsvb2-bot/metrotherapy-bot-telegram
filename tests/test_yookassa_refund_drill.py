@@ -58,6 +58,25 @@ def _load_drill():
     return module
 
 
+def test_probe_user_ids_are_deterministic_distinct_and_reserved() -> None:
+    module = _load_drill()
+    first = module._probe_user_ids_for_trigger("1" * 40)
+    repeated = module._probe_user_ids_for_trigger("1" * 40)
+    other = module._probe_user_ids_for_trigger("2" * 40)
+
+    assert first == repeated
+    assert first != other
+    assert len(set(first)) == 3
+    assert all(is_synthetic_user_id(user_id) for user_id in first)
+
+
+def test_probe_user_ids_fallback_only_without_valid_trigger() -> None:
+    module = _load_drill()
+
+    assert module._probe_user_ids_for_trigger("") == (-913_800_001, -913_800_002, -913_800_003)
+    assert module._probe_user_ids_for_trigger("not-a-sha") == (-913_800_001, -913_800_002, -913_800_003)
+
+
 def test_non_test_shop_is_rejected_before_waiting_or_refunding(monkeypatch) -> None:
     module = _load_drill()
     waited = False
