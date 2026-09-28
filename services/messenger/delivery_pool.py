@@ -130,6 +130,13 @@ def _metric_set(name: str, value: int | str) -> None:
         _metrics[name] = value
 
 
+def _put_wake_token(queue: asyncio.Queue[None]) -> None:
+    try:
+        queue.put_nowait(None)
+    except asyncio.QueueFull:
+        pass
+
+
 def notify_delivery_ready(platform: str) -> bool:
     """Wake the platform delivery pool after a committed outbox insert.
 
@@ -147,7 +154,7 @@ def notify_delivery_ready(platform: str) -> bool:
     if loop is None or queue is None or loop.is_closed():
         return False
     try:
-        loop.call_soon_threadsafe(queue.put_nowait, None)
+        loop.call_soon_threadsafe(_put_wake_token, queue)
     except RuntimeError:
         return False
     return True
@@ -437,7 +444,9 @@ async def _pool_main(stop_event: asyncio.Event) -> None:
     global _pool_loop, _platform_wake_queues, _worker_tasks
     counts = configured_worker_counts()
     _pool_loop = asyncio.get_running_loop()
-    _platform_wake_queues = {platform: asyncio.Queue() for platform in _ALLOWED_PLATFORMS}
+    _platform_wake_queues = {
+        platform: asyncio.Queue(maxsize=counts[platform]) for platform in _ALLOWED_PLATFORMS
+    }
     tasks: list[asyncio.Task] = []
     for platform in _ALLOWED_PLATFORMS:
         for worker_no in range(1, counts[platform] + 1):
