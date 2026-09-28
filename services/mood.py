@@ -146,6 +146,47 @@ def get_session(session_id: int) -> MoodSession | None:
     )
 
 
+def find_pending_paid_session(user_id: int) -> MoodSession | None:
+    """Return the newest unfinished paid/settings mood session for one user.
+
+    This is the canonical cross-slot guard for PRE prompts: while one automatic
+    or settings-triggered journey has not delivered its audio yet, a second PRE
+    scale must not be created for the same user.
+    """
+    try:
+        with db() as conn:
+            r = conn.execute(
+                """
+                SELECT id,user_id,kind,source,day,slot,scheduled_at,anchor_id,pre_score,post_score,audio_sent
+                FROM mood_sessions
+                WHERE user_id=?
+                  AND COALESCE(audio_sent,0)=0
+                  AND source IN ('auto','settings')
+                ORDER BY id DESC
+                LIMIT 1
+                """.strip(),
+                (int(user_id),),
+            ).fetchone()
+    except sqlite3.Error as e:
+        log.exception("DB error while finding pending paid mood session: %s", e)
+        return None
+    if not r:
+        return None
+    return MoodSession(
+        id=int(r["id"]),
+        user_id=int(r["user_id"]),
+        kind=str(r["kind"]),
+        source=str(r["source"]),
+        day=str(r["day"]),
+        slot=str(r["slot"]) if r["slot"] is not None else None,
+        scheduled_at=str(r["scheduled_at"]) if r["scheduled_at"] is not None else None,
+        anchor_id=int(r["anchor_id"]) if r["anchor_id"] is not None else None,
+        pre_score=int(r["pre_score"]) if r["pre_score"] is not None else None,
+        post_score=int(r["post_score"]) if r["post_score"] is not None else None,
+        audio_sent=int(r["audio_sent"]) if r["audio_sent"] is not None else 0,
+    )
+
+
 def series(user_id: int, *, kind: str | None = None, limit: int = 120) -> list[dict[str, Any]]:
     """Return the newest bounded mood history in chronological order.
 
