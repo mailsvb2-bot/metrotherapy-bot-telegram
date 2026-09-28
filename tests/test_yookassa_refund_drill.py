@@ -224,6 +224,45 @@ def test_full_refund_assert_accepts_zero_available_balances(monkeypatch) -> None
     result = module._assert_full_refund(
         {"id": "payment-id"},
         {"id": "refund-id"},
+        wallet_before_refund={"available_tokens": 60, "refunded_tokens": 0},
+    )
+
+    assert result.startswith("full=ok")
+
+
+def test_full_refund_assert_uses_wallet_delta_not_absolute_zero(monkeypatch) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(module, "_wait_refund_state", lambda _refund_id, _status: {"tokens_affected": 60, "debt_tokens": 0})
+    monkeypatch.setattr(
+        module,
+        "_lot_state",
+        lambda _payment_id: {
+            "available_tokens": 0,
+            "refunded_tokens": 60,
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_wallet_state",
+        lambda _user_id: {
+            "available_tokens": 17,
+            "refunded_tokens": 120,
+        },
+    )
+    monkeypatch.setattr(module, "_payment_state", lambda _payment_id: {"processing_status": "refunded"})
+
+    def count(sql: str, _params=()):
+        if "status!='revoked'" in sql or "status!='cancelled'" in sql:
+            return 0
+        return 1
+
+    monkeypatch.setattr(module, "_count", count)
+    monkeypatch.setattr(module, "_post_replay", lambda _refund: {"ok": True, "inserted": False})
+
+    result = module._assert_full_refund(
+        {"id": "payment-id"},
+        {"id": "refund-id"},
+        wallet_before_refund={"available_tokens": 77, "refunded_tokens": 60},
     )
 
     assert result.startswith("full=ok")
