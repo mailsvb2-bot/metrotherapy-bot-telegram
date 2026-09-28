@@ -120,7 +120,6 @@ def set_post(session_id: int, score: int) -> bool:
 
 
 def get_session(session_id: int) -> MoodSession | None:
-    _retire_stale_pending_paid_sessions(int(user_id), cutoff)
     try:
         with db() as conn:
             r = conn.execute(
@@ -233,6 +232,7 @@ def find_pending_paid_session(user_id: int) -> MoodSession | None:
     cutoff = (
         datetime.now(timezone.utc) - timedelta(hours=_pending_paid_context_max_age_hours())
     ).replace(microsecond=0).isoformat()
+    _retire_stale_pending_paid_sessions(int(user_id), cutoff)
     try:
         with db() as conn:
             r = conn.execute(
