@@ -394,10 +394,8 @@ def _wait_until(
 
 
 def _wait_provider_payment(payment_id: str) -> dict[str, Any]:
-    from services.payments.yookassa_provider import fetch_yookassa_payment
-
     def probe() -> dict[str, Any]:
-        return fetch_yookassa_payment(payment_id)
+        return _provider_request(f"payments/{payment_id}", method="GET")
 
     payment = _wait_until(
         probe,
@@ -432,10 +430,8 @@ def _create_refund(payment: dict[str, Any], value: str) -> dict[str, Any]:
 
 
 def _wait_provider_refund(refund_id: str, payment_id: str) -> dict[str, Any]:
-    from services.payments.yookassa_provider import fetch_yookassa_refund
-
     refund = _wait_until(
-        lambda: fetch_yookassa_refund(refund_id),
+        lambda: _provider_request(f"refunds/{refund_id}", method="GET"),
         lambda item: str(item.get("status") or "").lower() in {"succeeded", "canceled"},
         timeout_seconds=90,
         error_code="refund_provider_timeout",
