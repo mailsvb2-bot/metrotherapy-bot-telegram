@@ -184,6 +184,12 @@ def persist_reply_bundle(
                 "WHERE platform=? AND event_key=?",
                 (now, now, normalized_platform, normalized_event_key),
             )
+    if inserted:
+        # Notify only after the transaction committed. Delivery durability stays
+        # authoritative in Postgres; the wake signal is latency optimization only.
+        from services.messenger.delivery_pool import notify_delivery_ready
+
+        notify_delivery_ready(normalized_platform)
     return inserted
 
 
