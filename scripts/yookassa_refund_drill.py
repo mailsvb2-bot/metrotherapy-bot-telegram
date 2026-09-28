@@ -59,9 +59,16 @@ _TEST_CARD_EXPIRY_MONTH = "12"
 _TEST_CARD_EXPIRY_YEAR = "2030"
 _TEST_CARD_CSC = "123"
 
-_FULL_USER_ID = -913_800_001
-_PARTIAL_USER_ID = -913_800_002
-_RESERVED_USER_ID = -913_800_003
+def _probe_user_ids_for_trigger(trigger_sha: str) -> tuple[int, int, int]:
+    raw = str(trigger_sha or "").strip().lower()
+    if _SHA_RE.fullmatch(raw) is None:
+        return (-913_800_001, -913_800_002, -913_800_003)
+    seed = int(hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16], 16)
+    base = -900_000_000 - (seed % 99_999_996)
+    return (base, base - 1, base - 2)
+
+
+_FULL_USER_ID, _PARTIAL_USER_ID, _RESERVED_USER_ID = _probe_user_ids_for_trigger(TRIGGER_SHA)
 _FULL_PACKAGE = "practice_antistress_60"
 _PARTIAL_PACKAGE = "practice_start_7"
 _RESERVED_PACKAGE = "practice_start_7"
