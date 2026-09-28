@@ -410,7 +410,7 @@ async def test_platform_worker_wakes_immediately_on_delivery_signal(
     monkeypatch.setattr(delivery_pool, "_process_item", process_item)
     monkeypatch.setattr(delivery_pool, "_platform_wake_queues", {"vk": wake_queue})
 
-    task = asyncio.create_task(
+    task = asyncio.get_running_loop().create_task(
         delivery_pool._platform_worker(platform="vk", worker_no=1, stop_event=stop)
     )
     for _ in range(100):
