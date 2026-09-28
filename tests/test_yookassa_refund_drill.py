@@ -110,9 +110,10 @@ def test_test_shop_payment_advances_to_provider_poll(monkeypatch) -> None:
 def test_provider_payment_must_remain_test_after_get(monkeypatch) -> None:
     module = _load_drill()
     monkeypatch.setattr(
-        "services.payments.yookassa_provider.fetch_yookassa_payment",
-        lambda _payment_id: {
-            "id": "provider-payment",
+        module,
+        "_provider_request",
+        lambda path, **_kwargs: {
+            "id": path.rsplit("/", 1)[-1],
             "test": False,
             "status": "succeeded",
             "paid": True,
@@ -122,6 +123,48 @@ def test_provider_payment_must_remain_test_after_get(monkeypatch) -> None:
 
     with pytest.raises(module.RefundDrillError, match="provider_payment_not_test"):
         module._wait_provider_payment("provider-payment")
+
+
+def test_provider_payment_get_is_leaf_safe_and_uses_drill_credentials(monkeypatch) -> None:
+    module = _load_drill()
+    calls = []
+
+    def provider_request(path: str, *, method: str, **_kwargs):
+        calls.append((path, method))
+        return {
+            "id": "provider-payment",
+            "test": True,
+            "status": "succeeded",
+            "paid": True,
+            "refundable": True,
+        }
+
+    monkeypatch.setattr(module, "_provider_request", provider_request)
+
+    result = module._wait_provider_payment("provider-payment")
+
+    assert result["id"] == "provider-payment"
+    assert calls == [("payments/provider-payment", "GET")]
+
+
+def test_provider_refund_get_is_leaf_safe(monkeypatch) -> None:
+    module = _load_drill()
+    calls = []
+
+    def provider_request(path: str, *, method: str, **_kwargs):
+        calls.append((path, method))
+        return {
+            "id": "refund-id",
+            "payment_id": "provider-payment",
+            "status": "succeeded",
+        }
+
+    monkeypatch.setattr(module, "_provider_request", provider_request)
+
+    result = module._wait_provider_refund("refund-id", "provider-payment")
+
+    assert result["id"] == "refund-id"
+    assert calls == [("refunds/refund-id", "GET")]
 
 
 def test_redacted_provider_ids_never_publish_raw_identifier() -> None:
@@ -188,7 +231,7 @@ def test_drill_source_exercises_public_webhook_and_provider_refund_get() -> None
     source = DRILL.read_text(encoding="utf-8")
 
     assert "/pay/yookassa/webhook" in source
-    assert "fetch_yookassa_refund" in source
+    assert '_provider_request(f"refunds/{refund_id}", method="GET")' in source
     assert '"refund.succeeded"' in source
     assert "refund_partial_recorded" in source
     assert "refund_action_required" in source
