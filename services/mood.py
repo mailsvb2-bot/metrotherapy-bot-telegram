@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import os
 import sqlite3
 
 log = logging.getLogger(__name__)
@@ -15,10 +16,10 @@ log = logging.getLogger(__name__)
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from core.time_utils import utcnow_iso
+from core.time_utils import utc_now, utcnow_iso
 from services.db import db
 
 
@@ -146,6 +147,16 @@ def get_session(session_id: int) -> MoodSession | None:
     )
 
 
+def pending_paid_session_cutoff_iso() -> str:
+    raw = (os.getenv("MOOD_IMPLICIT_CONTEXT_MAX_AGE_HOURS") or "24").strip()
+    try:
+        hours = int(raw)
+    except (TypeError, ValueError):
+        hours = 24
+    hours = min(168, max(1, hours))
+    return (utc_now() - timedelta(hours=hours)).replace(microsecond=0).isoformat()
+
+
 def find_pending_paid_session(user_id: int) -> MoodSession | None:
     """Return the newest unfinished paid/settings mood session for one user.
 
@@ -162,10 +173,11 @@ def find_pending_paid_session(user_id: int) -> MoodSession | None:
                 WHERE user_id=?
                   AND COALESCE(audio_sent,0)=0
                   AND source IN ('auto','settings')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
                 ORDER BY id DESC
                 LIMIT 1
                 """.strip(),
-                (int(user_id),),
+                (int(user_id), pending_paid_session_cutoff_iso()),
             ).fetchone()
     except sqlite3.Error as e:
         log.exception("DB error while finding pending paid mood session: %s", e)
