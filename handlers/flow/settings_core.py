@@ -503,8 +503,9 @@ async def _prompt_after_time_set(message: Message, slot: str) -> None:
 
         from services.progress import get_index
         from services.audio_anchor import pick_for_slot
-        from services.mood import create_session
-        from services.db import mark_delivery_once
+        from services.mood import create_session, find_pending_paid_session
+        from services.auto_audio_recovery import acquire_delivery_lock
+        from services.db import mark_delivery_once, unmark_delivery
         from services.idempotency_keys import for_settings_prompt
         from keyboards.inline import kb_mood_scale
         from services.events import log_event
@@ -514,29 +515,46 @@ async def _prompt_after_time_set(message: Message, slot: str) -> None:
         if not aa:
             return
 
-        # Idempotency (до любых side-effects): защита от повторных апдейтов/двойного клика
-        # После смены времени Telegram может прислать update повторно; нам нельзя дублировать окно.
-        day_iso = today_tz().isoformat()
-        scheduled_at_key = for_settings_prompt(uid, day_iso, slot_norm)
-        if not await _to_thread(mark_delivery_once, uid, kind, "pre_score", scheduled_at_key):
+        journey_lock = await _to_thread(
+            acquire_delivery_lock,
+            uid,
+            "journey",
+            "pre_prompt_lock",
+            "active",
+            final_stage=None,
+            stale_after_seconds=60,
+        )
+        if not journey_lock.acquired:
             return
+        try:
+            if await _to_thread(find_pending_paid_session, uid) is not None:
+                return
 
-        # Создаём сессию и сразу просим оценку "до", как в авто-рассылке
-        sid = await _to_thread(
-            create_session,
-            user_id=uid,
-            kind=kind,
-            source="settings",
-            day=day_iso,
-            slot=slot_norm,
-            anchor_id=aa.anchor,
-        )
-        await message.answer(
-            "📍 Перед прослушиванием: оцените своё состояние сейчас (−10 … +10):\n\n"
-            "Нажмите оценку — и я сразу пришлю Вам аудиотранс.",
-            reply_markup=kb_mood_scale(int(sid), stage="pre"),
-        )
-        await _to_thread(log_event, uid, "settings_time_prompted", {"slot": slot_norm, "anchor": aa.anchor})
+            # Idempotency (до любых side-effects): защита от повторных апдейтов/двойного клика
+            # После смены времени Telegram может прислать update повторно; нам нельзя дублировать окно.
+            day_iso = today_tz().isoformat()
+            scheduled_at_key = for_settings_prompt(uid, day_iso, slot_norm)
+            if not await _to_thread(mark_delivery_once, uid, kind, "pre_score", scheduled_at_key):
+                return
+
+            # Создаём сессию и сразу просим оценку "до", как в авто-рассылке
+            sid = await _to_thread(
+                create_session,
+                user_id=uid,
+                kind=kind,
+                source="settings",
+                day=day_iso,
+                slot=slot_norm,
+                anchor_id=aa.anchor,
+            )
+            await message.answer(
+                "📍 Перед прослушиванием: оцените своё состояние сейчас (−10 … +10):\n\n"
+                "Нажмите оценку — и я сразу пришлю Вам аудиотранс.",
+                reply_markup=kb_mood_scale(int(sid), stage="pre"),
+            )
+            await _to_thread(log_event, uid, "settings_time_prompted", {"slot": slot_norm, "anchor": aa.anchor})
+        finally:
+            await _to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
     except (TelegramAPIError, TelegramBadRequest, asyncio.TimeoutError):
         logging.getLogger(__name__).exception("Unhandled exception")
     except (ValueError, KeyError, AttributeError):
