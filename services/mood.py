@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import os
 import sqlite3
 
 log = logging.getLogger(__name__)
@@ -15,7 +16,7 @@ log = logging.getLogger(__name__)
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from core.time_utils import utcnow_iso
@@ -146,13 +147,92 @@ def get_session(session_id: int) -> MoodSession | None:
     )
 
 
-def find_pending_paid_session(user_id: int) -> MoodSession | None:
-    """Return the newest unfinished paid/settings mood session for one user.
+def _pending_paid_context_max_age_hours() -> int:
+    raw = (os.getenv("MOOD_IMPLICIT_CONTEXT_MAX_AGE_HOURS") or "24").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 24
+    return min(168, max(1, value))
 
-    This is the canonical cross-slot guard for PRE prompts: while one automatic
-    or settings-triggered journey has not delivered its audio yet, a second PRE
-    scale must not be created for the same user.
+
+def _retire_stale_pending_paid_sessions(user_id: int, cutoff: str) -> int:
+    """Release any token reservation and remove stale unfinished PRE rows."""
+    uid = int(user_id)
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id
+                FROM mood_sessions
+                WHERE user_id=?
+                  AND COALESCE(audio_sent,0)=0
+                  AND source IN ('auto','settings')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') < ?
+                ORDER BY id
+                """.strip(),
+                (uid, str(cutoff)),
+            ).fetchall()
+    except sqlite3.Error as e:
+        log.exception("DB error while listing stale paid mood sessions: %s", e)
+        return 0
+
+    retired = 0
+    for row in rows:
+        session_id = int(row["id"])
+        try:
+            with db() as conn:
+                reservations = conn.execute(
+                    """
+                    SELECT reservation_id
+                    FROM practice_reservations
+                    WHERE user_id=? AND session_id=? AND status='reserved'
+                    ORDER BY created_at, reservation_id
+                    """.strip(),
+                    (uid, session_id),
+                ).fetchall()
+        except sqlite3.Error:
+            reservations = []
+
+        if reservations:
+            from services.practice_tokens_access_core import release_reservation
+
+            for reservation in reservations:
+                release_reservation(
+                    str(reservation["reservation_id"]),
+                    reason="stale_pre_session_expired",
+                )
+
+        try:
+            with db() as conn:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM mood_sessions
+                    WHERE id=? AND user_id=?
+                      AND COALESCE(audio_sent,0)=0
+                      AND source IN ('auto','settings')
+                      AND COALESCE(updated_at_utc,created_at_utc,'') < ?
+                    """.strip(),
+                    (session_id, uid, str(cutoff)),
+                )
+                rowcount = getattr(cursor, "rowcount", None)
+                if rowcount is None or int(rowcount) != 0:
+                    retired += 1
+        except sqlite3.Error as e:
+            log.exception("DB error while retiring stale paid mood session: %s", e)
+    return retired
+
+
+def find_pending_paid_session(user_id: int) -> MoodSession | None:
+    """Return the newest still-actionable unfinished paid/settings session.
+
+    Old unanswered PRE prompts expire under the same bounded context window used
+    by cross-messenger score handling so they cannot block new journeys forever.
     """
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(hours=_pending_paid_context_max_age_hours())
+    ).replace(microsecond=0).isoformat()
+    _retire_stale_pending_paid_sessions(int(user_id), cutoff)
     try:
         with db() as conn:
             r = conn.execute(
@@ -162,10 +242,11 @@ def find_pending_paid_session(user_id: int) -> MoodSession | None:
                 WHERE user_id=?
                   AND COALESCE(audio_sent,0)=0
                   AND source IN ('auto','settings')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
                 ORDER BY id DESC
                 LIMIT 1
                 """.strip(),
-                (int(user_id),),
+                (int(user_id), cutoff),
             ).fetchone()
     except sqlite3.Error as e:
         log.exception("DB error while finding pending paid mood session: %s", e)
