@@ -120,6 +120,7 @@ def set_post(session_id: int, score: int) -> bool:
 
 
 def get_session(session_id: int) -> MoodSession | None:
+    _retire_stale_pending_paid_sessions(int(user_id), cutoff)
     try:
         with db() as conn:
             r = conn.execute(
@@ -154,6 +155,73 @@ def _pending_paid_context_max_age_hours() -> int:
     except (TypeError, ValueError):
         value = 24
     return min(168, max(1, value))
+
+
+def _retire_stale_pending_paid_sessions(user_id: int, cutoff: str) -> int:
+    """Release any token reservation and remove stale unfinished PRE rows."""
+    uid = int(user_id)
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id
+                FROM mood_sessions
+                WHERE user_id=?
+                  AND COALESCE(audio_sent,0)=0
+                  AND source IN ('auto','settings')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') < ?
+                ORDER BY id
+                """.strip(),
+                (uid, str(cutoff)),
+            ).fetchall()
+    except sqlite3.Error as e:
+        log.exception("DB error while listing stale paid mood sessions: %s", e)
+        return 0
+
+    retired = 0
+    for row in rows:
+        session_id = int(row["id"])
+        try:
+            with db() as conn:
+                reservations = conn.execute(
+                    """
+                    SELECT reservation_id
+                    FROM practice_reservations
+                    WHERE user_id=? AND session_id=? AND status='reserved'
+                    ORDER BY created_at, reservation_id
+                    """.strip(),
+                    (uid, session_id),
+                ).fetchall()
+        except sqlite3.Error:
+            reservations = []
+
+        if reservations:
+            from services.practice_tokens_access_core import release_reservation
+
+            for reservation in reservations:
+                release_reservation(
+                    str(reservation["reservation_id"]),
+                    reason="stale_pre_session_expired",
+                )
+
+        try:
+            with db() as conn:
+                cursor = conn.execute(
+                    """
+                    DELETE FROM mood_sessions
+                    WHERE id=? AND user_id=?
+                      AND COALESCE(audio_sent,0)=0
+                      AND source IN ('auto','settings')
+                      AND COALESCE(updated_at_utc,created_at_utc,'') < ?
+                    """.strip(),
+                    (session_id, uid, str(cutoff)),
+                )
+                rowcount = getattr(cursor, "rowcount", None)
+                if rowcount is None or int(rowcount) != 0:
+                    retired += 1
+        except sqlite3.Error as e:
+            log.exception("DB error while retiring stale paid mood session: %s", e)
+    return retired
 
 
 def find_pending_paid_session(user_id: int) -> MoodSession | None:
