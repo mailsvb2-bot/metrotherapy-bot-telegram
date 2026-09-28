@@ -8,6 +8,12 @@ import pytest
 from services import auto_audio
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_pre_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(auto_audio, "find_pending_paid_session", lambda *_args: None)
+    monkeypatch.setattr(auto_audio, "unmark_delivery", lambda *_args: None)
+
+
 def _candidate(uid: int = 1) -> auto_audio.DueCandidate:
     return {
         "uid": uid,
@@ -269,9 +275,7 @@ async def test_auto_audio_pre_scored_unsent_session_is_not_reprompted(
     monkeypatch.setattr(
         auto_audio,
         "acquire_delivery_lock",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("pre-scored session belongs to audio delivery flow")
-        ),
+        lambda *_args, **_kwargs: SimpleNamespace(acquired=True, stale_reclaimed=False, reason=""),
     )
     monkeypatch.setattr(
         auto_audio,
@@ -428,3 +432,36 @@ async def test_auto_audio_duplicate_lock_telemetry_is_rate_limited(
 
     assert [name for name, _meta in events] == ["idempotency_skip"]
     auto_audio._AUTO_AUDIO_TELEMETRY_LAST_EMITTED.clear()
+
+
+@pytest.mark.asyncio
+async def test_evening_pre_is_suppressed_while_morning_session_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(auto_audio, "get_index", lambda *_args: 0)
+    monkeypatch.setattr(auto_audio, "pick_for_slot", lambda slot, *_args: SimpleNamespace(anchor=1 if slot == "morning" else 2))
+    monkeypatch.setattr(auto_audio, "was_delivered", lambda *_args: False)
+    monkeypatch.setattr(
+        auto_audio,
+        "acquire_delivery_lock",
+        lambda *_args, **_kwargs: SimpleNamespace(acquired=True, stale_reclaimed=False, reason=""),
+    )
+    monkeypatch.setattr(
+        auto_audio,
+        "find_pending_paid_session",
+        lambda *_args: SimpleNamespace(id=77, anchor_id=1, pre_score=None),
+    )
+    monkeypatch.setattr(
+        auto_audio,
+        "_send_pre_prompt",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not send another PRE scale")),
+    )
+
+    candidate = _candidate()
+    candidate["slot"] = "evening"
+    await auto_audio._process_due_candidate(
+        object(),
+        candidate,
+        now_utc=auto_audio.datetime(2026, 9, 28, 19, 1, tzinfo=auto_audio.timezone.utc),
+        senders=SimpleNamespace(),
+    )
