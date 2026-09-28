@@ -30,7 +30,7 @@ from services.delivery_preferences import DeliveryPolicyDecision, build_delivery
 from services.events import log_event
 from services.idempotency_keys import for_pre_score
 from services.messenger.outbound import SenderRegistry, build_delivery_plan
-from services.mood import create_session, find_pending_paid_session
+from services.mood import create_session, find_pending_paid_session, pending_paid_session_cutoff_iso
 from services.progress import get_index
 
 log = logging.getLogger(__name__)
@@ -254,10 +254,11 @@ def _pending_auto_session(user_id: int, anchor_id: int) -> PendingAutoSession | 
                   AND anchor_id=?
                   AND audio_sent=0
                   AND source IN ('auto','settings')
+                  AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
                 ORDER BY id DESC
                 LIMIT 1
                 """.strip(),
-                (uid, anchor),
+                (uid, anchor, pending_paid_session_cutoff_iso()),
             ).fetchone()
     except sqlite3.Error:
         return None
