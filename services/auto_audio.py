@@ -329,6 +329,17 @@ async def _process_due_candidate(
         ),
     )
     if not journey_lock.acquired:
+        _log_event_rate_limited(
+            uid,
+            "idempotency_skip",
+            {
+                "stage": "pre_prompt_lock",
+                "slot": slot,
+                "scheduled_at": "active",
+                "reason": journey_lock.reason,
+            },
+            slot=slot,
+        )
         return
 
     pending_any = await asyncio.to_thread(find_pending_paid_session, uid)
