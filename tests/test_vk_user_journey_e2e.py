@@ -225,3 +225,59 @@ def test_vk_post_score_does_not_start_new_audio(monkeypatch, tmp_path):
     assert any("Оценку после прослушивания +3 сохранил" in text for _, text, _ in sender.text_calls)
     assert not sender.image_calls
     assert not any("График построен, но не удалось" in text for _, text, _ in sender.text_calls)
+
+
+
+def test_stale_demo_pre_is_replaced_before_vk_or_max_score_route():
+    from services.db import db
+    from services.mood import create_session
+    from services.mood_text_flow import find_pending_pre_session_id
+
+    for offset, platform in enumerate(("vk", "max"), start=1):
+        external_user_id = str(-931000 - offset)
+        canonical_user_id, _ = handle_incoming_text(
+            int(external_user_id),
+            platform=platform,
+            external_user_id=external_user_id,
+            text="start",
+        )
+        stale_id = create_session(
+            canonical_user_id,
+            kind="work",
+            source="demo",
+            day="2026-01-01",
+            slot="demo",
+            scheduled_at=None,
+            anchor_id=None,
+        )
+        with db() as conn:
+            conn.execute(
+                """
+                UPDATE mood_sessions
+                SET created_at_utc=?, updated_at_utc=?
+                WHERE id=?
+                """.strip(),
+                ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00", int(stale_id)),
+            )
+
+        _, prompt_replies = handle_incoming_text(
+            int(external_user_id),
+            platform=platform,
+            external_user_id=external_user_id,
+            text="demo_work",
+        )
+        assert prompt_replies
+        fresh_id = int(prompt_replies[0].meta.get("session_id") or 0)
+        assert fresh_id > 0
+        assert fresh_id != int(stale_id)
+        assert find_pending_pre_session_id(canonical_user_id) == fresh_id
+
+        _, score_replies = handle_incoming_text(
+            int(external_user_id),
+            platform=platform,
+            external_user_id=external_user_id,
+            text="-4",
+        )
+        assert score_replies
+        assert score_replies[0].kind == "auto_pre_score"
+        assert score_replies[0].meta.get("score") == "-4"
