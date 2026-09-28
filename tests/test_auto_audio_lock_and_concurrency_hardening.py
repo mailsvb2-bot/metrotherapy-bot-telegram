@@ -166,7 +166,9 @@ def test_pending_auto_session_helper_is_fail_safe(monkeypatch: pytest.MonkeyPatc
             assert "mood_sessions" in query
             assert "audio_sent=0" in query
             assert "COALESCE(audio_sent,0)" not in query
-            assert params == (1, 7)
+            assert len(params) == 3
+            assert params[0:2] == (1, 7)
+            assert isinstance(params[2], str)
             return Result(self.row)
 
     class DbCtx:
@@ -180,6 +182,7 @@ def test_pending_auto_session_helper_is_fail_safe(monkeypatch: pytest.MonkeyPatc
             return False
 
     row = {"id": 41, "pre_score": None}
+    monkeypatch.setattr(auto_audio, "pending_paid_session_cutoff_iso", lambda: "2026-09-27T00:00:00+00:00")
     monkeypatch.setattr(auto_audio, "db", lambda: DbCtx(row))
     assert auto_audio._pending_auto_session(1, 7) == {"id": 41, "pre_score": None}
     assert auto_audio._has_pending_auto_session(1, 7) is True
