@@ -189,6 +189,41 @@ def test_documented_test_card_is_assembled_not_stored_as_contiguous_pan() -> Non
     assert is_synthetic_user_id(module._RESERVED_USER_ID) is True
 
 
+def test_full_refund_assert_accepts_zero_available_balances(monkeypatch) -> None:
+    module = _load_drill()
+    monkeypatch.setattr(module, "_wait_refund_state", lambda _refund_id, _status: {"tokens_affected": 60, "debt_tokens": 0})
+    monkeypatch.setattr(
+        module,
+        "_lot_state",
+        lambda _payment_id: {
+            "available_tokens": 0,
+            "refunded_tokens": 60,
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_wallet_state",
+        lambda _user_id: {
+            "available_tokens": 0,
+            "refunded_tokens": 60,
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "_payment_state",
+        lambda _payment_id: {"processing_status": "refunded"},
+    )
+    monkeypatch.setattr(module, "_count", lambda *_args, **_kwargs: 1 if "COUNT(*)" in _args[0] else 0)
+    monkeypatch.setattr(module, "_post_replay", lambda _refund: {"ok": True})
+
+    result = module._assert_full_refund(
+        {"id": "payment-id"},
+        {"id": "refund-id"},
+    )
+
+    assert result.startswith("full=ok")
+
+
 def test_drill_result_requires_all_three_provider_backed_scenarios(monkeypatch) -> None:
     module = _load_drill()
     module.TRIGGER_SHA = "a" * 40
