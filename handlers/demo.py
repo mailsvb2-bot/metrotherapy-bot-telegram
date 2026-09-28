@@ -51,14 +51,14 @@ async def demo_send_other(cb: CallbackQuery):
     sent = demo_sent_kinds(user_id)
     if not admin_demo_bypass and "work" in sent and "home" in sent:
         return await message.answer(
-            "✅ Вы уже получили оба ресурсных демо-транса.\n\n"
-            "Если Вы хотите продолжить — пожалуйста, оформите подписку.",
+            "✅ Вы уже послушали оба доступных демо-аудио.\n\n"
+            "Для продолжения выберите пакет.",
             reply_markup=kb_sales_offer(user_id),
         )
     if not admin_demo_bypass and kind in sent:
         return await message.answer(
-            "✅ Этот демо-транс уже был отправлен Вам ранее.\n\n"
-            "Если Вы хотите продолжить — пожалуйста, оформите подписку.",
+            "✅ Вы уже послушали это демо-аудио.\n\n"
+            "Для продолжения выберите пакет.",
             reply_markup=kb_sales_offer(user_id),
         )
 
