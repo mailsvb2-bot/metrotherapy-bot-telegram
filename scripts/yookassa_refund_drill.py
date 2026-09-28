@@ -583,9 +583,11 @@ def _assert_full_refund(payment: dict[str, Any], refund: dict[str, Any]) -> str:
     payment_row = _payment_state(payment_id)
     if str(payment_row.get("processing_status") or "") != "refunded":
         raise RefundDrillError("full_payment_not_refunded")
-    if int(lot.get("available_tokens") or -1) != 0 or int(lot.get("refunded_tokens") or 0) != 60:
+    lot_available = lot.get("available_tokens")
+    wallet_available = wallet.get("available_tokens")
+    if lot_available is None or int(lot_available) != 0 or int(lot.get("refunded_tokens") or 0) != 60:
         raise RefundDrillError("full_lot_not_revoked")
-    if int(wallet.get("available_tokens") or -1) != 0 or int(wallet.get("refunded_tokens") or 0) < 60:
+    if wallet_available is None or int(wallet_available) != 0 or int(wallet.get("refunded_tokens") or 0) < 60:
         raise RefundDrillError("full_wallet_not_revoked")
     if int(state.get("tokens_affected") or 0) != 60 or int(state.get("debt_tokens") or 0) != 0:
         raise RefundDrillError("full_refund_state_invalid")
