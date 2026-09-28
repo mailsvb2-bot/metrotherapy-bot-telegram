@@ -154,13 +154,31 @@ async def test_prompt_after_time_set_success_and_early_returns(monkeypatch: pyte
     anchor = module("services.audio_anchor", pick_for_slot=lambda *_args: None)
     monkeypatch.setitem(sys.modules, "services.progress", progress)
     monkeypatch.setitem(sys.modules, "services.audio_anchor", anchor)
-    monkeypatch.setitem(sys.modules, "services.mood", module("services.mood", create_session=lambda **_kwargs: 9))
+    pending_state = {"value": None}
+    monkeypatch.setitem(
+        sys.modules,
+        "services.mood",
+        module(
+            "services.mood",
+            create_session=lambda **_kwargs: 9,
+            find_pending_paid_session=lambda *_args: pending_state["value"],
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "services.auto_audio_recovery",
+        module(
+            "services.auto_audio_recovery",
+            acquire_delivery_lock=lambda *_args, **_kwargs: SimpleNamespace(acquired=True),
+        ),
+    )
     monkeypatch.setitem(sys.modules, "services.idempotency_keys", module("services.idempotency_keys", for_settings_prompt=lambda *_args: "key"))
     monkeypatch.setitem(sys.modules, "keyboards.inline", module("keyboards.inline", kb_mood_scale=lambda sid, stage: (sid, stage)))
     monkeypatch.setitem(sys.modules, "services.events", module("services.events", log_event=lambda *_args: None))
 
     import services.db as db_module
     monkeypatch.setattr(db_module, "mark_delivery_once", lambda *_args: True)
+    monkeypatch.setattr(db_module, "unmark_delivery", lambda *_args: None)
     await sc._prompt_after_time_set(message, "home")
     assert message.answers == []
 
@@ -173,6 +191,11 @@ async def test_prompt_after_time_set_success_and_early_returns(monkeypatch: pyte
     await sc._prompt_after_time_set(message, "work")
     assert "Перед прослушиванием" in message.answers[-1][0]
     assert message.answers[-1][1] == (9, "pre")
+
+    before = len(message.answers)
+    pending_state["value"] = SimpleNamespace(id=91)
+    await sc._prompt_after_time_set(message, "home")
+    assert len(message.answers) == before
 
 
 @pytest.mark.asyncio
