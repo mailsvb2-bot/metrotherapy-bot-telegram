@@ -362,3 +362,65 @@ async def test_cleanup_loop_pool_lifecycle_and_snapshot(monkeypatch: pytest.Monk
     assert snapshot["worker_expected"] is False
     assert snapshot["worker_active"] is False
     assert snapshot["worker_running"] is True
+
+
+
+@pytest.mark.asyncio
+async def test_notify_delivery_ready_is_thread_safe_and_platform_scoped() -> None:
+    loop = asyncio.get_running_loop()
+    vk_queue: asyncio.Queue[None] = asyncio.Queue()
+    max_queue: asyncio.Queue[None] = asyncio.Queue()
+    old_loop = delivery_pool._pool_loop
+    old_queues = delivery_pool._platform_wake_queues
+    try:
+        delivery_pool._pool_loop = loop
+        delivery_pool._platform_wake_queues = {"vk": vk_queue, "max": max_queue}
+
+        assert await asyncio.to_thread(delivery_pool.notify_delivery_ready, "vk") is True
+        await asyncio.wait_for(vk_queue.get(), timeout=1.0)
+        assert max_queue.empty()
+        assert delivery_pool.notify_delivery_ready("telegram") is False
+    finally:
+        delivery_pool._pool_loop = old_loop
+        delivery_pool._platform_wake_queues = old_queues
+
+
+@pytest.mark.asyncio
+async def test_platform_worker_wakes_immediately_on_delivery_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop = asyncio.Event()
+    wake_queue: asyncio.Queue[None] = asyncio.Queue()
+    calls = 0
+    processed: list[int] = []
+
+    def claim_sequence(**_kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return claimed()
+
+    async def process_item(item: Any) -> None:
+        processed.append(item.id)
+        stop.set()
+
+    monkeypatch.setenv("MESSENGER_OUTBOX_IDLE_SLEEP_SEC", "10")
+    monkeypatch.setattr(delivery_pool, "claim_stream_head", claim_sequence)
+    monkeypatch.setattr(delivery_pool, "_process_item", process_item)
+    monkeypatch.setattr(delivery_pool, "_platform_wake_queues", {"vk": wake_queue})
+
+    task = asyncio.get_running_loop().create_task(
+        delivery_pool._platform_worker(platform="vk", worker_no=1, stop_event=stop)
+    )
+    for _ in range(100):
+        if calls >= 1:
+            break
+        await asyncio.sleep(0.01)
+    assert calls >= 1
+
+    wake_queue.put_nowait(None)
+    await asyncio.wait_for(task, timeout=1.0)
+
+    assert processed == [1]
+    assert calls >= 2
