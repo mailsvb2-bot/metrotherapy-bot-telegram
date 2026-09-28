@@ -231,7 +231,7 @@ def test_drill_source_exercises_public_webhook_and_provider_refund_get() -> None
     source = DRILL.read_text(encoding="utf-8")
 
     assert "/pay/yookassa/webhook" in source
-    assert "fetch_yookassa_refund" in source
+    assert '_provider_request(f"refunds/{refund_id}", method="GET")' in source
     assert '"refund.succeeded"' in source
     assert "refund_partial_recorded" in source
     assert "refund_action_required" in source
