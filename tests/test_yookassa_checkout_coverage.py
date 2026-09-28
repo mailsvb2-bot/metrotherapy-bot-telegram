@@ -21,6 +21,7 @@ def clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "PAYMENT_AMOUNT_RUB", "GIFT_PAYMENT_AMOUNT_RUB",
         "PAYMENT_DESCRIPTION", "GIFT_PAYMENT_DESCRIPTION",
         "YOOKASSA_SHOP_ID", "YOOKASSA_SECRET_KEY",
+        "YOOKASSA_TEST_SHOP_ID", "YOOKASSA_TEST_SECRET_KEY",
         "PAYMENT_RETURN_URL", "SITE_PUBLIC_URL",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -181,6 +182,38 @@ def test_checkout_credentials_success_and_metadata(monkeypatch: pytest.MonkeyPat
     headers = {key.casefold(): value for key, value in request.header_items()}
     assert headers["authorization"].startswith("Basic ")
     assert headers["idempotence-key"].startswith("metrotherapy:ci_")
+
+
+def test_checkout_uses_primary_credentials_when_test_pair_is_also_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure(monkeypatch)
+    monkeypatch.setenv("YOOKASSA_SHOP_ID", "prod-shop")
+    monkeypatch.setenv("YOOKASSA_SECRET_KEY", "prod-secret")
+    monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "test-shop")
+    monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "test-secret")
+
+    captured: list[Any] = []
+    monkeypatch.setattr(
+        yookassa_checkout.urllib.request,
+        "urlopen",
+        lambda request, timeout: captured.append((request, timeout))
+        or Response('{"confirmation":{"confirmation_url":"https://pay.example/primary"}}'),
+    )
+
+    result = yookassa_checkout.create_yookassa_confirmation_url(
+        source="max",
+        external_user_id="123",
+        kind="subscription",
+        checkout_intent="signed-body.signature",
+    )
+
+    assert result == "https://pay.example/primary"
+    request, timeout = captured[0]
+    assert timeout == 25
+    headers = {key.casefold(): value for key, value in request.header_items()}
+    assert headers["authorization"] == "Basic cHJvZC1zaG9wOnByb2Qtc2VjcmV0"
+    assert headers["authorization"] != "Basic dGVzdC1zaG9wOnRlc3Qtc2VjcmV0"
 
 
 def test_checkout_invalid_gift_legacy_and_provider_failures(monkeypatch: pytest.MonkeyPatch) -> None:
