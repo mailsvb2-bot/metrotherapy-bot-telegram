@@ -15,7 +15,7 @@ from services.messenger.entrypoints import register_user_entry
 from services.messenger import text_ui as legacy_text_ui
 from services.messenger.text_ui import MessengerReply
 from services.mood import create_session, get_session
-from services.mood_text_flow import find_pending_post_session_id
+from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
 from services.practice_journey import start_or_resume_paid_practice
 from services.privacy_controls import erase_user_behavioral_data
 
@@ -122,6 +122,7 @@ def _user_day(user_id: int) -> str:
 
 
 def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
+    cutoff = implicit_mood_context_cutoff_iso()
     with db() as conn:
         row = conn.execute(
             """
@@ -130,10 +131,11 @@ def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
             WHERE user_id=? AND kind=? AND source='demo'
               AND COALESCE(audio_sent,0)=0
               AND post_score IS NULL
+              AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ORDER BY id DESC
             LIMIT 1
             """.strip(),
-            (int(user_id), str(kind)),
+            (int(user_id), str(kind), cutoff),
         ).fetchone()
     return int(row["id"]) if row else None
 
