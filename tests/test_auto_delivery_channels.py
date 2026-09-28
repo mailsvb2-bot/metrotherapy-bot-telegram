@@ -4,6 +4,7 @@ from services.db import db
 from services.migrations import apply_all_migrations
 from services.messenger.preferences import record_channel_identity
 from services.messenger.text_ui import handle_incoming_text
+import services.mood as mood
 from services.mood import create_session, find_pending_paid_session
 from services.auto_audio import _is_due_for_user
 from services.mood_text_flow import parse_score_text, find_pending_pre_session_id
@@ -79,6 +80,70 @@ def test_pending_paid_session_expires_with_context_window(monkeypatch):
         )
 
     assert find_pending_paid_session(1801) is None
+    with db() as conn:
+        assert conn.execute("SELECT 1 FROM mood_sessions WHERE id=?", (sid,)).fetchone() is None
+
+    replacement = create_session(
+        1801,
+        kind="work",
+        source="settings",
+        day="2026-09-29",
+        slot="morning",
+        scheduled_at="replacement",
+        anchor_id=1,
+    )
+    assert replacement != sid
+
+
+def test_retire_stale_pending_session_releases_reserved_token(monkeypatch):
+    released = []
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return self.rows
+
+    class Cursor:
+        rowcount = 1
+
+    class Conn:
+        def __init__(self, result):
+            self.result = result
+
+        def execute(self, _query, _params):
+            return self.result
+
+    class Ctx:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __enter__(self):
+            return self.conn
+
+        def __exit__(self, *_args):
+            return False
+
+    contexts = iter(
+        [
+            Ctx(Conn(Result([{"id": 91}]))),
+            Ctx(Conn(Result([{"reservation_id": "res-91"}]))),
+            Ctx(Conn(Cursor())),
+        ]
+    )
+    monkeypatch.setattr(mood, "db", lambda: next(contexts))
+
+    import services.practice_tokens_access_core as token_core
+
+    monkeypatch.setattr(
+        token_core,
+        "release_reservation",
+        lambda reservation_id, *, reason: released.append((reservation_id, reason)) or True,
+    )
+
+    assert mood._retire_stale_pending_paid_sessions(1803, "2026-09-27T00:00:00+00:00") == 1
+    assert released == [("res-91", "stale_pre_session_expired")]
 
 
 def test_pending_paid_session_ignores_completed_audio(monkeypatch):
