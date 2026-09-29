@@ -27,3 +27,39 @@ def test_non_entry_text_is_preserved_for_text_ui() -> None:
     assert _entry_start_text("pay") == "pay"
     assert _entry_start_text("+1") == "+1"
     assert _entry_start_text("weather") == "weather"
+
+
+
+def test_demo_prewarm_scheduler_only_triggers_for_demo_actions(monkeypatch) -> None:
+    from runtime import messenger_ingress as ingress
+
+    created: list[tuple[object, str | None]] = []
+
+    class FakeTM:
+        def create(self, coro, *, name=None):
+            created.append((coro, name))
+            coro.close()
+            return None
+
+    monkeypatch.setattr(ingress, "tm", lambda: FakeTM())
+
+    ingress._schedule_demo_prewarm(
+        platform="vk",
+        external_user_id="42",
+        normalized_text="demo_work",
+    )
+    ingress._schedule_demo_prewarm(
+        platform="max",
+        external_user_id="99",
+        normalized_text="demo_home",
+    )
+    ingress._schedule_demo_prewarm(
+        platform="vk",
+        external_user_id="42",
+        normalized_text="pay",
+    )
+
+    assert [name for _, name in created] == [
+        "vk-demo-prewarm-demo_work",
+        "max-demo-prewarm-demo_home",
+    ]
