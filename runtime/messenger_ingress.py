@@ -19,8 +19,10 @@ from runtime.messenger_payloads import (
     text_from_vk_payload,
     vk_event_key,
 )
+from runtime.messenger_demo_prewarm import prewarm_selected_demo_media
 from runtime.messenger_senders import MessengerTransportError, VkBotSender
 from services.acquisition_attribution import start_attribution_meta
+from services.bg import tm
 from services.events import log_event, log_runtime_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.delivery_outbox import persist_reply_bundle
@@ -335,6 +337,20 @@ def _process_and_persist(
         raise
 
 
+def _schedule_demo_prewarm(*, platform: str, external_user_id: str, normalized_text: str) -> None:
+    action = classify_messenger_action(normalized_text)
+    if action not in {"demo_work", "demo_home"}:
+        return
+    tm().create(
+        prewarm_selected_demo_media(
+            platform=platform,
+            external_user_id=str(external_user_id),
+            action=action,
+        ),
+        name=f"{platform}-demo-prewarm-{action}",
+    )
+
+
 async def vk_webhook(request: web.Request) -> web.Response:
     body = await request.text()
     try:
@@ -374,7 +390,13 @@ async def vk_webhook(request: web.Request) -> web.Response:
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("VK webhook processing failed")
         return web.Response(status=503, text="retry")
-    if not processed:
+    if processed:
+        _schedule_demo_prewarm(
+            platform="vk",
+            external_user_id=extracted["external_user_id"],
+            normalized_text=normalized_text,
+        )
+    else:
         log.info("VK webhook duplicate skipped")
     return web.Response(text="ok")
 
@@ -441,6 +463,12 @@ async def max_webhook(request: web.Request) -> web.Response:
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("MAX webhook processing failed")
         return web.json_response({"ok": False, "error": "retry"}, status=503)
-    if not processed:
+    if processed:
+        _schedule_demo_prewarm(
+            platform="max",
+            external_user_id=extracted["external_user_id"],
+            normalized_text=normalized_text,
+        )
+    else:
         log.info("MAX webhook duplicate skipped: update_type=%r", update_type)
     return web.json_response({"ok": True})

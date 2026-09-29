@@ -256,9 +256,10 @@ class MaxBotSender:
         if notify is not None:
             payload["notify"] = bool(notify)
         delays = _attachment_retry_delays()
+        attempt_delays = (0.0, *delays)
         last_error: Exception | None = None
         ssl_context = self._ssl_context()
-        for delay in delays:
+        for delay in attempt_delays:
             if delay:
                 await asyncio.sleep(delay)
             try:
@@ -346,6 +347,11 @@ class MaxBotSender:
             caption=caption or "",
             notify=kwargs.get("notify"),
         )
+
+    async def prewarm_audio_file(self, file_path: Path) -> str:
+        """Prepare and cache a reusable MAX audio token without sending it."""
+
+        return await self._ensure_media_token(file_path, media_type="audio")
 
     async def send_audio_file(
         self,
