@@ -557,6 +557,11 @@ class VkBotSender:
             **kwargs,
         )
 
+    async def prewarm_audio_file(self, external_user_id: str, file_path: Path) -> str:
+        """Prepare and cache a reusable VK audio attachment without sending it."""
+
+        return await self._ensure_doc_attachment(str(external_user_id), file_path)
+
     async def send_audio_file(
         self,
         external_user_id: str,
