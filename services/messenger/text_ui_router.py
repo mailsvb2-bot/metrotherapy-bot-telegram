@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from config.settings import settings
-from core.time_utils import today_tz
+from core.time_utils import today_tz, utcnow_iso
 from services.db import db
 from services.delivery_preferences import get_user_timezone
 from services.demo_analytics import demo_sent_kinds
@@ -138,7 +138,21 @@ def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
             """.strip(),
             (int(user_id), str(kind), cutoff),
         ).fetchone()
-    return int(row["id"]) if row else None
+    if row is None:
+        return None
+    session_id = int(row["id"])
+    with db() as conn:
+        conn.execute(
+            """
+            UPDATE mood_sessions
+            SET updated_at_utc=?
+            WHERE id=? AND user_id=? AND kind=? AND source='demo'
+              AND COALESCE(audio_sent,0)=0
+              AND post_score IS NULL
+            """.strip(),
+            (utcnow_iso(), session_id, int(user_id), str(kind)),
+        )
+    return session_id
 
 
 def _pending_demo_post_session(user_id: int, kind: str) -> int | None:
