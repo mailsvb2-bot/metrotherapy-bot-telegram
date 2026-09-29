@@ -281,3 +281,58 @@ def test_stale_demo_pre_is_replaced_before_vk_or_max_score_route():
         assert score_replies
         assert score_replies[0].kind == "auto_pre_score"
         assert score_replies[0].meta.get("score") == "-4"
+
+
+
+def test_reused_demo_pre_refreshes_response_window_before_prompt():
+    from datetime import datetime, timedelta, timezone
+
+    from services.db import db
+    from services.mood import create_session
+    from services.mood_text_flow import find_pending_pre_session_id
+
+    external_user_id = str(-931099)
+    canonical_user_id, _ = handle_incoming_text(
+        int(external_user_id),
+        platform="vk",
+        external_user_id=external_user_id,
+        text="start",
+    )
+    session_id = create_session(
+        canonical_user_id,
+        kind="work",
+        source="demo",
+        day="2026-09-29",
+        slot="demo",
+        scheduled_at=None,
+        anchor_id=None,
+    )
+    almost_stale = (datetime.now(timezone.utc) - timedelta(hours=23, minutes=59)).replace(
+        microsecond=0
+    ).isoformat()
+    with db() as conn:
+        conn.execute(
+            """
+            UPDATE mood_sessions
+            SET created_at_utc=?, updated_at_utc=?
+            WHERE id=?
+            """.strip(),
+            (almost_stale, almost_stale, int(session_id)),
+        )
+
+    _, prompt_replies = handle_incoming_text(
+        int(external_user_id),
+        platform="vk",
+        external_user_id=external_user_id,
+        text="demo_work",
+    )
+
+    assert int(prompt_replies[0].meta.get("session_id") or 0) == int(session_id)
+    with db() as conn:
+        row = conn.execute(
+            "SELECT updated_at_utc FROM mood_sessions WHERE id=?",
+            (int(session_id),),
+        ).fetchone()
+    assert row is not None
+    assert str(row["updated_at_utc"]) > almost_stale
+    assert find_pending_pre_session_id(canonical_user_id) == int(session_id)
