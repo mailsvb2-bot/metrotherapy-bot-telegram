@@ -322,3 +322,37 @@ def test_max_attachment_retry_waits_only_after_not_ready(monkeypatch) -> None:
     assert result == {"id": "m2"}
     assert calls == 2
     assert sleeps == [0.5]
+
+
+
+def test_max_attachment_retry_preserves_all_configured_backoffs(monkeypatch) -> None:
+    sleeps: list[float] = []
+    calls = 0
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(float(delay))
+
+    def fake_json_request(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            return {"code": "attachment.not.ready"}
+        return {"message": {"id": "m3"}}
+
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("MAX_ATTACHMENT_RETRY_DELAYS_SEC", "0.5,1,2")
+    monkeypatch.setattr("runtime.messenger_max_sender.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("runtime.messenger_max_sender.json_request", fake_json_request)
+
+    result = asyncio.run(
+        MaxBotSender(token="bot-secret")._send_media_payload(
+            "user-3",
+            text="audio",
+            media_type="audio",
+            media_token="token-3",
+        )
+    )
+
+    assert result == {"id": "m3"}
+    assert calls == 4
+    assert sleeps == [0.5, 1.0, 2.0]
