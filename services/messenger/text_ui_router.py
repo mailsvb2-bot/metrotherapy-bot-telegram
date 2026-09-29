@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from config.settings import settings
-from core.time_utils import today_tz
+from core.time_utils import today_tz, utcnow_iso
 from services.db import db
 from services.delivery_preferences import get_user_timezone
 from services.demo_analytics import demo_sent_kinds
@@ -12,10 +12,11 @@ from services.messenger.audio_progress import (
     get_progress_snapshot,
 )
 from services.messenger.entrypoints import register_user_entry
+from services.messenger.package_payment_ui import package_payment_text
 from services.messenger import text_ui as legacy_text_ui
 from services.messenger.text_ui import MessengerReply
 from services.mood import create_session, get_session
-from services.mood_text_flow import find_pending_post_session_id
+from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
 from services.practice_journey import start_or_resume_paid_practice
 from services.privacy_controls import erase_user_behavioral_data
 
@@ -122,6 +123,7 @@ def _user_day(user_id: int) -> str:
 
 
 def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
+    cutoff = implicit_mood_context_cutoff_iso()
     with db() as conn:
         row = conn.execute(
             """
@@ -130,12 +132,27 @@ def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
             WHERE user_id=? AND kind=? AND source='demo'
               AND COALESCE(audio_sent,0)=0
               AND post_score IS NULL
+              AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ORDER BY id DESC
             LIMIT 1
             """.strip(),
-            (int(user_id), str(kind)),
+            (int(user_id), str(kind), cutoff),
         ).fetchone()
-    return int(row["id"]) if row else None
+    if row is None:
+        return None
+    session_id = int(row["id"])
+    with db() as conn:
+        conn.execute(
+            """
+            UPDATE mood_sessions
+            SET updated_at_utc=?
+            WHERE id=? AND user_id=? AND kind=? AND source='demo'
+              AND COALESCE(audio_sent,0)=0
+              AND post_score IS NULL
+            """.strip(),
+            (utcnow_iso(), session_id, int(user_id), str(kind)),
+        )
+    return session_id
 
 
 def _pending_demo_post_session(user_id: int, kind: str) -> int | None:
@@ -195,31 +212,57 @@ def _register(
     return int(entry.user_id)
 
 
-def _demo_pre_score_reply(user_id: int, kind: str) -> MessengerReply:
+def _demo_pre_score_replies(
+    user_id: int,
+    kind: str,
+    *,
+    platform: str,
+    external_user_id: str | None,
+) -> list[MessengerReply]:
     pending_post = _pending_demo_post_session(int(user_id), kind)
     if pending_post is not None:
-        return MessengerReply(
-            text=(
-                "🎧 Эта бесплатная практика уже отправлена и ожидает завершения.\n\n"
-                "После прослушивания нажмите кнопку «Прослушал» — и я покажу шкалу ПОСЛЕ."
+        return [
+            MessengerReply(
+                text=(
+                    "🎧 Эта бесплатная практика уже отправлена и ожидает завершения.\n\n"
+                    "После прослушивания нажмите кнопку «Прослушал» — и я покажу шкалу ПОСЛЕ."
+                )
             )
-        )
+        ]
 
     sent = demo_sent_kinds(int(user_id))
     if not can_repeat_demo_for_user(int(user_id)) and kind in sent:
-        return MessengerReply(
-            text=(
-                "✅ Эту бесплатную практику Вы уже получили.\n\n"
-                "Повторная бесплатная выдача не создаётся. Для продолжения откройте пакеты практик или отправьте continue."
-            )
-        )
+        return [
+            MessengerReply(
+                text=(
+                    "✅ Вы уже послушали это демо-аудио.\n\n"
+                    "Для продолжения выберите пакет."
+                )
+            ),
+            MessengerReply(
+                text=package_payment_text(
+                    user_id=int(user_id),
+                    platform=platform,
+                    external_user_id=external_user_id,
+                )
+            ),
+        ]
     if not can_repeat_demo_for_user(int(user_id)) and {"work", "home"}.issubset(sent):
-        return MessengerReply(
-            text=(
-                "✅ Обе бесплатные практики уже использованы.\n\n"
-                "Чтобы продолжить маршрут, откройте пакеты практик или отправьте continue."
-            )
-        )
+        return [
+            MessengerReply(
+                text=(
+                    "✅ Вы уже послушали оба доступных демо-аудио.\n\n"
+                    "Для продолжения выберите пакет."
+                )
+            ),
+            MessengerReply(
+                text=package_payment_text(
+                    user_id=int(user_id),
+                    platform=platform,
+                    external_user_id=external_user_id,
+                )
+            ),
+        ]
 
     session_id = _get_or_create_demo_session(int(user_id), kind)
     title = (
@@ -227,19 +270,21 @@ def _demo_pre_score_reply(user_id: int, kind: str) -> MessengerReply:
         if kind == "work"
         else "вечерней бесплатной практики / дороги домой"
     )
-    return MessengerReply(
-        text=(
-            f"🌿 Перед {title} оцените состояние сейчас.\n\n"
-            "Сначала фиксируем состояние ДО, затем бот отправит именно demo-аудио. "
-            "Бесплатная практика не расходует баланс.\n\n"
-            "Шкала: −10 — очень тяжело, 0 — нейтрально, +10 — очень хорошо."
-        ),
-        meta={
-            "vk_keyboard": "score_scale",
-            "session_id": str(session_id),
-            "stage": "pre",
-        },
-    )
+    return [
+        MessengerReply(
+            text=(
+                f"🌿 Перед {title} оцените состояние сейчас.\n\n"
+                "Сначала фиксируем состояние ДО, затем бот отправит именно demo-аудио. "
+                "Бесплатная практика не расходует баланс.\n\n"
+                "Шкала: −10 — очень тяжело, 0 — нейтрально, +10 — очень хорошо."
+            ),
+            meta={
+                "vk_keyboard": "score_scale",
+                "session_id": str(session_id),
+                "stage": "pre",
+            },
+        )
+    ]
 
 
 def _paid_continue_reply(user_id: int) -> MessengerReply:
@@ -385,7 +430,12 @@ def handle_incoming_text(
         )
         kind = _demo_kind(action)
         if kind is not None:
-            return canonical_user_id, [_demo_pre_score_reply(canonical_user_id, kind)]
+            return canonical_user_id, _demo_pre_score_replies(
+                canonical_user_id,
+                kind,
+                platform=platform,
+                external_user_id=external_user_id,
+            )
         if action == "continue":
             return canonical_user_id, [_paid_continue_reply(canonical_user_id)]
         return canonical_user_id, [_done_reply(canonical_user_id, platform=platform)]

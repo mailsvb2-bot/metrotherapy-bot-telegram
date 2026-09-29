@@ -9,7 +9,8 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
-from keyboards.inline import kb_micro_question, kb_sales_offer
+from keyboards.inline import kb_micro_question
+from services.payments.ui import kb_tariffs
 from services.demo_analytics import demo_sent_kinds, record_demo_ack
 from services.demo_policy import can_repeat_demo_for_user
 from services.events import log_event
@@ -51,15 +52,15 @@ async def demo_send_other(cb: CallbackQuery):
     sent = demo_sent_kinds(user_id)
     if not admin_demo_bypass and "work" in sent and "home" in sent:
         return await message.answer(
-            "✅ Вы уже получили оба ресурсных демо-транса.\n\n"
-            "Если Вы хотите продолжить — пожалуйста, оформите подписку.",
-            reply_markup=kb_sales_offer(user_id),
+            "✅ Вы уже послушали оба доступных демо-аудио.\n\n"
+            "Для продолжения выберите пакет.",
+            reply_markup=kb_tariffs(user_id),
         )
     if not admin_demo_bypass and kind in sent:
         return await message.answer(
-            "✅ Этот демо-транс уже был отправлен Вам ранее.\n\n"
-            "Если Вы хотите продолжить — пожалуйста, оформите подписку.",
-            reply_markup=kb_sales_offer(user_id),
+            "✅ Вы уже послушали это демо-аудио.\n\n"
+            "Для продолжения выберите пакет.",
+            reply_markup=kb_tariffs(user_id),
         )
 
     cancel_jobs(user_id, job_types=["demo_send"])
