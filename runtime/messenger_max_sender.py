@@ -347,6 +347,11 @@ class MaxBotSender:
             notify=kwargs.get("notify"),
         )
 
+    async def prewarm_audio_file(self, file_path: Path) -> str:
+        """Prepare and cache a reusable MAX audio token without sending it."""
+
+        return await self._ensure_media_token(file_path, media_type="audio")
+
     async def send_audio_file(
         self,
         external_user_id: str,
