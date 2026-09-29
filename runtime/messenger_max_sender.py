@@ -256,7 +256,7 @@ class MaxBotSender:
         if notify is not None:
             payload["notify"] = bool(notify)
         delays = _attachment_retry_delays()
-        attempt_delays = (0.0, *delays[:-1]) if delays else (0.0,)
+        attempt_delays = (0.0, *delays)
         last_error: Exception | None = None
         ssl_context = self._ssl_context()
         for delay in attempt_delays:
