@@ -23,7 +23,7 @@ function Install-WingetPackage([string]$Id) {
         Write-Host "already installed: $Id"
         return
     }
-    & winget install --id $Id -e --source winget --silent --disable-pip-version-check --disable-interactivity --accept-package-agreements --accept-source-agreements
+    & winget install --id $Id -e --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
     if ($LASTEXITCODE -ne 0) {
         & winget install --id $Id -e --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
     }
