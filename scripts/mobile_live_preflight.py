@@ -53,12 +53,13 @@ TARGETS: dict[str, dict[str, Any]] = {
     "harmony-phone": {
         "transport": "hdc",
         "form_factor": "phone",
-        "required_checks": ["notifications", "app_switch", "deep_link", "state_restore"],
+        "required_checks": ["physical_device", "notifications", "app_switch", "deep_link", "state_restore"],
     },
     "harmony-tablet": {
         "transport": "hdc",
         "form_factor": "tablet",
         "required_checks": [
+            "physical_device",
             "portrait",
             "landscape",
             "resize",
@@ -145,6 +146,11 @@ def _probe_adb(udid: str) -> None:
     out = _run("adb", "devices")
     if f"{udid}\tdevice" not in out:
         raise RuntimeError("configured physical device is not online in adb")
+    if udid.startswith("emulator-"):
+        raise RuntimeError("Android emulator is not accepted as canonical live-device evidence")
+    qemu = _run("adb", "-s", udid, "shell", "getprop", "ro.kernel.qemu").strip()
+    if qemu == "1":
+        raise RuntimeError("Android emulator is not accepted as canonical live-device evidence")
 
 
 def _probe_hdc(udid: str) -> None:
@@ -161,8 +167,24 @@ def _probe_xctrace(udid: str) -> None:
     if not shutil.which("xcrun"):
         raise RuntimeError("xcrun is required for iPhone/iPad live runners")
     out = _run("xcrun", "xctrace", "list", "devices")
-    if udid not in out:
-        raise RuntimeError("configured iPhone/iPad is not visible to xctrace")
+    if "== Devices ==" not in out or "== Simulators ==" not in out:
+        raise RuntimeError("unrecognized xctrace device listing; refusing ambiguous live evidence")
+    physical = out.split("== Simulators ==", 1)[0]
+    if udid not in physical:
+        raise RuntimeError("configured iPhone/iPad is not present in the physical-device section")
+
+
+def _probe_declared_physical_device(data: dict[str, Any]) -> None:
+    checks = data.get("device_checks")
+    if not isinstance(checks, dict):
+        raise RuntimeError("device_checks missing")
+    spec = checks.get("physical_device")
+    if not isinstance(spec, dict):
+        raise RuntimeError("HarmonyOS live proof requires physical_device check")
+    command = spec.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(item, str) and item for item in command):
+        raise RuntimeError("HarmonyOS physical_device check requires a non-empty command array")
+    _run(*command)
 
 
 def _probe_appium(url: str) -> None:
@@ -238,6 +260,8 @@ def main() -> int:
         raise RuntimeError(f"unsupported mobile live driver: {driver}")
 
     _validate_checks(target, data)
+    if transport == "hdc":
+        _probe_declared_physical_device(data)
 
     print(
         "MOBILE_LIVE_PREFLIGHT_OK "
