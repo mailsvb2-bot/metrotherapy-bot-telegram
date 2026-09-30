@@ -17,6 +17,12 @@ function Assert-Administrator {
     }
 }
 
+function Assert-Winget {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        throw "winget is required. Update/install Microsoft App Installer first."
+    }
+}
+
 function Install-WingetPackage([string]$Id) {
     $existing = winget list --id $Id -e --source winget 2>$null
     if ($LASTEXITCODE -eq 0 -and ($existing -join [Environment]::NewLine) -match [regex]::Escape($Id)) {
@@ -24,13 +30,29 @@ function Install-WingetPackage([string]$Id) {
         return
     }
     & winget install --id $Id -e --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
-    if ($LASTEXITCODE -ne 0) {
-        & winget install --id $Id -e --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
-    }
     if ($LASTEXITCODE -ne 0) { throw "winget install failed: $Id" }
 }
 
+function Protect-LiveHome([string]$PathValue, [string]$Account) {
+    if (-not $Account) { return }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = "ContainerInherit,ObjectInherit"
+    foreach ($principal in @($Account, "SYSTEM", "BUILTIN\Administrators")) {
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+            $principal,
+            "FullControl",
+            $inherit,
+            "None",
+            "Allow"
+        )
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -Path $PathValue -AclObject $acl
+}
+
 Assert-Administrator
+Assert-Winget
 
 $os = Get-CimInstance Win32_OperatingSystem
 $arch = $env:PROCESSOR_ARCHITECTURE
@@ -61,7 +83,7 @@ $links = @{
     "VK Messenger.lnk" = "https://vk.com/im"
     "MAX Web.lnk" = "https://web.max.ru"
 }
-$desktop = [Environment]::GetFolderPath("Desktop")
+$desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
 $ws = New-Object -ComObject WScript.Shell
 foreach ($entry in $links.GetEnumerator()) {
     $shortcut = $ws.CreateShortcut((Join-Path $desktop $entry.Key))
@@ -70,11 +92,15 @@ foreach ($entry in $links.GetEnumerator()) {
     $shortcut.Save()
 }
 
-if ($RunnerAccount) {
-    $acl = Get-Acl $LiveHome
-    $rule = New-Object Security.AccessControl.FileSystemAccessRule($RunnerAccount, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
-    $acl.SetAccessRule($rule)
-    Set-Acl -Path $LiveHome -AclObject $acl
+Protect-LiveHome -PathValue $LiveHome -Account $RunnerAccount
+
+$runnerDir = "C:\\actions-runner"
+$configured = Test-Path (Join-Path $runnerDir ".runner")
+if ($configured) {
+    $services = Get-Service "actions.runner.*" -ErrorAction SilentlyContinue
+    if ($services) { $services | Start-Service }
+    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 existing=1 live_home=$LiveHome"
+    exit 0
 }
 
 if (-not $RunnerToken) {
@@ -86,8 +112,13 @@ if (-not $RunnerAccount -or -not $RunnerPassword) {
     throw "RunnerAccount and RunnerPassword are required so the runner service and persistent messenger profiles use the same Windows account."
 }
 
-$runnerDir = "C:\\actions-runner"
+Protect-LiveHome -PathValue $LiveHome -Account $RunnerAccount
+
+$oldServices = Get-Service "actions.runner.*" -ErrorAction SilentlyContinue
+if ($oldServices) { $oldServices | Stop-Service -Force }
 New-Item -ItemType Directory -Force -Path $runnerDir | Out-Null
+Get-ChildItem $runnerDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
 $headers = @{ "User-Agent" = "Metrotherapy-Windows-Live-E2E" }
 $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/actions/runner/releases/latest"
 $asset = $release.assets | Where-Object { $_.name -match "^actions-runner-win-x64-.*\.zip$" } | Select-Object -First 1
@@ -95,8 +126,12 @@ if (-not $asset) { throw "Could not resolve the current GitHub Actions Windows x
 $zip = Join-Path $env:TEMP $asset.name
 Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile $zip
 
-Get-ChildItem $runnerDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-Expand-Archive -Path $zip -DestinationPath $runnerDir -Force
+try {
+    Expand-Archive -Path $zip -DestinationPath $runnerDir -Force
+} finally {
+    Remove-Item $zip -Force -ErrorAction SilentlyContinue
+}
+
 Push-Location $runnerDir
 try {
     $configArgs = @(
@@ -118,5 +153,5 @@ try {
 }
 
 Get-Service "actions.runner.*" | Start-Service
-Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 live_home=$LiveHome"
+Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 existing=0 live_home=$LiveHome"
 Write-Host "Next: sign in once as $RunnerAccount and run npm --prefix tools/live-e2e install, then npm --prefix tools/live-e2e run seed."
