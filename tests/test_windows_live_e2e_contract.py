@@ -14,7 +14,9 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     source = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
 
     assert "windows-latest" in source
+    assert "GITHUB_HOSTED_WINDOWS_ENABLED" in source
     assert "WINDOWS11_SELF_HOSTED_ENABLED" in source
+    assert "github.event_name == 'workflow_dispatch'" in source
     assert "github.event_name != 'pull_request'" in source
     assert "github.ref == 'refs/heads/main'" in source
     assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
