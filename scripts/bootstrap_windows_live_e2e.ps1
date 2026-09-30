@@ -1,7 +1,9 @@
 param(
     [string]$Repository = "https://github.com/mailsvb2-bot/metrotherapy-bot-telegram",
+    [ValidateSet("10", "11")]
+    [string]$WindowsVersion = "11",
     [string]$RunnerToken = "",
-    [string]$RunnerName = "metrotherapy-win11-live",
+    [string]$RunnerName = "",
     [string]$RunnerAccount = "",
     [string]$RunnerPassword = "",
     [string]$LiveHome = "C:\\metrotherapy-e2e"
@@ -61,12 +63,19 @@ Assert-Winget
 
 $os = Get-CimInstance Win32_OperatingSystem
 $arch = $env:PROCESSOR_ARCHITECTURE
-if ($os.Caption -notmatch "Windows 11") {
-    throw "Windows 11 x64 is required; detected: $($os.Caption)"
+$expectedCaption = "Windows $WindowsVersion"
+if ($os.Caption -notmatch [regex]::Escape($expectedCaption)) {
+    throw "$expectedCaption x64 is required; detected: $($os.Caption)"
 }
 if ($arch -notin @("AMD64", "x86_64")) {
     throw "x64 Windows is required; detected architecture: $arch"
 }
+
+if (-not $RunnerName) {
+    $RunnerName = "metrotherapy-win$WindowsVersion-live"
+}
+$runnerLabel = "metrotherapy-win$WindowsVersion-live"
+$versionLabel = "windows$WindowsVersion-x64"
 
 New-Item -ItemType Directory -Force -Path $LiveHome | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $LiveHome "profiles") | Out-Null
@@ -104,12 +113,12 @@ $configured = Test-Path (Join-Path $runnerDir ".runner")
 if ($configured) {
     $services = Get-Service "actions.runner.*" -ErrorAction SilentlyContinue
     if ($services) { $services | Start-Service }
-    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 existing=1 live_home=$LiveHome"
+    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY os=windows$WindowsVersion runner_registered=1 existing=1 label=$runnerLabel live_home=$LiveHome"
     exit 0
 }
 
 if (-not $RunnerToken) {
-    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=0"
+    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY os=windows$WindowsVersion runner_registered=0 label=$runnerLabel"
     Write-Host "Obtain a one-hour runner registration token in GitHub Settings > Actions > Runners, then rerun with -RunnerToken."
     exit 0
 }
@@ -145,7 +154,7 @@ try {
         "--url", $Repository,
         "--token", $RunnerToken,
         "--name", $RunnerName,
-        "--labels", "metrotherapy-live-e2e,windows11-x64",
+        "--labels", "metrotherapy-live-e2e,$runnerLabel,$versionLabel",
         "--work", "_work",
         "--runasservice",
         "--windowslogonaccount", $RunnerAccount,
@@ -158,5 +167,5 @@ try {
 }
 
 Get-Service "actions.runner.*" | Start-Service
-Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 existing=0 live_home=$LiveHome"
+Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY os=windows$WindowsVersion runner_registered=1 existing=0 label=$runnerLabel live_home=$LiveHome"
 Write-Host "Next: sign in once as $RunnerAccount and run npm --prefix tools/live-e2e install, then npm --prefix tools/live-e2e run seed."

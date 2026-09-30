@@ -1,10 +1,15 @@
-# Windows 11 live messenger E2E
+# Windows 10 + Windows 11 live messenger E2E
 
-This lane complements the hermetic all-user-scenario gate. It uses real authenticated user sessions in the official Telegram/VK/MAX client surfaces on a persistent Windows 11 x64 self-hosted GitHub runner.
+This contour complements the hermetic all-user-scenario gate. It runs the same real authenticated Telegram/VK/MAX user journeys on two independent persistent self-hosted machines:
+
+- Windows 10 x64 — runner label `metrotherapy-win10-live`;
+- Windows 11 x64 — runner label `metrotherapy-win11-live`.
+
+The GitHub Actions workflow uses a two-entry matrix with `fail-fast: false` and `max-parallel: 2`. Each OS is therefore a separate live job: one lane can fail without cancelling the other.
 
 ## What is automated
 
-The recurring live lane exercises the production bot through each real messenger surface without consuming finite demo inventory:
+Each OS lane exercises the production bot through each real messenger surface without consuming finite demo inventory:
 
 - start/main menu;
 - settings;
@@ -17,45 +22,70 @@ The recurring live lane exercises the production bot through each real messenger
 
 A manual dispatch with `exercise_audio=true` additionally runs the finite end-to-end audio journey in all three messengers. Telegram follows its real callback contract: choose demo route, enter a near-future local delivery time, wait for the production scheduler, click the PRE score button, receive the real audio, click `Прослушал`, then click the POST score button. VK/MAX use their public text/button contracts for the same semantic journey.
 
-The destructive and monetary matrix remains hermetic: Stars/YooKassa charge/refund, gift settlement, concurrency, retry/idempotency, account linking races, privacy erasure and failure injection are executed by `scripts/all_user_scenario_gate.py` and the full pytest suite on clean Windows runners. The live lane never spends real money or performs automatic refunds.
+The destructive and monetary matrix remains hermetic: Stars/YooKassa charge/refund, gift settlement, concurrency, retry/idempotency, account linking races, privacy erasure and failure injection are executed by `scripts/all_user_scenario_gate.py` and the full pytest suite. The live lanes never spend real money or perform automatic refunds.
 
-## Machine
+## Machines
 
-Use a dedicated Windows 11 x64 VM or physical machine. GitHub supports Windows 11 x64 as a self-hosted runner OS. Keep the runner dedicated to this repository because browser profiles contain authenticated test sessions.
+Provision two dedicated x64 Windows machines or VMs. Keep both runners dedicated to this repository because their browser profiles contain authenticated test sessions.
+
+### Windows 10 x64 runner
 
 Run as Administrator:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows_live_e2e.ps1
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows_live_e2e.ps1 -WindowsVersion 10
 ```
 
-This installs Git, Python 3.12, Node LTS and Telegram Desktop, creates official web-app shortcuts for Telegram, VK and MAX, and prepares `C:\metrotherapy-e2e`.
-
-To register the runner, create a repository self-hosted runner token in GitHub Settings > Actions > Runners. The token is short-lived. Re-run the bootstrap script with the token plus the dedicated Windows service account:
+To register the runner, create a repository self-hosted runner token in GitHub Settings > Actions > Runners and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows_live_e2e.ps1 `
+  -WindowsVersion 10 `
   -RunnerToken "<one-hour-token>" `
   -RunnerAccount ".\metro-e2e" `
   -RunnerPassword "<local-account-password>"
 ```
 
-The runner gets the custom label `metrotherapy-live-e2e`.
+The default runner name is `metrotherapy-win10-live`; its OS-specific label is also `metrotherapy-win10-live`.
 
-## One-time user authentication
+### Windows 11 x64 runner
 
-Log into Windows once as the same dedicated account used by the runner service. From a repository checkout:
+Run as Administrator:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows_live_e2e.ps1 -WindowsVersion 11
+```
+
+Register it with its own short-lived repository runner token:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_windows_live_e2e.ps1 `
+  -WindowsVersion 11 `
+  -RunnerToken "<one-hour-token>" `
+  -RunnerAccount ".\metro-e2e" `
+  -RunnerPassword "<local-account-password>"
+```
+
+The default runner name is `metrotherapy-win11-live`; its OS-specific label is also `metrotherapy-win11-live`.
+
+On both machines the bootstrap installs Git, Python 3.12, Node LTS and Telegram Desktop, checks Microsoft Edge, creates official web-app shortcuts for Telegram, VK and MAX, and prepares `C:\metrotherapy-e2e`.
+
+## One-time user authentication on each OS
+
+Log into each machine once as the same dedicated account used by that machine's runner service. From a repository checkout run:
 
 ```powershell
 npm install --prefix tools/live-e2e --ignore-scripts --no-audit --no-fund
 npm --prefix tools/live-e2e run seed
 ```
 
+Seed Windows 10 and Windows 11 independently. Each machine must have its own persistent Telegram/VK/MAX profiles and its own `C:\metrotherapy-e2e\live-targets.json`.
+
 The seed process opens the real clients one at a time. Sign into dedicated test accounts inside the messenger UI, navigate to Metrotherapy, and press Enter in the terminal only after the chat composer is visible. Never paste OTPs, passwords or recovery codes into the terminal or GitHub.
 
-The persistent sessions and resolved chat URLs are stored only under `C:\metrotherapy-e2e`; they are never committed or uploaded as artifacts.
+The persistent sessions and resolved chat URLs remain local to each machine and are never committed or uploaded as artifacts.
 
-Production identities currently proved by provider audit evidence:
+Production identities currently used by the live harness:
 
 - Telegram: `@metrotherapybot`;
 - VK group: `238191212`;
@@ -65,7 +95,11 @@ Production identities currently proved by provider audit evidence:
 
 The workflow is `.github/workflows/live-messenger-e2e.yml`.
 
-Manual dispatch always attempts the live lane. Set the `exercise_audio` input only for an intentional finite audio proof. Scheduled and push runs execute only when repository variable `LIVE_MESSENGER_E2E_ENABLED` equals `1`; they run the non-destructive public journey only. This prevents a missing/offline self-hosted runner from blocking normal development before the machine is provisioned and prevents nightly CI from repeatedly consuming demo state.
+Manual dispatch attempts both OS matrix entries. Scheduled and push runs execute only when repository variable `LIVE_MESSENGER_E2E_ENABLED` equals `1`.
+
+Before enabling recurring automation, both runners must be online and both sets of authenticated profiles must be seeded. Because `fail-fast` is disabled, a Windows 10 failure does not cancel Windows 11 and a Windows 11 failure does not cancel Windows 10.
+
+Set the `exercise_audio` input only for an intentional finite audio proof. Scheduled and push runs use the non-destructive public journey so recurring CI does not repeatedly consume demo state.
 
 ## Privacy and safety
 
@@ -74,8 +108,8 @@ Manual dispatch always attempts the live lane. Set the `exercise_audio` input on
 - no Playwright trace;
 - no chat text written to artifacts;
 - no OTP/password in repository secrets;
-- browser authentication is held in the dedicated local profile only;
+- browser authentication is held in each dedicated local profile only;
 - no automatic real-money checkout;
 - no automatic provider refund.
 
-If authentication expires or a provider changes its UI, the workflow fails closed with a sanitized `AUTH_REQUIRED_OR_UI_CHANGED` / `LIVE_REPLY_TIMEOUT` error.
+If authentication expires or a provider changes its UI, the affected OS job fails closed with a sanitized `AUTH_REQUIRED_OR_UI_CHANGED` / `LIVE_REPLY_TIMEOUT` error while the other matrix job continues independently.

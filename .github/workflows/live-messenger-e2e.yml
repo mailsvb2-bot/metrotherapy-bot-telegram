@@ -23,7 +23,23 @@ concurrency:
 jobs:
   real-client-journeys:
     if: (github.event_name == 'workflow_dispatch' || vars.LIVE_MESSENGER_E2E_ENABLED == '1') && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - os_key: windows10
+            os_caption: Windows 10
+            runner_label: metrotherapy-win10-live
+          - os_key: windows11
+            os_caption: Windows 11
+            runner_label: metrotherapy-win11-live
+    name: live / ${{ matrix.os_caption }} x64 / Telegram VK MAX
+    runs-on:
+      - self-hosted
+      - Windows
+      - X64
+      - ${{ matrix.runner_label }}
     timeout-minutes: 35
     env:
       METRO_LIVE_HOME: 'C:\metrotherapy-e2e'
@@ -31,6 +47,7 @@ jobs:
       METRO_LIVE_TARGETS: 'C:\metrotherapy-e2e\live-targets.json'
       METRO_LIVE_BROWSER_CHANNEL: 'msedge'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      METRO_LIVE_OS: ${{ matrix.os_key }}
       METRO_LIVE_EXERCISE_AUDIO: ${{ github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true && '1' || '0' }}
     steps:
       - name: Checkout
@@ -38,11 +55,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prove persistent Windows 11 x64 runner
+      - name: Prove persistent ${{ matrix.os_caption }} x64 runner
         shell: pwsh
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
-          if ($os.Caption -notmatch 'Windows 11') { throw "Windows 11 required; got $($os.Caption)" }
+          $expected = '${{ matrix.os_caption }}'
+          if ($os.Caption -notmatch [regex]::Escape($expected)) { throw "$expected required; got $($os.Caption)" }
           if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw "x64 required; got $env:PROCESSOR_ARCHITECTURE" }
           node --version
           npm --version
@@ -51,7 +69,7 @@ jobs:
             $profile = Join-Path $env:METRO_LIVE_PROFILE_ROOT $platform
             if (-not (Test-Path $profile)) { throw "persistent profile missing: $platform" }
           }
-          Write-Host 'LIVE_RUNNER_READY os=windows11 arch=x64 profiles=3'
+          Write-Host "LIVE_RUNNER_READY os=$env:METRO_LIVE_OS arch=x64 profiles=3"
 
       - name: Install pinned live E2E harness
         shell: pwsh
@@ -64,14 +82,15 @@ jobs:
         run: |
           npm --prefix tools/live-e2e test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host 'LIVE_MESSENGER_E2E_OK telegram=ok vk=ok max=ok'
+          Write-Host "LIVE_MESSENGER_E2E_OK os=$env:METRO_LIVE_OS telegram=ok vk=ok max=ok"
 
       - name: Publish sanitized summary
         if: always()
         shell: pwsh
         run: |
-          "### Live messenger E2E" >> $env:GITHUB_STEP_SUMMARY
-          "- Windows 11 x64 persistent runner" >> $env:GITHUB_STEP_SUMMARY
+          "### Live messenger E2E — ${{ matrix.os_caption }}" >> $env:GITHUB_STEP_SUMMARY
+          "- ${{ matrix.os_caption }} x64 persistent runner" >> $env:GITHUB_STEP_SUMMARY
+          "- Runner label: ${{ matrix.runner_label }}" >> $env:GITHUB_STEP_SUMMARY
           "- Telegram / VK / MAX real authenticated client sessions" >> $env:GITHUB_STEP_SUMMARY
           "- Privacy mode: screenshots, videos and traces disabled" >> $env:GITHUB_STEP_SUMMARY
           "- No automatic real-money checkout/refund actions" >> $env:GITHUB_STEP_SUMMARY
