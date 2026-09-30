@@ -31,7 +31,7 @@ jobs:
       METRO_LIVE_TARGETS: 'C:\metrotherapy-e2e\live-targets.json'
       METRO_LIVE_BROWSER_CHANNEL: 'msedge'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-      METRO_LIVE_EXERCISE_AUDIO: ${{ inputs.exercise_audio == true && '1' || '0' }}
+      METRO_LIVE_EXERCISE_AUDIO: ${{ github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true && '1' || '0' }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -73,3 +73,4 @@ jobs:
           "- Telegram / VK / MAX real authenticated client sessions" >> $env:GITHUB_STEP_SUMMARY
           "- Privacy mode: screenshots, videos and traces disabled" >> $env:GITHUB_STEP_SUMMARY
           "- No automatic real-money checkout/refund actions" >> $env:GITHUB_STEP_SUMMARY
+          "- Full audio journey: $env:METRO_LIVE_EXERCISE_AUDIO" >> $env:GITHUB_STEP_SUMMARY
