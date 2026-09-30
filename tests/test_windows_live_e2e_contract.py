@@ -17,6 +17,7 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     assert "GITHUB_HOSTED_WINDOWS_ENABLED" in source
     assert "WINDOWS11_SELF_HOSTED_ENABLED" in source
     assert "github.event_name != 'pull_request'" in source
+    assert "github.ref == 'refs/heads/main'" in source
     assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
     assert "Windows 11 x64" in source
     assert source.count("scripts/all_user_scenario_gate.py") == 2
@@ -30,6 +31,8 @@ def test_messenger_e2e_requires_persistent_windows_11_x64_runner() -> None:
     assert "Windows 11" in source
     assert "PROCESSOR_ARCHITECTURE" in source
     assert "LIVE_MESSENGER_E2E_ENABLED" in source
+    assert "github.ref == 'refs/heads/main'" in source
+    assert "persist-credentials: false" in source
     assert "exercise_audio" in source
     assert "METRO_LIVE_EXERCISE_AUDIO" in source
     assert "github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true" in source
