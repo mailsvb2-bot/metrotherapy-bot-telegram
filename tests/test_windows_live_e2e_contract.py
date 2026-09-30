@@ -13,7 +13,7 @@ PACKAGE_JSON = ROOT / "tools" / "live-e2e" / "package.json"
 def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     source = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
 
-    assert "windows-2025" in source
+    assert "windows-latest" in source
     assert "WINDOWS11_SELF_HOSTED_ENABLED" in source
     assert "github.event_name != 'pull_request'" in source
     assert "github.ref == 'refs/heads/main'" in source
