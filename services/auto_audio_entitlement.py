@@ -163,7 +163,7 @@ def slot_time_for_user(user_id: int, slot: str) -> str | None:
                 FROM users AS u
                 LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
                 WHERE u.user_id=?
-                """
+                """,
                 (int(user_id),),
             ).fetchone()
     except sqlite3.Error:
