@@ -80,7 +80,7 @@ jobs:
           python scripts/coverage_gate.py 2>&1 | tee "$RUNNER_TEMP/coverage-gate.log"
 
       - name: Upload regression contour log
-        if: always()
+        if: ${{ failure() || vars.CI_SUCCESS_ARTIFACTS_ENABLED == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -89,7 +89,7 @@ jobs:
           path: ${{ runner.temp }}/regression-contour.log
 
       - name: Upload coverage reports
-        if: always()
+        if: ${{ failure() || vars.CI_SUCCESS_ARTIFACTS_ENABLED == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -213,7 +213,7 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/pip-audit.log"
 
       - name: Upload static analysis logs
-        if: always()
+        if: ${{ failure() || vars.CI_SUCCESS_ARTIFACTS_ENABLED == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -326,7 +326,7 @@ jobs:
           fi
 
       - name: Upload Postgres probe logs
-        if: always()
+        if: ${{ failure() || vars.CI_SUCCESS_ARTIFACTS_ENABLED == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
