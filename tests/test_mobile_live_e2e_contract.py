@@ -72,6 +72,8 @@ def test_mobile_preflight_requires_real_devices_and_three_messengers() -> None:
     assert "_probe_declared_physical_device" in source
     assert '("telegram", "vk", "max")' in source
     assert "Appium endpoint is not healthy" in source
+    assert 'payload["value"].get("ready") is not True' in source
+    assert "Appium endpoint is reachable but not ready" in source
     assert "mobile live config missing required device checks" in source
     assert "mobile live config has malformed device checks" in source
 
