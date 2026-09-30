@@ -83,8 +83,8 @@ def test_windows_bootstrap_installs_core_tools_and_labels_runner() -> None:
     assert 'Install-WingetPackage "Telegram.TelegramDesktop"' in source
     assert "metrotherapy-live-e2e,windows11-x64" in source
     assert "actions-runner-win-x64" in source
-    assert 'SecurityIdentifier("S-1-5-18")' in source
-    assert 'SecurityIdentifier("S-1-5-32-544")' in source
+    assert 'SecurityIdentifier]::new("S-1-5-18")' in source
+    assert 'SecurityIdentifier]::new("S-1-5-32-544")' in source
 
 
 def test_live_e2e_toolchain_is_pinned() -> None:
