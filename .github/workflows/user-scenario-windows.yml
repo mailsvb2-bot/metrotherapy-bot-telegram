@@ -83,7 +83,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows11-x64:
-    if: vars.WINDOWS11_SELF_HOSTED_ENABLED == '1' && github.event_name != 'pull_request'
+    if: vars.WINDOWS11_SELF_HOSTED_ENABLED == '1' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]
     timeout-minutes: 60
     name: all public journeys / Windows 11 x64 / py3.12
@@ -96,6 +96,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Prove Windows 11 x64 runtime
         shell: pwsh
