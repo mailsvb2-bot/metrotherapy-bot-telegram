@@ -7,6 +7,7 @@ LIVE_WORKFLOW = ROOT / ".github" / "workflows" / "live-messenger-e2e.yml"
 LIVE_CONFIG = ROOT / "tools" / "live-e2e" / "playwright.config.mjs"
 LIVE_SPEC = ROOT / "tools" / "live-e2e" / "tests" / "messenger-live.spec.mjs"
 BOOTSTRAP = ROOT / "scripts" / "bootstrap_windows_live_e2e.ps1"
+PACKAGE_JSON = ROOT / "tools" / "live-e2e" / "package.json"
 
 
 def test_windows_matrix_runs_canonical_and_full_suites() -> None:
@@ -25,6 +26,8 @@ def test_live_e2e_requires_persistent_windows_11_x64_runner() -> None:
     assert "Windows 11" in source
     assert "PROCESSOR_ARCHITECTURE" in source
     assert "LIVE_MESSENGER_E2E_ENABLED" in source
+    assert "exercise_audio" in source
+    assert "METRO_LIVE_EXERCISE_AUDIO" in source
 
 
 def test_live_e2e_does_not_upload_private_browser_artifacts() -> None:
@@ -51,6 +54,8 @@ def test_live_e2e_covers_all_three_real_messenger_surfaces() -> None:
     assert "Попробовать бесплатно" in source
     assert "demo_work" in source
     assert "Прослушал" in source
+    assert "TELEGRAM_SCORE_BUTTON_MISSING" in source
+    assert "Укажите местное время" in source
 
 
 def test_live_e2e_never_automates_real_money_or_refund_confirmation() -> None:
@@ -77,3 +82,17 @@ def test_windows_bootstrap_installs_core_tools_and_labels_runner() -> None:
     assert 'Install-WingetPackage "Telegram.TelegramDesktop"' in source
     assert "metrotherapy-live-e2e,windows11-x64" in source
     assert "actions-runner-win-x64" in source
+
+
+def test_live_e2e_toolchain_is_pinned() -> None:
+    source = PACKAGE_JSON.read_text(encoding="utf-8")
+
+    assert '"@playwright/test": "1.63.0"' in source
+
+
+def test_windows_matrix_parses_live_scripts_before_scenarios() -> None:
+    source = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
+
+    assert "node --check tools/live-e2e/seed-profiles.mjs" in source
+    assert "node --check tools/live-e2e/tests/messenger-live.spec.mjs" in source
+    assert "System.Management.Automation.Language.Parser" in source
