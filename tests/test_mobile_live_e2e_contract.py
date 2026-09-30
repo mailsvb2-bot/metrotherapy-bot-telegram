@@ -130,6 +130,9 @@ def test_harmony_can_use_native_command_driver_instead_of_android_emulation() ->
     assert "journey_command" in preflight
     assert 'elif driver == "command":' in journey
     assert "_run_command_driver" in journey
+    assert "native mobile journey evidence missing" in journey
+    assert "MOBILE_MESSENGER_OK target=" in journey
+    assert "stdout=subprocess.PIPE" in journey
 
 
 def test_mobile_live_python_files_parse() -> None:
