@@ -1,0 +1,122 @@
+param(
+    [string]$Repository = "https://github.com/mailsvb2-bot/metrotherapy-bot-telegram",
+    [string]$RunnerToken = "",
+    [string]$RunnerName = "metrotherapy-win11-live",
+    [string]$RunnerAccount = "",
+    [string]$RunnerPassword = "",
+    [string]$LiveHome = "C:\\metrotherapy-e2e"
+)
+
+$ErrorActionPreference = "Stop"
+
+function Assert-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run this script from an elevated PowerShell window."
+    }
+}
+
+function Install-WingetPackage([string]$Id) {
+    $existing = winget list --id $Id -e --source winget 2>$null
+    if ($LASTEXITCODE -eq 0 -and ($existing -join [Environment]::NewLine) -match [regex]::Escape($Id)) {
+        Write-Host "already installed: $Id"
+        return
+    }
+    & winget install --id $Id -e --source winget --silent --disable-pip-version-check --disable-interactivity --accept-package-agreements --accept-source-agreements
+    if ($LASTEXITCODE -ne 0) {
+        & winget install --id $Id -e --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
+    }
+    if ($LASTEXITCODE -ne 0) { throw "winget install failed: $Id" }
+}
+
+Assert-Administrator
+
+$os = Get-CimInstance Win32_OperatingSystem
+$arch = $env:PROCESSOR_ARCHITECTURE
+if ($os.Caption -notmatch "Windows 11") {
+    throw "Windows 11 x64 is required; detected: $($os.Caption)"
+}
+if ($arch -notin @("AMD64", "x86_64")) {
+    throw "x64 Windows is required; detected architecture: $arch"
+}
+
+New-Item -ItemType Directory -Force -Path $LiveHome | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $LiveHome "profiles") | Out-Null
+
+Install-WingetPackage "Git.Git"
+Install-WingetPackage "Python.Python.3.12"
+Install-WingetPackage "OpenJS.NodeJS.LTS"
+Install-WingetPackage "Telegram.TelegramDesktop"
+
+$edgeCandidates = @(
+    "$env:ProgramFiles(x86)\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+)
+$edge = $edgeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $edge) { throw "Microsoft Edge is required for the real-client web E2E lane." }
+
+$links = @{
+    "Telegram Web.lnk" = "https://web.telegram.org/k/"
+    "VK Messenger.lnk" = "https://vk.com/im"
+    "MAX Web.lnk" = "https://web.max.ru"
+}
+$desktop = [Environment]::GetFolderPath("Desktop")
+$ws = New-Object -ComObject WScript.Shell
+foreach ($entry in $links.GetEnumerator()) {
+    $shortcut = $ws.CreateShortcut((Join-Path $desktop $entry.Key))
+    $shortcut.TargetPath = $edge
+    $shortcut.Arguments = "--app=$($entry.Value)"
+    $shortcut.Save()
+}
+
+if ($RunnerAccount) {
+    $acl = Get-Acl $LiveHome
+    $rule = New-Object Security.AccessControl.FileSystemAccessRule($RunnerAccount, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
+    $acl.SetAccessRule($rule)
+    Set-Acl -Path $LiveHome -AclObject $acl
+}
+
+if (-not $RunnerToken) {
+    Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=0"
+    Write-Host "Obtain a one-hour runner registration token in GitHub Settings > Actions > Runners, then rerun with -RunnerToken."
+    exit 0
+}
+if (-not $RunnerAccount -or -not $RunnerPassword) {
+    throw "RunnerAccount and RunnerPassword are required so the runner service and persistent messenger profiles use the same Windows account."
+}
+
+$runnerDir = "C:\\actions-runner"
+New-Item -ItemType Directory -Force -Path $runnerDir | Out-Null
+$headers = @{ "User-Agent" = "Metrotherapy-Windows-Live-E2E" }
+$release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/actions/runner/releases/latest"
+$asset = $release.assets | Where-Object { $_.name -match "^actions-runner-win-x64-.*\.zip$" } | Select-Object -First 1
+if (-not $asset) { throw "Could not resolve the current GitHub Actions Windows x64 runner asset." }
+$zip = Join-Path $env:TEMP $asset.name
+Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile $zip
+
+Get-ChildItem $runnerDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+Expand-Archive -Path $zip -DestinationPath $runnerDir -Force
+Push-Location $runnerDir
+try {
+    $configArgs = @(
+        "--unattended",
+        "--replace",
+        "--url", $Repository,
+        "--token", $RunnerToken,
+        "--name", $RunnerName,
+        "--labels", "metrotherapy-live-e2e,windows11-x64",
+        "--work", "_work",
+        "--runasservice",
+        "--windowslogonaccount", $RunnerAccount,
+        "--windowslogonpassword", $RunnerPassword
+    )
+    & .\config.cmd @configArgs
+    if ($LASTEXITCODE -ne 0) { throw "GitHub runner registration failed." }
+} finally {
+    Pop-Location
+}
+
+Get-Service "actions.runner.*" | Start-Service
+Write-Host "WINDOWS_LIVE_E2E_MACHINE_READY runner_registered=1 live_home=$LiveHome"
+Write-Host "Next: sign in once as $RunnerAccount and run npm --prefix tools/live-e2e install, then npm --prefix tools/live-e2e run seed."
