@@ -47,7 +47,15 @@ def _load_config(target: str) -> dict[str, Any]:
 def _safe_command(command: list[str]) -> None:
     if not command or not all(isinstance(part, str) and part for part in command):
         raise RuntimeError("device check command must be a non-empty string array")
-    proc = subprocess.run(command, check=False)
+    proc = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"device check command failed: {shlex.join(command[:2])} exit={proc.returncode}")
 
@@ -409,10 +417,25 @@ def _run_command_driver(config: dict[str, Any], exercise_audio: bool) -> None:
     command = list(config["journey_command"])
     env = os.environ.copy()
     env["METRO_MOBILE_EXERCISE_AUDIO"] = "1" if exercise_audio else "0"
-    proc = subprocess.run(command, env=env, check=False)
+    proc = subprocess.run(
+        command,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"native mobile journey command failed: exit={proc.returncode}")
-    print(f"MOBILE_NATIVE_JOURNEY_OK target={config['target']} audio={int(exercise_audio)}")
+    output = proc.stdout or ""
+    target = str(config["target"])
+    for messenger_name in MESSENGERS:
+        marker = f"MOBILE_MESSENGER_OK target={target} messenger={messenger_name} audio={int(exercise_audio)}"
+        if marker not in output:
+            raise RuntimeError(f"native mobile journey evidence missing: messenger={messenger_name}")
+    print(f"MOBILE_NATIVE_JOURNEY_OK target={target} audio={int(exercise_audio)}")
 
 
 def main() -> int:
