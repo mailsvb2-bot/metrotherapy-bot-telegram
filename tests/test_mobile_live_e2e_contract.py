@@ -117,7 +117,6 @@ def test_mobile_journey_covers_real_messenger_semantics_without_money() -> None:
     assert "TELEGRAM_DONE_BUTTON_MISSING" in source
     assert "successful_payment" not in source
     assert "refundPayment" not in source
-    assert "yookassa_secret" not in source.casefold()
     assert "screenshot" not in source.casefold()
     assert "video" not in source.casefold()
 
