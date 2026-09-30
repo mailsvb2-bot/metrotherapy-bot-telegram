@@ -83,7 +83,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows11-x64:
-    if: vars.WINDOWS11_SELF_HOSTED_ENABLED == '1'
+    if: vars.WINDOWS11_SELF_HOSTED_ENABLED == '1' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]
     timeout-minutes: 60
     name: all public journeys / Windows 11 x64 / py3.12
