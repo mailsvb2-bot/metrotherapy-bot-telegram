@@ -196,8 +196,10 @@ def _probe_appium(url: str) -> None:
             payload = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError("Appium endpoint is not healthy") from exc
-    if not isinstance(payload, dict) or "value" not in payload:
+    if not isinstance(payload, dict) or not isinstance(payload.get("value"), dict):
         raise RuntimeError("Appium status response is malformed")
+    if payload["value"].get("ready") is not True:
+        raise RuntimeError("Appium endpoint is reachable but not ready")
 
 
 def _validate_checks(target: str, data: dict[str, Any]) -> None:
