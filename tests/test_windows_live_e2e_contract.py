@@ -100,7 +100,7 @@ def test_messenger_e2e_toolchain_is_pinned() -> None:
     assert '"@playwright/test": "1.63.0"' in source
 
 
-def test_windows_matrix_parses_live_scripts_before_scenarios() -> None:
+def test_windows_matrix_parses_messenger_scripts_before_scenarios() -> None:
     source = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
 
     assert "node --check tools/live-e2e/seed-profiles.mjs" in source
