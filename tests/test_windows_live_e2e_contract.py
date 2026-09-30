@@ -28,6 +28,7 @@ def test_live_e2e_requires_persistent_windows_11_x64_runner() -> None:
     assert "LIVE_MESSENGER_E2E_ENABLED" in source
     assert "exercise_audio" in source
     assert "METRO_LIVE_EXERCISE_AUDIO" in source
+    assert "github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true" in source
 
 
 def test_live_e2e_does_not_upload_private_browser_artifacts() -> None:
@@ -82,6 +83,8 @@ def test_windows_bootstrap_installs_core_tools_and_labels_runner() -> None:
     assert 'Install-WingetPackage "Telegram.TelegramDesktop"' in source
     assert "metrotherapy-live-e2e,windows11-x64" in source
     assert "actions-runner-win-x64" in source
+    assert 'SecurityIdentifier("S-1-5-18")' in source
+    assert 'SecurityIdentifier("S-1-5-32-544")' in source
 
 
 def test_live_e2e_toolchain_is_pinned() -> None:
