@@ -15,7 +15,6 @@ concurrency:
 
 jobs:
   hosted-windows:
-    if: vars.GITHUB_HOSTED_WINDOWS_ENABLED == '1'
     runs-on: windows-2025
     timeout-minutes: 45
     name: all public journeys / hosted windows-2025 x64 / py3.12
