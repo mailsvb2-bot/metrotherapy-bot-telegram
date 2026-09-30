@@ -7,6 +7,7 @@ from services.messenger.text_ui import handle_incoming_text
 import services.mood as mood
 from services.mood import create_session, find_pending_paid_session
 from services.auto_audio import _is_due_for_user
+from services.auto_audio_entitlement import slot_time_for_user
 from services.mood_text_flow import parse_score_text, find_pending_pre_session_id
 
 
@@ -55,6 +56,82 @@ def test_is_due_for_user_respects_quiet_hours_block():
     assert hm == '08:30'
     assert tz_name == 'UTC'
     assert due is False
+
+
+def test_auto_audio_does_not_invent_default_time_without_user_schedule(monkeypatch):
+    _migrate()
+    monkeypatch.setenv("TOKEN_ECONOMY_ENABLED", "1")
+    monkeypatch.setenv("TOKEN_ENFORCEMENT_MODE", "hard")
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO users(user_id, work_time, home_time) VALUES(?,?,?)",
+            (804, None, None),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO practice_wallets(user_id, available_tokens, reserved_tokens, used_tokens) "
+            "VALUES(?,?,?,?)",
+            (804, 3, 0, 0),
+        )
+
+    assert slot_time_for_user(804, "morning") is None
+    assert slot_time_for_user(804, "evening") is None
+    due, _tz_name, hm = _is_due_for_user(
+        804,
+        "evening",
+        datetime(2026, 4, 16, 19, 30, 1, tzinfo=timezone.utc),
+    )
+    assert due is False
+    assert hm is None
+
+
+def test_token_auto_audio_respects_explicit_delivery_mode(monkeypatch):
+    _migrate()
+    monkeypatch.setenv("TOKEN_ECONOMY_ENABLED", "1")
+    monkeypatch.setenv("TOKEN_ENFORCEMENT_MODE", "hard")
+    uid = 805
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO users(user_id, work_time, home_time) VALUES(?,?,?)",
+            (uid, "08:30", "19:30"),
+        )
+
+    def set_mode(mode: str) -> None:
+        with db() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_practice_preferences(user_id, delivery_mode, updated_at)
+                VALUES(?,?,CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    delivery_mode=excluded.delivery_mode,
+                    updated_at=CURRENT_TIMESTAMP
+                """.strip(),
+                (uid, mode),
+            )
+
+    set_mode("paused")
+    assert slot_time_for_user(uid, "morning") is None
+    assert slot_time_for_user(uid, "evening") is None
+
+    set_mode("morning_only")
+    assert slot_time_for_user(uid, "morning") == "08:30"
+    assert slot_time_for_user(uid, "evening") is None
+
+    set_mode("evening_only")
+    assert slot_time_for_user(uid, "morning") is None
+    assert slot_time_for_user(uid, "evening") == "19:30"
+
+    set_mode("both")
+    assert slot_time_for_user(uid, "morning") == "08:30"
+    assert slot_time_for_user(uid, "evening") == "19:30"
+
+    set_mode("single_daily")
+    assert slot_time_for_user(uid, "morning") == "08:30"
+    assert slot_time_for_user(uid, "evening") is None
+
+    with db() as conn:
+        conn.execute("UPDATE users SET work_time=NULL WHERE user_id=?", (uid,))
+    assert slot_time_for_user(uid, "morning") is None
+    assert slot_time_for_user(uid, "evening") == "19:30"
 
 
 def test_pending_paid_session_expires_with_context_window(monkeypatch):
