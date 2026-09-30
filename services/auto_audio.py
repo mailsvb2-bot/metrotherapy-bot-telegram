@@ -19,11 +19,10 @@ except ImportError:  # pragma: no cover
 else:
     TELEGRAM_API_ERROR = _TelegramAPIError
 
-from config.settings import settings
 from core.runtime_env import env_int
 from runtime.messenger_senders import MaxBotSender, TelegramBotSender, VkBotSender
 from services.audio_anchor import pick_for_slot
-from services.auto_audio_entitlement import eligible_user_ids, has_entitlement
+from services.auto_audio_entitlement import eligible_user_ids, has_entitlement, slot_time_for_user
 from services.auto_audio_recovery import acquire_delivery_lock
 from services.db import db, mark_delivery_once, unmark_delivery, was_delivered
 from services.delivery_preferences import DeliveryPolicyDecision, build_delivery_policy_decision
@@ -123,24 +122,13 @@ def _is_due_local_day(local_dt: datetime, hm: str) -> bool:
     return local_dt.date() == due_at.date() and local_dt >= due_at
 
 
-def _slot_time_for_user(uid: int, slot: str) -> str:
-    default_hm = settings.MORNING_TIME if slot == "morning" else settings.EVENING_TIME
-    default_hm = (default_hm or ("08:30" if slot == "morning" else "19:00")).strip()
-    try:
-        with db() as conn:
-            row = conn.execute(
-                "SELECT work_time, home_time FROM users WHERE user_id=?",
-                (int(uid),),
-            ).fetchone()
-    except sqlite3.Error:
-        row = None
-    if not row:
-        return default_hm
-    value = row["work_time"] if slot == "morning" else row["home_time"]
-    return (value or default_hm).strip()
+def _slot_time_for_user(uid: int, slot: str) -> str | None:
+    """Return only an explicitly configured, cadence-allowed auto-delivery time."""
+
+    return slot_time_for_user(int(uid), slot)
 
 
-def _is_due_for_user(uid: int, slot: str, now_utc: datetime) -> tuple[bool, str, str]:
+def _is_due_for_user(uid: int, slot: str, now_utc: datetime) -> tuple[bool, str, str | None]:
     """Point preflight for diagnostics and focused delivery probes.
 
     Bulk runtime delivery uses ``eligible_user_ids`` to avoid an N+1 entitlement
@@ -150,6 +138,8 @@ def _is_due_for_user(uid: int, slot: str, now_utc: datetime) -> tuple[bool, str,
 
     policy = build_delivery_policy_decision(int(uid), slot, now_utc=now_utc)
     hm = _slot_time_for_user(uid, slot)
+    if not hm:
+        return False, policy.timezone, None
     local_now = now_utc.astimezone(ZoneInfo(policy.timezone))
     if not has_entitlement(int(uid), slot):
         return False, policy.timezone, hm
@@ -167,6 +157,8 @@ def _collect_due_candidates(now_utc: datetime) -> list[DueCandidate]:
         for uid in eligible_user_ids(slot):
             policy = build_delivery_policy_decision(uid, slot, now_utc=now_utc)
             hm = _slot_time_for_user(uid, slot)
+            if not hm:
+                continue
             local_now = now_utc.astimezone(ZoneInfo(policy.timezone))
             scheduled_now = _is_due_local_day(local_now, hm)
             if not scheduled_now:

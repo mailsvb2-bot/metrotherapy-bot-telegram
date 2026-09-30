@@ -196,10 +196,16 @@ def test_auto_audio_entitlement_bulk_sources_and_failures(
     )
     assert auto_audio_entitlement.practice_wallet_user_ids() == []
 
+    token_candidates = [9, -910_001_061, -1_000_000_000, -899_999_999, 7, 9]
     monkeypatch.setattr(
         auto_audio_entitlement,
         "practice_wallet_user_ids",
-        lambda: [9, -910_001_061, -1_000_000_000, -899_999_999, 7, 9],
+        lambda: token_candidates,
+    )
+    monkeypatch.setattr(
+        auto_audio_entitlement,
+        "token_scheduled_user_ids",
+        lambda _slot: token_candidates,
     )
     assert auto_audio_entitlement.eligible_user_ids("morning") == [
         -1_000_000_000,
@@ -209,10 +215,16 @@ def test_auto_audio_entitlement_bulk_sources_and_failures(
     ]
 
     monkeypatch.setattr(auto_audio_entitlement, "token_economy_enabled", lambda: False)
+    legacy_candidates = [4, -910_001_111, 2, 4]
     monkeypatch.setattr(
         auto_audio_entitlement,
         "subscription_user_ids",
-        lambda _slot: [4, -910_001_111, 2, 4],
+        lambda _slot: legacy_candidates,
+    )
+    monkeypatch.setattr(
+        auto_audio_entitlement,
+        "configured_user_ids",
+        lambda _slot: legacy_candidates,
     )
     assert auto_audio_entitlement.eligible_user_ids("evening") == [2, 4]
 

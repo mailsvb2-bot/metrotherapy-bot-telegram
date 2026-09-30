@@ -4,6 +4,7 @@ import logging
 import sqlite3
 
 from services.db import db
+from services.practice_token_contract import normalize_delivery_mode
 from services.practice_tokens import enforcement_mode, token_economy_enabled
 from services.probe_ledger import is_synthetic_user_id
 from services.subscription import has_access
@@ -57,19 +58,156 @@ def practice_wallet_user_ids() -> list[int]:
         return []
 
 
+def configured_user_ids(slot: str) -> list[int]:
+    """Users who explicitly configured the requested automatic-delivery slot.
+
+    A global MORNING_TIME/EVENING_TIME default is an operator fallback, not user
+    consent. Automatic PRE prompts therefore require a non-empty per-user slot
+    time. Legacy subscription entitlement remains slot-specific on its own.
+    """
+
+    if slot not in {"morning", "evening"}:
+        return []
+    try:
+        with db() as conn:
+            if slot == "morning":
+                rows = conn.execute(
+                    """
+                    SELECT user_id
+                    FROM users
+                    WHERE NULLIF(TRIM(COALESCE(work_time,'')), '') IS NOT NULL
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT user_id
+                    FROM users
+                    WHERE NULLIF(TRIM(COALESCE(home_time,'')), '') IS NOT NULL
+                    """
+                ).fetchall()
+        return [int(row[0]) for row in rows]
+    except sqlite3.Error:
+        log.exception("explicit auto-audio schedule query failed")
+        return []
+
+
+def token_scheduled_user_ids(slot: str) -> list[int]:
+    """Users whose explicit time and token delivery mode allow this slot.
+
+    single_daily is deterministic: an explicitly configured morning slot wins;
+    if morning is not configured, an explicit evening slot is used. paused never
+    schedules automatic delivery.
+    """
+
+    if slot not in {"morning", "evening"}:
+        return []
+    try:
+        with db() as conn:
+            if slot == "morning":
+                rows = conn.execute(
+                    """
+                    SELECT u.user_id
+                    FROM users AS u
+                    LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
+                    WHERE NULLIF(TRIM(COALESCE(u.work_time,'')), '') IS NOT NULL
+                      AND COALESCE(NULLIF(TRIM(p.delivery_mode),''),'single_daily')
+                          IN ('single_daily','morning_only','both')
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT u.user_id
+                    FROM users AS u
+                    LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
+                    WHERE NULLIF(TRIM(COALESCE(u.home_time,'')), '') IS NOT NULL
+                      AND (
+                            COALESCE(NULLIF(TRIM(p.delivery_mode),''),'single_daily')
+                                IN ('evening_only','both')
+                         OR (
+                            COALESCE(NULLIF(TRIM(p.delivery_mode),''),'single_daily')='single_daily'
+                            AND NULLIF(TRIM(COALESCE(u.work_time,'')), '') IS NULL
+                         )
+                      )
+                    """
+                ).fetchall()
+        return [int(row[0]) for row in rows]
+    except sqlite3.Error:
+        log.exception("token auto-audio schedule query failed")
+        return []
+
+
+def slot_time_for_user(user_id: int, slot: str) -> str | None:
+    """Return an explicitly consented automatic-delivery time, never a global default."""
+
+    normalized_slot = "morning" if str(slot) == "morning" else "evening"
+    try:
+        with db() as conn:
+            row = conn.execute(
+                """
+                SELECT u.work_time, u.home_time, p.delivery_mode
+                FROM users AS u
+                LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
+                WHERE u.user_id=?
+                """,
+                (int(user_id),),
+            ).fetchone()
+    except sqlite3.Error:
+        log.exception("auto-audio slot schedule lookup failed")
+        return None
+    if row is None:
+        return None
+
+    work_time = str(row["work_time"] or "").strip()
+    home_time = str(row["home_time"] or "").strip()
+    requested = work_time if normalized_slot == "morning" else home_time
+    if not requested:
+        return None
+
+    if not token_economy_enabled() or enforcement_mode() == "off":
+        return requested
+
+    mode = normalize_delivery_mode(str(row["delivery_mode"] or "single_daily"))
+    if mode == "paused":
+        return None
+    if mode == "morning_only":
+        return requested if normalized_slot == "morning" else None
+    if mode == "evening_only":
+        return requested if normalized_slot == "evening" else None
+    if mode == "both":
+        return requested
+    if normalized_slot == "morning":
+        return requested
+    return requested if not work_time else None
+
+
 def eligible_user_ids(slot: str) -> list[int]:
     """Bulk source of truth for automatic PRE prompts.
 
+    Automatic delivery requires both paid entitlement and an explicit user
+    schedule. Token-based access additionally respects the configured cadence.
     Synthetic probe identities intentionally receive real test entitlements during
-    production verification. They must never become runtime delivery candidates,
-    otherwise the one-second scheduler races probe cleanup and recreates rows.
+    production verification and must never become runtime delivery candidates.
     """
+
+    if slot not in {"morning", "evening"}:
+        return []
 
     if token_economy_enabled() and enforcement_mode() != "off":
         source = practice_wallet_user_ids()
+        scheduled = set(token_scheduled_user_ids(slot))
     else:
         source = subscription_user_ids(slot)
-    return sorted({int(uid) for uid in source if not is_synthetic_user_id(int(uid))})
+        scheduled = set(configured_user_ids(slot))
+
+    return sorted(
+        {
+            int(uid)
+            for uid in source
+            if int(uid) in scheduled and not is_synthetic_user_id(int(uid))
+        }
+    )
 
 
 def has_entitlement(user_id: int, slot: str) -> bool:
