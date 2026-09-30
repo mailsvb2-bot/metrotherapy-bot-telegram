@@ -25,11 +25,21 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     assert source.count("python -m pytest -q -p no:cacheprovider") == 2
 
 
-def test_messenger_e2e_requires_persistent_windows_11_x64_runner() -> None:
+def test_messenger_e2e_is_two_independent_windows_10_and_11_jobs() -> None:
     source = LIVE_WORKFLOW.read_text(encoding="utf-8")
 
-    assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
-    assert "Windows 11" in source
+    assert "strategy:" in source
+    assert "fail-fast: false" in source
+    assert "max-parallel: 2" in source
+    assert "os_key: windows10" in source
+    assert "os_caption: Windows 10" in source
+    assert "runner_label: metrotherapy-win10-live" in source
+    assert "os_key: windows11" in source
+    assert "os_caption: Windows 11" in source
+    assert "runner_label: metrotherapy-win11-live" in source
+    assert "- ${{ matrix.runner_label }}" in source
+    assert "Get-CimInstance Win32_OperatingSystem" in source
+    assert "[regex]::Escape($expected)" in source
     assert "PROCESSOR_ARCHITECTURE" in source
     assert "LIVE_MESSENGER_E2E_ENABLED" in source
     assert "github.ref == 'refs/heads/main'" in source
@@ -82,14 +92,19 @@ def test_messenger_e2e_never_automates_real_money_or_refund_confirmation() -> No
         assert token not in source
 
 
-def test_windows_bootstrap_installs_core_tools_and_labels_runner() -> None:
+def test_windows_bootstrap_supports_and_labels_both_os_versions() -> None:
     source = BOOTSTRAP.read_text(encoding="utf-8")
 
+    assert '[ValidateSet("10", "11")]' in source
+    assert '[string]$WindowsVersion = "11"' in source
+    assert '$expectedCaption = "Windows $WindowsVersion"' in source
+    assert '$runnerLabel = "metrotherapy-win$WindowsVersion-live"' in source
+    assert '$versionLabel = "windows$WindowsVersion-x64"' in source
     assert 'Install-WingetPackage "Git.Git"' in source
     assert 'Install-WingetPackage "Python.Python.3.12"' in source
     assert 'Install-WingetPackage "OpenJS.NodeJS.LTS"' in source
     assert 'Install-WingetPackage "Telegram.TelegramDesktop"' in source
-    assert "metrotherapy-live-e2e,windows11-x64" in source
+    assert '"--labels", "metrotherapy-live-e2e,$runnerLabel,$versionLabel"' in source
     assert "actions-runner-win-x64" in source
     assert 'SecurityIdentifier]::new("S-1-5-18")' in source
     assert 'SecurityIdentifier]::new("S-1-5-32-544")' in source
