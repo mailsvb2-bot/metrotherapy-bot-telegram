@@ -38,9 +38,14 @@ function Protect-LiveHome([string]$PathValue, [string]$Account) {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
     $inherit = "ContainerInherit,ObjectInherit"
-    foreach ($principal in @($Account, "SYSTEM", "BUILTIN\Administrators")) {
+    $identities = @(
+        [Security.Principal.NTAccount]::new($Account),
+        [Security.Principal.SecurityIdentifier]::new("S-1-5-18"),
+        [Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+    )
+    foreach ($identity in $identities) {
         $rule = New-Object Security.AccessControl.FileSystemAccessRule(
-            $principal,
+            $identity,
             "FullControl",
             $inherit,
             "None",
