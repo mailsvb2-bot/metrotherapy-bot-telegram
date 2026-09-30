@@ -52,6 +52,24 @@ jobs:
           "TMP=$env:RUNNER_TEMP\pytest-tmp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "METRO_DATA_DIR=$env:RUNNER_TEMP\metro-data" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Validate Windows live E2E scripts
+        shell: pwsh
+        run: |
+          node --version
+          node --check tools/live-e2e/seed-profiles.mjs
+          node --check tools/live-e2e/tests/messenger-live.spec.mjs
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/bootstrap_windows_live_e2e.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            throw "PowerShell bootstrap parse failed"
+          }
+
       - name: Install hash-locked dependencies
         shell: pwsh
         run: |
