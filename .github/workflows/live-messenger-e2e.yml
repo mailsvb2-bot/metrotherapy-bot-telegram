@@ -2,6 +2,12 @@ name: Live Messenger E2E
 
 on:
   workflow_dispatch:
+    inputs:
+      exercise_audio:
+        description: 'Run the finite real audio demo journey in Telegram/VK/MAX'
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
   schedule:
@@ -25,6 +31,7 @@ jobs:
       METRO_LIVE_TARGETS: 'C:\metrotherapy-e2e\live-targets.json'
       METRO_LIVE_BROWSER_CHANNEL: 'msedge'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      METRO_LIVE_EXERCISE_AUDIO: ${{ inputs.exercise_audio == true && '1' || '0' }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
