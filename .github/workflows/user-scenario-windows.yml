@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   hosted-windows:
-    runs-on: windows-2025
+    runs-on: windows-latest
     timeout-minutes: 45
-    name: all public journeys / hosted windows-2025 x64 / py3.12
+    name: all public journeys / hosted Windows x64 / py3.12
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       LOAD_DOTENV: '0'
