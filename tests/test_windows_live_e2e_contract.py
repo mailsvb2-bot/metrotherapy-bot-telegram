@@ -16,6 +16,7 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     assert "windows-2025" in source
     assert "GITHUB_HOSTED_WINDOWS_ENABLED" in source
     assert "WINDOWS11_SELF_HOSTED_ENABLED" in source
+    assert "github.event_name != 'pull_request'" in source
     assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
     assert "Windows 11 x64" in source
     assert source.count("scripts/all_user_scenario_gate.py") == 2
