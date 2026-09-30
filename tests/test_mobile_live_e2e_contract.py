@@ -9,7 +9,7 @@ JOURNEY = ROOT / "scripts" / "mobile_live_journey.py"
 SUMMARY = ROOT / "scripts" / "mobile_live_summary.py"
 
 
-def test_mobile_live_workflow_separates_required_and_optional_device_tiers() -> None:
+def test_mobile_device_workflow_separates_required_and_optional_tiers() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
 
     assert "required-mobile:" in source
@@ -40,7 +40,7 @@ def test_mobile_live_workflow_separates_required_and_optional_device_tiers() -> 
     assert source.count("python scripts/mobile_live_summary.py") == 2
 
 
-def test_mobile_live_jobs_are_independent_and_never_run_on_pull_requests() -> None:
+def test_mobile_device_jobs_are_independent_and_never_run_on_pull_requests() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
 
     assert "pull_request:" not in source
@@ -134,6 +134,6 @@ def test_harmony_can_use_native_command_driver_instead_of_android_emulation() ->
     assert "stdout=subprocess.PIPE" in journey
 
 
-def test_mobile_live_python_files_parse() -> None:
+def test_mobile_device_python_files_parse() -> None:
     for path in (PREFLIGHT, JOURNEY, SUMMARY):
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
