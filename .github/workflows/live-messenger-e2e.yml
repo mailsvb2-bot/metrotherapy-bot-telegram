@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   real-client-journeys:
-    if: github.event_name == 'workflow_dispatch' || vars.LIVE_MESSENGER_E2E_ENABLED == '1'
+    if: (github.event_name == 'workflow_dispatch' || vars.LIVE_MESSENGER_E2E_ENABLED == '1') && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]
     timeout-minutes: 35
     env:
@@ -35,6 +35,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Prove persistent Windows 11 x64 runner
         shell: pwsh
