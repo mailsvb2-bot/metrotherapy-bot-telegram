@@ -138,19 +138,6 @@ def token_scheduled_user_ids(slot: str) -> list[int]:
         return []
 
 
-def _row_value(row: object, key: str, index: int) -> object | None:
-    try:
-        keys = row.keys()  # type: ignore[attr-defined]
-    except AttributeError:
-        keys = ()
-    if key in keys:
-        return row[key]  # type: ignore[index]
-    try:
-        return row[index]  # type: ignore[index]
-    except (IndexError, KeyError, TypeError):
-        return None
-
-
 def slot_time_for_user(user_id: int, slot: str) -> str | None:
     """Return an explicitly consented automatic-delivery time, never a global default."""
 
@@ -172,8 +159,8 @@ def slot_time_for_user(user_id: int, slot: str) -> str | None:
     if row is None:
         return None
 
-    work_time = str(_row_value(row, "work_time", 0) or "").strip()
-    home_time = str(_row_value(row, "home_time", 1) or "").strip()
+    work_time = str(row["work_time"] or "").strip()
+    home_time = str(row["home_time"] or "").strip()
     requested = work_time if normalized_slot == "morning" else home_time
     if not requested:
         return None
@@ -181,7 +168,7 @@ def slot_time_for_user(user_id: int, slot: str) -> str | None:
     if not token_economy_enabled() or enforcement_mode() == "off":
         return requested
 
-    mode = normalize_delivery_mode(str(_row_value(row, "delivery_mode", 2) or "single_daily"))
+    mode = normalize_delivery_mode(str(row["delivery_mode"] or "single_daily"))
     if mode == "paused":
         return None
     if mode == "morning_only":
@@ -190,11 +177,9 @@ def slot_time_for_user(user_id: int, slot: str) -> str | None:
         return requested if normalized_slot == "evening" else None
     if mode == "both":
         return requested
-    if mode == "single_daily":
-        if normalized_slot == "morning":
-            return requested
-        return requested if not work_time else None
-    return None
+    if normalized_slot == "morning":
+        return requested
+    return requested if not work_time else None
 
 
 def eligible_user_ids(slot: str) -> list[int]:
