@@ -44,11 +44,11 @@ A passing mobile live job must use a real connected device. Emulator/simulator c
 
 Transport proof is fail-closed:
 
-- Android, Fire OS and ChromeOS Android runtime: `adb`;
-- iPhone/iPad: `xcrun xctrace list devices` on a macOS self-hosted runner;
-- HarmonyOS: `hdc`.
+- Android, Fire OS and ChromeOS Android runtime: `adb`; canonical live evidence rejects `emulator-*` serials and devices reporting `ro.kernel.qemu=1`;
+- iPhone/iPad: `xcrun xctrace list devices` on a macOS self-hosted runner; the configured UDID must appear before the `== Simulators ==` section;
+- HarmonyOS: `hdc` plus a runner-local `physical_device` proof command appropriate for the Huawei hardware/DevEco environment.
 
-The configured physical device UDID must be visible to the corresponding transport before a journey starts.
+The configured physical device UDID must be visible to the corresponding transport before a journey starts. Simulator/emulator-only evidence is deliberately rejected.
 
 ## Automation drivers
 
