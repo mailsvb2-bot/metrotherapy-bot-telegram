@@ -64,6 +64,12 @@ def test_mobile_preflight_requires_real_devices_and_three_messengers() -> None:
     assert '"adb"' in source
     assert '"xctrace"' in source
     assert '"hdc"' in source
+    assert 'udid.startswith("emulator-")' in source
+    assert '"ro.kernel.qemu"' in source
+    assert '"== Simulators =="' in source
+    assert "physical-device section" in source
+    assert '"physical_device"' in source
+    assert "_probe_declared_physical_device" in source
     assert '("telegram", "vk", "max")' in source
     assert "Appium endpoint is not healthy" in source
     assert "mobile live config missing required device checks" in source
