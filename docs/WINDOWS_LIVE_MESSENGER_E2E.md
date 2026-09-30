@@ -4,7 +4,7 @@ This lane complements the hermetic all-user-scenario gate. It uses real authenti
 
 ## What is automated
 
-The live lane exercises the production bot through each real messenger surface:
+The recurring live lane exercises the production bot through each real messenger surface without consuming finite demo inventory:
 
 - start/main menu;
 - settings;
@@ -13,12 +13,9 @@ The live lane exercises the production bot through each real messenger surface:
 - weather;
 - tariff catalogue without completing a payment;
 - gift entry without creating a paid order;
-- full-route entry;
-- free demo route;
-- pre-score;
-- real audio delivery;
-- listened/done transition;
-- post-score.
+- full-route entry.
+
+A manual dispatch with `exercise_audio=true` additionally runs the finite end-to-end audio journey in all three messengers. Telegram follows its real callback contract: choose demo route, enter a near-future local delivery time, wait for the production scheduler, click the PRE score button, receive the real audio, click `Прослушал`, then click the POST score button. VK/MAX use their public text/button contracts for the same semantic journey.
 
 The destructive and monetary matrix remains hermetic: Stars/YooKassa charge/refund, gift settlement, concurrency, retry/idempotency, account linking races, privacy erasure and failure injection are executed by `scripts/all_user_scenario_gate.py` and the full pytest suite on clean Windows runners. The live lane never spends real money or performs automatic refunds.
 
@@ -68,7 +65,7 @@ Production identities currently proved by provider audit evidence:
 
 The workflow is `.github/workflows/live-messenger-e2e.yml`.
 
-Manual dispatch always attempts the live lane. Scheduled and push runs execute only when repository variable `LIVE_MESSENGER_E2E_ENABLED` equals `1`. This prevents a missing/offline self-hosted runner from blocking normal development before the machine is provisioned.
+Manual dispatch always attempts the live lane. Set the `exercise_audio` input only for an intentional finite audio proof. Scheduled and push runs execute only when repository variable `LIVE_MESSENGER_E2E_ENABLED` equals `1`; they run the non-destructive public journey only. This prevents a missing/offline self-hosted runner from blocking normal development before the machine is provisioned and prevents nightly CI from repeatedly consuming demo state.
 
 ## Privacy and safety
 
