@@ -22,7 +22,7 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     assert source.count("python -m pytest -q -p no:cacheprovider") == 2
 
 
-def test_live_e2e_requires_persistent_windows_11_x64_runner() -> None:
+def test_messenger_e2e_requires_persistent_windows_11_x64_runner() -> None:
     source = LIVE_WORKFLOW.read_text(encoding="utf-8")
 
     assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
@@ -34,7 +34,7 @@ def test_live_e2e_requires_persistent_windows_11_x64_runner() -> None:
     assert "github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true" in source
 
 
-def test_live_e2e_does_not_upload_private_browser_artifacts() -> None:
+def test_messenger_e2e_does_not_upload_private_browser_artifacts() -> None:
     workflow = LIVE_WORKFLOW.read_text(encoding="utf-8")
     config = LIVE_CONFIG.read_text(encoding="utf-8")
 
@@ -44,7 +44,7 @@ def test_live_e2e_does_not_upload_private_browser_artifacts() -> None:
     assert "trace: 'off'" in config
 
 
-def test_live_e2e_covers_all_three_real_messenger_surfaces() -> None:
+def test_messenger_e2e_covers_all_three_real_messenger_surfaces() -> None:
     source = LIVE_SPEC.read_text(encoding="utf-8")
 
     assert "['telegram', 'vk', 'max']" in source
@@ -62,7 +62,7 @@ def test_live_e2e_covers_all_three_real_messenger_surfaces() -> None:
     assert "Укажите местное время" in source
 
 
-def test_live_e2e_never_automates_real_money_or_refund_confirmation() -> None:
+def test_messenger_e2e_never_automates_real_money_or_refund_confirmation() -> None:
     source = LIVE_SPEC.read_text(encoding="utf-8").casefold()
 
     forbidden = (
@@ -90,7 +90,7 @@ def test_windows_bootstrap_installs_core_tools_and_labels_runner() -> None:
     assert 'SecurityIdentifier]::new("S-1-5-32-544")' in source
 
 
-def test_live_e2e_toolchain_is_pinned() -> None:
+def test_messenger_e2e_toolchain_is_pinned() -> None:
     source = PACKAGE_JSON.read_text(encoding="utf-8")
 
     assert '"@playwright/test": "1.63.0"' in source
