@@ -282,11 +282,11 @@ def _timezone_name(source: str) -> str:
 
 
 def _local_hhmm(zone: str, minutes: int) -> str:
-    try:
-        from zoneinfo import ZoneInfo
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+    try:
         now = dt.datetime.now(tz=ZoneInfo(zone))
-    except Exception:
+    except (ZoneInfoNotFoundError, ValueError):
         now = dt.datetime.now(dt.timezone.utc)
     return (now + dt.timedelta(minutes=minutes)).strftime("%H:%M")
 
