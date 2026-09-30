@@ -14,9 +14,12 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     source = WINDOWS_WORKFLOW.read_text(encoding="utf-8")
 
     assert "windows-2025" in source
-    assert "windows-11-arm" in source
-    assert "scripts/all_user_scenario_gate.py" in source
-    assert "python -m pytest -q -p no:cacheprovider" in source
+    assert "GITHUB_HOSTED_WINDOWS_ENABLED" in source
+    assert "WINDOWS11_SELF_HOSTED_ENABLED" in source
+    assert "runs-on: [self-hosted, Windows, X64, metrotherapy-live-e2e]" in source
+    assert "Windows 11 x64" in source
+    assert source.count("scripts/all_user_scenario_gate.py") == 2
+    assert source.count("python -m pytest -q -p no:cacheprovider") == 2
 
 
 def test_live_e2e_requires_persistent_windows_11_x64_runner() -> None:
