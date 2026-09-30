@@ -6,6 +6,7 @@ const LIVE_HOME = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
 const TARGETS_FILE = process.env.METRO_LIVE_TARGETS || path.join(LIVE_HOME, 'live-targets.json');
 const PROFILE_ROOT = process.env.METRO_LIVE_PROFILE_ROOT || path.join(LIVE_HOME, 'profiles');
 const BROWSER_CHANNEL = process.env.METRO_LIVE_BROWSER_CHANNEL || 'msedge';
+const EXERCISE_AUDIO = process.env.METRO_LIVE_EXERCISE_AUDIO === '1';
 
 function readTargets() {
   if (!fs.existsSync(TARGETS_FILE)) {
@@ -14,7 +15,7 @@ function readTargets() {
   const parsed = JSON.parse(fs.readFileSync(TARGETS_FILE, 'utf8'));
   for (const platform of ['telegram', 'vk', 'max']) {
     if (!parsed?.[platform]?.url) {
-      throw new Error(`LIVE_E2E_NOT_BOOTSTRAPPED: missing target URL for ${platform}`);
+      throw new Error('LIVE_E2E_NOT_BOOTSTRAPPED: missing target URL for ' + platform);
     }
   }
   return parsed;
@@ -76,7 +77,7 @@ async function waitForNewFragment(page, before, fragments, timeoutMs = 45_000) {
     }
     await page.waitForTimeout(750);
   }
-  throw new Error(`LIVE_REPLY_TIMEOUT: expected one of ${fragments.join(' | ')}`);
+  throw new Error('LIVE_REPLY_TIMEOUT: expected one of ' + fragments.join(' | '));
 }
 
 async function sendText(page, text) {
@@ -121,7 +122,7 @@ async function resetToMenu(page) {
   await waitForNewFragment(page, before, ['Главное меню', 'Метротерап', 'бесплатная практика']);
 }
 
-async function runPublicJourney(page) {
+async function runSafePublicJourney(page) {
   await resetToMenu(page);
 
   await action(page, ['🧠 Настройки', 'Настройки'], 'settings', ['Настройки канала']);
@@ -144,36 +145,95 @@ async function runPublicJourney(page) {
 
   await action(page, ['🔐 Полный маршрут', 'Полный маршрут'], 'full', ['Полный маршрут']);
   await resetToMenu(page);
+}
 
+function lastTimezoneName(text) {
+  const matches = [...String(text || '').matchAll(/Часовой пояс:\s*([A-Za-z_+-]+\/[A-Za-z_+-]+)/g)];
+  return matches.length ? matches[matches.length - 1][1] : 'Europe/Moscow';
+}
+
+function hhmmInZone(zone, plusMinutes) {
+  const target = new Date(Date.now() + plusMinutes * 60_000);
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: zone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(target);
+  const hour = parts.find((part) => part.type === 'hour')?.value;
+  const minute = parts.find((part) => part.type === 'minute')?.value;
+  if (!hour || !minute) throw new Error('LIVE_TIMEZONE_FORMAT_FAILED');
+  return hour + ':' + minute;
+}
+
+async function chooseScore(page, platform, value) {
+  if (platform === 'telegram') {
+    const clicked = await clickVisibleLabel(page, [String(value)]);
+    if (!clicked) throw new Error('TELEGRAM_SCORE_BUTTON_MISSING');
+    return;
+  }
+  await sendText(page, String(value));
+}
+
+async function confirmDone(page, platform) {
+  const clicked = await clickVisibleLabel(page, ['✅ Прослушал', 'Прослушал']);
+  if (clicked) return;
+  if (platform === 'telegram') throw new Error('TELEGRAM_DONE_BUTTON_MISSING');
+  await sendText(page, 'done');
+}
+
+async function runAudioJourney(page, platform) {
+  await resetToMenu(page);
   await action(
     page,
     ['🌿 Попробовать бесплатно', '🟢 Сначала бесплатная практика', 'Попробовать бесплатно'],
     'demo',
     ['Бесплатная практика'],
   );
-  await action(
-    page,
-    ['🚗 Практика на утро / дорогу', 'Практика на утро / дорогу'],
-    'demo_work',
-    ['оцените состояние', 'Перед'],
-  );
+
+  if (platform === 'telegram') {
+    await action(
+      page,
+      ['🚗 Практика на утро / дорогу', 'Практика на утро / дорогу'],
+      'demo_work',
+      ['Укажите местное время'],
+    );
+    const zone = lastTimezoneName(await bodyText(page));
+    const sendAt = hhmmInZone(zone, 2);
+    let before = await bodyText(page);
+    await sendText(page, sendAt);
+    await waitForNewFragment(page, before, ['пришлю демо-транс', 'напомню']);
+    before = await bodyText(page);
+    await waitForNewFragment(
+      page,
+      before,
+      ['оцените своё состояние', 'Перед прослушиванием', 'оцените состояние'],
+      240_000,
+    );
+  } else {
+    await action(
+      page,
+      ['🚗 Практика на утро / дорогу', 'Практика на утро / дорогу'],
+      'demo_work',
+      ['оцените состояние', 'Перед'],
+    );
+  }
 
   let before = await bodyText(page);
-  await sendText(page, '0');
-  await waitForNewFragment(page, before, ['аудио', 'аудиотранс', 'Прослушал'], 60_000);
+  await chooseScore(page, platform, 0);
+  await waitForNewFragment(page, before, ['аудио', 'аудиотранс', 'Прослушал'], 90_000);
 
   before = await bodyText(page);
-  const clickedDone = await clickVisibleLabel(page, ['✅ Прослушал', 'Прослушал']);
-  if (!clickedDone) await sendText(page, 'done');
-  await waitForNewFragment(page, before, ['ПОСЛЕ', 'после прослушивания']);
+  await confirmDone(page, platform);
+  await waitForNewFragment(page, before, ['ПОСЛЕ', 'после прослушивания'], 60_000);
 
   before = await bodyText(page);
-  await sendText(page, '0');
-  await waitForNewFragment(page, before, ['сохранил', 'изменение состояния', 'Главное меню']);
+  await chooseScore(page, platform, 0);
+  await waitForNewFragment(page, before, ['сохранил', 'изменение состояния', 'Главное меню'], 60_000);
 }
 
 for (const platform of ['telegram', 'vk', 'max']) {
-  test(`live ${platform}: real client public journey`, async () => {
+  test('live ' + platform + ': real client public journey', async () => {
     const targets = readTargets();
     const profileDir = path.join(PROFILE_ROOT, platform);
     fs.mkdirSync(profileDir, { recursive: true });
@@ -189,9 +249,10 @@ for (const platform of ['telegram', 'vk', 'max']) {
       const page = pages[0] || await context.newPage();
       await page.goto(targets[platform].url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
       await composer(page);
-      await runPublicJourney(page);
+      await runSafePublicJourney(page);
+      if (EXERCISE_AUDIO) await runAudioJourney(page, platform);
       await expect(page.locator('body')).toBeVisible();
-      console.log(`LIVE_MESSENGER_OK platform=${platform}`);
+      console.log('LIVE_MESSENGER_OK platform=' + platform + ' audio=' + Number(EXERCISE_AUDIO));
     } finally {
       await context.close();
     }
