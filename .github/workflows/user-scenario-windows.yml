@@ -56,14 +56,21 @@ jobs:
           node --check tools/live-e2e/tests/messenger-live.spec.mjs
           $tokens = $null
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/bootstrap_windows_live_e2e.ps1"),
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            throw "PowerShell bootstrap parse failed"
+          foreach ($script in @(
+            "scripts/bootstrap_windows_live_e2e.ps1",
+            "scripts/bootstrap_android_live_e2e.ps1"
+          )) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script :: $($_.Message)" }
+              throw "PowerShell bootstrap parse failed: $script"
+            }
           }
 
       - name: Install hash-locked dependencies
@@ -123,14 +130,21 @@ jobs:
           node --check tools/live-e2e/tests/messenger-live.spec.mjs
           $tokens = $null
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/bootstrap_windows_live_e2e.ps1"),
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            throw "PowerShell bootstrap parse failed"
+          foreach ($script in @(
+            "scripts/bootstrap_windows_live_e2e.ps1",
+            "scripts/bootstrap_android_live_e2e.ps1"
+          )) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script :: $($_.Message)" }
+              throw "PowerShell bootstrap parse failed: $script"
+            }
           }
 
       - name: Install hash-locked dependencies
