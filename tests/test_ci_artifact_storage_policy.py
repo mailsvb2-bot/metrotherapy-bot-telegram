@@ -13,14 +13,32 @@ WORKFLOWS = (
 POLICY = "if: ${{ failure() || vars.CI_SUCCESS_ARTIFACTS_ENABLED == '1' }}"
 
 
-def _upload_blocks(source: str) -> list[str]:
+def _step_blocks(source: str) -> list[str]:
+    """Return complete top-level GitHub Actions step blocks.
+
+    A fixed line window around an action is unsafe: a neighbouring step can
+    contain its own `if:` expression and produce false positives. Step
+    boundaries are part of the workflow structure, so tests must respect them.
+    """
     lines = source.splitlines()
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("      - ") and not line.startswith("        ")
+    ]
     blocks: list[str] = []
-    for index, line in enumerate(lines):
-        if "uses: actions/upload-artifact@" not in line:
-            continue
-        blocks.append("\n".join(lines[max(0, index - 5) : index + 12]))
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(lines)
+        blocks.append("\n".join(lines[start:end]))
     return blocks
+
+
+def _upload_blocks(source: str) -> list[str]:
+    return [
+        block
+        for block in _step_blocks(source)
+        if "uses: actions/upload-artifact@" in block
+    ]
 
 
 def test_diagnostic_artifacts_are_failure_first() -> None:
