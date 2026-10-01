@@ -25,7 +25,7 @@ def test_android_bootstrap_pins_current_appium_stack_and_adapts_old_android() ->
     assert '$UiAutomator2ModernVersion = "8.7.0"' in source
     assert '"uiautomator2@5"' in source
     assert "if ($Api -ge 26)" in source
-    assert "driver doctor" in source
+    assert '@("driver", "doctor", "uiautomator2")' in source
     assert "Node.js 22" in source
 
 
