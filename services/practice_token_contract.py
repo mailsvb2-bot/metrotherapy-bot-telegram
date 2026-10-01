@@ -95,15 +95,24 @@ BOTH_RU = "\u0443\u0442\u0440\u043e + \u0432\u0435\u0447\u0435\u0440"
 PAUSE_RU = "\u043f\u0430\u0443\u0437\u0430"
 
 
-def normalize_delivery_mode(raw: str | None) -> str:
-    value = (raw or "").strip().casefold().replace("\u0451", "\u0435")
+def parse_delivery_mode(raw: str | None) -> str | None:
+    """Strictly parse user/config input into a canonical delivery mode.
+
+    Unknown non-empty values return None so user-facing callers can fail closed
+    instead of silently turning a typo into the default rhythm.
+    """
+
+    value = " ".join((raw or "").strip().casefold().replace("\u0451", "\u0435").split())
     aliases = {
         "": "single_daily",
         "1": "single_daily",
+        "1 в день": "single_daily",
+        "daily": "single_daily",
         "single": "single_daily",
         "single_daily": "single_daily",
         "one": "single_daily",
         "once": "single_daily",
+        "одна": "single_daily",
         "morning": "morning_only",
         "morning_only": "morning_only",
         MORNING_RU: "morning_only",
@@ -113,14 +122,20 @@ def normalize_delivery_mode(raw: str | None) -> str:
         EVENING_RU: "evening_only",
         EVENING_ONLY_RU: "evening_only",
         "both": "both",
+        "оба": "both",
         MORNING_RU + " " + EVENING_RU: "both",
         MORNING_RU + "+" + EVENING_RU: "both",
         BOTH_RU: "both",
         "pause": "paused",
         "paused": "paused",
+        "off": "paused",
         PAUSE_RU: "paused",
     }
-    return aliases.get(value, "single_daily")
+    return aliases.get(value)
+
+
+def normalize_delivery_mode(raw: str | None) -> str:
+    return parse_delivery_mode(raw) or "single_daily"
 
 
 def daily_practice_cost(mode: str) -> int:
