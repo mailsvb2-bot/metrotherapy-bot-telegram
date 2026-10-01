@@ -12,6 +12,7 @@ from keyboards.inline import (
     kb_main,
     kb_mood_done,
     kb_mood_scale,
+    kb_practice_rhythm,
     kb_ref_bonus_actions,
     kb_sales_offer,
     kb_settings_locked,
@@ -176,8 +177,13 @@ def full_route_keyboard_json() -> str:
     return _keyboard([
         [_button("🎧 Получить аудио", "continue", "primary")],
         [_button("✅ Прослушал", "done", "positive")],
+        [_button("🕒 Ритм практик", "rhythm", "secondary")],
         [_button(BACK_LABEL, MENU_COMMAND, "secondary")],
     ])
+
+
+def vk_practice_rhythm_keyboard_json() -> str:
+    return vk_keyboard_from_telegram(kb_practice_rhythm())
 
 
 def vk_main_keyboard_json(user_id: int | None = None) -> str:
@@ -339,6 +345,8 @@ def with_vk_keyboard(platform: str, kwargs: dict[str, Any], *, user_id: int | No
         enriched.setdefault("keyboard_json", vk_progress_keyboard_json())
     elif text.lstrip().startswith("⚙️ Настройки канала"):
         enriched.setdefault("keyboard_json", vk_settings_keyboard_json())
+    elif text.lstrip().startswith("🕒 Ритм практик") or text.lstrip().startswith("✅ Ритм обновлён"):
+        enriched.setdefault("keyboard_json", vk_practice_rhythm_keyboard_json())
     elif text.lstrip().startswith("🕒 Правила отправки") or "Каналы по времени дня" in text:
         enriched.setdefault("keyboard_json", vk_delivery_slots_keyboard_json())
     elif text.lstrip().startswith("📨 Канал для утренних"):
@@ -372,6 +380,8 @@ def keyboard_for_reply_kind(kind: str | None, meta: dict[str, Any] | None = None
         return vk_post_audio_keyboard_json(int(meta.get("session_id") or 0))
     if kind == "settings":
         return vk_settings_keyboard_json()
+    if kind == "practice_rhythm":
+        return vk_practice_rhythm_keyboard_json()
     if kind == "delivery_slots":
         return vk_delivery_slots_keyboard_json()
     if kind == "delivery_morning":
