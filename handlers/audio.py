@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -55,8 +57,10 @@ async def practice_rhythm(cb: CallbackQuery) -> None:
     message = _callback_message(cb)
     if message is None:
         return
+    user_id = int(cb.from_user.id)
+    rhythm_text = await asyncio.to_thread(render_rhythm_text, user_id)
     await message.answer(
-        render_rhythm_text(int(cb.from_user.id)),
+        rhythm_text,
         reply_markup=kb_practice_rhythm(),
     )
 
@@ -73,9 +77,11 @@ async def practice_rhythm_set(cb: CallbackQuery) -> None:
     if mode not in allowed:
         await message.answer("Не удалось распознать ритм практик.", reply_markup=kb_practice_rhythm())
         return
-    set_delivery_mode(int(cb.from_user.id), mode)
+    user_id = int(cb.from_user.id)
+    await asyncio.to_thread(set_delivery_mode, user_id, mode)
+    rhythm_text = await asyncio.to_thread(render_rhythm_text, user_id)
     await message.answer(
-        "✅ Ритм обновлён.\n\n" + render_rhythm_text(int(cb.from_user.id)),
+        "✅ Ритм обновлён.\n\n" + rhythm_text,
         reply_markup=kb_practice_rhythm(),
     )
 
