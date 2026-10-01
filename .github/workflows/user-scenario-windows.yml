@@ -14,6 +14,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  bootstrap-syntax:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    name: live bootstrap syntax / Windows PowerShell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Parse live bootstrap scripts with Windows PowerShell
+        shell: powershell
+        run: |
+          foreach ($script in @(
+            "scripts/bootstrap_windows_live_e2e.ps1",
+            "scripts/bootstrap_android_live_e2e.ps1"
+          )) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script :: $($_.Message)" }
+              throw "PowerShell bootstrap parse failed: $script"
+            }
+          }
+
   hosted-windows:
     if: vars.GITHUB_HOSTED_WINDOWS_ENABLED == '1'
     runs-on: windows-latest
