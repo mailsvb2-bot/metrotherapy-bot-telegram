@@ -93,6 +93,12 @@ CONTEXT_ACTIONS: tuple[MenuAction, ...] = (
         vk_color="positive",
         aliases=("прослушал", "готово", "дослушал", "done"),
     ),
+    MenuAction(
+        command="rhythm",
+        title="🕒 Ритм практик",
+        telegram_callback="practice:rhythm",
+        aliases=("ритм", "ритм практик", "расписание практик"),
+    ),
 )
 
 TELEGRAM_MAIN_LAYOUT: tuple[tuple[str, ...], ...] = (
@@ -143,5 +149,5 @@ def max_numbered_menu_text() -> str:
     for idx, action in enumerate(MAIN_MENU_ACTIONS, start=1):
         lines.append(f"{idx}. {action.title} — отправьте: {action.command}")
     lines.append("")
-    lines.append("Дополнительно: continue — получить аудио, done — отметить прослушивание.")
+    lines.append("Дополнительно: continue — получить аудио, done — отметить прослушивание, rhythm — настроить ритм практик.")
     return "\n".join(lines)
