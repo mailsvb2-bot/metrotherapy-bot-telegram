@@ -243,6 +243,18 @@ def kb_full_access_menu():
 
 
 @lru_cache()
+def kb_practice_rhythm():
+    return _kb([
+        [InlineKeyboardButton(text="1️⃣ Одна практика в день", callback_data="practice:rhythm:set:single_daily")],
+        [InlineKeyboardButton(text="🌅 Только утро", callback_data="practice:rhythm:set:morning_only")],
+        [InlineKeyboardButton(text="🌙 Только вечер", callback_data="practice:rhythm:set:evening_only")],
+        [InlineKeyboardButton(text="🌅🌙 Утро + вечер", callback_data="practice:rhythm:set:both")],
+        [InlineKeyboardButton(text="⏸ Пауза", callback_data="practice:rhythm:set:paused")],
+        [InlineKeyboardButton(text="⬅️ К полному маршруту", callback_data="full")],
+    ])
+
+
+@lru_cache()
 def kb_settings_locked():
     return _kb([
         [InlineKeyboardButton(text="🔐 Открыть полный маршрут", callback_data="sub:menu")],
