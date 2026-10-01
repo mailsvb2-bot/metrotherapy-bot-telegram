@@ -21,6 +21,8 @@ from services.messenger.links import build_messenger_targets, build_switch_targe
 from services.messenger.platforms import normalize_platform, platform_title
 from services.messenger.menu_contract import normalize_menu_command
 from services.messenger.package_payment_ui import gift_package_text, gift_recipient_prompt_text, package_payment_text
+from services.practice_journey import paid_route_summary
+from services.practice_tokens import render_rhythm_text, set_delivery_mode
 from services.messenger.preferences import get_channel_snapshot, set_preferred_platform
 from services.messenger.audio_progress import get_progress_snapshot, SEQUENCE_FULL_SERIES, confirm_pending_audio_delivery, get_audio_item_by_anchor
 from services.messenger.timeline import get_recent_audio_timeline
@@ -273,6 +275,7 @@ def _help_text() -> str:
         "• число от -10 до 10 — сохранить оценку до/после прослушивания\n"
         "• progress — показать, где вы остановились\n"
         "• history — показать недавнюю историю переходов и аудио\n"
+        "• rhythm — показать ритм практик; rhythm morning|evening|both|daily|pause — изменить его\n"
         "• time — показать время отправки, часовой пояс и тихие часы\n"
         "• timezone Europe/Amsterdam — сменить часовой пояс\n"
         "• quiet 22:00-08:00 — задать тихие часы, quiet off — выключить\n"
@@ -295,12 +298,9 @@ def _demo_text() -> str:
 
 
 def _full_route_text(user_id: int) -> str:
-    _ = get_progress_snapshot(int(user_id))
     return (
-        "🔐 Полный маршрут\n\n"
-        "Здесь можно открыть полный маршрут или поставить напоминание на завтра утром.\n\n"
-        "Нажмите «🔐 Открыть полный маршрут», чтобы перейти к тарифам, "
-        "или «⏰ Напомнить завтра утром», чтобы я напомнил продолжить завтра."
+        paid_route_summary(int(user_id))
+        + "\n\nДействия: continue — продолжить маршрут; rhythm — настроить ритм практик."
     )
 
 
@@ -364,6 +364,43 @@ def _schedule_continue_tomorrow_text(user_id: int) -> str:
     add_job(uid, "remind_continue", run_utc, {"src": "full_access", "hhmm": f"{h:02d}:{m:02d}"})
 
     return f"✅ Хорошо. Я напомню Вам завтра в {run_local.strftime('%H:%M')} ({tz_name})."
+
+
+def _normalize_rhythm_mode(value: str | None) -> str | None:
+    raw = " ".join(str(value or "").strip().casefold().replace("ё", "е").split())
+    aliases = {
+        "1": "single_daily",
+        "daily": "single_daily",
+        "single": "single_daily",
+        "single_daily": "single_daily",
+        "one": "single_daily",
+        "одна": "single_daily",
+        "1 в день": "single_daily",
+        "morning": "morning_only",
+        "morning_only": "morning_only",
+        "утро": "morning_only",
+        "только утро": "morning_only",
+        "evening": "evening_only",
+        "evening_only": "evening_only",
+        "вечер": "evening_only",
+        "только вечер": "evening_only",
+        "both": "both",
+        "оба": "both",
+        "утро + вечер": "both",
+        "утро+вечер": "both",
+        "pause": "paused",
+        "paused": "paused",
+        "пауза": "paused",
+        "off": "paused",
+    }
+    return aliases.get(raw)
+
+
+def _rhythm_text(user_id: int) -> str:
+    return (
+        render_rhythm_text(int(user_id))
+        + "\n\nИзменить: rhythm daily | rhythm morning | rhythm evening | rhythm both | rhythm pause."
+    )
 
 
 def _text_time_prompt(slot: str) -> str:
@@ -568,6 +605,11 @@ def _parse_command(text: str) -> tuple[str, str | None]:
         parts = lowered.split(":")
         if len(parts) >= 6:
             return "channel", f"{parts[4]} {parts[5]}"
+    if lowered in {"rhythm", "/rhythm", "ритм", "ритм практик", "🕒 ритм практик"}:
+        return "rhythm", None
+    if lowered.startswith("rhythm ") or lowered.startswith("/rhythm ") or lowered.startswith("ритм "):
+        parts = raw.split(maxsplit=1)
+        return "rhythm_set", parts[1].strip() if len(parts) == 2 else ""
     if lowered in {"time", "/time", "schedule", "/schedule", "время", "расписание"}:
         return "time", None
     if lowered.startswith("timezone ") or lowered.startswith("/timezone "):
@@ -954,6 +996,20 @@ def handle_incoming_text(
         ]
     if action == "history":
         return canonical_user_id, [MessengerReply(text=_history_text(canonical_user_id))]
+    if action == "rhythm":
+        return canonical_user_id, [MessengerReply(text=_rhythm_text(canonical_user_id), meta={"vk_keyboard": "practice_rhythm"})]
+    if action == "rhythm_set":
+        mode = _normalize_rhythm_mode(value)
+        if mode is None:
+            return canonical_user_id, [MessengerReply(text=(
+                "Не смог распознать ритм. Используйте: rhythm daily | rhythm morning | "
+                "rhythm evening | rhythm both | rhythm pause."
+            ), meta={"vk_keyboard": "practice_rhythm"})]
+        set_delivery_mode(canonical_user_id, mode)
+        return canonical_user_id, [MessengerReply(
+            text="✅ Ритм обновлён.\n\n" + _rhythm_text(canonical_user_id),
+            meta={"vk_keyboard": "practice_rhythm"},
+        )]
     if action == "remind_continue_tomorrow":
         return canonical_user_id, [MessengerReply(text=_schedule_continue_tomorrow_text(canonical_user_id))]
 
