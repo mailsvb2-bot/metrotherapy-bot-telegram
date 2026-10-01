@@ -42,7 +42,9 @@ def test_basic_text_renderers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "-10" in ui._score_scale_text()
     assert "Подсказка" in ui._help_text()
     assert "Бесплатная практика" in ui._demo_text()
+    monkeypatch.setattr(ui, "paid_route_summary", lambda _uid: "🔐 Полный маршрут\n\nБаланс: 7 практик.")
     assert "Полный маршрут" in ui._full_route_text(7)
+    assert "rhythm" in ui._full_route_text(7)
     assert "Погода" in ui._weather_text()
     assert "название города" in ui._weather_city_prompt_text()
     assert "Дорога на работу" in ui._text_time_prompt("work")
@@ -316,6 +318,9 @@ def test_pending_score_stage(monkeypatch: pytest.MonkeyPatch) -> None:
         ("готово", ("done", None)),
         ("progress", ("progress", None)),
         ("history", ("history", None)),
+        ("rhythm", ("rhythm", None)),
+        ("rhythm both", ("rhythm_set", "both")),
+        ("ритм пауза", ("rhythm_set", "пауза")),
         ("sub:menu", ("pay", None)),
         ("gift:menu", ("gift", None)),
         ("weather:show", ("weather", None)),
