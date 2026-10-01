@@ -271,6 +271,23 @@ def test_vk_renderer_filters_context_controls_from_main_keyboard():
     assert "done" not in normalized_commands
 
 
+def test_vk_renderer_uses_rhythm_keyboard_for_rhythm_text():
+    rendered = prepare_vk_keyboard_json(
+        vk_main_keyboard_json(),
+        external_user_id="123",
+        text="🕒 Ритм практик\n\nВыберите режим.",
+    )
+    assert rendered == vk_practice_rhythm_keyboard_json()
+    assert _vk_commands(rendered) == [
+        "rhythm single_daily",
+        "rhythm morning_only",
+        "rhythm evening_only",
+        "rhythm both",
+        "rhythm paused",
+        "full",
+    ]
+
+
 def test_vk_renderer_keeps_context_controls_for_full_route():
     rendered = prepare_vk_keyboard_json(vk_main_keyboard_json(), external_user_id="123", text="🔐 Полный маршрут")
     assert rendered == full_route_keyboard_json()
