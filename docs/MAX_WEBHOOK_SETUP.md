@@ -102,10 +102,10 @@ Apply mode:
 - calls `https://platform-api2.max.ru` only;
 - sends the bot token only in the API `Authorization` header;
 - reads existing subscriptions before mutation;
-- skips `POST /subscriptions` when the exact webhook URL is already active;
-- otherwise creates the subscription through `POST /subscriptions`;
+- always applies `POST /subscriptions` to create or refresh the exact webhook subscription, including its secret and update types;
+- records whether the webhook URL already existed and whether the operation refreshed an existing subscription;
 - passes the webhook secret in the JSON `secret` field;
-- verifies that `/webhooks/max` appears in active subscriptions after the operation;
+- re-reads subscriptions and verifies that `/webhooks/max` is active after the operation;
 - emits only sanitized status codes and bot summary fields;
 - never prints the bot token, webhook secret, request headers or raw provider response.
 
