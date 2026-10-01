@@ -1,6 +1,6 @@
 import json
 
-from keyboards.inline import kb_main, kb_demo_kind, kb_mood_scale, kb_weather
+from keyboards.inline import kb_demo_kind, kb_main, kb_mood_scale, kb_practice_rhythm, kb_weather
 from runtime import messenger_max_ui
 from runtime.messenger_senders import MaxBotSender, VkBotSender
 from runtime.messenger_vk_ui import (
@@ -10,6 +10,7 @@ from runtime.messenger_vk_ui import (
     telegram_main_parity_keyboard_json,
     vk_demo_kind_keyboard_json,
     vk_main_keyboard_json,
+    vk_practice_rhythm_keyboard_json,
     vk_progress_keyboard_json,
     vk_score_scale_keyboard_json,
     vk_settings_keyboard_json,
@@ -179,13 +180,42 @@ def test_weather_surface_matches_telegram_public_meaning():
 
 
 def test_full_route_context_controls_are_equal_for_vk_and_max():
-    vk_expected_labels = ["🎧 Получить аудио", "✅ Прослушал", BACK_LABEL]
-    max_expected_labels = ["🎧 Получить аудио", "✅ Прослушал", MAX_LEGACY_BACK_LABEL]
-    expected_commands = ["continue", "done", "start"]
+    vk_expected_labels = ["🎧 Получить аудио", "✅ Прослушал", "🕒 Ритм практик", BACK_LABEL]
+    max_expected_labels = ["🎧 Получить аудио", "✅ Прослушал", "🕒 Ритм практик", MAX_LEGACY_BACK_LABEL]
+    expected_commands = ["continue", "done", "rhythm", "start"]
     assert _vk_labels(full_route_keyboard_json()) == vk_expected_labels
     assert _max_button_texts(messenger_max_ui.full_route_attachment()) == max_expected_labels
     assert _vk_commands(full_route_keyboard_json()) == expected_commands
     assert _max_button_commands(messenger_max_ui.full_route_attachment()) == expected_commands
+
+
+def test_practice_rhythm_controls_are_equal_for_telegram_vk_and_max():
+    expected_labels = [
+        "1️⃣ Одна практика в день",
+        "🌅 Только утро",
+        "🌙 Только вечер",
+        "🌅🌙 Утро + вечер",
+        "⏸ Пауза",
+        "⬅️ К полному маршруту",
+    ]
+    expected_commands = [
+        "rhythm single_daily",
+        "rhythm morning_only",
+        "rhythm evening_only",
+        "rhythm both",
+        "rhythm paused",
+        "full",
+    ]
+    telegram_labels = [
+        button.text
+        for row in kb_practice_rhythm().inline_keyboard
+        for button in row
+    ]
+    assert telegram_labels == expected_labels
+    assert _vk_labels(vk_practice_rhythm_keyboard_json()) == expected_labels
+    assert _max_button_texts(messenger_max_ui.practice_rhythm_attachment()) == expected_labels
+    assert _vk_commands(vk_practice_rhythm_keyboard_json()) == expected_commands
+    assert _max_button_commands(messenger_max_ui.practice_rhythm_attachment()) == expected_commands
 
 
 def test_progress_context_controls_are_equal_for_vk_and_max():
@@ -257,6 +287,12 @@ def test_vk_sender_delegates_keyboard_normalization_to_renderer():
 
 def test_max_sender_delegates_main_keyboard_to_renderer():
     assert MaxBotSender._main_menu_attachment() == messenger_max_ui.main_menu_attachment()
+
+
+def test_practice_rhythm_callbacks_map_to_cross_messenger_commands():
+    assert canonical_button_command("practice:rhythm") == "rhythm"
+    assert canonical_button_command("practice:rhythm:set:both") == "rhythm both"
+    assert canonical_button_command("practice:rhythm:set:paused") == "rhythm paused"
 
 
 def test_delivery_slot_set_callback_maps_to_channel_command():
