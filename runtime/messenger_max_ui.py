@@ -7,6 +7,7 @@ from keyboards.inline import (
     kb_delivery_channel_select,
     kb_full_access_menu,
     kb_main,
+    kb_practice_rhythm,
     kb_ref_bonus_actions,
     kb_sales_offer,
     kb_settings_locked,
@@ -89,8 +90,13 @@ def full_route_attachment() -> dict[str, Any]:
     return inline_keyboard_attachment([
         [max_message_button("🎧 Получить аудио", command="continue")],
         [max_message_button("✅ Прослушал", command="done")],
+        [max_message_button("🕒 Ритм практик", command="rhythm")],
         [max_message_button(MAX_LEGACY_BACK_LABEL, command=MENU_COMMAND)],
     ])
+
+
+def practice_rhythm_attachment() -> dict[str, Any]:
+    return max_attachment_from_telegram(kb_practice_rhythm())
 
 
 def demo_kind_attachment() -> dict[str, Any]:
@@ -278,6 +284,8 @@ def native_keyboard_attachments(text: str) -> list[dict[str, Any]]:
         return [post_audio_attachment()]
     if stripped.startswith("⚙️ Настройки канала"):
         return [settings_attachment()]
+    if stripped.startswith("🕒 Ритм практик") or stripped.startswith("✅ Ритм обновлён"):
+        return [practice_rhythm_attachment()]
     if stripped.startswith("🕒 Правила отправки") or "Каналы по времени дня" in raw:
         return [delivery_slots_attachment()]
     if stripped.startswith("📨 Канал для утренних"):
@@ -337,6 +345,8 @@ def attachment_for_reply_kind(kind: str | None, meta: dict[str, Any] | None = No
         return progress_attachment()
     if kind == "settings":
         return settings_attachment()
+    if kind == "practice_rhythm":
+        return practice_rhythm_attachment()
     if kind == "delivery_slots":
         return delivery_slots_attachment()
     if kind == "delivery_morning":
