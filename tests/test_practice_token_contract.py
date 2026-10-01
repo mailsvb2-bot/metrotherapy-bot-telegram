@@ -5,6 +5,7 @@ import pytest
 from services.practice_token_contract import (
     daily_practice_cost,
     normalize_delivery_mode,
+    parse_delivery_mode,
     package_by_id,
     public_practice_packages,
     telegram_stars_price,
@@ -109,6 +110,17 @@ def test_localized_delivery_mode_aliases():
     assert normalize_delivery_mode("\u0432\u0435\u0447\u0435\u0440") == "evening_only"
     assert normalize_delivery_mode("\u0443\u0442\u0440\u043e + \u0432\u0435\u0447\u0435\u0440") == "both"
     assert normalize_delivery_mode("\u043f\u0430\u0443\u0437\u0430") == "paused"
+
+
+def test_strict_delivery_mode_parser_rejects_unknown_and_accepts_public_aliases():
+    assert parse_delivery_mode("daily") == "single_daily"
+    assert parse_delivery_mode("1 в день") == "single_daily"
+    assert parse_delivery_mode("только утро") == "morning_only"
+    assert parse_delivery_mode("только вечер") == "evening_only"
+    assert parse_delivery_mode("оба") == "both"
+    assert parse_delivery_mode("off") == "paused"
+    assert parse_delivery_mode("teleport") is None
+    assert normalize_delivery_mode("teleport") == "single_daily"
 
 
 def test_unknown_package_rejected():

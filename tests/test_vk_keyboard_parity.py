@@ -119,7 +119,7 @@ def test_vk_full_route_branch_gets_contextual_continue_done_keyboard():
     )
     wire = _wire_keyboard(prepared)
 
-    assert _commands(wire) == ["continue", "done", "start"]
+    assert _commands(wire) == ["continue", "done", "rhythm", "start"]
     assert set(_action_types(wire)) == {"callback"}
     assert json.loads(wire)["inline"] is True
     _assert_vk_limits(wire)

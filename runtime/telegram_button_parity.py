@@ -20,6 +20,7 @@ CALLBACK_COMMANDS = {
     "demo_kind_home": "demo_home",
     "demo": "demo",
     "full": "full",
+    "practice:rhythm": "rhythm",
 }
 
 
@@ -75,6 +76,9 @@ def canonical_button_command(callback: str) -> str:
         return score
     if raw.startswith("mood:done"):
         return "done"
+    if raw.startswith("practice:rhythm:set:"):
+        mode = raw.rsplit(":", 1)[-1]
+        return f"rhythm {mode}"
     if raw.startswith("settings:time:"):
         return "time"
     if raw == "settings:ref":
