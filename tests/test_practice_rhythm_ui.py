@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from handlers.audio import _route_keyboard
+from handlers import audio as telegram_audio
 from services.messenger import text_ui as ui
 
 
@@ -37,7 +37,7 @@ def _reply(monkeypatch: pytest.MonkeyPatch, text: str) -> ui.MessengerReply:
 def test_telegram_full_route_exposes_rhythm_control() -> None:
     callbacks = [
         str(button.callback_data or "")
-        for row in _route_keyboard().inline_keyboard
+        for row in telegram_audio._route_keyboard().inline_keyboard
         for button in row
     ]
     assert "practice:rhythm" in callbacks
@@ -84,3 +84,92 @@ def test_cross_messenger_rhythm_rejects_unknown_mode(monkeypatch: pytest.MonkeyP
     assert calls == []
     assert "Не смог распознать ритм" in reply.text
     assert reply.meta["vk_keyboard"] == "practice_rhythm"
+
+
+class _FakeTelegramMessage:
+    def __init__(self) -> None:
+        self.answers: list[tuple[str, dict[str, object]]] = []
+
+    async def answer(self, text: str, **kwargs: object) -> None:
+        self.answers.append((text, kwargs))
+
+
+async def _noop_answer_callback(_cb: object) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_telegram_rhythm_callback_renders_existing_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    message = _FakeTelegramMessage()
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm")
+    monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
+    monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
+    monkeypatch.setattr(telegram_audio, "render_rhythm_text", lambda uid: f"rhythm:{uid}")
+    monkeypatch.setattr(telegram_audio, "kb_practice_rhythm", lambda: "keyboard")
+
+    await telegram_audio.practice_rhythm(callback)
+
+    assert message.answers == [("rhythm:77", {"reply_markup": "keyboard"})]
+
+
+@pytest.mark.asyncio
+async def test_telegram_rhythm_callback_without_message_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm")
+    monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
+    monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: None)
+    monkeypatch.setattr(
+        telegram_audio,
+        "render_rhythm_text",
+        lambda _uid: (_ for _ in ()).throw(AssertionError("must not render")),
+    )
+
+    await telegram_audio.practice_rhythm(callback)
+
+
+@pytest.mark.asyncio
+async def test_telegram_rhythm_set_rejects_unknown_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    message = _FakeTelegramMessage()
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm:set:teleport")
+    writes: list[tuple[int, str]] = []
+    monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
+    monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
+    monkeypatch.setattr(telegram_audio, "set_delivery_mode", lambda uid, mode: writes.append((uid, mode)))
+    monkeypatch.setattr(telegram_audio, "kb_practice_rhythm", lambda: "keyboard")
+
+    await telegram_audio.practice_rhythm_set(callback)
+
+    assert writes == []
+    assert "Не удалось распознать" in message.answers[0][0]
+    assert message.answers[0][1]["reply_markup"] == "keyboard"
+
+
+@pytest.mark.asyncio
+async def test_telegram_rhythm_set_persists_canonical_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    message = _FakeTelegramMessage()
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm:set:both")
+    writes: list[tuple[int, str]] = []
+    monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
+    monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
+    monkeypatch.setattr(telegram_audio, "set_delivery_mode", lambda uid, mode: writes.append((uid, mode)) or mode)
+    monkeypatch.setattr(telegram_audio, "render_rhythm_text", lambda uid: f"rhythm:{uid}")
+    monkeypatch.setattr(telegram_audio, "kb_practice_rhythm", lambda: "keyboard")
+
+    await telegram_audio.practice_rhythm_set(callback)
+
+    assert writes == [(77, "both")]
+    assert message.answers == [
+        ("✅ Ритм обновлён.\n\nrhythm:77", {"reply_markup": "keyboard"})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_telegram_rhythm_set_without_message_does_not_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data=None)
+    writes: list[tuple[int, str]] = []
+    monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
+    monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: None)
+    monkeypatch.setattr(telegram_audio, "set_delivery_mode", lambda uid, mode: writes.append((uid, mode)))
+
+    await telegram_audio.practice_rhythm_set(callback)
+
+    assert writes == []
