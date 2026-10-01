@@ -12,6 +12,7 @@ from services.messenger.audio_delivery import send_next_audio_to_user
 from services.messenger.outbound import SenderRegistry, UnsupportedMessengerDelivery
 from services.payments.ui import kb_tariffs
 from services.practice_journey import paid_route_summary, start_or_resume_paid_practice
+from services.practice_token_contract import VALID_DELIVERY_MODES
 from services.practice_tokens import render_rhythm_text, set_delivery_mode
 
 router = Router()
@@ -73,8 +74,7 @@ async def practice_rhythm_set(cb: CallbackQuery) -> None:
     if message is None:
         return
     mode = data.rsplit(":", 1)[-1]
-    allowed = {"single_daily", "morning_only", "evening_only", "both", "paused"}
-    if mode not in allowed:
+    if mode not in VALID_DELIVERY_MODES:
         await message.answer("Не удалось распознать ритм практик.", reply_markup=kb_practice_rhythm())
         return
     user_id = int(cb.from_user.id)
