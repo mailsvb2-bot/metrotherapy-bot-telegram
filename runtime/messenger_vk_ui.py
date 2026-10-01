@@ -168,7 +168,10 @@ def prepare_vk_keyboard_json(keyboard_json: str, *, external_user_id: str, text:
         return payment_keyboard
     if str(text or "").lstrip().startswith("🎁 Кому подарить"):
         return _keyboard([[_button(BACK_LABEL, MENU_COMMAND, "secondary")]])
-    if str(text or "").lstrip().startswith("🔐 Полный маршрут"):
+    stripped = str(text or "").lstrip()
+    if stripped.startswith("🕒 Ритм практик") or stripped.startswith("✅ Ритм обновлён"):
+        return vk_practice_rhythm_keyboard_json()
+    if stripped.startswith("🔐 Полный маршрут"):
         return full_route_keyboard_json()
     return telegram_main_parity_keyboard_json(keyboard_json)
 
