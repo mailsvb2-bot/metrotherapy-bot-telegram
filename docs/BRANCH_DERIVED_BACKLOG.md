@@ -71,8 +71,8 @@ Current contract:
 - bot token, webhook secret, request headers and raw provider bodies never appear in stdout;
 - output is a sanitized JSON report;
 - `MAX_BOT_TOKEN`, a bare HTTPS public origin, exact `/webhooks/max` endpoint, secret format and official API2 origin are validated;
-- existing exact subscriptions are detected and do not trigger a duplicate POST;
-- a newly created subscription is re-read and must be visible before success;
+- existing exact subscriptions are detected, then refreshed through the same canonical POST so secret/update-type drift cannot survive;
+- every apply operation re-reads subscriptions and requires the exact webhook URL to be visible before success;
 - the helper is operator-invoked only and never runs from application startup.
 
 ## P2 — split messenger webhook runtime
