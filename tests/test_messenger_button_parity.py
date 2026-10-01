@@ -112,6 +112,7 @@ def test_vk_main_keyboard_does_not_leak_context_audio_controls():
     commands = set(_vk_commands(vk_main_keyboard_json()))
     assert "continue" not in commands
     assert "done" not in commands
+    assert "rhythm" not in commands
 
 
 def test_demo_kind_labels_match_telegram_demo_kind_surface():
@@ -264,11 +265,13 @@ def test_vk_renderer_filters_context_controls_from_main_keyboard():
     rows.append([
         {"action": {"type": "text", "label": "🎧 Получить аудио", "payload": json.dumps({"command": "continue"}, ensure_ascii=False)}, "color": "primary"},
         {"action": {"type": "text", "label": "✅ Прослушал", "payload": json.dumps({"command": "done"}, ensure_ascii=False)}, "color": "positive"},
+        {"action": {"type": "text", "label": "🕒 Ритм практик", "payload": json.dumps({"command": "rhythm"}, ensure_ascii=False)}, "color": "secondary"},
     ])
     noisy = json.dumps({"one_time": False, "inline": False, "buttons": rows}, ensure_ascii=False)
     normalized_commands = set(_vk_commands(telegram_main_parity_keyboard_json(noisy)))
     assert "continue" not in normalized_commands
     assert "done" not in normalized_commands
+    assert "rhythm" not in normalized_commands
 
 
 def test_vk_renderer_uses_rhythm_keyboard_for_rhythm_text():
