@@ -6,6 +6,7 @@ import pytest
 
 from handlers import audio as telegram_audio
 from services.messenger import text_ui as ui
+from services.practice_token_contract import parse_delivery_mode
 
 
 def _install_entry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,7 +60,7 @@ def test_telegram_full_route_exposes_rhythm_control() -> None:
     ],
 )
 def test_rhythm_mode_aliases(raw: str, expected: str) -> None:
-    assert ui._normalize_rhythm_mode(raw) == expected
+    assert parse_delivery_mode(raw) == expected
 
 
 def test_cross_messenger_rhythm_command_persists_mode(monkeypatch: pytest.MonkeyPatch) -> None:
