@@ -21,6 +21,7 @@ from services.messenger.links import build_messenger_targets, build_switch_targe
 from services.messenger.platforms import normalize_platform, platform_title
 from services.messenger.menu_contract import normalize_menu_command
 from services.messenger.package_payment_ui import gift_package_text, gift_recipient_prompt_text, package_payment_text
+from services.practice_token_contract import parse_delivery_mode
 from services.practice_journey import paid_route_summary
 from services.practice_tokens import render_rhythm_text, set_delivery_mode
 from services.messenger.preferences import get_channel_snapshot, set_preferred_platform
@@ -364,36 +365,6 @@ def _schedule_continue_tomorrow_text(user_id: int) -> str:
     add_job(uid, "remind_continue", run_utc, {"src": "full_access", "hhmm": f"{h:02d}:{m:02d}"})
 
     return f"✅ Хорошо. Я напомню Вам завтра в {run_local.strftime('%H:%M')} ({tz_name})."
-
-
-def _normalize_rhythm_mode(value: str | None) -> str | None:
-    raw = " ".join(str(value or "").strip().casefold().replace("ё", "е").split())
-    aliases = {
-        "1": "single_daily",
-        "daily": "single_daily",
-        "single": "single_daily",
-        "single_daily": "single_daily",
-        "one": "single_daily",
-        "одна": "single_daily",
-        "1 в день": "single_daily",
-        "morning": "morning_only",
-        "morning_only": "morning_only",
-        "утро": "morning_only",
-        "только утро": "morning_only",
-        "evening": "evening_only",
-        "evening_only": "evening_only",
-        "вечер": "evening_only",
-        "только вечер": "evening_only",
-        "both": "both",
-        "оба": "both",
-        "утро + вечер": "both",
-        "утро+вечер": "both",
-        "pause": "paused",
-        "paused": "paused",
-        "пауза": "paused",
-        "off": "paused",
-    }
-    return aliases.get(raw)
 
 
 def _rhythm_text(user_id: int) -> str:
@@ -999,7 +970,7 @@ def handle_incoming_text(
     if action == "rhythm":
         return canonical_user_id, [MessengerReply(text=_rhythm_text(canonical_user_id), meta={"vk_keyboard": "practice_rhythm"})]
     if action == "rhythm_set":
-        mode = _normalize_rhythm_mode(value)
+        mode = parse_delivery_mode(value)
         if mode is None:
             return canonical_user_id, [MessengerReply(text=(
                 "Не смог распознать ритм. Используйте: rhythm daily | rhythm morning | "
