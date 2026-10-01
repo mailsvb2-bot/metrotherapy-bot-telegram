@@ -122,7 +122,7 @@ function Install-Node22([string]$ToolchainRoot) {
     $base = "https://nodejs.org/dist/$version"
     $zip = Join-Path $env:TEMP $name
     $sums = Invoke-WebRequest -UseBasicParsing -Uri "$base/SHASUMS256.txt"
-    $line = @($sums.Content -split [Environment]::NewLine | Where-Object { $_ -match [regex]::Escape($name) }) | Select-Object -First 1
+    $line = @($sums.Content -split "\r?\n" | Where-Object { $_ -match [regex]::Escape($name) }) | Select-Object -First 1
     if (-not $line) { throw "Node.js checksum entry missing for $name" }
     $expected = ($line.Trim() -split "\s+")[0]
 
@@ -265,7 +265,7 @@ function Test-AppiumStatus([string]$Url) {
 function Start-AppiumAndWait([string]$Launcher, [string]$Url) {
     if (Test-AppiumStatus $Url) { return }
 
-    Start-Process -FilePath $Launcher -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath "cmd.exe" -ArgumentList @("/d", "/c", ('"' + $Launcher + '"')) -WindowStyle Hidden | Out-Null
     $deadline = (Get-Date).AddSeconds(40)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 750
@@ -274,7 +274,7 @@ function Start-AppiumAndWait([string]$Launcher, [string]$Url) {
     throw "Appium did not become ready at $Url"
 }
 
-function Test-AppiumSession([string]$Url, [hashtable]$Capabilities, [string]$Name) {
+function Test-AppiumSession([string]$Url, [System.Collections.IDictionary]$Capabilities, [string]$Name) {
     $payload = @{ capabilities = @{ alwaysMatch = $Capabilities } } | ConvertTo-Json -Depth 12
     $response = Invoke-RestMethod -UseBasicParsing -TimeoutSec 60 -Method Post -ContentType "application/json" -Body $payload -Uri ($Url.TrimEnd("/") + "/session")
     $sessionId = $null
