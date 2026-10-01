@@ -133,10 +133,15 @@ def telegram_main_parity_keyboard_json(keyboard_json: str) -> str:
 
     if not set(main_menu_commands()).issubset(all_commands):
         return keyboard_json
-    if not {"continue", "done"}.intersection(all_commands):
+    context_commands = {action.command for action in CONTEXT_ACTIONS}
+    if not context_commands.intersection(all_commands):
         return keyboard_json
     normalized = dict(keyboard)
-    normalized["buttons"] = [row for row, commands in row_commands if not commands or not commands.issubset({"continue", "done"})]
+    normalized["buttons"] = [
+        row
+        for row, commands in row_commands
+        if not commands or not commands.issubset(context_commands)
+    ]
     return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
 
