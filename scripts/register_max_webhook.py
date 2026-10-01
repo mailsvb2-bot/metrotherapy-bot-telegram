@@ -99,9 +99,13 @@ def _validated_public_base(raw: str) -> str:
     return value
 
 
-def _validated_config() -> MaxWebhookConfig:
+def _validated_config(*, public_base_url_override: str | None = None) -> MaxWebhookConfig:
     token = _env("MAX_BOT_TOKEN")
-    public_base = _env("MESSENGER_PUBLIC_BASE_URL")
+    public_base = (
+        str(public_base_url_override).strip()
+        if public_base_url_override is not None
+        else _env("MESSENGER_PUBLIC_BASE_URL")
+    )
     secret = _env("MAX_WEBHOOK_SECRET", _env("MAX_SECRET_KEY"))
     missing: list[str] = []
     if not token:
@@ -414,36 +418,60 @@ def _error_report(
     )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Plan or apply the official MAX webhook subscription")
-    parser.add_argument("--apply", action="store_true", help="Contact MAX and create/refresh/verify the subscription")
-    parser.add_argument("--timeout-sec", type=int, default=30)
-    args = parser.parse_args()
+def run_registration(
+    *,
+    apply: bool,
+    timeout_sec: int = 30,
+    public_base_url: str | None = None,
+) -> MaxWebhookReport:
+    """Run the canonical MAX registration flow without exposing CLI globals.
 
-    mode = "apply" if bool(args.apply) else "dry_run"
+    Compatibility tools delegate here instead of implementing a second
+    provider mutation path. public_base_url is an explicit, secret-safe
+    override for the configured public origin.
+    """
+
+    mode = "apply" if bool(apply) else "dry_run"
     cfg: MaxWebhookConfig | None = None
     try:
-        cfg = _validated_config()
-        report = (
-            _apply_registration(cfg, timeout_sec=int(args.timeout_sec))
-            if args.apply
+        cfg = _validated_config(public_base_url_override=public_base_url)
+        return (
+            _apply_registration(cfg, timeout_sec=int(timeout_sec))
+            if apply
             else _dry_run_report(cfg)
         )
     except MaxWebhookRegistrationError as exc:
-        report = _error_report(
+        return _error_report(
             cfg,
             mode=mode,
             error_code=exc.code,
             network_called=exc.network_called,
         )
     except ValueError as exc:
-        report = _error_report(
+        return _error_report(
             cfg,
             mode=mode,
             error_code=f"invalid_argument:{type(exc).__name__}",
             network_called=False,
         )
 
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Plan or apply the official MAX webhook subscription")
+    parser.add_argument("--apply", action="store_true", help="Contact MAX and create/refresh/verify the subscription")
+    parser.add_argument("--timeout-sec", type=int, default=30)
+    parser.add_argument(
+        "--public-base-url",
+        default=None,
+        help="Override MESSENGER_PUBLIC_BASE_URL for this invocation",
+    )
+    args = parser.parse_args()
+
+    report = run_registration(
+        apply=bool(args.apply),
+        timeout_sec=int(args.timeout_sec),
+        public_base_url=args.public_base_url,
+    )
     print(json.dumps(asdict(report), ensure_ascii=False, sort_keys=True))
     return 0 if report.ok else 2
 

@@ -225,6 +225,12 @@ def test_max_production_files_use_api2_and_no_query_secret_helper() -> None:
     docs = (ROOT / "docs" / "MAX_WEBHOOK_SETUP.md").read_text(encoding="utf-8")
     assert "X-Max-Bot-Api-Secret" in docs
     assert "?secret=" not in docs
+    assert "skips `POST /subscriptions` when the exact webhook URL is already active" not in docs
+    assert "always applies `POST /subscriptions` to create or refresh" in docs
+
+    backlog = (ROOT / "docs" / "BRANCH_DERIVED_BACKLOG.md").read_text(encoding="utf-8")
+    assert "do not trigger a duplicate POST" not in backlog
+    assert "refreshed through the same canonical POST" in backlog
 
 
 def test_max_sender_source_does_not_forward_token_to_upload_url() -> None:
