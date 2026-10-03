@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_LAUNCHER = ROOT / "deploy.sh"
 IMMUTABLE_DEPLOY = ROOT / "scripts" / "immutable_deploy.sh"
+CANONICAL_SERVER_GUARD = ROOT / "scripts" / "assert_canonical_production_server.sh"
 RELEASE_MANAGER = ROOT / "scripts" / "immutable_release.py"
 RELEASE_BUILDER = ROOT / "scripts" / "build_immutable_release.sh"
 CURRENT_RELEASE_RECOVERY = ROOT / "scripts" / "repair_contaminated_current_release.sh"
@@ -62,6 +63,7 @@ def _prepare_deploy_fixture(tmp_path: Path) -> tuple[Path, Path]:
     scripts.mkdir()
     shutil.copy2(RELEASE_MANAGER, scripts / RELEASE_MANAGER.name)
     shutil.copy2(RELEASE_BUILDER, scripts / RELEASE_BUILDER.name)
+    shutil.copy2(CANONICAL_SERVER_GUARD, scripts / CANONICAL_SERVER_GUARD.name)
     _run("git", "add", "scripts", cwd=repo)
     _run("git", "commit", "-m", "fixture release tooling", cwd=repo)
 
@@ -73,6 +75,7 @@ def _prepare_deploy_fixture(tmp_path: Path) -> tuple[Path, Path]:
 def test_deploy_launcher_and_immutable_pipeline_have_valid_bash_syntax() -> None:
     _assert_bash_syntax(DEPLOY_LAUNCHER)
     _assert_bash_syntax(IMMUTABLE_DEPLOY)
+    _assert_bash_syntax(CANONICAL_SERVER_GUARD)
     _assert_bash_syntax(RELEASE_BUILDER)
     _assert_bash_syntax(CURRENT_RELEASE_RECOVERY)
     _assert_bash_syntax(CANDIDATE_PREPARER)
@@ -118,6 +121,16 @@ def test_older_trigger_is_coalesced_before_release_build_or_switch(tmp_path) -> 
     marker.write_text(f"{deployed_sha}\n", encoding="utf-8")
     runtime_root = tmp_path / "runtime"
 
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ip = fake_bin / "ip"
+    fake_ip.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '2: eth0    inet 147.45.146.112/24 scope global eth0\\n'\n",
+        encoding="utf-8",
+    )
+    fake_ip.chmod(0o755)
+
     env = os.environ.copy()
     env.update(
         {
@@ -130,6 +143,7 @@ def test_older_trigger_is_coalesced_before_release_build_or_switch(tmp_path) -> 
             "METRO_CURRENT_RELEASE_LINK": str(runtime_root / "current"),
             "METRO_PREVIOUS_RELEASE_LINK": str(runtime_root / "previous"),
             "METRO_IMMUTABLE_SYSTEMD_OVERRIDE": str(tmp_path / "immutable-release.conf"),
+            "PATH": f"{fake_bin}:{env.get('PATH', '')}",
         }
     )
     completed = subprocess.run(
