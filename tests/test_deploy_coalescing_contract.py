@@ -120,6 +120,8 @@ def test_older_trigger_is_coalesced_before_release_build_or_switch(tmp_path) -> 
     marker = state_dir / "deployed_sha"
     marker.write_text(f"{deployed_sha}\n", encoding="utf-8")
     runtime_root = tmp_path / "runtime"
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text("", encoding="utf-8")
 
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -143,6 +145,7 @@ def test_older_trigger_is_coalesced_before_release_build_or_switch(tmp_path) -> 
             "METRO_CURRENT_RELEASE_LINK": str(runtime_root / "current"),
             "METRO_PREVIOUS_RELEASE_LINK": str(runtime_root / "previous"),
             "METRO_IMMUTABLE_SYSTEMD_OVERRIDE": str(tmp_path / "immutable-release.conf"),
+            "METROTHERAPY_ENV_FILE": str(env_file),
             "PATH": f"{fake_bin}:{env.get('PATH', '')}",
         }
     )
