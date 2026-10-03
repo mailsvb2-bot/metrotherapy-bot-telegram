@@ -1,0 +1,31 @@
+name: Temporary server export
+
+on:
+  push:
+    branches:
+      - handoff/server-export-20261003
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Verify archive
+        run: |
+          set -Eeuo pipefail
+          f=handoff/metrotherapy-server-217.198.12.191-20261003.tar.gz
+          test -s "$f"
+          test "$(sha256sum "$f" | awk '{print $1}')" = "b51cd1f84f87257472d8080c7af93fbf0866d13c10924da9f111c466eea7e99c"
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: metrotherapy-server-archive-20261003
+          retention-days: 1
+          path: handoff/metrotherapy-server-217.198.12.191-20261003.tar.gz
+          if-no-files-found: error
