@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,3 +52,18 @@ def test_identity_guard_requires_canonical_host_label_and_active_service() -> No
     assert "metrotherapy-prod-147-45-146-112" in source
     assert "systemctl is-active --quiet" in source
     assert "CI_RUNNER_IDENTITY_OK" in source
+
+
+def test_runner_shell_scripts_parse_with_bash() -> None:
+    for script in (INSTALLER, VERIFY):
+        subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+def test_registration_token_is_passed_via_environment_not_bash_command_text() -> None:
+    source = INSTALLER.read_text(encoding="utf-8")
+    registration = source[source.index('runuser -u "$RUNNER_USER" -- env') : source.index("unset GITHUB_RUNNER_TOKEN")]
+
+    assert 'GITHUB_RUNNER_TOKEN="$GITHUB_RUNNER_TOKEN"' in registration
+    assert "bash -lc '" in registration
+    assert "--token \"$GITHUB_RUNNER_TOKEN\"" in registration
+    assert "--token '$GITHUB_RUNNER_TOKEN'" not in registration
