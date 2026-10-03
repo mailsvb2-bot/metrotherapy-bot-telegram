@@ -14,7 +14,7 @@ TRIGGER_SHA="${DEPLOY_TRIGGER_SHA:-}"
 
 cd "$SOURCE_DIR"
 
-[ -x "$CANONICAL_SERVER_GUARD" ] || { echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing or not executable: $CANONICAL_SERVER_GUARD" >&2; exit 24; }
+[ -x "$CANONICAL_SERVER_GUARD" ] || { echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing: $CANONICAL_SERVER_GUARD" >&2; exit 24; }
 bash "$CANONICAL_SERVER_GUARD"
 
 if [ -f "$ENV_FILE" ]; then
