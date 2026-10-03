@@ -81,16 +81,22 @@ if [ -x "$RUNNER_DIR/bin/installdependencies.sh" ]; then
   "$RUNNER_DIR/bin/installdependencies.sh"
 fi
 
-runuser -u "$RUNNER_USER" -- bash -lc "
-  set -Eeuo pipefail
-  cd '$RUNNER_DIR'
-  ./config.sh --unattended --replace \\
-    --url '$REPO_URL' \\
-    --token '$GITHUB_RUNNER_TOKEN' \\
-    --name '$RUNNER_NAME' \\
-    --labels '$RUNNER_LABELS' \\
-    --work '_work'
-"
+runuser -u "$RUNNER_USER" -- env \
+  GITHUB_RUNNER_TOKEN="$GITHUB_RUNNER_TOKEN" \
+  REPO_URL="$REPO_URL" \
+  RUNNER_NAME="$RUNNER_NAME" \
+  RUNNER_LABELS="$RUNNER_LABELS" \
+  RUNNER_DIR="$RUNNER_DIR" \
+  bash -lc '
+    set -Eeuo pipefail
+    cd "$RUNNER_DIR"
+    ./config.sh --unattended --replace \
+      --url "$REPO_URL" \
+      --token "$GITHUB_RUNNER_TOKEN" \
+      --name "$RUNNER_NAME" \
+      --labels "$RUNNER_LABELS" \
+      --work "_work"
+  '
 unset GITHUB_RUNNER_TOKEN
 
 (
