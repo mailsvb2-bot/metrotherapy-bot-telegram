@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 CANONICAL_SERVER_GUARD="$ROOT/scripts/assert_canonical_production_server.sh"
-[ -x "$CANONICAL_SERVER_GUARD" ] || { echo "SERVER_INSTALL_FAILED canonical server guard is missing or not executable: $CANONICAL_SERVER_GUARD" >&2; exit 2; }
+[ -x "$CANONICAL_SERVER_GUARD" ] || { echo "SERVER_INSTALL_FAILED canonical server guard is missing: $CANONICAL_SERVER_GUARD" >&2; exit 2; }
 bash "$CANONICAL_SERVER_GUARD"
 
 APP_USER="${APP_USER:-metrotherapy}"
