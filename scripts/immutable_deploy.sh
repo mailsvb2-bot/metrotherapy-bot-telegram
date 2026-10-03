@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 SOURCE_DIR="${APP_DIR:-/root/metrotherapy}"
+CANONICAL_SERVER_GUARD="$SOURCE_DIR/scripts/assert_canonical_production_server.sh"
 SERVICE_NAME="${SERVICE_NAME:-metrotherapy.service}"
 DEPLOY_WEBHOOK_SERVICE="${DEPLOY_WEBHOOK_SERVICE:-github-deploy-webhook.service}"
 DEPLOY_WEBHOOK_SOURCE="$SOURCE_DIR/ops/deploy_webhook.py"
@@ -12,6 +13,9 @@ ZERO_SHA="0000000000000000000000000000000000000000"
 TRIGGER_SHA="${DEPLOY_TRIGGER_SHA:-}"
 
 cd "$SOURCE_DIR"
+
+[ -f "$CANONICAL_SERVER_GUARD" ] || { echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing: $CANONICAL_SERVER_GUARD" >&2; exit 24; }
+bash "$CANONICAL_SERVER_GUARD"
 
 if [ -f "$ENV_FILE" ]; then
   set -a
