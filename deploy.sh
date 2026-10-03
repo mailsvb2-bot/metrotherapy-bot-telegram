@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CANONICAL_SERVER_GUARD="$SOURCE_DIR/scripts/assert_canonical_production_server.sh"
 ENV_FILE="${METROTHERAPY_ENV_FILE:-/etc/metrotherapy/metrotherapy.env}"
 BOOTSTRAPPED_SHA="${DEPLOY_BOOTSTRAPPED_SHA:-}"
 BOOTSTRAP_PID="${DEPLOY_BOOTSTRAP_PID:-}"
@@ -26,6 +27,12 @@ DEPLOY_LOCK_HELD="${DEPLOY_LOCK_HELD:-0}"
 if [ "$BOOTSTRAP_PID" != "$$" ]; then
   BOOTSTRAPPED_SHA=""
 fi
+
+if [ ! -x "$CANONICAL_SERVER_GUARD" ]; then
+  echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing or not executable: $CANONICAL_SERVER_GUARD" >&2
+  exit 12
+fi
+bash "$CANONICAL_SERVER_GUARD"
 
 if [ ! -f "$ENV_FILE" ]; then
   echo "IMMUTABLE_DEPLOY_FAILED production env file is missing: $ENV_FILE" >&2
