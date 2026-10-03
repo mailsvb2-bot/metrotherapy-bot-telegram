@@ -28,8 +28,8 @@ if [ "$BOOTSTRAP_PID" != "$$" ]; then
   BOOTSTRAPPED_SHA=""
 fi
 
-if [ ! -x "$CANONICAL_SERVER_GUARD" ]; then
-  echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing or not executable: $CANONICAL_SERVER_GUARD" >&2
+if [ ! -f "$CANONICAL_SERVER_GUARD" ]; then
+  echo "IMMUTABLE_DEPLOY_FAILED canonical server guard is missing: $CANONICAL_SERVER_GUARD" >&2
   exit 12
 fi
 bash "$CANONICAL_SERVER_GUARD"
