@@ -245,6 +245,66 @@ def get_next_audio_item(user_id: int, *, sequence_key: str = SEQUENCE_FULL_SERIE
     return items[0] if _can_loop_audio(int(user_id)) else None
 
 
+
+def _mirror_account_media_identity(
+    conn,
+    *,
+    user_id: int,
+    account_id: int,
+    sequence_key: str,
+    completed: bool,
+) -> None:
+    """Replicate the delivered physical media identity for linked channels.
+
+    Account-level progress stores only anchors; the canonical user-progress row
+    stores the corresponding *versioned path*, without a second progress engine.
+    """
+    if int(user_id) == int(account_id):
+        return
+    if completed:
+        conn.execute(
+            """
+            INSERT INTO user_audio_progress(
+                user_id, sequence_key, last_anchor, last_title, last_path,
+                last_platform, delivered_at, updated_at, last_confirmed_at
+            )
+            SELECT ?, sequence_key, last_anchor, last_title, last_path,
+                   last_platform, delivered_at, updated_at, last_confirmed_at
+            FROM user_audio_progress WHERE user_id=? AND sequence_key=?
+            ON CONFLICT(user_id, sequence_key) DO UPDATE SET
+                last_anchor=excluded.last_anchor, last_title=excluded.last_title,
+                last_path=excluded.last_path, last_platform=excluded.last_platform,
+                delivered_at=excluded.delivered_at, updated_at=excluded.updated_at,
+                last_confirmed_at=excluded.last_confirmed_at,
+                pending_anchor=NULL, pending_title=NULL, pending_path=NULL,
+                pending_platform=NULL, pending_token=NULL, pending_delivered_at=NULL
+            WHERE user_audio_progress.last_anchor IS NULL
+               OR user_audio_progress.last_anchor <= excluded.last_anchor
+            """.strip(),
+            (int(account_id), int(user_id), sequence_key),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO user_audio_progress(
+                user_id, sequence_key, pending_anchor, pending_title, pending_path,
+                pending_platform, pending_token, pending_delivered_at, updated_at
+            )
+            SELECT ?, sequence_key, pending_anchor, pending_title, pending_path,
+                   pending_platform, pending_token, pending_delivered_at, updated_at
+            FROM user_audio_progress WHERE user_id=? AND sequence_key=?
+            ON CONFLICT(user_id, sequence_key) DO UPDATE SET
+                pending_anchor=excluded.pending_anchor,
+                pending_title=excluded.pending_title, pending_path=excluded.pending_path,
+                pending_platform=excluded.pending_platform, pending_token=excluded.pending_token,
+                pending_delivered_at=excluded.pending_delivered_at, updated_at=excluded.updated_at
+            WHERE user_audio_progress.pending_anchor IS NULL
+               OR user_audio_progress.pending_anchor <= excluded.pending_anchor
+            """.strip(),
+            (int(account_id), int(user_id), sequence_key),
+        )
+
+
 def record_audio_delivery(
     user_id: int,
     *,
@@ -299,6 +359,12 @@ def record_audio_delivery(
                 ),
             )
     account_id = _canonical_account_id(int(user_id))
+    with db() as conn:
+        with tx(conn):
+            _mirror_account_media_identity(
+                conn, user_id=user_id, account_id=account_id,
+                sequence_key=sequence_key, completed=True,
+            )
     mark_account_audio_completed(
         account_id,
         int(item.anchor),
@@ -356,6 +422,12 @@ def mark_pending_audio_delivery(
                 ),
             )
     account_id = _canonical_account_id(int(user_id))
+    with db() as conn:
+        with tx(conn):
+            _mirror_account_media_identity(
+                conn, user_id=user_id, account_id=account_id,
+                sequence_key=sequence_key, completed=False,
+            )
     mark_account_audio_sent(
         account_id,
         int(item.anchor),
