@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -69,6 +69,9 @@ def issue_audio_access_token(
     platform: str,
     sequence_key: str = SEQUENCE_FULL_SERIES,
 ) -> str:
+    # Grant and pending progress must point to exactly the same immutable bytes.
+    if item.path.is_file():
+        item = replace(item, path=item.path.resolve(strict=True))
     token = secrets.token_urlsafe(24)
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
