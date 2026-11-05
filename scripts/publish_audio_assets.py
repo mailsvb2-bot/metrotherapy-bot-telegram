@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import grp
 import re
 import shutil
 import sys
@@ -85,7 +86,7 @@ def swap(link: Path, target: Path) -> None:
         temp.unlink(missing_ok=True)
 
 
-def stage(source: Path, state: Path) -> Path:
+def stage(source: Path, state: Path, group: str | None = None) -> Path:
     source = source.resolve(strict=True)
     check_source(source)
     releases = state_dirs(state)
@@ -97,6 +98,11 @@ def stage(source: Path, state: Path) -> Path:
             os.chmod(path, 0o750 if path.is_dir() else 0o640)
         os.chmod(temp, 0o750)
         info = seal_asset_dir(temp)
+        if group is not None:
+            gid = grp.getgrnam(group).gr_gid
+            for path in temp.rglob("*"):
+                os.chown(path, -1, gid, follow_symlinks=False)
+            os.chown(temp, -1, gid)
         destination = releases / info.asset_sha256
         if destination.exists():
             validate_asset_dir(destination, expected_sha256=info.asset_sha256,
@@ -139,9 +145,10 @@ def main() -> None:
     parser.add_argument("--source", type=Path, default=Path("/root/metrotherapy/audio"))
     parser.add_argument("--state", type=Path, default=Path("/var/lib/metrotherapy/audio-content"))
     parser.add_argument("--sha", default="")
+    parser.add_argument("--group", default="metrotherapy")
     args = parser.parse_args()
     if args.action == "stage":
-        print("STAGED", stage(args.source, args.state))
+        print("STAGED", stage(args.source, args.state, group=args.group))
     elif args.action == "activate":
         print("ACTIVE", activate(args.state, args.sha))
     elif args.action == "rollback":
