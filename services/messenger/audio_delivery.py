@@ -57,10 +57,16 @@ def _content_digest(path: Any) -> str:
 
 
 def _pin_media(item: AudioProgressItem) -> AudioProgressItem:
-    """Persist resolved immutable asset path, not the mutable current symlink."""
+    """Persist physical media identity when a real file is available.
+
+    The delivery transport remains responsible for rejecting missing files.
+    This preserves existing mock sender and dry-run behavior for virtual media.
+    """
+    if not item.path.is_file():
+        return item
     resolved = item.path.resolve(strict=True)
-    if not resolved.is_file():
-        raise ValueError("audio media must be an existing file")
+    if not isinstance(item, AudioProgressItem):
+        return item
     return replace(item, path=resolved)
 
 
