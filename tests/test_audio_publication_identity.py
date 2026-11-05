@@ -169,3 +169,77 @@ def test_replay_rejects_mismatched_or_malformed_anchors(tmp_path: Path, monkeypa
 def test_pin_media_does_not_fake_nonexistent_file(tmp_path: Path):
     missing = item(tmp_path / "missing.mp3")
     assert audio_delivery._pin_media(missing) is missing
+
+
+def test_next_audio_selects_first_and_skips_earlier_anchors(tmp_path: Path, monkeypatch):
+    tracks = [
+        AudioProgressItem(ordinal=i, anchor=i, title=f"Track {i}", path=tmp_path / f"{i}.mp3")
+        for i in (1, 2, 3)
+    ]
+    monkeypatch.setattr(audio_progress, "list_full_series", lambda: tracks)
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress", lambda *a, **kw: {"last_anchor": None})
+    assert audio_progress.get_next_audio_item(42) is tracks[0]
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress", lambda *a, **kw: {"last_anchor": "1"})
+    assert audio_progress.get_next_audio_item(42) is tracks[1]
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress", lambda *a, **kw: {"last_anchor": "2"})
+    assert audio_progress.get_next_audio_item(42) is tracks[2]
+
+
+def test_next_audio_handles_empty_invalid_and_completed_queues(tmp_path: Path, monkeypatch):
+    first = item(tmp_path / "01.mp3")
+    assert audio_progress.get_next_audio_item(42, sequence_key="demo") is None
+    monkeypatch.setattr(audio_progress, "list_full_series", lambda: [])
+    assert audio_progress.get_next_audio_item(42) is None
+
+    monkeypatch.setattr(audio_progress, "list_full_series", lambda: [first])
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress", lambda *a, **kw: {"last_anchor": "not-an-anchor"})
+    assert audio_progress.get_next_audio_item(42) is first
+
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress", lambda *a, **kw: {"last_anchor": 1})
+    monkeypatch.setattr(audio_progress, "_can_loop_audio", lambda uid: False)
+    assert audio_progress.get_next_audio_item(42) is None
+    monkeypatch.setattr(audio_progress, "_can_loop_audio", lambda uid: True)
+    assert audio_progress.get_next_audio_item(42) is first
+
+
+def test_audio_progress_snapshot_preserves_pending_without_advancing(tmp_path: Path, monkeypatch):
+    pinned = tmp_path / "old" / "01.mp3"
+    pinned.parent.mkdir()
+    pinned.write_bytes(b"original media")
+    monkeypatch.setattr(
+        audio_progress._legacy, "get_last_progress",
+        lambda *a, **kw: {
+            "last_anchor": None, "last_title": None,
+            "last_platform": None, "last_confirmed_at": None,
+            "pending_anchor": 1, "pending_title": "Original",
+            "pending_path": str(pinned), "pending_platform": "telegram",
+            "pending_delivered_at": "2026-11-05T00:00:00Z",
+        },
+    )
+    newest = item(tmp_path / "new.mp3")
+    monkeypatch.setattr(audio_progress, "list_full_series", lambda: [newest])
+    snap = audio_progress.get_progress_snapshot(42)
+    assert snap.pending_item is not None
+    assert snap.pending_item.path == pinned
+    assert snap.next_item == snap.pending_item
+    assert snap.pending_platform == "telegram"
+    assert snap.last_anchor is None
+    demo = audio_progress.get_progress_snapshot(42, sequence_key="demo")
+    assert demo.pending_item is not None
+    assert demo.next_item == demo.pending_item
+
+
+def test_confirm_returns_none_for_already_confirmed_audio(monkeypatch):
+    monkeypatch.setattr(audio_progress._legacy, "get_last_progress",
+                        lambda *a, **kw: {"pending_anchor": None})
+    assert audio_progress.confirm_pending_audio_delivery(42) is None
+
+
+def test_replay_prefers_confirmed_media_and_rejects_unknown_version(tmp_path: Path, monkeypatch):
+    old = item(tmp_path / "confirmed.mp3")
+    snapshot = SimpleNamespace(user_id=42, pending_item=None, last_anchor=1)
+    monkeypatch.setattr(audio_delivery, "get_last_recorded_audio_item", lambda *a, **kw: old)
+    assert audio_delivery._explicit_replay_item(snapshot) is old
+    assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is old
+    monkeypatch.setattr(audio_delivery, "get_last_recorded_audio_item", lambda *a, **kw: None)
+    assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is None
