@@ -316,6 +316,8 @@ def mark_pending_audio_delivery(
     token: str | None,
     sequence_key: str = SEQUENCE_FULL_SERIES,
 ) -> None:
+    if item.path.is_file():
+        item = replace(item, path=item.path.resolve(strict=True))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
