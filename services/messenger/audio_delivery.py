@@ -15,6 +15,7 @@ from services.messenger.audio_progress import (
     AudioProgressItem,
     get_audio_item_by_anchor,
     get_next_audio_item,
+    get_last_recorded_audio_item,
     get_progress_snapshot,
     mark_pending_audio_delivery,
 )
@@ -179,12 +180,22 @@ def _replay_item_for_finished_queue(platform: str, snapshot: Any) -> AudioProgre
     if last_anchor is None:
         return None
     try:
-        return get_audio_item_by_anchor(int(last_anchor))
+        return get_last_recorded_audio_item(int(snapshot.user_id), anchor=int(last_anchor))
     except (TypeError, ValueError):
         return None
 
 
 def _explicit_replay_item(snapshot: Any, *, anchor: int | None = None) -> AudioProgressItem | None:
+    pending = getattr(snapshot, "pending_item", None)
+    if anchor is not None and pending is not None and int(pending.anchor) == int(anchor):
+        return pending
+    last_anchor = getattr(snapshot, "last_anchor", None)
+    if last_anchor is not None and (anchor is None or int(last_anchor) == int(anchor)):
+        historic = get_last_recorded_audio_item(int(snapshot.user_id), anchor=int(last_anchor))
+        if historic is not None:
+            return historic
+        # A confirmed track without a durable file version cannot be safely replayed.
+        return None
     if anchor is not None:
         try:
             explicit = get_audio_item_by_anchor(int(anchor))
@@ -193,17 +204,10 @@ def _explicit_replay_item(snapshot: Any, *, anchor: int | None = None) -> AudioP
         if explicit is not None:
             return explicit
 
-    pending = getattr(snapshot, "pending_item", None)
     if pending is not None:
         return pending
 
-    last_anchor = getattr(snapshot, "last_anchor", None)
-    if last_anchor is None:
-        return None
-    try:
-        return get_audio_item_by_anchor(int(last_anchor))
-    except (TypeError, ValueError):
-        return None
+    return None
 
 
 def _vk_file_is_native_audio(file_path: Any) -> bool:
