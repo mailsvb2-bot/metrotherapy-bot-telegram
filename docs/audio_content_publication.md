@@ -80,3 +80,32 @@ python3 scripts/publish_audio_assets.py status
 its original pinned media assets; independently activated audio must be checked
 with the new publisher's validator and live delivery tests. This is an opt-in
 content pointer, not a replacement for immutable code-release rollback.
+
+## Publication identity and subscriber safety
+
+A full-track number must be parseable by `services.audio_anchor.parse_anchor`
+and be in the canonical **1..1000** range. Unknown numbers and duplicate
+anchors abort staging. Telegram's cross-messenger `file_id` cache key includes
+a SHA-256 hash of the actual file bytes; reusing a filename cannot silently
+return a previously cached recording.
+
+The first delivery persists the **resolved physical file path** in
+`user_audio_progress.pending_path`, not the mutable `current` symlink.
+The canonical linked-account progress identity also records that path.
+Confirming or repeating a pending recording uses that persisted path;
+confirmed recordings use `last_path`. If a pre-existing pending record has
+no recoverable media version, the operation fails closed rather than
+substituting today's recording under the same anchor.
+
+Do not delete old `audio-content/releases/<digest>` directories while any
+outstanding pending or historically replayable recording may point to them.
+The content-only pointer rollback is serialized across processes by an OS
+file lock and a durable transaction journal. On the next stage/activate/
+rollback/status command it reconciles an interrupted switch before proceeding.
+No manual symlink manipulation is needed.
+
+**Activation stop-condition:** do not enable audio-content/current in production
+until existing unversioned pending deliveries have been reviewed and reconciled
+and end-to-end Telegram, VK and MAX file delivery, replay and confirmation
+have succeeded. MP3 media over provider limits must be addressed before the
+switch; a valid SHA-256 digest does not prove the messenger accepted the file.
