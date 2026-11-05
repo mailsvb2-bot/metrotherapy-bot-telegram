@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import multiprocessing
 from pathlib import Path
 
 import pytest
@@ -119,4 +120,45 @@ def test_interrupted_switch_after_current_is_recovered(tmp_path: Path, monkeypat
     monkeypatch.setattr(publisher, "swap", real_swap)
     assert publisher.rollback(state) == first
     assert (state / "previous").resolve() == second
+    assert not (state / ".publication-journal.json").exists()
+
+
+def _activate_worker(state: str, sha: str, results) -> None:
+    try:
+        publisher.activate(Path(state), sha)
+        results.put("ok")
+    except Exception as exc:
+        results.put(f"{type(exc).__name__}: {exc}")
+
+
+def test_parallel_activations_keep_coherent_rollback(tmp_path: Path):
+    src = source(tmp_path)
+    state = tmp_path / "state"
+    first = publisher.stage(src, state)
+    publisher.activate(state, first.name)
+    (src / "full" / "02_Вечер.mp3").write_bytes(b"E" * 2048)
+    second = publisher.stage(src, state)
+    (src / "full" / "02_Вечер.mp3").write_bytes(b"F" * 2048)
+    third = publisher.stage(src, state)
+
+    ctx = multiprocessing.get_context("fork")
+    queue = ctx.Queue()
+    procs = [
+        ctx.Process(target=_activate_worker, args=(str(state), path.name, queue))
+        for path in (second, third)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=20)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join()
+        assert proc.exitcode == 0
+    assert [queue.get(timeout=5) for _ in procs] == ["ok", "ok"]
+    current = (state / "current").resolve(strict=True)
+    previous = (state / "previous").resolve(strict=True)
+    assert current in {second, third}
+    assert previous in {first, second, third} - {current}
+    assert publisher.rollback(state) == previous
     assert not (state / ".publication-journal.json").exists()
