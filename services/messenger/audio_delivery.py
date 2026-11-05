@@ -187,26 +187,16 @@ def _replay_item_for_finished_queue(platform: str, snapshot: Any) -> AudioProgre
 
 def _explicit_replay_item(snapshot: Any, *, anchor: int | None = None) -> AudioProgressItem | None:
     pending = getattr(snapshot, "pending_item", None)
-    if anchor is not None and pending is not None and int(pending.anchor) == int(anchor):
+    if pending is not None and (anchor is None or int(pending.anchor) == int(anchor)):
         return pending
+
     last_anchor = getattr(snapshot, "last_anchor", None)
     if last_anchor is not None and (anchor is None or int(last_anchor) == int(anchor)):
-        historic = get_last_recorded_audio_item(int(snapshot.user_id), anchor=int(last_anchor))
-        if historic is not None:
-            return historic
-        # A confirmed track without a durable file version cannot be safely replayed.
-        return None
-    if anchor is not None:
-        try:
-            explicit = get_audio_item_by_anchor(int(anchor))
-        except (TypeError, ValueError):
-            explicit = None
-        if explicit is not None:
-            return explicit
+        # Only replay the exact last recording when its physical path is recorded.
+        return get_last_recorded_audio_item(int(snapshot.user_id), anchor=int(last_anchor))
 
-    if pending is not None:
-        return pending
-
+    # An arbitrary historic anchor cannot be mapped to today's potentially
+    # different media bytes. Do not silently send replacement content.
     return None
 
 
