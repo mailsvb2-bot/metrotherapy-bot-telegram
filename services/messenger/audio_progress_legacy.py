@@ -153,10 +153,26 @@ def _overlay_account_progress(
         legacy_last = 0
 
     if state.last_completed_audio_no > legacy_last:
-        item = get_audio_item_by_anchor(state.last_completed_audio_no)
+        # Historic account-level anchors do not identify media bytes. Prefer
+        # the canonical user's recorded path/title, not today's catalog.
+        with db() as conn:
+            confirmed = conn.execute(
+                """
+                SELECT last_path, last_title
+                FROM user_audio_progress
+                WHERE user_id=? AND sequence_key=? AND last_anchor=?
+                LIMIT 1
+                """.strip(),
+                (int(account_id), str(sequence_key), int(state.last_completed_audio_no)),
+            ).fetchone()
         platform = _account_completion_platform(account_id, program_id, state.last_completed_audio_no)
         out["last_anchor"] = state.last_completed_audio_no
-        out["last_title"] = item.title if item is not None else out.get("last_title")
+        out["last_path"] = (
+            str(confirmed["last_path"] or "") if confirmed is not None else None
+        )
+        out["last_title"] = (
+            str(confirmed["last_title"] or "") if confirmed is not None else out.get("last_title")
+        )
         out["last_platform"] = platform or out.get("last_platform")
         out["last_confirmed_at"] = state.updated_at
         out["updated_at"] = state.updated_at
