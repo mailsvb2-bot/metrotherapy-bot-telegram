@@ -110,3 +110,62 @@ def test_replay_prefers_pending_over_current_catalog(tmp_path: Path, monkeypatch
     monkeypatch.setattr(audio_delivery, "get_audio_item_by_anchor",
                         lambda a: item(tmp_path / "new.mp3"))
     assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is old
+
+
+def test_last_confirmed_media_identity_uses_recorded_path(tmp_path: Path, monkeypatch):
+    original = tmp_path / "old" / "01_Утро.mp3"
+    original.parent.mkdir()
+    original.write_bytes(b"old recording")
+    monkeypatch.setattr(
+        audio_progress._legacy, "get_last_progress",
+        lambda *a, **kw: {
+            "last_anchor": 1, "last_title": "Original",
+            "last_path": str(original),
+        },
+    )
+    last = audio_progress.get_last_recorded_audio_item(42, anchor=1)
+    assert last is not None
+    assert last.path == original
+    assert last.title == "Original"
+    assert audio_progress.get_last_recorded_audio_item(42, anchor=2) is None
+
+
+def test_last_confirmed_without_path_cannot_replay(monkeypatch):
+    monkeypatch.setattr(
+        audio_progress._legacy, "get_last_progress",
+        lambda *a, **kw: {"last_anchor": 1, "last_path": ""},
+    )
+    assert audio_progress.get_last_recorded_audio_item(42, anchor=1) is None
+
+
+def test_pending_record_without_anchor_has_no_pending_media(monkeypatch):
+    monkeypatch.setattr(
+        audio_progress._legacy, "get_last_progress",
+        lambda *a, **kw: {"pending_anchor": None},
+    )
+    assert audio_progress.get_pending_audio_item(42) is None
+
+
+def test_pending_record_rejects_bad_anchor(monkeypatch):
+    monkeypatch.setattr(
+        audio_progress._legacy, "get_last_progress",
+        lambda *a, **kw: {"pending_anchor": "invalid"},
+    )
+    assert audio_progress.get_pending_audio_item(42) is None
+
+
+def test_replay_rejects_mismatched_or_malformed_anchors(tmp_path: Path, monkeypatch):
+    current = item(tmp_path / "current.mp3")
+    snapshot = SimpleNamespace(user_id=42, pending_item=None, last_anchor=1)
+    monkeypatch.setattr(audio_delivery, "get_last_recorded_audio_item", lambda *a, **kw: current)
+    assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is current
+    assert audio_delivery._explicit_replay_item(snapshot, anchor=2) is None
+    assert audio_delivery._explicit_replay_item(snapshot, anchor="not-a-number") is None
+    assert audio_delivery._explicit_replay_item(
+        SimpleNamespace(user_id=42, pending_item=None, last_anchor=None)
+    ) is None
+
+
+def test_pin_media_does_not_fake_nonexistent_file(tmp_path: Path):
+    missing = item(tmp_path / "missing.mp3")
+    assert audio_delivery._pin_media(missing) is missing
