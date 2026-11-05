@@ -127,7 +127,7 @@ def _activate_worker(state: str, sha: str, results) -> None:
     try:
         publisher.activate(Path(state), sha)
         results.put("ok")
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         results.put(f"{type(exc).__name__}: {exc}")
 
 
