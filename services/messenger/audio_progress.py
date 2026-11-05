@@ -79,8 +79,6 @@ def get_pending_audio_item(
     if not raw_path:
         raise ValueError(f"pending audio {anchor} has no pinned media path")
     pending_path = Path(raw_path)
-    if not pending_path.is_file():
-        raise ValueError(f"pending audio {anchor} media version is unavailable")
     return AudioProgressItem(
         ordinal=0,
         anchor=anchor,
@@ -103,8 +101,6 @@ def get_last_recorded_audio_item(user_id: int, *, anchor: int) -> AudioProgressI
         # Historic records lack a reliable media version. Never silently substitute.
         return None
     path = Path(raw_path)
-    if not path.is_file():
-        raise ValueError(f"confirmed audio {anchor} media version is unavailable")
     return AudioProgressItem(
         ordinal=0, anchor=int(anchor),
         title=str(last.get("last_title") or path.stem), path=path,
