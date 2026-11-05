@@ -63,3 +63,60 @@ def test_missing_evening_track_is_rejected(tmp_path: Path):
     (src / "full" / "02_Вечер.mp3").unlink()
     with pytest.raises(ValueError, match="odd and even"):
         publisher.stage(src, tmp_path / "state")
+
+
+def test_out_of_range_track_is_rejected(tmp_path: Path):
+    src = source(tmp_path)
+    (src / "full" / "1001_Нельзя.mp3").write_bytes(b"X" * 2048)
+    with pytest.raises(ValueError, match="invalid anchor"):
+        publisher.stage(src, tmp_path / "state")
+
+
+def test_interrupted_switch_before_current_is_recovered(tmp_path: Path, monkeypatch):
+    src = source(tmp_path)
+    state = tmp_path / "state"
+    first = publisher.stage(src, state)
+    publisher.activate(state, first.name)
+    (src / "full" / "02_Вечер.mp3").write_bytes(b"E" * 2048)
+    second = publisher.stage(src, state)
+    real_swap = publisher.swap
+
+    def interrupted(link, target):
+        if link.name == "current":
+            raise OSError("simulated power loss before current pointer switch")
+        return real_swap(link, target)
+
+    monkeypatch.setattr(publisher, "swap", interrupted)
+    with pytest.raises(OSError, match="power loss"):
+        publisher.activate(state, second.name)
+    monkeypatch.setattr(publisher, "swap", real_swap)
+    publisher.activate(state, second.name)
+    assert (state / "current").resolve() == second
+    assert (state / "previous").resolve() == first
+    assert not (state / ".publication-journal.json").exists()
+
+
+def test_interrupted_switch_after_current_is_recovered(tmp_path: Path, monkeypatch):
+    src = source(tmp_path)
+    state = tmp_path / "state"
+    first = publisher.stage(src, state)
+    publisher.activate(state, first.name)
+    (src / "full" / "02_Вечер.mp3").write_bytes(b"E" * 2048)
+    second = publisher.stage(src, state)
+    real_swap = publisher.swap
+    fired = False
+
+    def interrupted(link, target):
+        nonlocal fired
+        real_swap(link, target)
+        if link.name == "current" and not fired:
+            fired = True
+            raise OSError("simulated process kill after current switch")
+
+    monkeypatch.setattr(publisher, "swap", interrupted)
+    with pytest.raises(OSError, match="process kill"):
+        publisher.activate(state, second.name)
+    monkeypatch.setattr(publisher, "swap", real_swap)
+    assert publisher.rollback(state) == first
+    assert (state / "previous").resolve() == second
+    assert not (state / ".publication-journal.json").exists()
