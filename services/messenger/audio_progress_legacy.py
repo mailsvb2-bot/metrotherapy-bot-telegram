@@ -63,6 +63,7 @@ def _empty_progress() -> dict[str, object | None]:
     return {
         'last_anchor': None,
         'last_title': None,
+        'last_path': None,
         'last_platform': None,
         'delivered_at': None,
         'updated_at': None,
@@ -166,11 +167,28 @@ def _overlay_account_progress(
         except (TypeError, ValueError):
             legacy_pending = 0
         if legacy_pending != state.pending_audio_no:
-            item = get_audio_item_by_anchor(state.pending_audio_no)
+            # An account-level pending number does not identify the bytes that were
+            # delivered. Only use a persisted, matching media path; fail closed
+            # instead of silently selecting a replacement from the new catalog.
+            pinned_path = ""
+            pinned_title = ""
+            with db() as conn:
+                origin = conn.execute(
+                    """
+                    SELECT pending_path, pending_title
+                    FROM user_audio_progress
+                    WHERE user_id=? AND sequence_key=? AND pending_anchor=?
+                    LIMIT 1
+                    """.strip(),
+                    (int(account_id), str(sequence_key), int(state.pending_audio_no)),
+                ).fetchone()
+                if origin is not None:
+                    pinned_path = str(origin["pending_path"] or "")
+                    pinned_title = str(origin["pending_title"] or "")
             platform = _account_delivery_platform(account_id, program_id, state.pending_audio_no)
             out["pending_anchor"] = state.pending_audio_no
-            out["pending_title"] = item.title if item is not None else out.get("pending_title")
-            out["pending_path"] = str(item.path) if item is not None else out.get("pending_path")
+            out["pending_title"] = pinned_title or out.get("pending_title")
+            out["pending_path"] = pinned_path or None
             out["pending_platform"] = platform or out.get("pending_platform")
             out["pending_token"] = None
             out["pending_delivered_at"] = state.updated_at
@@ -182,7 +200,7 @@ def get_last_progress(user_id: int, *, sequence_key: str = SEQUENCE_FULL_SERIES)
     with db() as conn:
         row = conn.execute(
             """
-            SELECT last_anchor, last_title, last_platform, delivered_at, updated_at, last_confirmed_at,
+            SELECT last_anchor, last_title, last_path, last_platform, delivered_at, updated_at, last_confirmed_at,
                    pending_anchor, pending_title, pending_path, pending_platform, pending_token, pending_delivered_at
             FROM user_audio_progress
             WHERE user_id=? AND sequence_key=?
