@@ -1,0 +1,50 @@
+name: One-time verified advisory lock refresh
+
+on:
+  push:
+    branches:
+      - fix/security-advisory-locks-20261105
+    paths:
+      - '.github/workflows/one-time-security-lock-refresh.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    if: github.repository == 'mailsvb2-bot/metrotherapy-bot-telegram'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: true
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Compile Python 3.12 hashed locks using canonical compiler
+        run: |
+          python -m pip install pip==26.1.2 pip-tools==7.5.3 pip-audit
+          CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --output-file=requirements.txt --strip-extras requirements.in" python -m piptools compile --generate-hashes --resolver=backtracking --strip-extras --output-file=requirements.txt requirements.in
+          CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --output-file=requirements-dev.txt --strip-extras requirements-dev.in" python -m piptools compile --generate-hashes --resolver=backtracking --strip-extras --output-file=requirements-dev.txt requirements-dev.in
+          python -m pip install --require-hashes -r requirements.txt
+          python -m pip_audit -r requirements.txt --progress-spinner off
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Compile Python 3.13 hashed lock using canonical compiler
+        run: |
+          python -m pip install pip==26.1.2 pip-tools==7.5.3 pip-audit
+          CUSTOM_COMPILE_COMMAND="pip-compile --generate-hashes --output-file=requirements-py313.txt --strip-extras requirements.in" python -m piptools compile --generate-hashes --resolver=backtracking --strip-extras --output-file=requirements-py313.txt requirements.in
+          python -m pip install --require-hashes -r requirements-py313.txt
+          python -m pip_audit -r requirements-py313.txt --progress-spinner off
+      - name: Commit generated hashed locks to the isolated branch
+        run: |
+          set -euo pipefail
+          test "$(git branch --show-current)" = "fix/security-advisory-locks-20261105"
+          git add requirements.txt requirements-dev.txt requirements-py313.txt
+          git diff --cached --quiet && { echo "No lock drift"; exit 1; }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Regenerate verified patched dependency locks for py3.12 and py3.13'
+          git push origin HEAD:fix/security-advisory-locks-20261105
