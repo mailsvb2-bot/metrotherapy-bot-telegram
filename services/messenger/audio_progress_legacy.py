@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from config.settings import settings
@@ -252,6 +252,9 @@ def record_audio_delivery(
     platform: str,
     sequence_key: str = SEQUENCE_FULL_SERIES,
 ) -> None:
+    # Store the physical version when an audio asset symlink is present.
+    if item.path.is_file():
+        item = replace(item, path=item.path.resolve(strict=True))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
