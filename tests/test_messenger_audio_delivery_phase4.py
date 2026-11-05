@@ -238,6 +238,8 @@ def patch_plan_and_snapshot(
 
 @pytest.mark.asyncio
 async def test_send_next_finished_and_access_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This unit test mocks the media catalog; physical-path pinning has its own fixture tests.
+    monkeypatch.setattr(delivery, "_pin_media", lambda item: item)
     patch_plan_and_snapshot(
         monkeypatch, platform="vk", external_user_id="vk-7", progress=snapshot(last_anchor=3, last_title="Done")
     )
@@ -262,6 +264,8 @@ async def test_send_next_finished_and_access_denied(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 async def test_send_next_telegram_success_warning_and_failure_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This unit test mocks the media catalog; physical-path pinning has its own fixture tests.
+    monkeypatch.setattr(delivery, "_pin_media", lambda item: item)
     current = item()
     patch_plan_and_snapshot(
         monkeypatch, platform="telegram", external_user_id="tg-7", progress=snapshot()
