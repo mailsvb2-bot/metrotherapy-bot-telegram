@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import replace
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -44,13 +46,31 @@ def _native_audio_failure_meta(exc: BaseException) -> str:
     )
 
 
+def _content_digest(path: Any) -> str:
+    """Hash actual file bytes; a new recording must never reuse a cached Telegram file_id."""
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pin_media(item: AudioProgressItem) -> AudioProgressItem:
+    """Persist resolved immutable asset path, not the mutable current symlink."""
+    resolved = item.path.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError("audio media must be an existing file")
+    return replace(item, path=resolved)
+
+
 async def _send_telegram_audio(bot: Any, external_user_id: str, item: AudioProgressItem) -> Any:
     from services.fast_send_audio import send_audio_cached
 
+    digest = await asyncio.to_thread(_content_digest, item.path)
     return await send_audio_cached(
         bot,
         int(external_user_id),
-        key=f"cross_audio:{item.path.name}",
+        key=f"cross_audio:{item.path.name}:{digest}",
         file_path=item.path,
         caption=f"🎧 Аудио №{item.anchor}: {item.title}",
     )
@@ -408,6 +428,8 @@ async def send_next_audio_to_user(
         item = pending
     else:
         item = get_next_audio_item(uid)
+        if item is not None:
+            item = _pin_media(item)
         if item is None:
             item = _replay_item_for_finished_queue(plan.platform, snapshot)
             replay = item is not None
@@ -420,6 +442,9 @@ async def send_next_audio_to_user(
             transport="none",
             message=_queue_finished_message(plan.platform, snapshot),
         )
+
+    if not pending and not replay:
+        item = _pin_media(item)
 
     access_decision: PracticeAccessDecision | None = None
     new_paid_delivery = pending is None and not replay
