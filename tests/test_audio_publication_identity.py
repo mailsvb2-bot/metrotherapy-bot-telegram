@@ -243,3 +243,105 @@ def test_replay_prefers_confirmed_media_and_rejects_unknown_version(tmp_path: Pa
     assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is old
     monkeypatch.setattr(audio_delivery, "get_last_recorded_audio_item", lambda *a, **kw: None)
     assert audio_delivery._explicit_replay_item(snapshot, anchor=1) is None
+
+
+def test_account_progress_overlay_pins_canonical_pending_media(monkeypatch):
+    """A linked channel must replay canonical original bytes, not a reused anchor."""
+    from contextlib import contextmanager
+    from services.messenger import audio_progress_legacy as legacy
+
+    class Cursor:
+        def __init__(self, row):
+            self.row = row
+
+        def fetchone(self):
+            return self.row
+
+    class FakeConnection:
+        def execute(self, sql, args):
+            if "SELECT pending_path, pending_title" in sql:
+                assert args == (77, "full_series", 2)
+                return Cursor({"pending_path": "/releases/old/full/02_original.mp3",
+                               "pending_title": "Original evening"})
+            raise AssertionError(f"unexpected query: {sql}")
+
+    @contextmanager
+    def fake_db():
+        yield FakeConnection()
+
+    monkeypatch.setattr(legacy, "db", fake_db)
+    monkeypatch.setattr(legacy, "_canonical_account_id", lambda uid: 77)
+    monkeypatch.setattr(legacy, "_account_delivery_platform", lambda *a: "vk")
+    monkeypatch.setattr(
+        legacy, "get_account_audio_state",
+        lambda *a, **kw: SimpleNamespace(
+            last_completed_audio_no=0, pending_audio_no=2, updated_at="now",
+        ),
+    )
+    result = legacy._overlay_account_progress(
+        123, sequence_key="full_series",
+        progress={"last_anchor": 0, "pending_anchor": "bad", "pending_path": None},
+    )
+    assert result["pending_anchor"] == 2
+    assert result["pending_title"] == "Original evening"
+    assert result["pending_path"] == "/releases/old/full/02_original.mp3"
+    assert result["pending_platform"] == "vk"
+    assert result["pending_token"] is None
+    assert result["pending_delivered_at"] == "now"
+
+
+def test_account_progress_overlay_keeps_historic_confirmed_media(monkeypatch):
+    """Account completion must never be resolved from the current catalog."""
+    from contextlib import contextmanager
+    from services.messenger import audio_progress_legacy as legacy
+
+    class Cursor:
+        def fetchone(self):
+            return {"last_path": "/releases/old/full/01_original.mp3",
+                    "last_title": "Original morning"}
+
+    class FakeConnection:
+        def execute(self, sql, args):
+            assert "SELECT last_path, last_title" in sql
+            assert args == (77, "full_series", 1)
+            return Cursor()
+
+    @contextmanager
+    def fake_db():
+        yield FakeConnection()
+
+    monkeypatch.setattr(legacy, "db", fake_db)
+    monkeypatch.setattr(legacy, "_canonical_account_id", lambda uid: 77)
+    monkeypatch.setattr(legacy, "_account_completion_platform", lambda *a: "telegram")
+    monkeypatch.setattr(
+        legacy, "get_account_audio_state",
+        lambda *a, **kw: SimpleNamespace(
+            last_completed_audio_no=1, pending_audio_no=None, updated_at="confirmed",
+        ),
+    )
+    result = legacy._overlay_account_progress(
+        123, sequence_key="full_series", progress={"last_anchor": "broken"},
+    )
+    assert result["last_anchor"] == 1
+    assert result["last_path"] == "/releases/old/full/01_original.mp3"
+    assert result["last_title"] == "Original morning"
+    assert result["last_platform"] == "telegram"
+    assert result["last_confirmed_at"] == "confirmed"
+
+
+def test_account_progress_overlay_never_replaces_existing_pending_version(monkeypatch):
+    from services.messenger import audio_progress_legacy as legacy
+    monkeypatch.setattr(legacy, "_canonical_account_id", lambda uid: uid)
+    monkeypatch.setattr(
+        legacy, "get_account_audio_state",
+        lambda *a, **kw: SimpleNamespace(
+            last_completed_audio_no=1, pending_audio_no=2, updated_at="now",
+        ),
+    )
+    current = {"last_anchor": 1, "pending_anchor": 2,
+               "pending_path": "/releases/older/full/02.mp3"}
+    result = legacy._overlay_account_progress(
+        123, sequence_key="full_series", progress=current,
+    )
+    assert result["pending_path"] == current["pending_path"]
+    assert result["pending_anchor"] == 2
