@@ -113,3 +113,14 @@ def test_audio_validator_rejects_out_of_range_canonical_anchor(
     monkeypatch.setenv("AUDIO_VALIDATION_MIN_BYTES", "64")
     with pytest.raises(ValidationError, match="canonical range 1..1000"):
         audio.validate_full_audio(strict=True, allow_skip=False)
+
+
+def test_audio_validator_matches_canonical_flexible_anchor_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    full = tmp_path / "full"
+    _ogg(full / "01 Утро.ogg")
+    _ogg(full / "02-Вечер.ogg")
+    monkeypatch.setenv("AUDIO_DIR", str(full))
+    monkeypatch.setenv("AUDIO_VALIDATION_MIN_BYTES", "64")
+    audio.validate_full_audio(strict=True, allow_skip=False)
