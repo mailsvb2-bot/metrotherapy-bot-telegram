@@ -147,6 +147,10 @@ def test_builder_publishes_content_addressed_audio_assets() -> None:
     assert 'AUDIO_BUILD_DIR="$(mktemp -d "$AUDIO_RELEASES_DIR/.build-audio.XXXXXX")"' in builder
     assert 'cp -a "$AUDIO_SOURCE_DIR/." "$AUDIO_BUILD_DIR/"' in builder
     assert '"$SYSTEM_PYTHON" "$AUDIO_MANAGER" seal "$AUDIO_BUILD_DIR"' in builder
+    assert 'from services.validators.audio import validate_demo_audio, validate_full_audio' in builder
+    assert 'AUDIO_DIR="$AUDIO_BUILD_DIR/full"' in builder
+    assert 'DEMO_DIR="$AUDIO_BUILD_DIR/demo"' in builder
+    assert builder.index('validate_full_audio(strict=True, allow_skip=False)') < builder.index('seal "$AUDIO_BUILD_DIR"')
     assert 'AUDIO_ASSET_DIR="$AUDIO_RELEASES_DIR/$AUDIO_ASSET_SHA256"' in builder
     assert 'ln -s "$AUDIO_ASSET_DIR" "$BUILD_DIR/audio"' in builder
     assert "write-release-pointer" in builder
