@@ -98,8 +98,8 @@ if [ -d "$AUDIO_SOURCE_DIR" ]; then
   # Reuse the canonical runtime validators BEFORE sealing a candidate.
   # A content digest proves byte identity, not that numbered audio is playable
   # or free of duplicate/out-of-range anchors. The staging tree is immutable
-  # only after this check succeeds.
-  PYTHONPATH="$SOURCE_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+  # only after this check succeeds. Validate against the archived candidate code.
+  PYTHONPATH="$BUILD_DIR${PYTHONPATH:+:$PYTHONPATH}" \
     AUDIO_DIR="$AUDIO_BUILD_DIR/full" \
     DEMO_DIR="$AUDIO_BUILD_DIR/demo" \
     "$SYSTEM_PYTHON" -c \
