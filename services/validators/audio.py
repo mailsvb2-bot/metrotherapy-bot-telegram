@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from pathlib import Path
 
 from services.audio_asset_integrity import validate_release_assets
@@ -156,14 +155,6 @@ def validate_full_audio(strict: bool = True, *, allow_skip: bool = True) -> None
     if not files:
         _fail_or_warn(f"No usable anchored full audio files found in {full_dir}.", strict=strict)
         return
-
-    bad_names = [path.name for path in files if not re.match(r"^\d+_", path.name)]
-    if bad_names:
-        _fail_or_warn(
-            "Full audio files must start with a numeric prefix and underscore. "
-            f"Bad files: {bad_names}. Folder: {full_dir}",
-            strict=strict,
-        )
 
     invalid = _invalid_files(files)
     if invalid:
