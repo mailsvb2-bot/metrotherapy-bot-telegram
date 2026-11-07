@@ -152,3 +152,40 @@ Issue `#143` must remain open until a production rollout provides redacted evide
 - previous-release compatibility with the expanded schema;
 - successful production gate;
 - rollback drill preserving the previous release tree byte-for-byte.
+
+
+## Canonical audio asset identity and publication
+
+There is **one** publication authority: `services/audio_asset_integrity.py`
+and the existing immutable build/deploy pipeline (`scripts/build_immutable_release.sh`,
+`scripts/immutable_deploy.sh`, `scripts/immutable_release.py`).
+Do not create a second `audio-content/current` pointer, change `AUDIO_DIR`/
+`DEMO_DIR` to a separate unverified catalog, or write inside a sealed release.
+
+The builder stages a new audio tree from `AUDIO_SOURCE_DIR`, normalizes file
+modes, seals it under `/var/lib/metrotherapy/audio-releases/<sha256>`, and
+writes the exact digest to the new immutable code release's `.audio-assets.json`.
+The current and previous release pointers remain the **only** activation and
+rollback mechanism. Verify each release's audio pointer before and after
+deployment; never retarget a release's existing `audio` symlink.
+
+Audio deliveries persist the *resolved physical path*, not an ephemeral link.
+A pending or confirmed replay therefore uses that original file even if the
+active code release changes. Old asset versions referenced by progress rows or
+access tokens must not be pruned merely because the code-release pointer moved.
+Historic rows without a physical media identity must not be silently resolved
+against a newer catalog. Telegram's cross-messenger cache key uses a SHA-256
+of actual file bytes, not a filename that might be reused in a new asset version.
+
+This mechanism **does not provide hot content-only activation**: publishing
+a new audio version requires the existing immutable release transaction
+until a content update can be proven consistent with the sealed code-release
+manifest and rollback evidence. Keep any such extension within the canonical
+manager rather than adding a parallel mutable audio pointer.
+
+Before publishing uploaded full-length MP3 media, verify the complete
+odd/even catalog, duplicate and out-of-range anchors, provider upload-size
+limits, and live Telegram/VK/MAX delivery/replay/confirmation. A successful
+asset SHA-256 validation is **not** evidence that a 69-77 MB upload can be
+delivered by a particular provider. Do not activate a candidate when
+historical pending records lack a recoverable physical file identity.
