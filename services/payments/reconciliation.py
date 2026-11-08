@@ -11,6 +11,7 @@ from services.db import db, tx
 from services.migrations._helpers import table_exists
 from services.gift_claims import is_gift_token, mark_gift_paid, normalize_gift_token
 from services.messenger.platforms import normalize_platform
+from services.probe_ledger import SYNTHETIC_USER_ID_MAX, SYNTHETIC_USER_ID_MIN
 from services.practice_token_contract import package_by_id
 from services.practice_tokens import grant_tokens_for_payment
 from services.premium_entitlements import grant_premium_entitlements_for_payment
@@ -660,10 +661,10 @@ def payment_problem_summary(
     params: list[Any] = []
     if account_scope == "real":
         base_query += " AND user_id NOT BETWEEN ? AND ?"
-        params.extend((-999_999_999, -900_000_000))
+        params.extend((SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX))
     elif account_scope == "synthetic":
         base_query += " AND user_id BETWEEN ? AND ?"
-        params.extend((-999_999_999, -900_000_000))
+        params.extend((SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX))
     if user_id is not None:
         base_query += " AND user_id=?"
         params.append(int(user_id))
