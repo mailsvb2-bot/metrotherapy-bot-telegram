@@ -83,19 +83,25 @@ def test_audio_delivery_text_and_keyboard_helpers() -> None:
 def test_replay_item_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     current = item(4)
     monkeypatch.setattr(delivery, "get_audio_item_by_anchor", lambda anchor: current if int(anchor) == 4 else None)
+    monkeypatch.setattr(
+        delivery, "get_last_recorded_audio_item",
+        lambda user_id, *, anchor: current if int(anchor) == 4 else None,
+    )
 
-    assert delivery._replay_item_for_finished_queue("telegram", snapshot(last_anchor=4)) is None
-    assert delivery._replay_item_for_finished_queue("vk", snapshot()) is None
-    assert delivery._replay_item_for_finished_queue("vk", snapshot(last_anchor="bad")) is None
-    assert delivery._replay_item_for_finished_queue("vk", snapshot(last_anchor=4)) is current
+    assert delivery._replay_item_for_finished_queue("telegram", snapshot(last_anchor=4, user_id=7)) is None
+    assert delivery._replay_item_for_finished_queue("vk", snapshot(user_id=7)) is None
+    assert delivery._replay_item_for_finished_queue("vk", snapshot(last_anchor="bad", user_id=7)) is None
+    assert delivery._replay_item_for_finished_queue("vk", snapshot(last_anchor=4, user_id=7)) is current
 
-    assert delivery._explicit_replay_item(snapshot(), anchor=4) is current
-    assert delivery._explicit_replay_item(snapshot(), anchor="bad") is None
-    assert delivery._explicit_replay_item(snapshot(), anchor=99) is None
+    # An arbitrary catalog anchor has no historical identity; don't silently replay it.
+    assert delivery._explicit_replay_item(snapshot(user_id=7), anchor=4) is None
+    assert delivery._explicit_replay_item(snapshot(user_id=7), anchor="bad") is None
+    assert delivery._explicit_replay_item(snapshot(user_id=7), anchor=99) is None
     pending = item(3)
-    assert delivery._explicit_replay_item(snapshot(pending_item=pending), anchor=99) is pending
-    assert delivery._explicit_replay_item(snapshot(last_anchor=4)) is current
-    assert delivery._explicit_replay_item(snapshot(last_anchor="bad")) is None
+    assert delivery._explicit_replay_item(snapshot(pending_item=pending, user_id=7), anchor=3) is pending
+    assert delivery._explicit_replay_item(snapshot(pending_item=pending, user_id=7), anchor=99) is None
+    assert delivery._explicit_replay_item(snapshot(last_anchor=4, user_id=7)) is current
+    assert delivery._explicit_replay_item(snapshot(last_anchor="bad", user_id=7)) is None
 
 
 @pytest.mark.asyncio
@@ -232,6 +238,8 @@ def patch_plan_and_snapshot(
 
 @pytest.mark.asyncio
 async def test_send_next_finished_and_access_denied(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This unit test mocks the media catalog; physical-path pinning has its own fixture tests.
+    monkeypatch.setattr(delivery, "_pin_media", lambda item: item)
     patch_plan_and_snapshot(
         monkeypatch, platform="vk", external_user_id="vk-7", progress=snapshot(last_anchor=3, last_title="Done")
     )
@@ -256,6 +264,8 @@ async def test_send_next_finished_and_access_denied(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 async def test_send_next_telegram_success_warning_and_failure_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This unit test mocks the media catalog; physical-path pinning has its own fixture tests.
+    monkeypatch.setattr(delivery, "_pin_media", lambda item: item)
     current = item()
     patch_plan_and_snapshot(
         monkeypatch, platform="telegram", external_user_id="tg-7", progress=snapshot()

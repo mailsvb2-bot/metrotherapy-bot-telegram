@@ -95,6 +95,17 @@ if [ -d "$AUDIO_SOURCE_DIR" ]; then
   find "$AUDIO_BUILD_DIR" -type d -exec chmod 0750 {} +
   find "$AUDIO_BUILD_DIR" -type f -exec chmod 0640 {} +
 
+  # Reuse the canonical runtime validators BEFORE sealing a candidate.
+  # A content digest proves byte identity, not that numbered audio is playable
+  # or free of duplicate/out-of-range anchors. The staging tree is immutable
+  # only after this check succeeds. Validate against the archived candidate code.
+  PYTHONPATH="$BUILD_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+    AUDIO_DIR="$AUDIO_BUILD_DIR/full" \
+    DEMO_DIR="$AUDIO_BUILD_DIR/demo" \
+    "$SYSTEM_PYTHON" -c \
+    'from services.validators.audio import validate_demo_audio, validate_full_audio; validate_demo_audio(strict=True, allow_skip=False); validate_full_audio(strict=True, allow_skip=False)' \
+    || { echo "BUILD_IMMUTABLE_RELEASE_FAILED audio catalog validation" >&2; exit 7; }
+
   AUDIO_ASSET_JSON="$("$SYSTEM_PYTHON" "$AUDIO_MANAGER" seal "$AUDIO_BUILD_DIR")"
   AUDIO_ASSET_SHA256="$(printf '%s' "$AUDIO_ASSET_JSON" | "$SYSTEM_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["asset_sha256"])')"
   AUDIO_ASSET_FILE_COUNT="$(printf '%s' "$AUDIO_ASSET_JSON" | "$SYSTEM_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["file_count"])')"

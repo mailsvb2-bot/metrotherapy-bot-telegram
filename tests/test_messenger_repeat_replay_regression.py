@@ -24,6 +24,7 @@ class _FakeSender:
 class _Snapshot:
     pending_item: AudioProgressItem | None
     last_anchor: int | None
+    user_id: int = 42
 
 
 def test_next_audio_reply_with_replay_meta_uses_replay_delivery(monkeypatch):
@@ -83,6 +84,7 @@ def test_replay_helper_reuses_last_confirmed_item_without_pending_reset(monkeypa
     )
     monkeypatch.setattr(audio_delivery, "get_progress_snapshot", lambda user_id: _Snapshot(pending_item=None, last_anchor=1))
     monkeypatch.setattr(audio_delivery, "get_audio_item_by_anchor", fake_item_by_anchor)
+    monkeypatch.setattr(audio_delivery, "get_last_recorded_audio_item", lambda uid, *, anchor: fake_item_by_anchor(anchor))
     monkeypatch.setattr(audio_delivery, "_send_non_telegram_native", fake_send_non_telegram_native)
 
     result = asyncio.run(

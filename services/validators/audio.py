@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from pathlib import Path
 
 from services.audio_asset_integrity import validate_release_assets
@@ -157,14 +156,6 @@ def validate_full_audio(strict: bool = True, *, allow_skip: bool = True) -> None
         _fail_or_warn(f"No usable anchored full audio files found in {full_dir}.", strict=strict)
         return
 
-    bad_names = [path.name for path in files if not re.match(r"^\d+_", path.name)]
-    if bad_names:
-        _fail_or_warn(
-            "Full audio files must start with a numeric prefix and underscore. "
-            f"Bad files: {bad_names}. Folder: {full_dir}",
-            strict=strict,
-        )
-
     invalid = _invalid_files(files)
     if invalid:
         _fail_or_warn(
@@ -172,11 +163,32 @@ def validate_full_audio(strict: bool = True, *, allow_skip: bool = True) -> None
             strict=strict,
         )
 
-    numbers = [
-        int(match.group(1))
-        for path in files
-        if (match := re.match(r"^(\d+)_", path.name)) is not None
+    # Use the same anchor parser as the runtime catalog. A second filename
+    # parser would give publishing and delivery different acceptance rules.
+    from services.audio_anchor import parse_anchor
+
+    parsed = [parse_anchor(path.name) for path in files]
+    invalid_anchors = [
+        path.name for path, anchor in zip(files, parsed)
+        if anchor is None
     ]
+    if invalid_anchors:
+        _fail_or_warn(
+            f"Full audio anchors must be in the canonical range 1..1000: {invalid_anchors}",
+            strict=strict,
+        )
+    numbers = [anchor.anchor for anchor in parsed if anchor is not None]
+    seen: set[int] = set()
+    duplicates: set[int] = set()
+    for number in numbers:
+        if number in seen:
+            duplicates.add(number)
+        seen.add(number)
+    if duplicates:
+        _fail_or_warn(
+            f"Duplicate full audio anchors are forbidden: {sorted(duplicates)}",
+            strict=strict,
+        )
     has_odd = any(number % 2 == 1 for number in numbers)
     has_even = any(number % 2 == 0 for number in numbers)
     if not (has_odd and has_even):

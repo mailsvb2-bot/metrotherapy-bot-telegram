@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from dataclasses import replace
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +15,7 @@ from services.messenger.audio_progress import (
     AudioProgressItem,
     get_audio_item_by_anchor,
     get_next_audio_item,
+    get_last_recorded_audio_item,
     get_progress_snapshot,
     mark_pending_audio_delivery,
 )
@@ -44,13 +47,37 @@ def _native_audio_failure_meta(exc: BaseException) -> str:
     )
 
 
+def _content_digest(path: Any) -> str:
+    """Hash actual file bytes; a new recording must never reuse a cached Telegram file_id."""
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _pin_media(item: AudioProgressItem) -> AudioProgressItem:
+    """Persist physical media identity when a real file is available.
+
+    The delivery transport remains responsible for rejecting missing files.
+    This preserves existing mock sender and dry-run behavior for virtual media.
+    """
+    if not item.path.is_file():
+        return item
+    resolved = item.path.resolve(strict=True)
+    if not isinstance(item, AudioProgressItem):
+        return item
+    return replace(item, path=resolved)
+
+
 async def _send_telegram_audio(bot: Any, external_user_id: str, item: AudioProgressItem) -> Any:
     from services.fast_send_audio import send_audio_cached
 
+    digest = await asyncio.to_thread(_content_digest, item.path)
     return await send_audio_cached(
         bot,
         int(external_user_id),
-        key=f"cross_audio:{item.path.name}",
+        key=f"cross_audio:{item.path.name}:{digest}",
         file_path=item.path,
         caption=f"🎧 Аудио №{item.anchor}: {item.title}",
     )
@@ -159,31 +186,30 @@ def _replay_item_for_finished_queue(platform: str, snapshot: Any) -> AudioProgre
     if last_anchor is None:
         return None
     try:
-        return get_audio_item_by_anchor(int(last_anchor))
+        return get_last_recorded_audio_item(int(snapshot.user_id), anchor=int(last_anchor))
     except (TypeError, ValueError):
         return None
 
 
 def _explicit_replay_item(snapshot: Any, *, anchor: int | None = None) -> AudioProgressItem | None:
-    if anchor is not None:
-        try:
-            explicit = get_audio_item_by_anchor(int(anchor))
-        except (TypeError, ValueError):
-            explicit = None
-        if explicit is not None:
-            return explicit
-
-    pending = getattr(snapshot, "pending_item", None)
-    if pending is not None:
-        return pending
-
-    last_anchor = getattr(snapshot, "last_anchor", None)
-    if last_anchor is None:
-        return None
     try:
-        return get_audio_item_by_anchor(int(last_anchor))
+        requested_anchor = int(anchor) if anchor is not None else None
+        last_raw = getattr(snapshot, "last_anchor", None)
+        last_anchor = int(last_raw) if last_raw is not None else None
     except (TypeError, ValueError):
         return None
+
+    pending = getattr(snapshot, "pending_item", None)
+    if pending is not None and (requested_anchor is None or int(pending.anchor) == requested_anchor):
+        return pending
+
+    if last_anchor is not None and (requested_anchor is None or last_anchor == requested_anchor):
+        # Only replay the exact last recording when its physical path is recorded.
+        return get_last_recorded_audio_item(int(snapshot.user_id), anchor=last_anchor)
+
+    # An arbitrary historic anchor cannot be mapped to today's potentially
+    # different media bytes. Do not silently send replacement content.
+    return None
 
 
 def _vk_file_is_native_audio(file_path: Any) -> bool:
@@ -408,6 +434,8 @@ async def send_next_audio_to_user(
         item = pending
     else:
         item = get_next_audio_item(uid)
+        if item is not None:
+            item = _pin_media(item)
         if item is None:
             item = _replay_item_for_finished_queue(plan.platform, snapshot)
             replay = item is not None
@@ -420,6 +448,9 @@ async def send_next_audio_to_user(
             transport="none",
             message=_queue_finished_message(plan.platform, snapshot),
         )
+
+    if not pending and not replay:
+        item = _pin_media(item)
 
     access_decision: PracticeAccessDecision | None = None
     new_paid_delivery = pending is None and not replay

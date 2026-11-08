@@ -86,10 +86,12 @@ def test_telegram_audio_delivery_requires_bot_instance(monkeypatch):
         )
 
 
-def test_telegram_audio_delivery_sends_cached_audio_and_marks_pending(monkeypatch):
+def test_telegram_audio_delivery_sends_cached_audio_and_marks_pending(monkeypatch, tmp_path):
     user_id = 195002
     _clear_user_state(user_id)
-    item = AudioProgressItem(ordinal=1, anchor=12, title="Track 12", path=Path("audio/full/t12.ogg"))
+    media = tmp_path / "t12.ogg"
+    media.write_bytes(b"OggS" + b"track12" * 300)
+    item = AudioProgressItem(ordinal=1, anchor=12, title="Track 12", path=media)
     record_channel_identity(user_id, "telegram", "195002")
     monkeypatch.setattr("services.messenger.audio_delivery.get_next_audio_item", lambda uid: item)
     monkeypatch.setattr("services.fast_send_audio.send_audio_cached", _fake_send_audio_cached)

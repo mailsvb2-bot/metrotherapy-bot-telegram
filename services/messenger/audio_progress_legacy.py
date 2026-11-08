@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from config.settings import settings
@@ -63,6 +63,7 @@ def _empty_progress() -> dict[str, object | None]:
     return {
         'last_anchor': None,
         'last_title': None,
+        'last_path': None,
         'last_platform': None,
         'delivered_at': None,
         'updated_at': None,
@@ -152,10 +153,26 @@ def _overlay_account_progress(
         legacy_last = 0
 
     if state.last_completed_audio_no > legacy_last:
-        item = get_audio_item_by_anchor(state.last_completed_audio_no)
+        # Historic account-level anchors do not identify media bytes. Prefer
+        # the canonical user's recorded path/title, not today's catalog.
+        with db() as conn:
+            confirmed = conn.execute(
+                """
+                SELECT last_path, last_title
+                FROM user_audio_progress
+                WHERE user_id=? AND sequence_key=? AND last_anchor=?
+                LIMIT 1
+                """.strip(),
+                (int(account_id), str(sequence_key), int(state.last_completed_audio_no)),
+            ).fetchone()
         platform = _account_completion_platform(account_id, program_id, state.last_completed_audio_no)
         out["last_anchor"] = state.last_completed_audio_no
-        out["last_title"] = item.title if item is not None else out.get("last_title")
+        out["last_path"] = (
+            str(confirmed["last_path"] or "") if confirmed is not None else None
+        )
+        out["last_title"] = (
+            str(confirmed["last_title"] or "") if confirmed is not None else out.get("last_title")
+        )
         out["last_platform"] = platform or out.get("last_platform")
         out["last_confirmed_at"] = state.updated_at
         out["updated_at"] = state.updated_at
@@ -166,11 +183,28 @@ def _overlay_account_progress(
         except (TypeError, ValueError):
             legacy_pending = 0
         if legacy_pending != state.pending_audio_no:
-            item = get_audio_item_by_anchor(state.pending_audio_no)
+            # An account-level pending number does not identify the bytes that were
+            # delivered. Only use a persisted, matching media path; fail closed
+            # instead of silently selecting a replacement from the new catalog.
+            pinned_path = ""
+            pinned_title = ""
+            with db() as conn:
+                origin = conn.execute(
+                    """
+                    SELECT pending_path, pending_title
+                    FROM user_audio_progress
+                    WHERE user_id=? AND sequence_key=? AND pending_anchor=?
+                    LIMIT 1
+                    """.strip(),
+                    (int(account_id), str(sequence_key), int(state.pending_audio_no)),
+                ).fetchone()
+                if origin is not None:
+                    pinned_path = str(origin["pending_path"] or "")
+                    pinned_title = str(origin["pending_title"] or "")
             platform = _account_delivery_platform(account_id, program_id, state.pending_audio_no)
             out["pending_anchor"] = state.pending_audio_no
-            out["pending_title"] = item.title if item is not None else out.get("pending_title")
-            out["pending_path"] = str(item.path) if item is not None else out.get("pending_path")
+            out["pending_title"] = pinned_title or out.get("pending_title")
+            out["pending_path"] = pinned_path or None
             out["pending_platform"] = platform or out.get("pending_platform")
             out["pending_token"] = None
             out["pending_delivered_at"] = state.updated_at
@@ -182,7 +216,7 @@ def get_last_progress(user_id: int, *, sequence_key: str = SEQUENCE_FULL_SERIES)
     with db() as conn:
         row = conn.execute(
             """
-            SELECT last_anchor, last_title, last_platform, delivered_at, updated_at, last_confirmed_at,
+            SELECT last_anchor, last_title, last_path, last_platform, delivered_at, updated_at, last_confirmed_at,
                    pending_anchor, pending_title, pending_path, pending_platform, pending_token, pending_delivered_at
             FROM user_audio_progress
             WHERE user_id=? AND sequence_key=?
@@ -211,6 +245,66 @@ def get_next_audio_item(user_id: int, *, sequence_key: str = SEQUENCE_FULL_SERIE
     return items[0] if _can_loop_audio(int(user_id)) else None
 
 
+
+def _mirror_account_media_identity(
+    conn,
+    *,
+    user_id: int,
+    account_id: int,
+    sequence_key: str,
+    completed: bool,
+) -> None:
+    """Replicate the delivered physical media identity for linked channels.
+
+    Account-level progress stores only anchors; the canonical user-progress row
+    stores the corresponding *versioned path*, without a second progress engine.
+    """
+    if int(user_id) == int(account_id):
+        return
+    if completed:
+        conn.execute(
+            """
+            INSERT INTO user_audio_progress(
+                user_id, sequence_key, last_anchor, last_title, last_path,
+                last_platform, delivered_at, updated_at, last_confirmed_at
+            )
+            SELECT ?, sequence_key, last_anchor, last_title, last_path,
+                   last_platform, delivered_at, updated_at, last_confirmed_at
+            FROM user_audio_progress WHERE user_id=? AND sequence_key=?
+            ON CONFLICT(user_id, sequence_key) DO UPDATE SET
+                last_anchor=excluded.last_anchor, last_title=excluded.last_title,
+                last_path=excluded.last_path, last_platform=excluded.last_platform,
+                delivered_at=excluded.delivered_at, updated_at=excluded.updated_at,
+                last_confirmed_at=excluded.last_confirmed_at,
+                pending_anchor=NULL, pending_title=NULL, pending_path=NULL,
+                pending_platform=NULL, pending_token=NULL, pending_delivered_at=NULL
+            WHERE user_audio_progress.last_anchor IS NULL
+               OR user_audio_progress.last_anchor <= excluded.last_anchor
+            """.strip(),
+            (int(account_id), int(user_id), sequence_key),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO user_audio_progress(
+                user_id, sequence_key, pending_anchor, pending_title, pending_path,
+                pending_platform, pending_token, pending_delivered_at, updated_at
+            )
+            SELECT ?, sequence_key, pending_anchor, pending_title, pending_path,
+                   pending_platform, pending_token, pending_delivered_at, updated_at
+            FROM user_audio_progress WHERE user_id=? AND sequence_key=?
+            ON CONFLICT(user_id, sequence_key) DO UPDATE SET
+                pending_anchor=excluded.pending_anchor,
+                pending_title=excluded.pending_title, pending_path=excluded.pending_path,
+                pending_platform=excluded.pending_platform, pending_token=excluded.pending_token,
+                pending_delivered_at=excluded.pending_delivered_at, updated_at=excluded.updated_at
+            WHERE user_audio_progress.pending_anchor IS NULL
+               OR user_audio_progress.pending_anchor <= excluded.pending_anchor
+            """.strip(),
+            (int(account_id), int(user_id), sequence_key),
+        )
+
+
 def record_audio_delivery(
     user_id: int,
     *,
@@ -218,6 +312,9 @@ def record_audio_delivery(
     platform: str,
     sequence_key: str = SEQUENCE_FULL_SERIES,
 ) -> None:
+    # Store the physical version when an audio asset symlink is present.
+    if item.path.is_file():
+        item = replace(item, path=item.path.resolve(strict=True))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
@@ -262,6 +359,12 @@ def record_audio_delivery(
                 ),
             )
     account_id = _canonical_account_id(int(user_id))
+    with db() as conn:
+        with tx(conn):
+            _mirror_account_media_identity(
+                conn, user_id=user_id, account_id=account_id,
+                sequence_key=sequence_key, completed=True,
+            )
     mark_account_audio_completed(
         account_id,
         int(item.anchor),
@@ -279,6 +382,8 @@ def mark_pending_audio_delivery(
     token: str | None,
     sequence_key: str = SEQUENCE_FULL_SERIES,
 ) -> None:
+    if item.path.is_file():
+        item = replace(item, path=item.path.resolve(strict=True))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
@@ -317,6 +422,12 @@ def mark_pending_audio_delivery(
                 ),
             )
     account_id = _canonical_account_id(int(user_id))
+    with db() as conn:
+        with tx(conn):
+            _mirror_account_media_identity(
+                conn, user_id=user_id, account_id=account_id,
+                sequence_key=sequence_key, completed=False,
+            )
     mark_account_audio_sent(
         account_id,
         int(item.anchor),

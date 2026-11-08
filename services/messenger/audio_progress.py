@@ -73,12 +73,12 @@ def get_pending_audio_item(
     except (TypeError, ValueError):
         return None
 
-    if sequence_key == SEQUENCE_FULL_SERIES:
-        item = get_audio_item_by_anchor(anchor)
-        if item is not None:
-            return item
-
-    pending_path = Path(str(last.get("pending_path") or ""))
+    # The persisted path belongs to the recording actually issued to the user.
+    # Never remap the anchor through today's catalog after an audio release switch.
+    raw_path = str(last.get("pending_path") or "").strip()
+    if not raw_path:
+        raise ValueError(f"pending audio {anchor} has no pinned media path")
+    pending_path = Path(raw_path)
     return AudioProgressItem(
         ordinal=0,
         anchor=anchor,
@@ -88,6 +88,22 @@ def get_pending_audio_item(
             or f"Audio {anchor}"
         ),
         path=pending_path,
+    )
+
+
+def get_last_recorded_audio_item(user_id: int, *, anchor: int) -> AudioProgressItem | None:
+    """Prefer the last confirmed physical file over a new recording with the same anchor."""
+    last = _legacy.get_last_progress(int(user_id), sequence_key=SEQUENCE_FULL_SERIES)
+    if last.get("last_anchor") is None or int(last["last_anchor"]) != int(anchor):
+        return None
+    raw_path = str(last.get("last_path") or "").strip()
+    if not raw_path:
+        # Historic records lack a reliable media version. Never silently substitute.
+        return None
+    path = Path(raw_path)
+    return AudioProgressItem(
+        ordinal=0, anchor=int(anchor),
+        title=str(last.get("last_title") or path.stem), path=path,
     )
 
 

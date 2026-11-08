@@ -87,3 +87,40 @@ def test_audio_validator_rejects_empty_or_malformed_files(monkeypatch: pytest.Mo
     ok, problem = audio.audio_readiness()
     assert ok is False
     assert problem and problem.startswith("audio:")
+
+
+def test_audio_validator_rejects_duplicate_canonical_anchors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    full = tmp_path / "full"
+    _ogg(full / "01_morning.ogg")
+    _ogg(full / "1_duplicate.ogg")
+    _ogg(full / "02_evening.ogg")
+    monkeypatch.setenv("AUDIO_DIR", str(full))
+    monkeypatch.setenv("AUDIO_VALIDATION_MIN_BYTES", "64")
+    with pytest.raises(ValidationError, match="Duplicate full audio anchors"):
+        audio.validate_full_audio(strict=True, allow_skip=False)
+
+
+def test_audio_validator_rejects_out_of_range_canonical_anchor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    full = tmp_path / "full"
+    _ogg(full / "1_morning.ogg")
+    _ogg(full / "2_evening.ogg")
+    _ogg(full / "1001_invalid.ogg")
+    monkeypatch.setenv("AUDIO_DIR", str(full))
+    monkeypatch.setenv("AUDIO_VALIDATION_MIN_BYTES", "64")
+    with pytest.raises(ValidationError, match="canonical range 1..1000"):
+        audio.validate_full_audio(strict=True, allow_skip=False)
+
+
+def test_audio_validator_matches_canonical_flexible_anchor_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    full = tmp_path / "full"
+    _ogg(full / "01 Утро.ogg")
+    _ogg(full / "02-Вечер.ogg")
+    monkeypatch.setenv("AUDIO_DIR", str(full))
+    monkeypatch.setenv("AUDIO_VALIDATION_MIN_BYTES", "64")
+    audio.validate_full_audio(strict=True, allow_skip=False)
