@@ -66,6 +66,7 @@ class ReleaseControlSnapshot:
     scheduler_loop_last_error: str
     scheduler_loop_last_tick_age_sec: int
     payment_problem_count: int
+    synthetic_payment_problem_count: int
     stale_auto_audio_lock_count: int
     probe_statuses: list[ReleaseProbeStatus]
     recent_probe_runs: list[ProbeRun]
@@ -210,7 +211,10 @@ def build_release_control_snapshot(*, limit: int = 25) -> ReleaseControlSnapshot
     storage = storage_legacy_audit()
     recovery = disaster_recovery_status(include_hash=False)
     scheduler = scheduler_health_snapshot()
-    payment_summary = payment_problem_summary(limit=limit)
+    # Separate customer incidents from synthetic refund probes; never hide a
+    # real incident behind synthetic rows occupying the latest LIMIT window.
+    payment_summary = payment_problem_summary(limit=limit, account_scope="real")
+    synthetic_payment_summary = payment_problem_summary(limit=limit, account_scope="synthetic")
     auto_audio = auto_audio_lock_summary(limit=limit)
     probe_statuses = _probe_statuses(recent)
     health = _runtime_health_scheduler_snapshot()
@@ -235,6 +239,7 @@ def build_release_control_snapshot(*, limit: int = 25) -> ReleaseControlSnapshot
         degraded_reasons.append(f"scheduler_errors={scheduler_errors}")
 
     payment_problem_count = _payment_problem_count(payment_summary)
+    synthetic_payment_problem_count = _payment_problem_count(synthetic_payment_summary)
     if payment_problem_count > 0:
         degraded_reasons.append(f"payment_problems={payment_problem_count}")
 
@@ -273,6 +278,7 @@ def build_release_control_snapshot(*, limit: int = 25) -> ReleaseControlSnapshot
         scheduler_loop_last_error=_scheduler_last_error(scheduler),
         scheduler_loop_last_tick_age_sec=_scheduler_last_tick_age_sec(scheduler),
         payment_problem_count=payment_problem_count,
+        synthetic_payment_problem_count=synthetic_payment_problem_count,
         stale_auto_audio_lock_count=stale_auto_audio_lock_count,
         probe_statuses=probe_statuses,
         recent_probe_runs=recent,
@@ -300,7 +306,8 @@ def format_release_control_report(*, limit: int = 25) -> str:
     if snapshot.scheduler_loop_last_error:
         lines.append(f"Scheduler last error: {snapshot.scheduler_loop_last_error}")
     lines.extend([
-        f"Проблемные платежи: {snapshot.payment_problem_count}",
+        f"Проблемные платежи (реальные): {snapshot.payment_problem_count}",
+        f"Платежи тестовых аккаунтов (отдельно): {snapshot.synthetic_payment_problem_count}",
         f"Stale auto-audio locks: {snapshot.stale_auto_audio_lock_count}",
         "Probes:",
     ])
