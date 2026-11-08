@@ -11,6 +11,7 @@ from services.premium_entitlements import consultation_requests_summary
 class AdminPaymentReport:
     payment_problems: tuple[dict[str, Any], ...]
     consultation_requests: tuple[dict[str, Any], ...]
+    synthetic_payment_problems: tuple[dict[str, Any], ...] = ()
 
     @property
     def payment_problem_count(self) -> int:
@@ -21,19 +22,30 @@ class AdminPaymentReport:
         return len(self.consultation_requests)
 
     @property
+    def synthetic_payment_problem_count(self) -> int:
+        return len(self.synthetic_payment_problems)
+
+    @property
     def ok(self) -> bool:
         return True
 
 
 def build_admin_payment_report(*, limit: int = 20, user_id: int | None = None) -> AdminPaymentReport:
-    try:
+    if user_id is None:
+        # The overview is for real customer incidents. Test refund probes
+        # remain visible as a separate total, without filling the main page.
+        payment_problems = payment_problem_summary(limit=limit, account_scope="real")
+        synthetic_problems = payment_problem_summary(limit=limit, account_scope="synthetic")
+    else:
+        # Preserve the exact per-user lookup, including synthetic IDs when an
+        # operator explicitly requests them.
         payment_problems = payment_problem_summary(limit=limit, user_id=user_id)
-    except TypeError:
-        payment_problems = payment_problem_summary(limit=limit)
+        synthetic_problems = []
     consultation_requests = consultation_requests_summary(limit=limit, user_id=user_id)
     return AdminPaymentReport(
         payment_problems=tuple(dict(item) for item in payment_problems),
         consultation_requests=tuple(dict(item) for item in consultation_requests),
+        synthetic_payment_problems=tuple(dict(item) for item in synthetic_problems),
     )
 
 
@@ -49,6 +61,7 @@ def render_admin_payment_report_text(report: AdminPaymentReport) -> str:
     lines.append("Admin payment report")
     lines.append("")
     lines.append(f"Payment problems: {report.payment_problem_count}")
+    lines.append(f"Synthetic test payment problems (separate): {report.synthetic_payment_problem_count}")
     if report.payment_problems:
         for item in report.payment_problems[:10]:
             lines.append(
