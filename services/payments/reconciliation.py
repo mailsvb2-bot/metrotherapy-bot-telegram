@@ -634,8 +634,20 @@ def _row_to_payment_problem(row: Any) -> dict[str, Any]:
     }
 
 
-def payment_problem_summary(limit: int = 20, *, user_id: int | None = None) -> list[dict[str, Any]]:
-    """Return recent payment records that need admin attention."""
+def payment_problem_summary(
+    limit: int = 20,
+    *,
+    user_id: int | None = None,
+    account_scope: str = "all",
+) -> list[dict[str, Any]]:
+    """Return recent payment problems, optionally separating synthetic probe IDs.
+
+    The default deliberately preserves legacy admin/API callers. Filtering
+    happens in SQL *before* LIMIT so a page of synthetic cases cannot mask
+    real customer payments. Probe namespace is the canonical reserved range.
+    """
+    if account_scope not in {"all", "real", "synthetic"}:
+        raise ValueError("account_scope must be all, real, or synthetic")
     base_query = """
         SELECT id, user_id, provider_charge_id, payload, amount, currency,
                provider_status, problem, reconciled_at, created_at,
@@ -646,6 +658,12 @@ def payment_problem_summary(limit: int = 20, *, user_id: int | None = None) -> l
            OR COALESCE(processing_status, '') IN ('grant_pending', 'action_required', 'provider_waiting', 'provider_terminal_problem'))
     """.strip()
     params: list[Any] = []
+    if account_scope == "real":
+        base_query += " AND user_id NOT BETWEEN ? AND ?"
+        params.extend((-999_999_999, -900_000_000))
+    elif account_scope == "synthetic":
+        base_query += " AND user_id BETWEEN ? AND ?"
+        params.extend((-999_999_999, -900_000_000))
     if user_id is not None:
         base_query += " AND user_id=?"
         params.append(int(user_id))
