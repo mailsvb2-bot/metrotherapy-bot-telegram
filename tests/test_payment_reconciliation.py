@@ -123,3 +123,40 @@ def test_yookassa_reconciliation_marks_missing_user(tmp_path, monkeypatch):
     assert rows
     assert rows[0]["problem"] == "missing_user_id"
     assert rows[0]["processing_status"] == "action_required"
+
+
+def test_payment_problem_scope_filters_before_limit(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "payment-scopes.db"
+
+    def fake_db():
+        return _DbCtx(_connect(db_path))
+
+    monkeypatch.setattr(reconciliation, "db", fake_db)
+    with fake_db() as conn:
+        for uid, charge in [
+            (123, "real-old"),
+            (-910_000_001, "synthetic-newer"),
+            (-910_000_002, "synthetic-newest"),
+        ]:
+            conn.execute(
+                "INSERT INTO payments (user_id,telegram_charge_id,provider_status,problem) "
+                "VALUES (?,?,?,?)",
+                (uid, charge, "succeeded", "needs_attention"),
+            )
+
+    # Synthetic rows are newer than the real row. A Python-side filter after
+    # LIMIT would silently lose the real incident.
+    real = reconciliation.payment_problem_summary(limit=1, account_scope="real")
+    synthetic = reconciliation.payment_problem_summary(limit=1, account_scope="synthetic")
+    all_rows = reconciliation.payment_problem_summary(limit=3)
+
+    assert len(real) == 1 and real[0]["user_id"] == 123
+    assert len(synthetic) == 1 and -999_999_999 <= synthetic[0]["user_id"] <= -900_000_000
+    assert len(all_rows) == 3
+
+
+def test_payment_problem_scope_rejects_unknown_filter() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="account_scope"):
+        reconciliation.payment_problem_summary(account_scope="unknown")

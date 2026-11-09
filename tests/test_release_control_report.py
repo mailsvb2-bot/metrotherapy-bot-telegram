@@ -58,7 +58,7 @@ def _green_runs() -> list[ProbeRun]:
 
 def _patch_common(monkeypatch, *, storage: str = "GREEN", recovery: str = "GREEN", scheduler_running: bool = True, scheduler_errors: int = 0) -> None:
     monkeypatch.setattr(report_module, "get_recent_probe_runs", lambda limit: _green_runs())
-    monkeypatch.setattr(report_module, "payment_problem_summary", lambda limit: [])
+    monkeypatch.setattr(report_module, "payment_problem_summary", lambda limit, account_scope="all": [])
     monkeypatch.setattr(report_module, "auto_audio_lock_summary", lambda limit: {"stale_lock_count": 0, "locks": []})
     monkeypatch.setattr(report_module, "storage_legacy_audit", lambda: _Storage(storage))
     monkeypatch.setattr(report_module, "disaster_recovery_status", lambda include_hash=False: _Recovery(recovery))
@@ -78,7 +78,8 @@ def test_release_report_green_when_storage_recovery_and_probes_are_green(monkeyp
     assert "Storage: GREEN legacy_sqlite=False" in text
     assert "Disaster recovery: GREEN" in text
     assert "Scheduler: running=True errors=0" in text
-    assert "Проблемные платежи: 0" in text
+    assert "Проблемные платежи (реальные): 0" in text
+    assert "Платежи тестовых аккаунтов (отдельно): 0" in text
     assert "Stale auto-audio locks: 0" in text
     assert "User journey E2E: ok/clean" in text
 
@@ -122,7 +123,7 @@ def test_release_report_red_when_scheduler_is_not_running(monkeypatch) -> None:
 
 def test_release_report_red_when_required_probe_missing(monkeypatch) -> None:
     monkeypatch.setattr(report_module, "get_recent_probe_runs", lambda limit: [_probe("probe_scheduler_job_live", idx=2)])
-    monkeypatch.setattr(report_module, "payment_problem_summary", lambda limit: [])
+    monkeypatch.setattr(report_module, "payment_problem_summary", lambda limit, account_scope="all": [])
     monkeypatch.setattr(report_module, "auto_audio_lock_summary", lambda limit: {"stale_lock_count": 0, "locks": []})
     monkeypatch.setattr(report_module, "storage_legacy_audit", lambda: _Storage("GREEN"))
     monkeypatch.setattr(report_module, "disaster_recovery_status", lambda include_hash=False: _Recovery("GREEN"))
@@ -139,3 +140,43 @@ def test_release_report_red_when_required_probe_missing(monkeypatch) -> None:
 
 def test_release_report_requires_user_journey_e2e_probe() -> None:
     assert "synthetic_user_journey_e2e_probe" in report_module.REQUIRED_PROBES
+
+
+def test_synthetic_payment_problems_do_not_trigger_customer_incident(monkeypatch) -> None:
+    _patch_common(monkeypatch)
+    observed: list[tuple[int, str]] = []
+
+    def payment_rows(limit: int, *, account_scope: str = "all") -> list[dict[str, object]]:
+        observed.append((limit, account_scope))
+        if account_scope == "synthetic":
+            return [{"user_id": -910_000_000, "problem": "refund_action_required"}]
+        return []
+
+    monkeypatch.setattr(report_module, "payment_problem_summary", payment_rows)
+    snapshot = report_module.build_release_control_snapshot(limit=5)
+    text = report_module.format_release_control_report(limit=5)
+
+    assert snapshot.status == "GREEN"
+    assert snapshot.payment_problem_count == 0
+    assert snapshot.synthetic_payment_problem_count == 1
+    assert "Проблемные платежи (реальные): 0" in text
+    assert "Платежи тестовых аккаунтов (отдельно): 1" in text
+    assert (5, "real") in observed
+    assert (5, "synthetic") in observed
+
+
+def test_real_payment_problem_still_degrades_release(monkeypatch) -> None:
+    _patch_common(monkeypatch)
+    monkeypatch.setattr(
+        report_module,
+        "payment_problem_summary",
+        lambda limit, account_scope="all": (
+            [{"user_id": 123, "problem": "grant_pending"}]
+            if account_scope == "real" else []
+        ),
+    )
+
+    snapshot = report_module.build_release_control_snapshot(limit=5)
+    assert snapshot.status == "YELLOW"
+    assert snapshot.payment_problem_count == 1
+    assert snapshot.synthetic_payment_problem_count == 0

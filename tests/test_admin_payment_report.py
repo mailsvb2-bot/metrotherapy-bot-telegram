@@ -91,3 +91,35 @@ def test_admin_payment_report_empty_state_for_unknown_user():
     assert "Consultation requests: 0" in text
     assert "no records requiring attention" in text
     assert "no new requests" in text
+
+
+def test_admin_overview_separates_synthetic_from_real_payment_incidents(monkeypatch) -> None:
+    from services import admin_payment_report
+
+    calls: list[tuple[int, str, int | None]] = []
+
+    def problems(limit: int, *, account_scope: str = "all", user_id: int | None = None):
+        calls.append((limit, account_scope, user_id))
+        if account_scope == "real":
+            return [{"user_id": 123, "problem": "grant_pending"}]
+        if account_scope == "synthetic":
+            return [{"user_id": -910_000_001, "problem": "refund_action_required"}]
+        return [{"user_id": user_id, "problem": "specific_test_user"}]
+
+    monkeypatch.setattr(admin_payment_report, "payment_problem_summary", problems)
+    monkeypatch.setattr(admin_payment_report, "consultation_requests_summary", lambda **kw: [])
+
+    overview = admin_payment_report.build_admin_payment_report(limit=1)
+    text = admin_payment_report.render_admin_payment_report_text(overview)
+    assert overview.payment_problem_count == 1
+    assert overview.synthetic_payment_problem_count == 1
+    assert "Payment problems: 1" in text
+    assert "Synthetic test payment problems (separate): 1" in text
+    assert (1, "real", None) in calls
+    assert (1, "synthetic", None) in calls
+
+    specific = admin_payment_report.build_admin_payment_report(limit=1, user_id=-910_000_001)
+    assert specific.payment_problem_count == 1
+    assert specific.synthetic_payment_problem_count == 0
+    assert specific.payment_problems[0]["user_id"] == -910_000_001
+    assert (1, "all", -910_000_001) in calls
