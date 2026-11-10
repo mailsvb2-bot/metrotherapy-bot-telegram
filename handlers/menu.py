@@ -171,7 +171,7 @@ async def send_main_menu(target: CallbackQuery | Message):
                 parse_mode=None,
             )
         else:
-            await target.answer(text, reply_markup=_main_menu_keyboard(user_id))
+            await target.answer(text, reply_markup=await _main_menu_keyboard_nonblocking(user_id))
     finally:
         # Preserve the old funnel event even when Telegram rejects the send or
         # a callback has no editable message. It must not block the first reply.
