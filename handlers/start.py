@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import logging
 import sqlite3
+import time
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -142,6 +143,17 @@ async def _open_main_menu_fail_open(message: Message, *, fallback_text: str = ST
         raise
 
 
+async def _timed_start_stage(stage: str, operation):
+    """Attribute slow /start steps without logging user IDs or payloads."""
+    started = time.monotonic()
+    try:
+        return await operation
+    finally:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        if elapsed_ms > 1500:
+            log.warning("SLOW /start stage=%s duration_ms=%d", stage, elapsed_ms)
+
+
 @router.message(CommandStart())
 async def start_cmd(message: Message):
     payload = ""
@@ -178,9 +190,17 @@ async def start_cmd(message: Message):
         return
 
     # Plain /start is a hot path: answer first, all side effects afterwards.
-    await _open_main_menu_fail_open(message)
-    await asyncio.to_thread(_register_user_entry_safe, message, payload)
-    await asyncio.to_thread(_log_safe, _user_id(message), "funnel_start_command", start_attribution_meta(payload))
+    # Distinguish outbound Telegram delay from optional registration/analytics
+    # work; never put raw attribution tokens or user identifiers in perf logs.
+    await _timed_start_stage("menu", _open_main_menu_fail_open(message))
+    await _timed_start_stage(
+        "entry_registration",
+        asyncio.to_thread(_register_user_entry_safe, message, payload),
+    )
+    await _timed_start_stage(
+        "funnel_log",
+        asyncio.to_thread(_log_safe, _user_id(message), "funnel_start_command", start_attribution_meta(payload)),
+    )
 
 
 @router.message(lambda message: is_gift_token(normalize_gift_token(getattr(message, "text", ""))))
