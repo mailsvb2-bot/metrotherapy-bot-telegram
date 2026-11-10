@@ -348,3 +348,76 @@ async def test_continue_tomorrow_without_message_returns(monkeypatch: pytest.Mon
     monkeypatch.setattr(menu, "safe_answer_callback", safe_answer)
     callback = FakeCallback(message=object(), data="remind:continue_tomorrow")
     await menu.cb_remind_continue_tomorrow(callback)
+
+
+@pytest.mark.asyncio
+async def test_main_menu_replies_before_noncritical_funnel_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_types(monkeypatch)
+    monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
+    monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
+    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    message = FakeMessage(7)
+    seen: list[int] = []
+
+    def log_after_reply(*_args: Any) -> None:
+        seen.append(len(message.answers))
+
+    monkeypatch.setattr(menu, "_log_funnel_safe", log_after_reply)
+    await menu.send_main_menu(message)
+
+    assert len(message.answers) == 1
+    assert seen == [1]
+
+
+@pytest.mark.asyncio
+async def test_main_menu_attributes_slow_telegram_stage_without_user_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_types(monkeypatch)
+    monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
+    monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
+    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(menu, "_log_funnel_safe", lambda *_args: None)
+
+    # The clock sequence models quick preface, slow outbound delivery, quick analytics.
+    readings = iter([0.0, 0.1, 0.2, 0.25, 0.3, 2.3, 2.4, 2.5])
+    monkeypatch.setattr(menu, "time", SimpleNamespace(monotonic=lambda: next(readings)))
+    warnings: list[tuple[str, int]] = []
+
+    class _Recorder:
+        def warning(self, template: str, value: int) -> None:
+            warnings.append((template, value))
+
+    monkeypatch.setattr(menu, "logging", SimpleNamespace(getLogger=lambda *_args: _Recorder()))
+    await menu.send_main_menu(FakeMessage(7))
+
+    assert len(warnings) == 1
+    assert "stage=telegram_delivery" in warnings[0][0]
+    assert warnings[0][1] == 2100
+    assert "user_id" not in warnings[0][0]
+
+
+@pytest.mark.asyncio
+async def test_main_menu_builds_staff_keyboard_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_types(monkeypatch)
+    calls: list[str] = []
+
+    async def trace_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        calls.append(fn.__name__)
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(menu.asyncio, "to_thread", trace_thread)
+    monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
+
+    def _log_funnel_safe(*_args: Any) -> None:
+        return None
+
+    def _main_menu_keyboard(uid: int):
+        return ("kb", uid)
+
+    monkeypatch.setattr(menu, "_log_funnel_safe", _log_funnel_safe)
+    monkeypatch.setattr(menu, "_main_menu_keyboard", _main_menu_keyboard)
+
+    message = FakeMessage(7)
+    await menu.send_main_menu(message)
+    assert message.answers[0][1]["reply_markup"] == ("kb", 7)
+    assert "_main_menu_keyboard" in calls
+    assert calls.index("_main_menu_keyboard") < calls.index("_log_funnel_safe")

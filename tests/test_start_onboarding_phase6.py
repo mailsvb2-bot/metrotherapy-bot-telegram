@@ -328,3 +328,23 @@ async def test_public_command_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
         "funnel_site_command",
         "funnel_privacy_command",
     ]
+
+
+@pytest.mark.asyncio
+async def test_start_stage_reports_slow_operation_without_user_identifiers(monkeypatch: pytest.MonkeyPatch) -> None:
+    timings = iter([0.0, 2.0])
+    monkeypatch.setattr(start, "time", SimpleNamespace(monotonic=lambda: next(timings)))
+    warnings: list[tuple[str, str, int]] = []
+
+    class Recorder:
+        def warning(self, template: str, stage: str, duration: int) -> None:
+            warnings.append((template, stage, duration))
+
+    monkeypatch.setattr(start, "log", Recorder())
+
+    async def operation() -> int:
+        return 42
+
+    assert await start._timed_start_stage("entry_registration", operation()) == 42
+    assert warnings == [("SLOW /start stage=%s duration_ms=%d", "entry_registration", 2000)]
+    assert "user_id" not in warnings[0][0]
