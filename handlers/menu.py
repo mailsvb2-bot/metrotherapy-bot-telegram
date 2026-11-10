@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import time
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
@@ -122,19 +123,24 @@ async def send_main_menu(target: CallbackQuery | Message):
             return
         user_id = message_user_id
 
-    await asyncio.to_thread(
-        _log_funnel_safe,
-        user_id,
-        "funnel_main_menu_opened",
-        {"source": type(target).__name__},
-    )
+    # The menu is an interactive hot path. Logging a funnel event is optional,
+    # and must not hold up the first visible reply during a slow DB connection.
+    # Measure separate stages so a slow Telegram API request is not confused
+    # with database/personalization latency in the generic update watchdog.
+    started = time.monotonic()
     preface = await asyncio.to_thread(get_preface, user_id, "menu")
+    preface_ms = round((time.monotonic() - started) * 1000)
+    if preface_ms > 1500:
+        logging.getLogger(__name__).warning(
+            "SLOW main_menu stage=preface duration_ms=%d", preface_ms
+        )
     text = (
         f"{preface}"
         "Главное меню\n\n"
         "Выберите маршрут: можно начать с бесплатной практики, открыть полный доступ или посмотреть свой прогресс."
     )
 
+    send_started = time.monotonic()
     if isinstance(target, CallbackQuery):
         try:
             await target.answer()
@@ -153,6 +159,25 @@ async def send_main_menu(target: CallbackQuery | Message):
         )
     else:
         await target.answer(text, reply_markup=_main_menu_keyboard(user_id))
+
+    delivery_ms = round((time.monotonic() - send_started) * 1000)
+    if delivery_ms > 1500:
+        logging.getLogger(__name__).warning(
+            "SLOW main_menu stage=telegram_delivery duration_ms=%d", delivery_ms
+        )
+
+    log_started = time.monotonic()
+    await asyncio.to_thread(
+        _log_funnel_safe,
+        user_id,
+        "funnel_main_menu_opened",
+        {"source": type(target).__name__},
+    )
+    log_ms = round((time.monotonic() - log_started) * 1000)
+    if log_ms > 1500:
+        logging.getLogger(__name__).warning(
+            "SLOW main_menu stage=analytics duration_ms=%d", log_ms
+        )
 
 
 @router.callback_query(lambda c: c.data == "menu_main")
