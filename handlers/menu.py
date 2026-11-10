@@ -141,44 +141,46 @@ async def send_main_menu(target: CallbackQuery | Message):
     )
 
     send_started = time.monotonic()
-    if isinstance(target, CallbackQuery):
-        try:
-            await target.answer()
-        except (TelegramAPIError, TelegramBadRequest):
-            logging.getLogger(__name__).debug("Callback answer failed", exc_info=True)
+    try:
+        if isinstance(target, CallbackQuery):
+            try:
+                await target.answer()
+            except (TelegramAPIError, TelegramBadRequest):
+                logging.getLogger(__name__).debug("Callback answer failed", exc_info=True)
 
-        message = _callback_message(target)
-        if message is None:
-            return
+            message = _callback_message(target)
+            if message is None:
+                return
 
-        await safe_edit(
-            message,
-            text,
-            reply_markup=_main_menu_keyboard(user_id),
-            parse_mode=None,
+            await safe_edit(
+                message,
+                text,
+                reply_markup=_main_menu_keyboard(user_id),
+                parse_mode=None,
+            )
+        else:
+            await target.answer(text, reply_markup=_main_menu_keyboard(user_id))
+    finally:
+        # Preserve the old funnel event even when Telegram rejects the send or
+        # a callback has no editable message. It must not block the first reply.
+        delivery_ms = round((time.monotonic() - send_started) * 1000)
+        if delivery_ms > 1500:
+            logging.getLogger(__name__).warning(
+                "SLOW main_menu stage=telegram_delivery duration_ms=%d", delivery_ms
+            )
+
+        log_started = time.monotonic()
+        await asyncio.to_thread(
+            _log_funnel_safe,
+            user_id,
+            "funnel_main_menu_opened",
+            {"source": type(target).__name__},
         )
-    else:
-        await target.answer(text, reply_markup=_main_menu_keyboard(user_id))
-
-    delivery_ms = round((time.monotonic() - send_started) * 1000)
-    if delivery_ms > 1500:
-        logging.getLogger(__name__).warning(
-            "SLOW main_menu stage=telegram_delivery duration_ms=%d", delivery_ms
-        )
-
-    log_started = time.monotonic()
-    await asyncio.to_thread(
-        _log_funnel_safe,
-        user_id,
-        "funnel_main_menu_opened",
-        {"source": type(target).__name__},
-    )
-    log_ms = round((time.monotonic() - log_started) * 1000)
-    if log_ms > 1500:
-        logging.getLogger(__name__).warning(
-            "SLOW main_menu stage=analytics duration_ms=%d", log_ms
-        )
-
+        log_ms = round((time.monotonic() - log_started) * 1000)
+        if log_ms > 1500:
+            logging.getLogger(__name__).warning(
+                "SLOW main_menu stage=analytics duration_ms=%d", log_ms
+            )
 
 @router.callback_query(lambda c: c.data == "menu_main")
 async def cb_menu_main(cb: CallbackQuery, state: FSMContext | None = None):
