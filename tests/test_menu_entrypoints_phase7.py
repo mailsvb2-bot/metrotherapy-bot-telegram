@@ -386,7 +386,7 @@ async def test_main_menu_attributes_slow_telegram_stage_without_user_data(monkey
         def warning(self, template: str, value: int) -> None:
             warnings.append((template, value))
 
-    monkeypatch.setattr(menu.logging, "getLogger", lambda *_args: _Recorder())
+    monkeypatch.setattr(menu, "logging", SimpleNamespace(getLogger=lambda *_args: _Recorder()))
     await menu.send_main_menu(FakeMessage(7))
 
     assert len(warnings) == 1
