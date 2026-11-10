@@ -379,7 +379,7 @@ async def test_main_menu_attributes_slow_telegram_stage_without_user_data(monkey
 
     # The clock sequence models quick preface, slow outbound delivery, quick analytics.
     readings = iter([0.0, 0.1, 0.2, 2.3, 2.4, 2.5])
-    monkeypatch.setattr(menu.time, "monotonic", lambda: next(readings))
+    monkeypatch.setattr(menu, "time", SimpleNamespace(monotonic=lambda: next(readings)))
     warnings: list[tuple[str, int]] = []
 
     class _Recorder:
