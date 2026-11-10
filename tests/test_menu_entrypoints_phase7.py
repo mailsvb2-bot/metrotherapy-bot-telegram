@@ -406,8 +406,15 @@ async def test_main_menu_builds_staff_keyboard_off_event_loop(monkeypatch: pytes
 
     monkeypatch.setattr(menu.asyncio, "to_thread", trace_thread)
     monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
-    monkeypatch.setattr(menu, "_log_funnel_safe", lambda *_args: None)
-    monkeypatch.setattr(menu, "_main_menu_keyboard", lambda uid: ("kb", uid))
+
+    def _log_funnel_safe(*_args: Any) -> None:
+        return None
+
+    def _main_menu_keyboard(uid: int):
+        return ("kb", uid)
+
+    monkeypatch.setattr(menu, "_log_funnel_safe", _log_funnel_safe)
+    monkeypatch.setattr(menu, "_main_menu_keyboard", _main_menu_keyboard)
 
     message = FakeMessage(7)
     await menu.send_main_menu(message)
