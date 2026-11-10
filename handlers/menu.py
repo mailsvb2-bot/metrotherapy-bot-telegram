@@ -114,6 +114,18 @@ def _main_menu_keyboard(user_id: int):
     return markup
 
 
+async def _main_menu_keyboard_nonblocking(user_id: int):
+    """Resolve delegated staff permissions without blocking Telegram's event loop."""
+    started = time.monotonic()
+    keyboard = await asyncio.to_thread(_main_menu_keyboard, user_id)
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    if elapsed_ms > 1500:
+        logging.getLogger(__name__).warning(
+            "SLOW main_menu stage=keyboard_permissions duration_ms=%d", elapsed_ms
+        )
+    return keyboard
+
+
 async def send_main_menu(target: CallbackQuery | Message):
     if isinstance(target, CallbackQuery):
         user_id = _callback_user_id(target)
@@ -155,7 +167,7 @@ async def send_main_menu(target: CallbackQuery | Message):
             await safe_edit(
                 message,
                 text,
-                reply_markup=_main_menu_keyboard(user_id),
+                reply_markup=await _main_menu_keyboard_nonblocking(user_id),
                 parse_mode=None,
             )
         else:
