@@ -821,7 +821,7 @@ def handle_incoming_text(
 
     if pending and pending.kind == "weather_city":
         # Let explicit navigation commands still work instead of treating them as city names.
-        if command_norm not in {"start", "menu", "/start", "/menu", "отмена", "cancel", "⬅️ меню"}:
+        if command_norm not in {"start", "menu", "/start", "/menu", "отмена", "cancel", "⬅️ меню", "⬅️ назад"}:
             pop_pending(canonical_user_id)
             return canonical_user_id, [
                 MessengerReply(kind="weather_set_city", meta={"city": command_text})

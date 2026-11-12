@@ -221,3 +221,11 @@ def test_fresh_post_session_still_routes_plain_numeric_score():
     assert replies
     assert replies[0].kind == "auto_post_score"
     assert replies[0].meta.get("score") == "3"
+
+
+def test_vk_weather_city_back_label_is_navigation_not_city():
+    user_id, external_user_id = _new_user(-930402, platform="vk")
+    handle_incoming_text(user_id, platform="vk", external_user_id=external_user_id, text="weather_city")
+    uid, replies = handle_incoming_text(user_id, platform="vk", external_user_id=external_user_id, text="⬅️ Назад")
+    assert uid == user_id
+    assert "Главное меню" in "\n".join(reply.text for reply in replies)
