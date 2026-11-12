@@ -99,7 +99,7 @@ async def share_menu(cb: CallbackQuery) -> None:
     log_event(uid, "share_menu", {"mode": "platform_choice"})
     await msg.answer(
         "📣 Куда хотите посоветовать «Метротерапию»?\n\n"
-        "Выберите мессенджер — ссылка откроется именно там. Если канал не отображается, проверьте настройки TELEGRAM_BOT_USERNAME, MAX_BOT_LINK_BASE/MAX_BOT_NAME и VK_GROUP_ID.",
+        "Выберите мессенджер — ссылка для приглашения откроется в выбранном приложении.",
         reply_markup=_share_kb(uid, share_text),
     )
 
