@@ -49,7 +49,7 @@ def test_reminder_tuple_row_and_default_time(monkeypatch: pytest.MonkeyPatch) ->
         ("settings:menu", ("settings", None)),
         ("settings:state", ("progress", None)),
         ("share:menu", ("share", None)),
-        ("settings:platform:menu", ("settings", None)),
+        ("settings:platform:menu", ("settings_platform_menu", None)),
         ("settings:delivery:slot:morning", ("settings_delivery_slot", "morning")),
         ("demo", ("demo", None)),
         ("weather", ("weather", None)),

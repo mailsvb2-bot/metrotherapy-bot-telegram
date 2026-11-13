@@ -239,7 +239,7 @@ def test_settings_public_surface_is_equal_for_vk_and_max():
         "📈 Анализ моего состояния",
         BACK_LABEL,
     ]
-    expected_commands = ["weather", "time", "time", "share", "settings", "time", "progress", "start"]
+    expected_commands = ["weather", "settings:time:work", "settings:time:home", "settings:ref", "settings:platform:menu", "settings:delivery:channels", "progress", "start"]
     assert _vk_labels(vk_settings_keyboard_json()) == expected_labels
     assert _max_button_texts(messenger_max_ui.settings_attachment()) == expected_labels
     assert _vk_commands(vk_settings_keyboard_json()) == expected_commands

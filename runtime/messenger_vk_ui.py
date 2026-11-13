@@ -269,11 +269,20 @@ def vk_settings_keyboard_json() -> str:
     return vk_keyboard_from_telegram(kb_settings_menu())
 
 
+def vk_platform_select_keyboard_json() -> str:
+    return _keyboard([
+        [_button("Telegram", "platform telegram")],
+        [_button("MAX", "platform max")],
+        [_button("ВКонтакте", "platform vk")],
+        [_button(BACK_LABEL, "settings")],
+    ])
+
+
 def vk_delivery_slots_keyboard_json(snapshot: dict[str, Any] | None = None) -> str:
     _ = _snapshot(snapshot)
     return _keyboard([
-        [_button("🌅 Утренние отправки", "channel morning", "secondary")],
-        [_button("🌙 Вечерние отправки", "channel evening", "secondary")],
+        [_button("🌅 Утренние отправки", "settings:delivery:slot:morning", "secondary")],
+        [_button("🌙 Вечерние отправки", "settings:delivery:slot:evening", "secondary")],
         [_button(BACK_LABEL, "settings", "secondary")],
     ])
 
@@ -388,6 +397,8 @@ def keyboard_for_reply_kind(kind: str | None, meta: dict[str, Any] | None = None
         return vk_post_audio_keyboard_json(int(meta.get("session_id") or 0))
     if kind == "settings":
         return vk_settings_keyboard_json()
+    if kind == "platform_select":
+        return vk_platform_select_keyboard_json()
     if kind == "practice_rhythm":
         return vk_practice_rhythm_keyboard_json()
     if kind == "delivery_slots":

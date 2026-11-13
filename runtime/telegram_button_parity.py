@@ -79,22 +79,20 @@ def canonical_button_command(callback: str) -> str:
     if raw.startswith("practice:rhythm:set:"):
         mode = raw.rsplit(":", 1)[-1]
         return f"rhythm {mode}"
-    if raw.startswith("settings:time:"):
-        return "time"
-    if raw == "settings:ref":
-        return "share"
-    if raw == "settings:platform:menu":
-        return "settings"
-    if raw == "settings:delivery:channels":
-        return "time"
+    # Preserve settings callback semantics for VK/MAX instead of collapsing
+    # distinct user actions into generic help/menu commands.
+    if raw.startswith("settings:time:") or raw in {
+        "settings:ref", "settings:platform:menu", "settings:delivery:channels",
+    }:
+        return raw
     if raw.startswith("settings:delivery:slot:set:"):
         parts = raw.split(":")
         if len(parts) >= 6:
             return f"channel {parts[4]} {parts[5]}"
     if raw.startswith("settings:delivery:slot:"):
-        parts = raw.split(":")
-        if len(parts) >= 4:
-            return f"channel {parts[3]}"
+        # The two-item `channel morning` form is not a valid selection;
+        # keep the callback so the router opens the specific channel picker.
+        return raw
     return CALLBACK_COMMANDS.get(raw, raw)
 
 

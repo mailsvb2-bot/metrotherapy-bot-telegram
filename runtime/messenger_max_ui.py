@@ -153,11 +153,20 @@ def settings_attachment() -> dict[str, Any]:
     return max_attachment_from_telegram(kb_settings_menu())
 
 
+def platform_select_attachment() -> dict[str, Any]:
+    return inline_keyboard_attachment([
+        [max_message_button("Telegram", command="platform telegram")],
+        [max_message_button("MAX", command="platform max")],
+        [max_message_button("ВКонтакте", command="platform vk")],
+        [max_message_button(BACK_LABEL, command="settings")],
+    ])
+
+
 def delivery_slots_attachment(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     _ = snapshot
     return inline_keyboard_attachment([
-        [max_message_button("🌅 Утренние отправки", command="channel morning")],
-        [max_message_button("🌙 Вечерние отправки", command="channel evening")],
+        [max_message_button("🌅 Утренние отправки", command="settings:delivery:slot:morning")],
+        [max_message_button("🌙 Вечерние отправки", command="settings:delivery:slot:evening")],
         [max_message_button(BACK_LABEL, command="settings")],
     ])
 
@@ -345,6 +354,8 @@ def attachment_for_reply_kind(kind: str | None, meta: dict[str, Any] | None = No
         return progress_attachment()
     if kind == "settings":
         return settings_attachment()
+    if kind == "platform_select":
+        return platform_select_attachment()
     if kind == "practice_rhythm":
         return practice_rhythm_attachment()
     if kind == "delivery_slots":

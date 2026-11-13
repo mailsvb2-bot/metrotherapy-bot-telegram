@@ -565,7 +565,7 @@ def _parse_command(text: str) -> tuple[str, str | None]:
     if lowered in {"settings:ref"}:
         return "settings_ref", None
     if lowered in {"settings:platform:menu"}:
-        return "settings", None
+        return "settings_platform_menu", None
     if lowered in {"settings:delivery:channels"}:
         return "settings_delivery_channels", None
     if lowered in {"settings:delivery:slot:morning"}:
@@ -902,6 +902,11 @@ def handle_incoming_text(
         return canonical_user_id, [MessengerReply(text=_help_text())]
     if action == "settings":
         return canonical_user_id, [MessengerReply(text=_settings_text(canonical_user_id))]
+    if action == "settings_platform_menu":
+        return canonical_user_id, [MessengerReply(
+            text="💬 Предпочтительный мессенджер\n\n" + _settings_text(canonical_user_id),
+            meta={"vk_keyboard": "platform_select"},
+        )]
     if action == "demo":
         return canonical_user_id, [MessengerReply(text=_demo_text(), meta={"vk_keyboard": "demo_kind"})]
     if action in {"demo_work", "demo_home"}:
