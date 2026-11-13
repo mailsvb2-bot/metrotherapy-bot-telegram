@@ -75,9 +75,7 @@ def test_max_http_400_attachment_processing_retry(monkeypatch, provider_code: st
     def fake_request(*args, **kwargs):
         calls.append(True)
         if len(calls) == 1:
-            raw=json.dumps({'code':provider_code, 'message':'provider diagnostic'}).encode()
-            http=urllib.error.HTTPError('https://platform-api2.max.ru/messages',400,'Bad request',{},io.BytesIO(raw))
-            raise ProviderPermanentHTTPError(400) from http
+            raise ProviderPermanentHTTPError(400, provider_code=provider_code)
         return {'message':{'id':'sent'}}
 
     monkeypatch.setenv('APP_ENV','dev')
@@ -97,3 +95,20 @@ def test_max_http_400_attachment_processing_retry(monkeypatch, provider_code: st
             asyncio.run(attempt())
         assert len(calls)==1
         assert sleeps==[]
+
+
+def test_transport_extracts_only_safe_code_from_http_400():
+    import io
+    import json
+    import urllib.error
+    from services.messenger.provider_transport import ProviderPermanentHTTPError, _with_retries
+
+    def rejected():
+        payload = json.dumps({'code': 'attachment.not.ready', 'message': 'extra diagnostic'}).encode()
+        raise urllib.error.HTTPError('https://platform-api2.max.ru/messages',400,'Bad request',{},io.BytesIO(payload))
+
+    with pytest.raises(ProviderPermanentHTTPError) as caught:
+        _with_retries(rejected, retries=1)
+    assert caught.value.status_code == 400
+    assert caught.value.provider_code == 'attachment.not.ready'
+    assert 'extra diagnostic' not in str(caught.value)

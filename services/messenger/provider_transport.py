@@ -23,8 +23,9 @@ _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan")
 class ProviderPermanentHTTPError(RuntimeError):
     """A provider HTTP response that must not be retried by the HTTP client."""
 
-    def __init__(self, status_code: int):
+    def __init__(self, status_code: int, *, provider_code: str = ""):
         self.status_code = int(status_code)
+        self.provider_code = str(provider_code or "").strip().casefold()[:120]
         super().__init__(f"provider_http_{self.status_code}")
 
 
@@ -83,7 +84,18 @@ def _with_retries(operation: Callable[[], _T], *, retries: int | None = None) ->
             return operation()
         except urllib.error.HTTPError as exc:
             if not _retryable_http_status(int(exc.code)):
-                raise ProviderPermanentHTTPError(int(exc.code)) from exc
+                code = ""
+                if int(exc.code) == 400:
+                    try:
+                        error_data = json.loads(exc.read(8192).decode("utf-8", "replace"))
+                        if isinstance(error_data, dict):
+                            item = error_data.get("code")
+                            if not item and isinstance(error_data.get("error"), dict):
+                                item = error_data["error"].get("code")
+                            code = str(item or "").strip().casefold()[:120]
+                    except (OSError, ValueError, UnicodeError):
+                        pass
+                raise ProviderPermanentHTTPError(int(exc.code), provider_code=code) from exc
             last_exc = _maybe_retry(attempt, max_attempts, exc)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_exc = _maybe_retry(attempt, max_attempts, exc)

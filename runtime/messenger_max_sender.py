@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
-import urllib.error
 import os
 import ssl
 import urllib.parse
@@ -153,16 +151,7 @@ class MaxBotSender:
         Only the stable error code is used; never log the provider response,
         authorization header, media token or one-time upload URL.
         """
-        if exc.status_code != 400:
-            return ""
-        cause = exc.__cause__
-        if not isinstance(cause, urllib.error.HTTPError):
-            return ""
-        try:
-            data = json.loads(cause.read(8192).decode("utf-8", "replace"))
-        except (ValueError, UnicodeError, OSError):
-            return ""
-        return _max_error_code(data)
+        return str(getattr(exc, "provider_code", "") or "") if exc.status_code == 400 else ""
 
     @staticmethod
     def _permanent_http_error(exc: ProviderPermanentHTTPError) -> MessengerTransportError:
