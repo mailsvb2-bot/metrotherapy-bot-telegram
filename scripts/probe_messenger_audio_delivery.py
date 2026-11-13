@@ -91,6 +91,11 @@ async def _send(platform: str, external_user_id: str, audio_path: Path, *, capti
 
     sender: Any = VkBotSender() if platform == "vk" else MaxBotSender()
     try:
+        # Probe the exact same media preparation as the real MAX journey.
+        # A raw Opus upload would fail with HTTP 415 and misdiagnose delivery.
+        if platform == "max":
+            from services.messenger.max_audio import ensure_max_opus_file
+            audio_path = await asyncio.to_thread(ensure_max_opus_file, audio_path)
         response = await sender.send_audio_file(external_user_id, audio_path, caption=caption)
     except RuntimeError as exc:
         return _probe_failure(platform=platform, external_user_id=external_user_id, audio_path=audio_path, exc=exc)

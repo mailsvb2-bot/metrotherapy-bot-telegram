@@ -241,7 +241,18 @@ def _stream_multipart_once(
         status = int(response.status)
         if not 200 <= status <= 299:
             raise urllib.error.HTTPError(url, status, response.reason, response.headers, None)
-        return json.loads(raw) if raw else {}
+        if not raw:
+            return {}
+        # MAX audio upload endpoints return XML (<retval>1</retval>) on success,
+        # even though the initial /uploads response is JSON with a media token.
+        # Recognize only the exact documented success value; fail closed on any
+        # other XML/text and never treat XML as a media token.
+        if raw.lstrip().startswith("<"):
+            import re
+            if re.fullmatch(r"\s*<retval>\s*1\s*</retval>\s*", raw):
+                return {"upload_success": True}
+            raise ValueError("upload_response_unrecognized_xml")
+        return json.loads(raw)
     finally:
         connection.close()
 

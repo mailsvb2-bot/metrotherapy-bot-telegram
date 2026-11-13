@@ -13,11 +13,24 @@ from services.messenger.max_audio import (
 )
 
 
-def test_ensure_max_opus_file_keeps_existing_opus(tmp_path: Path) -> None:
+def test_ensure_max_opus_file_converts_opus_to_mp3(monkeypatch, tmp_path: Path) -> None:
     source = tmp_path / "track.opus"
     source.write_bytes(b"opus")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("MAX_MP3_CACHE_DIR", str(cache))
+    monkeypatch.setattr("services.messenger.max_audio._ffmpeg_bin", lambda platform: "ffmpeg")
 
-    assert ensure_max_opus_file(source) == source
+    def fake_run(cmd, **_kwargs):
+        assert "libmp3lame" in cmd
+        Path(cmd[-1]).write_bytes(b"converted-mp3")
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr("services.messenger.max_audio.subprocess.run", fake_run)
+    result = ensure_max_opus_file(source)
+    assert result.suffix == ".mp3"
+    assert result.parent == cache
+    assert result.read_bytes() == b"converted-mp3"
+    assert ensure_max_opus_file(source) == result  # cache reused
 
 
 def test_ensure_max_opus_file_keeps_supported_mp3(tmp_path: Path) -> None:
@@ -27,11 +40,23 @@ def test_ensure_max_opus_file_keeps_supported_mp3(tmp_path: Path) -> None:
     assert ensure_max_opus_file(source) == source
 
 
-def test_ensure_max_opus_file_keeps_supported_wav(tmp_path: Path) -> None:
+def test_ensure_max_opus_file_uses_writable_runtime_cache(monkeypatch, tmp_path: Path) -> None:
     source = tmp_path / "track.wav"
     source.write_bytes(b"wav")
+    monkeypatch.delenv("MAX_MP3_CACHE_DIR", raising=False)
+    monkeypatch.delenv("MAX_OPUS_CACHE_DIR", raising=False)
+    monkeypatch.delenv("MESSENGER_MP3_CACHE_DIR", raising=False)
+    monkeypatch.setenv("METRO_WRITABLE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setattr("services.messenger.max_audio._ffmpeg_bin", lambda platform: "ffmpeg")
 
-    assert ensure_max_opus_file(source) == source
+    def fake_run(cmd, **_kwargs):
+        Path(cmd[-1]).write_bytes(b"converted-mp3")
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr("services.messenger.max_audio.subprocess.run", fake_run)
+    result = ensure_max_opus_file(source)
+    assert result.suffix == ".mp3"
+    assert result.parent == tmp_path / "state" / "max_mp3_cache"
 
 
 def test_ensure_max_opus_file_fails_for_missing_source(tmp_path: Path) -> None:
@@ -61,7 +86,7 @@ def test_ensure_max_opus_file_converts_unsupported_format(monkeypatch, tmp_path:
 
     prepared = ensure_max_opus_file(source)
 
-    assert prepared.suffix == ".opus"
+    assert prepared.suffix == ".mp3"
     assert prepared.exists()
     assert prepared.read_bytes() == b"converted-opus"
 
@@ -126,4 +151,7 @@ def test_ensure_messenger_opus_file_separates_provider_caches(monkeypatch, tmp_p
 
     assert max_prepared.parent == max_cache
     assert vk_prepared.parent == vk_cache
-    assert max_prepared.name == vk_prepared.name
+    # The generic Opus utility remains backwards-compatible; only the
+    # canonical MAX delivery helper converts to MP3.
+    assert max_prepared.suffix == ".opus"
+    assert vk_prepared.suffix == ".opus"

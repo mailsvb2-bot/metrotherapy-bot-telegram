@@ -192,7 +192,54 @@ def ensure_messenger_opus_file(file_path: Path | str, *, platform: str) -> Path:
 
 
 def ensure_max_opus_file(file_path: Path | str) -> Path:
-    return ensure_messenger_opus_file(file_path, platform="max")
+    """Prepare MAX-compatible MP3 audio (legacy public name kept for callers).
+
+    MAX's live audio upload rejects our Ogg/Opus source with HTTP 415. Use
+    MP3 and a writable, deterministic cache. Never change the source track.
+    """
+    source = Path(file_path)
+    if not source.is_file():
+        raise MaxOpusPreparationError(f"MAX audio source does not exist: {source}")
+    if source.suffix.lower() in {".mp3", ".m4a"}:
+        return source
+
+    configured = (
+        os.getenv("MAX_MP3_CACHE_DIR")
+        or os.getenv("MAX_OPUS_CACHE_DIR")
+        or os.getenv("MESSENGER_MP3_CACHE_DIR")
+    )
+    if configured:
+        cache_dir = Path(configured)
+    else:
+        writable_root = os.getenv("METRO_WRITABLE_ROOT") or os.getenv("METRO_DATA_DIR")
+        cache_dir = (Path(writable_root) / "max_mp3_cache") if writable_root else Path("data/max_mp3_cache")
+    digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:16]
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", source.stem).strip("._") or "audio"
+    target = cache_dir / f"{stem}.{digest}.mp3"
+    if target.is_file() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Unique temporary name avoids races between prewarm and live delivery.
+    from uuid import uuid4
+    tmp = target.with_name(f"{target.stem}.{uuid4().hex}.tmp.mp3")
+    cmd = [
+        _ffmpeg_bin("max"), "-y", "-i", str(source), "-vn", "-ac", "2",
+        "-ar", "48000", "-c:a", "libmp3lame", "-b:a", "96k", "-f", "mp3", str(tmp),
+    ]
+    try:
+        completed = subprocess.run(
+            cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=_timeout_sec("max"),
+        )
+        if completed.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
+            raise MaxOpusPreparationError("MAX MP3 conversion failed")
+        tmp.replace(target)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MaxOpusPreparationError(f"MAX MP3 conversion failed: {type(exc).__name__}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
 
 
 def ensure_vk_opus_file(file_path: Path | str) -> Path:

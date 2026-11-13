@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import urllib.error
 import os
 import ssl
 import urllib.parse
@@ -145,6 +147,24 @@ class MaxBotSender:
             ) from exc
 
     @staticmethod
+    def _http_media_error_code(exc: ProviderPermanentHTTPError) -> str:
+        """Extract a MAX media status safely from a JSON HTTP error body.
+
+        Only the stable error code is used; never log the provider response,
+        authorization header, media token or one-time upload URL.
+        """
+        if exc.status_code != 400:
+            return ""
+        cause = exc.__cause__
+        if not isinstance(cause, urllib.error.HTTPError):
+            return ""
+        try:
+            data = json.loads(cause.read(8192).decode("utf-8", "replace"))
+        except (ValueError, UnicodeError, OSError):
+            return ""
+        return _max_error_code(data)
+
+    @staticmethod
     def _permanent_http_error(exc: ProviderPermanentHTTPError) -> MessengerTransportError:
         return MessengerTransportError(
             f"MAX provider HTTP {exc.status_code}",
@@ -273,6 +293,17 @@ class MaxBotSender:
                     ssl_context=ssl_context,
                 )
             except ProviderPermanentHTTPError as exc:
+                code = self._http_media_error_code(exc)
+                if code == "attachment.not.ready":
+                    last_error = MessengerMediaNotReadyError(
+                        "MAX attachment is not ready",
+                        code="max.attachment.not_ready",
+                    )
+                    continue
+                if code in _MEDIA_TOKEN_REJECT_CODES:
+                    raise MessengerMediaTokenRejectedError(
+                        "MAX media token rejected", code=f"max.attachment.{code}",
+                    ) from exc
                 raise self._permanent_http_error(exc) from exc
             except (OSError, ValueError, TypeError) as exc:  # pragma: no cover
                 last_error = exc

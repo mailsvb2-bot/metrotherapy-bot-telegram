@@ -27,7 +27,7 @@ class _CapturingMaxSender:
 @pytest.mark.asyncio
 async def test_max_delivery_prepares_opus_before_sending(monkeypatch) -> None:
     source = Path("audio/full/001 source.mp3")
-    prepared = Path("data/max_opus_cache/001_source.opus")
+    prepared = Path("data/max_mp3_cache/001_source.mp3")
     item = AudioProgressItem(ordinal=1, anchor=1, title="source", path=source)
 
     monkeypatch.setattr(
@@ -68,5 +68,5 @@ async def test_max_delivery_prepares_opus_before_sending(monkeypatch) -> None:
 
     assert result.transport == "max_native_audio_pending"
     assert sender.audio_paths == [prepared]
-    assert all(path.suffix == ".opus" for path in sender.audio_paths)
+    assert all(path.suffix == ".mp3" for path in sender.audio_paths)
     assert sender.texts
