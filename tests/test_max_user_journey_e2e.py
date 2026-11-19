@@ -148,10 +148,12 @@ def test_max_full_user_journey_score_audio_done_repeat_pay_gift(monkeypatch, tmp
     asyncio.run(_dispatch_max(user_id, "continue"))
     assert "Следующая практика" in sender.text_calls[-1][1]
     score_attachment = _attachments(sender)[0]
-    assert _button_commands(score_attachment)[:21] == [f"score:{value}" for value in range(-10, 11)]
+    pre_commands = _button_commands(score_attachment)[:21]
+    assert all(command.startswith("mood:pre:") for command in pre_commands)
+    assert [int(command.rsplit(":", 1)[-1]) for command in pre_commands] == list(range(-10, 11))
     assert _button_texts(score_attachment)[:21] == [str(value) for value in range(-10, 11)]
 
-    asyncio.run(_dispatch_max(user_id, "-9"))
+    asyncio.run(_dispatch_max(user_id, pre_commands[1]))
     assert sender.audio_calls
     external_id, file_path, caption, _ = sender.audio_calls[-1]
     assert external_id == str(user_id)
@@ -167,9 +169,12 @@ def test_max_full_user_journey_score_audio_done_repeat_pay_gift(monkeypatch, tmp
     asyncio.run(_dispatch_max(user_id, "done"))
     post_score_attachment = _attachments(sender)[0]
     assert "Теперь оцените состояние ПОСЛЕ" in sender.text_calls[-1][1]
-    assert _button_commands(post_score_attachment)[:21] == [f"score:{value}" for value in range(-10, 11)]
+    post_commands = _button_commands(post_score_attachment)[:21]
+    assert all(command.startswith("mood:post:") for command in post_commands)
+    assert [int(command.rsplit(":", 1)[-1]) for command in post_commands] == list(range(-10, 11))
+    assert post_commands[0].split(":")[2] == pre_commands[0].split(":")[2]
 
-    asyncio.run(_dispatch_max(user_id, "3"))
+    asyncio.run(_dispatch_max(user_id, post_commands[13]))
     joined_texts = "\n".join(text for _, text, _ in sender.text_calls[-4:])
     assert "Оценку после прослушивания +3 сохранил" in joined_texts
 
