@@ -303,7 +303,7 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
         return None
 
     legacy_path = out_dir / f"progress_{uid}.png"
-    stale_paths = [legacy_path, *out_dir.glob(f"progress_{uid}_*.png")]
+    stale_paths = [legacy_path, *out_dir.glob(f"progress_{uid}_{period}_*.png")]
     for stale_path in stale_paths:
         if stale_path == out_path:
             continue
