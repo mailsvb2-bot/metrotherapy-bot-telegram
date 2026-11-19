@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import os
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Callable
 
+from config.settings import settings
 from core.paths import DATA_DIR
 from services.charts import plot_mood, plot_overall, plot_state_ratings
 from services.db.read_only import get_db_ro
@@ -156,8 +161,28 @@ def _atomic_save_figure(figure: Any, out_path: Path) -> bool:
                 log.warning("Progress chart stage cleanup failed: path=%s", stage_path, exc_info=True)
 
 
-def build_vk_mood_progress_chart_path(user_id: int) -> Path | None:
-    """Build VK/MAX-compatible mood progress chart from newest sessions."""
+def _progress_period(period: str | None) -> str:
+    normalized = str(period or "all").strip().casefold()
+    return normalized if normalized in {"today", "yesterday"} else "all"
+
+
+def _chart_cache_fingerprint(records: list[dict[str, Any]]) -> str:
+    # Cache must change when pre/post values change inside the same session.
+    data = [
+        [
+            row.get("id"), row.get("day"), row.get("anchor_id"),
+            _optional_score(row.get("pre_score")),
+            _optional_score(row.get("post_score")),
+        ]
+        for row in records
+    ]
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+
+
+def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> Path | None:
+    """Build VK/MAX mood chart with data-aware cache and selected period."""
+    period = _progress_period(period)
     with get_db_ro() as conn:
         rows = conn.execute(
             """
@@ -174,6 +199,13 @@ def build_vk_mood_progress_chart_path(user_id: int) -> Path | None:
     # Select the newest bounded window in SQL, then restore chronological order
     # for labels and plots. This keeps cache keys moving after the 80th session.
     records = [dict(row) for row in reversed(rows)]
+    if period != "all":
+        try:
+            today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date()
+        except (ValueError, KeyError):
+            today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        target_day = today if period == "today" else today - timedelta(days=1)
+        records = [row for row in records if str(row.get("day") or "")[:10] == target_day.isoformat()]
     if not records:
         return None
 
@@ -208,7 +240,7 @@ def build_vk_mood_progress_chart_path(user_id: int) -> Path | None:
     latest_session_id = _latest_session_id(records)
     out_dir = _chart_cache_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"progress_{uid}_{latest_session_id}_{len(records)}.png"
+    out_path = out_dir / f"progress_{uid}_{period}_{latest_session_id}_{len(records)}_{_chart_cache_fingerprint(records)}.png"
     if out_path.exists() and out_path.is_file() and out_path.stat().st_size > 0:
         log.info("VK progress chart cache hit: user_id=%s path=%s", user_id, out_path)
         return out_path
