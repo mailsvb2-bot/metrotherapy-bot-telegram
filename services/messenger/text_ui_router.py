@@ -15,7 +15,6 @@ from services.messenger.entrypoints import register_user_entry
 from services.messenger.package_payment_ui import package_payment_text
 from services.messenger import text_ui as legacy_text_ui
 from services.messenger.text_ui import MessengerReply
-from services.pending import peek_pending
 from services.mood import create_session, get_session
 from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
 from services.practice_journey import start_or_resume_paid_practice
@@ -439,19 +438,14 @@ def handle_incoming_text(
                 platform.strip().lower() in {"max", "vk"}
                 and text.strip() in {"1", "2"}
             ):
-                pending = peek_pending(canonical_user_id)
-                awaiting_post = pending is not None and pending.kind == "mood_post_score"
-                if awaiting_post or legacy_text_ui._pending_score_stage(canonical_user_id) in {"pre", "post"}:
-                    resolved_uid, replies = legacy_text_ui.handle_incoming_text(
-                        user_id,
-                        platform=platform,
-                        external_user_id=external_user_id,
-                        text=text,
-                        username=username,
-                        display_name=display_name,
-                        first_name=first_name,
-                    )
-                    return int(resolved_uid), list(replies)
+                score_action = legacy_text_ui._resolve_implicit_mood_score_action(canonical_user_id)
+                if score_action is not None:
+                    return canonical_user_id, [
+                        MessengerReply(
+                            kind=f"auto_{score_action}",
+                            meta={"score": text.strip()},
+                        )
+                    ]
             return canonical_user_id, _demo_pre_score_replies(
                 canonical_user_id,
                 kind,
