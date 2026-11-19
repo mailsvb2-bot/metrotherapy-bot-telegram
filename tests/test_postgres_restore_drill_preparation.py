@@ -21,6 +21,7 @@ def test_db_exists_uses_validated_literal_instead_of_psql_variable(
         return "1"
 
     monkeypatch.setattr(prepare, "_run", fake_run)
+    monkeypatch.setattr(prepare, "_runuser_binary", lambda: "/usr/sbin/runuser")
 
     assert prepare._db_exists("metrotherapy_restore_drill") is True
     assert len(calls) == 1
@@ -70,3 +71,19 @@ def test_cleanup_script_bootstraps_project_root_for_direct_execution() -> None:
     path_index = source.index("sys.path.insert(0, str(ROOT))")
     import_index = source.index("from scripts.postgres_restore_drill import")
     assert root_index < path_index < import_index
+
+
+def test_restore_drill_finds_runuser_outside_restricted_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    observed: list[str] = []
+
+    def fake_which(name: str, *, path: str) -> str | None:
+        assert name == "runuser"
+        observed.append(path)
+        return "/usr/sbin/runuser" if "/usr/sbin" in path.split(":") else None
+
+    monkeypatch.setattr(prepare.shutil, "which", fake_which)
+    assert prepare._runuser_binary() == "/usr/sbin/runuser"
+    assert observed
