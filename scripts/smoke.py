@@ -39,7 +39,14 @@ def _smoke_bot_token() -> str:
 SMOKE_BOT_TOKEN = _smoke_bot_token()
 
 
+def _is_sealed_release() -> bool:
+    """A published immutable release must never be cleaned by smoke checks."""
+    return (ROOT / ".release.json").is_file()
+
+
 def _cleanup_release_artifacts() -> None:
+    if _is_sealed_release():
+        return
     for d in ROOT.rglob('__pycache__'):
         if d.is_dir():
             shutil.rmtree(d, ignore_errors=True)
@@ -107,13 +114,16 @@ def main() -> int:
     os.environ.setdefault('ADMIN_IDS', '1')
     _set_smoke_prod_payment_env()
 
-    ok = compileall.compile_dir(str(ROOT), quiet=1)
-    if not ok:
-        print('❌ compileall failed')
-        return 2
+    # Build-time compilation already verified published immutable releases.
+    # Re-compiling or cleaning the sealed tree would invalidate its SHA-256.
+    if not _is_sealed_release():
+        ok = compileall.compile_dir(str(ROOT), quiet=1)
+        if not ok:
+            print('❌ compileall failed')
+            return 2
 
-    # compileall creates __pycache__/pyc; remove them before import/runtime checks.
-    _cleanup_release_artifacts()
+        # Local development smoke owns its generated caches only.
+        _cleanup_release_artifacts()
 
     try:
         import aiogram

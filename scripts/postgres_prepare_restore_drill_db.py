@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 # Reviewed: operator restore-drill DB preparer invokes fixed runuser/psql/createdb commands without shell.
 import subprocess  # nosec B404
 from dataclasses import dataclass
@@ -128,6 +129,17 @@ def _owner_from_url(prod_url: str) -> str:
     return owner
 
 
+def _runuser_binary() -> str:
+    """Locate runuser despite a restricted service or operator PATH."""
+    binary = shutil.which(
+        "runuser",
+        path=os.pathsep.join((os.environ.get("PATH", ""), "/usr/sbin", "/sbin")),
+    )
+    if binary is None:
+        raise RuntimeError("runuser unavailable: cannot prepare isolated restore drill")
+    return binary
+
+
 def _run(cmd: list[str]) -> str:
     # Reviewed: fixed runuser/psql/createdb command lists; target DB name is allow-listed before use.
     proc = subprocess.run(cmd, text=True, capture_output=True, check=False)  # nosec B603
@@ -146,7 +158,7 @@ def _db_exists(target_db: str) -> bool:
     sql = f"SELECT 1 FROM pg_database WHERE datname = '{target_db}'"
     output = _run(
         [
-            "runuser",
+            _runuser_binary(),
             "-u",
             "postgres",
             "--",
@@ -177,7 +189,7 @@ def prepare_drill_db(*, target_db: str) -> DrillDbPrepareResult:
         if _db_exists(target_db):
             existed = True
         else:
-            _run(["runuser", "-u", "postgres", "--", "createdb", "--owner", owner, target_db])
+            _run([_runuser_binary(), "-u", "postgres", "--", "createdb", "--owner", owner, target_db])
             created = True
     except RuntimeError as exc:
         problems.append(str(exc))
