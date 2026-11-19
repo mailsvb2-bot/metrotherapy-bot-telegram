@@ -109,8 +109,11 @@ async def _send_progress_chart_or_notice(
     sender: Any,
     external_user_id: str,
     canonical_user_id: int,
+    period: str = "all",
 ) -> None:
-    chart_path = build_vk_mood_progress_chart_path(canonical_user_id)
+    chart_path = await asyncio.to_thread(
+        build_vk_mood_progress_chart_path, canonical_user_id, period=period
+    )
     if chart_path is None:
         await sender.send_text(
             external_user_id,
@@ -442,6 +445,7 @@ async def send_reply_bundle(
                 sender=sender,
                 external_user_id=external_user_id,
                 canonical_user_id=canonical_user_id,
+                period=str((reply.meta or {}).get("period") or "all"),
             )
             continue
 
