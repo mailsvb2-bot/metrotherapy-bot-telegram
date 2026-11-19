@@ -360,3 +360,68 @@ def test_handle_falls_back_to_menu(monkeypatch: pytest.MonkeyPatch) -> None:
     install_entry(monkeypatch)
     monkeypatch.setattr(ui, "_menu_text", lambda _uid: "MENU")
     assert replies_for(monkeypatch, "unknown command")[0].text == "MENU"
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("score_text", ["1", "2"])
+def test_numeric_post_score_never_starts_a_second_demo(
+    monkeypatch: pytest.MonkeyPatch, platform: str, score_text: str,
+) -> None:
+    """MAX/VK rating keyboard emits the same text as demo picker buttons."""
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    pending = Pending("mood_post_score", {"session_id": "81"})
+    consumed: list[int] = []
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
+    monkeypatch.setattr(ui, "pop_pending", lambda uid: consumed.append(uid) or pending)
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("rating must not launch another demo"),
+    )
+
+    replies = replies_for(monkeypatch, score_text, platform=platform)
+    assert len(replies) == 1
+    assert replies[0].kind == "auto_post_score"
+    assert replies[0].meta["score"] == score_text
+    assert consumed == [91]
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("score_text", ["1", "2"])
+def test_numeric_pre_score_overrides_demo_selection_alias(
+    monkeypatch: pytest.MonkeyPatch, platform: str, score_text: str,
+) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: "pre")
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("rating must not launch another demo"),
+    )
+
+    replies = replies_for(monkeypatch, score_text, platform=platform)
+    assert len(replies) == 1
+    assert replies[0].kind == "auto_pre_score"
+    assert replies[0].meta["score"] == score_text
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("choice,kind", [("1", "work"), ("2", "home")])
+def test_numeric_demo_picker_still_works_without_pending_score(
+    monkeypatch: pytest.MonkeyPatch, platform: str, choice: str, kind: str,
+) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: None)
+    monkeypatch.setattr(ui, "_start_vk_pre_audio_session", lambda _uid, *, kind: ui.MessengerReply(text=kind))
+    assert replies_for(monkeypatch, choice, platform=platform)[0].text == kind
+
+
+def test_explicit_mood_post_payload_remains_authoritative(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    assert replies_for(monkeypatch, "mood:post:81:2", platform="max")[0].kind == "auto_post_score"
