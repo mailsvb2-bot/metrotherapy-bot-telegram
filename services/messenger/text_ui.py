@@ -502,12 +502,13 @@ def _resolve_implicit_mood_score_action(user_id: int) -> str | None:
 
     The caller must have resolved the linked canonical user identity already.
     """
-    pending_score = peek_pending(int(user_id))
-    if pending_score is not None and pending_score.kind == "mood_post_score":
-        pop_pending(int(user_id))
-        return "post_score"
     stage = _pending_score_stage(int(user_id))
+    # The database's newest active session is authoritative. Old in-memory
+    # POST prompts must not steal a newer PRE score for a different demo.
     if stage == "post":
+        pending_score = peek_pending(int(user_id))
+        if pending_score is not None and pending_score.kind == "mood_post_score":
+            pop_pending(int(user_id))
         return "post_score"
     if stage == "pre":
         return "pre_score"
