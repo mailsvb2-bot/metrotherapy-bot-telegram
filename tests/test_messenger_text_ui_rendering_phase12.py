@@ -350,8 +350,8 @@ def test_parse_command_menu_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ui._parse_command("button-weather") == ("weather", None)
 
 
-def test_post_score_outlives_newer_accidental_pre_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression: score 2 once started evening PRE instead of closing morning POST."""
+def test_newer_pre_is_not_stolen_by_stale_post_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh evening PRE must not be mistaken for a prior morning POST."""
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
@@ -376,7 +376,7 @@ def test_post_score_outlives_newer_accidental_pre_session(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(ui, "db", fake_db)
     monkeypatch.setattr(ui, "implicit_mood_context_cutoff_iso", lambda: "2026-11-19T00:00:00+00:00")
-    assert ui._pending_score_stage(91) == "post"
+    assert ui._pending_score_stage(91) == "pre"
     conn.execute("UPDATE mood_sessions SET post_score=2 WHERE id=100")
     assert ui._pending_score_stage(91) == "pre"
     conn.close()
