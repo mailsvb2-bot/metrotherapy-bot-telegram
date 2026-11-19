@@ -176,6 +176,7 @@ async def _handle_pre_score_flow(
     external_user_id: str,
     canonical_user_id: int,
     score: int,
+    session_id: int | None = None,
 ) -> None:
     try:
         result = await complete_pre_score_and_send(
@@ -183,6 +184,7 @@ async def _handle_pre_score_flow(
             platform=platform,
             score=int(score),
             senders=registry,
+            session_id=session_id,
         )
     except (MessengerTransportError, UnsupportedMessengerDelivery, OSError):
         log.exception("%s pre-score audio delivery failed", platform.upper())
@@ -222,9 +224,11 @@ async def _handle_post_score_flow(
     external_user_id: str,
     canonical_user_id: int,
     score: int,
+    session_id: int | None = None,
 ) -> None:
     try:
-        session_id = await asyncio.to_thread(find_pending_post_session_id, canonical_user_id)
+        if session_id is None:
+            session_id = await asyncio.to_thread(find_pending_post_session_id, canonical_user_id)
         result = await complete_post_score_and_send_next(
             canonical_user_id,
             platform=platform,
@@ -458,6 +462,7 @@ async def send_reply_bundle(
                 external_user_id=external_user_id,
                 canonical_user_id=canonical_user_id,
                 score=score,
+                session_id=(int((reply.meta or {})["session_id"]) if str((reply.meta or {}).get("session_id") or "").isdigit() and int((reply.meta or {})["session_id"]) > 0 else None),
             )
             continue
 
@@ -470,6 +475,7 @@ async def send_reply_bundle(
                 external_user_id=external_user_id,
                 canonical_user_id=canonical_user_id,
                 score=score,
+                session_id=(int((reply.meta or {})["session_id"]) if str((reply.meta or {}).get("session_id") or "").isdigit() and int((reply.meta or {})["session_id"]) > 0 else None),
             )
             continue
 
