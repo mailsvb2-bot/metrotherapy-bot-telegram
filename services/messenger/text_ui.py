@@ -486,7 +486,10 @@ def _pending_score_stage(user_id: int) -> str | None:
                   AND COALESCE(kind,'') IN ('work','home')
                   AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ) pending_scores
-            ORDER BY id DESC
+            -- A confirmed audio awaiting its POST score must be completed
+            -- before a newer unscored PRE session. This also survives
+            -- process restarts because it does not rely on in-memory pending.
+            ORDER BY CASE WHEN stage='post' THEN 0 ELSE 1 END, id DESC
             LIMIT 1
             """.strip(),
             (int(user_id), cutoff, int(user_id), cutoff),
