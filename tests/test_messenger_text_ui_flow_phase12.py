@@ -360,3 +360,189 @@ def test_handle_falls_back_to_menu(monkeypatch: pytest.MonkeyPatch) -> None:
     install_entry(monkeypatch)
     monkeypatch.setattr(ui, "_menu_text", lambda _uid: "MENU")
     assert replies_for(monkeypatch, "unknown command")[0].text == "MENU"
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("score_text", ["1", "2"])
+def test_numeric_post_score_never_starts_a_second_demo(
+    monkeypatch: pytest.MonkeyPatch, platform: str, score_text: str,
+) -> None:
+    """MAX/VK rating keyboard emits the same text as demo picker buttons."""
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    pending = Pending("mood_post_score", {"session_id": "81"})
+    consumed: list[int] = []
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
+    monkeypatch.setattr(ui, "pop_pending", lambda uid: consumed.append(uid) or pending)
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("rating must not launch another demo"),
+    )
+
+    replies = replies_for(monkeypatch, score_text, platform=platform)
+    assert len(replies) == 1
+    assert replies[0].kind == "auto_post_score"
+    assert replies[0].meta["score"] == score_text
+    assert consumed == [91]
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("score_text", ["1", "2"])
+def test_numeric_pre_score_overrides_demo_selection_alias(
+    monkeypatch: pytest.MonkeyPatch, platform: str, score_text: str,
+) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: "pre")
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("rating must not launch another demo"),
+    )
+
+    replies = replies_for(monkeypatch, score_text, platform=platform)
+    assert len(replies) == 1
+    assert replies[0].kind == "auto_pre_score"
+    assert replies[0].meta["score"] == score_text
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("choice,kind", [("1", "work"), ("2", "home")])
+def test_numeric_demo_picker_still_works_without_pending_score(
+    monkeypatch: pytest.MonkeyPatch, platform: str, choice: str, kind: str,
+) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: None)
+    monkeypatch.setattr(ui, "_start_vk_pre_audio_session", lambda _uid, *, kind: ui.MessengerReply(text=kind))
+    assert replies_for(monkeypatch, choice, platform=platform)[0].text == kind
+
+
+def test_explicit_mood_post_payload_remains_authoritative(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    assert replies_for(monkeypatch, "mood:post:81:2", platform="max")[0].kind == "auto_post_score"
+
+
+@pytest.mark.parametrize("choice,kind", [("1", "work"), ("2", "home")])
+def test_telegram_numeric_menu_routing_unchanged(
+    monkeypatch: pytest.MonkeyPatch, choice: str, kind: str,
+) -> None:
+    """Do not change Telegram's existing command routing in a MAX/VK fix."""
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: Pending("mood_post_score"))
+    monkeypatch.setattr(ui, "_start_vk_pre_audio_session", lambda _uid, *, kind: ui.MessengerReply(text=kind))
+    assert replies_for(monkeypatch, choice, platform="telegram")[0].text == kind
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+def test_provider_raw_two_reaches_canonical_post_score_not_demo(
+    monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    """Actual message_created/message_new -> extraction -> canonical mood flow."""
+    from runtime import messenger_payloads
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+
+    monkeypatch.setattr(messenger_payloads, "_has_pending_score_context", lambda _uid: False)
+    payload = (
+        {"update_type": "message_created", "message": {
+            "sender": {"user_id": 201126430}, "body": {"text": "2"},
+        }}
+        if platform == "max" else
+        {"type": "message_new", "object": {"message": {
+            "from_id": 201126430, "text": "2",
+        }}}
+    )
+    extracted = (
+        messenger_payloads.extract_max_message(payload)
+        if platform == "max" else messenger_payloads.extract_vk_message(payload)
+    )
+    assert extracted is not None
+    assert extracted["text"] == "2"
+
+    install_entry(monkeypatch)
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    pending = Pending("mood_post_score", {"session_id": "11816006"})
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
+    monkeypatch.setattr(ui, "pop_pending", lambda _uid: pending)
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("incorrectly started another demo"),
+    )
+    _uid, replies = ui.handle_incoming_text(
+        extracted["user_id"],
+        platform=platform,
+        external_user_id=extracted["external_user_id"],
+        text=extracted["text"],
+    )
+    assert _uid == 91
+    assert replies[0].kind == "auto_post_score"
+    assert replies[0].meta["score"] == "2"
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+def test_canonical_router_from_real_webhook_saves_numeric_post_score(
+    monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    """Catch canonical demo interception before legacy text_ui receives the score."""
+    from runtime import messenger_payloads
+    from services.messenger import text_ui_router as router
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+
+    monkeypatch.setattr(messenger_payloads, "_has_pending_score_context", lambda _uid: False)
+    raw = (
+        {"update_type": "message_created", "message": {
+            "sender": {"user_id": 201126430}, "body": {"text": "2"},
+        }}
+        if platform == "max" else
+        {"type": "message_new", "object": {"message": {
+            "from_id": 201126430, "text": "2",
+        }}}
+    )
+    extracted = (
+        messenger_payloads.extract_max_message(raw)
+        if platform == "max" else messenger_payloads.extract_vk_message(raw)
+    )
+    assert extracted is not None and extracted["text"] == "2"
+
+    install_entry(monkeypatch)
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(router, "_register", lambda *_args, **_kwargs: 91)
+    pending = Pending("mood_post_score", {"session_id": "11816006"})
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
+    monkeypatch.setattr(ui, "pop_pending", lambda _uid: pending)
+    monkeypatch.setattr(
+        router, "_demo_pre_score_replies",
+        lambda *_args, **_kwargs: pytest.fail("canonical router launched demo"),
+    )
+    _uid, replies = router.handle_incoming_text(
+        extracted["user_id"],
+        platform=platform,
+        external_user_id=extracted["external_user_id"],
+        text=extracted["text"],
+    )
+    assert _uid == 91
+    assert [reply.kind for reply in replies] == ["auto_post_score"]
+    assert replies[0].meta["score"] == "2"
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+def test_canonical_router_keeps_demo_picker_without_score_context(
+    monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    from services.messenger import text_ui_router as router
+    monkeypatch.setattr(router, "_register", lambda *_args, **_kwargs: 91)
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: None)
+    monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: None)
+    monkeypatch.setattr(router, "_demo_pre_score_replies",
+                        lambda _uid, kind, **_kwargs: [ui.MessengerReply(text=f"DEMO:{kind}")])
+    _uid, replies = router.handle_incoming_text(
+        201126430, platform=platform, external_user_id="201126430", text="2"
+    )
+    assert _uid == 91
+    assert replies[0].text == "DEMO:home"

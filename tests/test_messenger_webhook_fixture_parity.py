@@ -29,10 +29,10 @@ def test_vk_score_fixture_preserves_numeric_payload_contract():
     extracted = extract_vk_message(payload)
 
     assert extracted is not None
-    assert extracted["text"] == "demo_work"
-    # VK numeric payload 1 is intentionally still a legacy demo alias at the
-    # webhook extraction layer. VK score handling is protected by direct score
-    # keyboard tests and text-flow pending-session tests.
+    assert extracted["text"] == "1"
+    # VK button payload "1" is ambiguous: it can be a score or a demo menu
+    # alias. Preserve its value until canonical identity and pending mood
+    # state are known; converting it to demo_work here loses the score.
     assert normalise_messenger_text("+1") == "1"
 
 

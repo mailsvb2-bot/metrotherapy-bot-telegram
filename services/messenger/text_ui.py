@@ -486,12 +486,32 @@ def _pending_score_stage(user_id: int) -> str | None:
                   AND COALESCE(kind,'') IN ('work','home')
                   AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ) pending_scores
-            ORDER BY id DESC
+            -- A confirmed audio awaiting its POST score must be completed
+            -- before a newer unscored PRE session. This also survives
+            -- process restarts because it does not rely on in-memory pending.
+            ORDER BY CASE WHEN stage='post' THEN 0 ELSE 1 END, id DESC
             LIMIT 1
             """.strip(),
             (int(user_id), cutoff, int(user_id), cutoff),
         ).fetchone()
     return str(row["stage"]) if row else None
+
+
+def _resolve_implicit_mood_score_action(user_id: int) -> str | None:
+    """One canonical decision for plain numeric MAX/VK mood-score inputs.
+
+    The caller must have resolved the linked canonical user identity already.
+    """
+    pending_score = peek_pending(int(user_id))
+    if pending_score is not None and pending_score.kind == "mood_post_score":
+        pop_pending(int(user_id))
+        return "post_score"
+    stage = _pending_score_stage(int(user_id))
+    if stage == "post":
+        return "post_score"
+    if stage == "pre":
+        return "pre_score"
+    return None
 
 
 def _parse_command(text: str) -> tuple[str, str | None]:
@@ -797,20 +817,16 @@ def handle_incoming_text(
 
 
 
-    if score_value is not None and action == "menu":
-        # Telegram has explicit mood:post callbacks. VK regular keyboards may
-        # deliver only the visible label ("3"), so remember the post-score stage
-        # after "done" and give it priority over any stale pre-score sessions.
-        pending_score = peek_pending(canonical_user_id)
-        if pending_score and pending_score.kind == "mood_post_score":
-            pop_pending(canonical_user_id)
-            action, value = "post_score", str(score_value)
-        else:
-            stage = _pending_score_stage(canonical_user_id)
-            if stage == "post":
-                action, value = "post_score", str(score_value)
-            elif stage == "pre":
-                action, value = "pre_score", str(score_value)
+    if score_value is not None and (action == "menu" or (norm_platform in {"max", "vk"} and action in {"demo_work", "demo_home"})):
+        # Native MAX/VK score keyboards send bare numbers (-10..10). In the
+        # demo picker, "1" and "2" also mean work/home. An awaiting score
+        # must take priority over that menu alias, otherwise rating 2 starts
+        # another demo before the previous post-score is saved.
+        # Explicit demo_work/demo_home payloads never parse as score numbers.
+        # Telegram has explicit mood:post callbacks and keeps that path.
+        score_action = _resolve_implicit_mood_score_action(canonical_user_id)
+        if score_action is not None:
+            action, value = score_action, str(score_value)
 
     command_text = (text or "").strip()
     command_norm = command_text.casefold().replace("ё", "е")

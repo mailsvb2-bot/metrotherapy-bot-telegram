@@ -430,6 +430,22 @@ def handle_incoming_text(
         )
         kind = _demo_kind(action)
         if kind is not None:
+            # MAX/VK can send plain "1"/"2" for both demo selection and mood
+            # rating. Resolve this ambiguity *after* canonical identity lookup
+            # but before demo dispatch, which otherwise bypasses text_ui.
+            # Delegate score consumption to the existing single mood owner.
+            if (
+                platform.strip().lower() in {"max", "vk"}
+                and text.strip() in {"1", "2"}
+            ):
+                score_action = legacy_text_ui._resolve_implicit_mood_score_action(canonical_user_id)
+                if score_action is not None:
+                    return canonical_user_id, [
+                        MessengerReply(
+                            kind=f"auto_{score_action}",
+                            meta={"score": text.strip()},
+                        )
+                    ]
             return canonical_user_id, _demo_pre_score_replies(
                 canonical_user_id,
                 kind,

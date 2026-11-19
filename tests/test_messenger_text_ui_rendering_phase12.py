@@ -348,3 +348,35 @@ def test_parse_command_menu_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ui, "normalize_menu_command", lambda raw: "start" if raw == "button-start" else "weather")
     assert ui._parse_command("button-start") == ("menu", None)
     assert ui._parse_command("button-weather") == ("weather", None)
+
+
+def test_post_score_outlives_newer_accidental_pre_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: score 2 once started evening PRE instead of closing morning POST."""
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE mood_sessions (
+            id INTEGER PRIMARY KEY, user_id INTEGER, pre_score INTEGER,
+            post_score INTEGER, audio_sent INTEGER, source TEXT, kind TEXT,
+            updated_at_utc TEXT, created_at_utc TEXT
+        )
+    """)
+    conn.executemany(
+        "INSERT INTO mood_sessions VALUES(?,?,?,?,?,?,?,?,?)",
+        [
+            (100, 91, -8, None, 1, "demo", "work", None, "2026-11-19T17:57:37+00:00"),
+            (101, 91, None, None, 0, "demo", "home", None, "2026-11-19T17:57:44+00:00"),
+        ],
+    )
+    @contextmanager
+    def fake_db() -> Iterator[sqlite3.Connection]:
+        yield conn
+
+    monkeypatch.setattr(ui, "db", fake_db)
+    monkeypatch.setattr(ui, "implicit_mood_context_cutoff_iso", lambda: "2026-11-19T00:00:00+00:00")
+    assert ui._pending_score_stage(91) == "post"
+    conn.execute("UPDATE mood_sessions SET post_score=2 WHERE id=100")
+    assert ui._pending_score_stage(91) == "pre"
+    conn.close()
