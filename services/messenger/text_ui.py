@@ -518,6 +518,10 @@ def _parse_command(text: str) -> tuple[str, str | None]:
         return "state_period", lowered.split(":", 1)[1]
     contract_command = normalize_menu_command(raw)
     if contract_command:
+        if contract_command == "state:rate":
+            return "state_rate_menu", None
+        if contract_command in {"state:today", "state:yesterday", "state:all"}:
+            return "state_period", contract_command.split(":", 1)[1]
         return ("menu" if contract_command == "start" else contract_command), None
     if lowered.startswith("/start"):
         parts = raw.split(maxsplit=1)
