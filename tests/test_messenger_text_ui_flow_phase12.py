@@ -546,3 +546,61 @@ def test_canonical_router_keeps_demo_picker_without_score_context(
     )
     assert _uid == 91
     assert replies[0].text == "DEMO:home"
+
+
+def test_max_score_keyboard_binds_pre_and_post_to_exact_session() -> None:
+    from runtime.messenger_max_ui import score_scale_attachment
+    from runtime.messenger_ingress import _max_score_route_text
+    for stage in ("pre", "post"):
+        buttons = [b for row in score_scale_attachment(11816007, stage=stage)["payload"]["buttons"] for b in row]
+        button = next(b for b in buttons if b["text"] == "-1")
+        command = button["payload"]["command"]
+        assert command == f"mood:{stage}:11816007:-1"
+        raw = {"message": {"body": {"text": "-1", "payload": {"command": command}}}}
+        assert _max_score_route_text(raw) == command
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+@pytest.mark.parametrize("stage", ["pre", "post"])
+def test_explicit_score_preserves_session_for_canonical_dispatch(
+    monkeypatch: pytest.MonkeyPatch, platform: str, stage: str,
+) -> None:
+    from services.messenger import text_ui_router as router
+    install_entry(monkeypatch)
+    monkeypatch.setattr(router, "_register", lambda *_args, **_kwargs: 91)
+    command = f"mood:{stage}:11816007:-1"
+    uid, replies = router.handle_incoming_text(
+        201126430, platform=platform, external_user_id="201126430", text=command
+    )
+    assert uid == 91
+    assert len(replies) == 1
+    assert replies[0].kind == f"auto_{stage}_score"
+    assert replies[0].meta == {"score": "-1", "session_id": "11816007"}
+
+
+def test_plain_score_prefers_newest_pre_over_older_post_and_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE mood_sessions (
+            id INTEGER PRIMARY KEY, user_id INTEGER, pre_score INTEGER,
+            post_score INTEGER, audio_sent INTEGER, source TEXT, kind TEXT,
+            updated_at_utc TEXT, created_at_utc TEXT
+        )
+    """)
+    conn.executemany("INSERT INTO mood_sessions VALUES(?,?,?,?,?,?,?,?,?)", [
+        (11816006, 91, -8, None, 1, "demo", "work", "2026-11-19T21:10:00+00:00", "2026-11-19T17:57:37+00:00"),
+        (11816007, 91, None, None, 0, "demo", "home", "2026-11-19T21:20:54+00:00", "2026-11-19T17:57:44+00:00"),
+    ])
+    @contextmanager
+    def fake_db() -> Iterator[sqlite3.Connection]:
+        yield conn
+    monkeypatch.setattr(ui, "db", fake_db)
+    monkeypatch.setattr(ui, "implicit_mood_context_cutoff_iso", lambda: "2026-11-19T00:00:00+00:00")
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: Pending("mood_post_score", {"session_id": "11816006"}))
+    monkeypatch.setattr(ui, "pop_pending", lambda _uid: pytest.fail("stale POST must not consume pending"))
+    assert ui._pending_score_stage(91) == "pre"
+    assert ui._resolve_implicit_mood_score_action(91) == "pre_score"
+    conn.close()
