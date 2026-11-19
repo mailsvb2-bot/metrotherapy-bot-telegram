@@ -171,6 +171,17 @@ class MaxBotSender:
             for key in (f"{media_type}_token", "file_token"):
                 if uploaded.get(key):
                     return {"token": str(uploaded[key])}
+            # MAX's image upload returns {"photos": {"<photo_id>": {"token": "..."}}}
+            # rather than a top-level token. A single-file upload must yield
+            # exactly one valid photo token; never guess among multiple photos.
+            if media_type == "image":
+                photos = uploaded.get("photos")
+                if isinstance(photos, dict) and len(photos) == 1:
+                    photo = next(iter(photos.values()))
+                    if isinstance(photo, dict):
+                        photo_token = photo.get("token")
+                        if isinstance(photo_token, str) and photo_token.strip():
+                            return {"token": photo_token.strip()}
         elif uploaded is not None:
             value = str(uploaded).strip()
             if value:
