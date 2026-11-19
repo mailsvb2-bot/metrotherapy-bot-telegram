@@ -497,6 +497,23 @@ def _pending_score_stage(user_id: int) -> str | None:
     return str(row["stage"]) if row else None
 
 
+def _resolve_implicit_mood_score_action(user_id: int) -> str | None:
+    """One canonical decision for plain numeric MAX/VK mood-score inputs.
+
+    The caller must have resolved the linked canonical user identity already.
+    """
+    pending_score = peek_pending(int(user_id))
+    if pending_score is not None and pending_score.kind == "mood_post_score":
+        pop_pending(int(user_id))
+        return "post_score"
+    stage = _pending_score_stage(int(user_id))
+    if stage == "post":
+        return "post_score"
+    if stage == "pre":
+        return "pre_score"
+    return None
+
+
 def _parse_command(text: str) -> tuple[str, str | None]:
     raw = (text or "").strip()
     if not raw:
@@ -807,16 +824,9 @@ def handle_incoming_text(
         # another demo before the previous post-score is saved.
         # Explicit demo_work/demo_home payloads never parse as score numbers.
         # Telegram has explicit mood:post callbacks and keeps that path.
-        pending_score = peek_pending(canonical_user_id)
-        if pending_score and pending_score.kind == "mood_post_score":
-            pop_pending(canonical_user_id)
-            action, value = "post_score", str(score_value)
-        else:
-            stage = _pending_score_stage(canonical_user_id)
-            if stage == "post":
-                action, value = "post_score", str(score_value)
-            elif stage == "pre":
-                action, value = "pre_score", str(score_value)
+        score_action = _resolve_implicit_mood_score_action(canonical_user_id)
+        if score_action is not None:
+            action, value = score_action, str(score_value)
 
     command_text = (text or "").strip()
     command_norm = command_text.casefold().replace("ё", "е")
