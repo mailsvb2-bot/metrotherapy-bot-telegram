@@ -120,11 +120,21 @@ def weather_city_attachment() -> dict[str, Any]:
 
 
 def score_scale_attachment(session_id: int = 0, *, stage: str = "pre") -> dict[str, Any]:
-    _ = session_id, stage
+    # Unlike score:<value>, this routes the score to the exact displayed
+    # session and stage, preventing an older unfinished POST from stealing a
+    # new PRE score. Match the existing VK keyboard contract.
+    clean_stage = "post" if str(stage).strip().lower() == "post" else "pre"
+    sid = int(session_id or 0)
     values = list(range(-10, 11))
     rows: list[list[dict[str, Any]]] = []
     for i in range(0, len(values), 7):
-        rows.append([max_message_button(_score_label(value), command=f"score:{value}") for value in values[i : i + 7]])
+        rows.append([
+            max_message_button(
+                _score_label(value),
+                command=f"mood:{clean_stage}:{sid}:{value}" if sid > 0 else f"score:{value}",
+            )
+            for value in values[i : i + 7]
+        ])
     rows.append([max_message_button("📈 Мой прогресс", command="progress")])
     rows.append([max_message_button(BACK_LABEL, command=MENU_COMMAND)])
     return inline_keyboard_attachment(rows)
