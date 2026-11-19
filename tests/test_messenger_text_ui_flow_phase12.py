@@ -425,3 +425,16 @@ def test_explicit_mood_post_payload_remains_authoritative(monkeypatch: pytest.Mo
     from services.mood_text_flow_core import parse_score_text as real_parse_score
     monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
     assert replies_for(monkeypatch, "mood:post:81:2", platform="max")[0].kind == "auto_post_score"
+
+
+@pytest.mark.parametrize("choice,kind", [("1", "work"), ("2", "home")])
+def test_telegram_numeric_menu_routing_unchanged(
+    monkeypatch: pytest.MonkeyPatch, choice: str, kind: str,
+) -> None:
+    """Do not change Telegram's existing command routing in a MAX/VK fix."""
+    install_entry(monkeypatch)
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: Pending("mood_post_score"))
+    monkeypatch.setattr(ui, "_start_vk_pre_audio_session", lambda _uid, *, kind: ui.MessengerReply(text=kind))
+    assert replies_for(monkeypatch, choice, platform="telegram")[0].text == kind
