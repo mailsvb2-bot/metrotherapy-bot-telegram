@@ -37,7 +37,9 @@ def test_vk_progress_chart_reuses_existing_stable_cache(monkeypatch, tmp_path: P
     user_id = 987654321
     out_dir = tmp_path / "cache" / "metrotherapy_vk_charts"
     out_dir.mkdir(parents=True, exist_ok=True)
-    cached_path = out_dir / f"progress_{user_id}_42_1.png"
+    record = _Cursor().fetchall()[0]
+    cache_key = charts._chart_cache_fingerprint([record])
+    cached_path = out_dir / f"progress_{user_id}_all_42_1_{cache_key}.png"
     cached_path.write_bytes(b"cached-png")
 
     old_mtime = 1_700_000_000
@@ -51,3 +53,15 @@ def test_vk_progress_chart_reuses_existing_stable_cache(monkeypatch, tmp_path: P
     assert result == cached_path.resolve()
     assert cached_path.read_bytes() == b"cached-png"
     assert cached_path.stat().st_mtime == old_mtime
+
+
+def test_cache_fingerprint_changes_after_post_score():
+    before = _Cursor().fetchall()[0]
+    after = {**before, "post_score": 8}
+    assert charts._chart_cache_fingerprint([before]) != charts._chart_cache_fingerprint([after])
+
+
+def test_progress_period_rejects_unknown_values():
+    assert charts._progress_period("today") == "today"
+    assert charts._progress_period("yesterday") == "yesterday"
+    assert charts._progress_period("anything_else") == "all"
