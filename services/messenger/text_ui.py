@@ -486,10 +486,10 @@ def _pending_score_stage(user_id: int) -> str | None:
                   AND COALESCE(kind,'') IN ('work','home')
                   AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
             ) pending_scores
-            -- A confirmed audio awaiting its POST score must be completed
-            -- before a newer unscored PRE session. This also survives
-            -- process restarts because it does not rely on in-memory pending.
-            ORDER BY CASE WHEN stage='post' THEN 0 ELSE 1 END, id DESC
+            -- Legacy plain scores without session metadata use the newest
+            -- active session. The previously forced POST priority stole fresh
+            -- PRE scores and made audio delivery silently disappear.
+            ORDER BY id DESC
             LIMIT 1
             """.strip(),
             (int(user_id), cutoff, int(user_id), cutoff),
@@ -502,15 +502,22 @@ def _resolve_implicit_mood_score_action(user_id: int) -> str | None:
 
     The caller must have resolved the linked canonical user identity already.
     """
+    stage = _pending_score_stage(int(user_id))
+    # The database's newest active session is authoritative. Old in-memory
+    # POST prompts must not steal a newer PRE score for a different demo.
+    if stage == "post":
+        pending_score = peek_pending(int(user_id))
+        if pending_score is not None and pending_score.kind == "mood_post_score":
+            pop_pending(int(user_id))
+        return "post_score"
+    if stage == "pre":
+        return "pre_score"
+    # Compatibility for ephemeral post-score prompts in tests and for older
+    # accounts without an active session in the bounded DB query.
     pending_score = peek_pending(int(user_id))
     if pending_score is not None and pending_score.kind == "mood_post_score":
         pop_pending(int(user_id))
         return "post_score"
-    stage = _pending_score_stage(int(user_id))
-    if stage == "post":
-        return "post_score"
-    if stage == "pre":
-        return "pre_score"
     return None
 
 
@@ -940,10 +947,19 @@ def handle_incoming_text(
         return canonical_user_id, [_repeat_last_vk_audio(canonical_user_id)]
     if action == "continue":
         return canonical_user_id, [_continue_vk_audio_session(canonical_user_id)]
-    if action == "pre_score":
-        return canonical_user_id, [MessengerReply(kind='auto_pre_score', meta={'score': str(value or '')})]
-    if action == "post_score":
-        return canonical_user_id, [MessengerReply(kind='auto_post_score', meta={'score': str(value or '')})]
+    if action in {"pre_score", "post_score"}:
+        meta = {"score": str(value or "")}
+        # Explicit MAX/VK mood callbacks contain the session_id; send it to
+        # the existing mood owner for exact ownership and stage validation.
+        raw_parts = (text or "").strip().lower().split(":")
+        if len(raw_parts) == 4 and raw_parts[0] == "mood" and raw_parts[1] in {"pre", "post"}:
+            try:
+                sid = int(raw_parts[2])
+                if sid > 0:
+                    meta["session_id"] = str(sid)
+            except (TypeError, ValueError):
+                pass
+        return canonical_user_id, [MessengerReply(kind=f"auto_{action}", meta=meta)]
     if action == "done":
         pending_post_session_id = find_pending_post_session_id(canonical_user_id)
         confirmed = confirm_pending_audio_delivery(canonical_user_id, platform=platform)

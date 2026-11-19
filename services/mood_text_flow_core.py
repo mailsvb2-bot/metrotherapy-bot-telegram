@@ -487,6 +487,10 @@ async def complete_post_score_and_send_next(
             delivered_platform=platform,
             transport="post_score_already_saved",
         )
+    # An explicit callback from an obsolete or wrong-stage keyboard must not
+    # record POST on a practice whose audio was never delivered.
+    if session.pre_score is None or int(getattr(session, "audio_sent", 0) or 0) != 1:
+        return MoodTextFlowResult(False, "Аудио этой практики ещё не отправлено. Сначала завершите оценку ДО.")
     if not set_post(session_id, int(score)):
         return MoodTextFlowResult(
             False,
