@@ -514,7 +514,6 @@ def test_canonical_router_from_real_webhook_saves_numeric_post_score(
     monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
     monkeypatch.setattr(router, "_register", lambda *_args, **_kwargs: 91)
     pending = Pending("mood_post_score", {"session_id": "11816006"})
-    monkeypatch.setattr(router, "peek_pending", lambda _uid: pending)
     monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
     monkeypatch.setattr(ui, "pop_pending", lambda _uid: pending)
     monkeypatch.setattr(
