@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 
 from keyboards.inline import kb_main
+from runtime.messenger_payloads import normalise_messenger_text
+from runtime.messenger_max_ui import post_actions_attachment, state_period_attachment
+from services.messenger.text_ui import _parse_command
 from runtime.messenger_senders import VkBotSender
 from services.messenger.menu_contract import (
     MAIN_MENU_ACTIONS,
@@ -90,3 +93,43 @@ def test_max_numbered_menu_exposes_all_canonical_commands():
         assert f"отправьте: {action.command}" in text
     assert "continue" in text
     assert "done" in text
+
+
+def test_max_visible_post_audio_button_opens_progress_not_menu():
+    """Regression: MAX message_created delivered only the button caption."""
+    buttons = [button for row in post_actions_attachment()["payload"]["buttons"] for button in row]
+    progress_button = next(button for button in buttons if "изменение состояния" in button["text"])
+    assert progress_button["payload"]["command"] == "progress"
+    assert normalise_messenger_text(progress_button["text"]) == "progress"
+    assert _parse_command(progress_button["text"]) == ("progress", None)
+    assert _parse_command(normalise_messenger_text(progress_button["text"])) == ("progress", None)
+
+
+def test_max_visible_period_buttons_keep_graph_period():
+    buttons = [button for row in state_period_attachment()["payload"]["buttons"] for button in row]
+    expected = {
+        "📅 Сегодня": ("state_period", "today"),
+        "📆 Вчера": ("state_period", "yesterday"),
+        "🗓 За всё время": ("state_period", "all"),
+    }
+    for button in buttons:
+        if button["text"] in expected:
+            assert _parse_command(normalise_messenger_text(button["text"])) == expected[button["text"]]
+            assert _parse_command(button["text"]) == expected[button["text"]]
+
+
+def test_max_visible_post_audio_followups_do_not_fall_back_to_menu():
+    expected = {
+        "🔐 Открыть полный маршрут": "pay",
+        "🎧 Ещё одна бесплатная практика": "demo",
+        "🎁 Подарить подписку": "gift",
+        "⬅️ Главное меню": "start",
+    }
+    for text, command in expected.items():
+        assert normalise_messenger_text(text) == command
+
+
+def test_max_visible_state_rate_button_reaches_rating_prompt():
+    assert normalise_messenger_text("⭐ Оценить состояние сейчас") == "state:rate"
+    assert _parse_command("⭐ Оценить состояние сейчас") == ("state_rate_menu", None)
+    assert _parse_command("state:rate") == ("state_rate_menu", None)
