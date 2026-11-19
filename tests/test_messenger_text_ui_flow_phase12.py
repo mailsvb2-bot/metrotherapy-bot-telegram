@@ -438,3 +438,48 @@ def test_telegram_numeric_menu_routing_unchanged(
     monkeypatch.setattr(ui, "peek_pending", lambda _uid: Pending("mood_post_score"))
     monkeypatch.setattr(ui, "_start_vk_pre_audio_session", lambda _uid, *, kind: ui.MessengerReply(text=kind))
     assert replies_for(monkeypatch, choice, platform="telegram")[0].text == kind
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+def test_provider_raw_two_reaches_canonical_post_score_not_demo(
+    monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    """Actual message_created/message_new -> extraction -> canonical mood flow."""
+    from runtime import messenger_payloads
+    from services.mood_text_flow_core import parse_score_text as real_parse_score
+
+    monkeypatch.setattr(messenger_payloads, "_has_pending_score_context", lambda _uid: False)
+    payload = (
+        {"update_type": "message_created", "message": {
+            "sender": {"user_id": 201126430}, "body": {"text": "2"},
+        }}
+        if platform == "max" else
+        {"type": "message_new", "object": {"message": {
+            "from_id": 201126430, "text": "2",
+        }}}
+    )
+    extracted = (
+        messenger_payloads.extract_max_message(payload)
+        if platform == "max" else messenger_payloads.extract_vk_message(payload)
+    )
+    assert extracted is not None
+    assert extracted["text"] == "2"
+
+    install_entry(monkeypatch)
+    monkeypatch.setattr(ui, "parse_score_text", real_parse_score)
+    pending = Pending("mood_post_score", {"session_id": "11816006"})
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending)
+    monkeypatch.setattr(ui, "pop_pending", lambda _uid: pending)
+    monkeypatch.setattr(
+        ui, "_start_vk_pre_audio_session",
+        lambda *_args, **_kwargs: pytest.fail("incorrectly started another demo"),
+    )
+    _uid, replies = ui.handle_incoming_text(
+        extracted["user_id"],
+        platform=platform,
+        external_user_id=extracted["external_user_id"],
+        text=extracted["text"],
+    )
+    assert _uid == 91
+    assert replies[0].kind == "auto_post_score"
+    assert replies[0].meta["score"] == "2"
