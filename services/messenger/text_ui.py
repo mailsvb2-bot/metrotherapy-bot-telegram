@@ -797,10 +797,13 @@ def handle_incoming_text(
 
 
 
-    if score_value is not None and action == "menu":
-        # Telegram has explicit mood:post callbacks. VK regular keyboards may
-        # deliver only the visible label ("3"), so remember the post-score stage
-        # after "done" and give it priority over any stale pre-score sessions.
+    if score_value is not None and action in {"menu", "demo_work", "demo_home"}:
+        # Native MAX/VK score keyboards send bare numbers (-10..10). In the
+        # demo picker, "1" and "2" also mean work/home. An awaiting score
+        # must take priority over that menu alias, otherwise rating 2 starts
+        # another demo before the previous post-score is saved.
+        # Explicit demo_work/demo_home payloads never parse as score numbers.
+        # Telegram has explicit mood:post callbacks and keeps that path.
         pending_score = peek_pending(canonical_user_id)
         if pending_score and pending_score.kind == "mood_post_score":
             pop_pending(canonical_user_id)
