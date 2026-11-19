@@ -800,7 +800,7 @@ def handle_incoming_text(
 
 
 
-    if score_value is not None and action in {"menu", "demo_work", "demo_home"}:
+    if score_value is not None and (action == "menu" or (norm_platform in {"max", "vk"} and action in {"demo_work", "demo_home"})):
         # Native MAX/VK score keyboards send bare numbers (-10..10). In the
         # demo picker, "1" and "2" also mean work/home. An awaiting score
         # must take priority over that menu alias, otherwise rating 2 starts
