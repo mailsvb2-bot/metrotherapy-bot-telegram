@@ -537,7 +537,7 @@ def test_canonical_router_keeps_demo_picker_without_score_context(
 ) -> None:
     from services.messenger import text_ui_router as router
     monkeypatch.setattr(router, "_register", lambda *_args, **_kwargs: 91)
-    monkeypatch.setattr(router, "peek_pending", lambda _uid: None)
+    monkeypatch.setattr(ui, "peek_pending", lambda _uid: None)
     monkeypatch.setattr(ui, "_pending_score_stage", lambda _uid: None)
     monkeypatch.setattr(router, "_demo_pre_score_replies",
                         lambda _uid, kind, **_kwargs: [ui.MessengerReply(text=f"DEMO:{kind}")])
