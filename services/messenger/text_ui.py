@@ -512,6 +512,12 @@ def _resolve_implicit_mood_score_action(user_id: int) -> str | None:
         return "post_score"
     if stage == "pre":
         return "pre_score"
+    # Compatibility for ephemeral post-score prompts in tests and for older
+    # accounts without an active session in the bounded DB query.
+    pending_score = peek_pending(int(user_id))
+    if pending_score is not None and pending_score.kind == "mood_post_score":
+        pop_pending(int(user_id))
+        return "post_score"
     return None
 
 
