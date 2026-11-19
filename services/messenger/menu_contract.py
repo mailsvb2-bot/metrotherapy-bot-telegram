@@ -125,11 +125,38 @@ def telegram_main_callbacks() -> tuple[str, ...]:
     return tuple(action.telegram_callback for action in MAIN_MENU_ACTIONS)
 
 
+
+# MAX may send the visible caption of a message button (rather than its
+# payload.command). These labels are drawn from the native VK/MAX keyboards.
+# Keep them mapped to canonical commands rather than silently falling to menu.
+VISIBLE_BUTTON_COMMANDS: dict[str, str] = {
+    "📈 посмотреть изменение состояния": "progress",
+    "посмотреть изменение состояния": "progress",
+    "📈 анализ моего состояния": "progress",
+    "🔐 открыть полный маршрут": "pay",
+    "открыть полный маршрут": "pay",
+    "🎧 еще одна бесплатная практика": "demo",
+    "еще одна бесплатная практика": "demo",
+    "🎁 подарить подписку": "gift",
+    "🎁 подарить подписку другу": "gift",
+    "подарить подписку": "gift",
+    "⬅️ главное меню": "start",
+    "⭐ оценить состояние сейчас": "state:rate",
+    "📅 сегодня": "state:today",
+    "📆 вчера": "state:yesterday",
+    "🗓 за все время": "state:all",
+}
+
+
+
 def normalize_menu_command(text: str) -> str | None:
     compact = (text or "").strip().casefold().replace("ё", "е")
     compact = " ".join(compact.split())
     if not compact:
         return None
+    mapped = VISIBLE_BUTTON_COMMANDS.get(compact)
+    if mapped is not None:
+        return mapped
     if compact in {"⬅️ назад", "назад", "⬅️ меню", "меню", "главное меню", "start", "/start"}:
         return "start"
     for action in MAIN_MENU_ACTIONS + CONTEXT_ACTIONS:
