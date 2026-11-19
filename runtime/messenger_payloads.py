@@ -293,7 +293,11 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
 
     payload_text = text_from_vk_payload(message.get("payload") or obj.get("payload") or payload.get("payload"))
     text = (payload_text or message.get("text") or obj.get("text") or "").strip()
-    text = normalise_messenger_text(text, allow_plain_score=_has_pending_score_context(safe_user_id))
+    # Canonical identity is resolved later, in the text UI. The provider user
+    # id cannot reliably look up pending mood state after cross-channel linking.
+    # Preserve bare 1/2 until the canonical flow chooses score vs demo menu.
+    if text not in {"1", "2"}:
+        text = normalise_messenger_text(text, allow_plain_score=_has_pending_score_context(safe_user_id))
     return {
         "user_id": safe_user_id,
         "external_user_id": str(from_id),
@@ -340,7 +344,10 @@ def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
         or text_from_max_payload(payload.get("payload"))
     )
     text = command_text or text or "start"
-    text = normalise_messenger_text(text, allow_plain_score=bool(command_text) or _has_pending_score_context(int(user_id)))
+    # Do not irreversibly map a bare score 1/2 to demo_work/demo_home before
+    # resolving the linked canonical user. MAX often sends only button text.
+    if text not in {"1", "2"}:
+        text = normalise_messenger_text(text, allow_plain_score=bool(command_text) or _has_pending_score_context(int(user_id)))
     return {
         "user_id": int(user_id),
         "external_user_id": str(user_id),
