@@ -96,3 +96,37 @@ def test_rejected_cached_max_media_token_is_invalidated_and_rebuilt(
     assert result == {"ok": True}
     assert sent_tokens == ["cached-token", "fresh-token"]
     assert invalidated == [("max", source, "audio")]
+
+
+@pytest.mark.parametrize("photo_id", ["photoIds", "183847483"])
+def test_max_image_upload_accepts_official_photos_map(photo_id: str) -> None:
+    """MAX image multipart upload returns photos -> photoId -> token."""
+    result = MaxBotSender._upload_payload(
+        {"url": "https://upload.example/secret"},
+        {"photos": {photo_id: {"token": "image-media-token"}}},
+        media_type="image",
+    )
+    assert result == {"token": "image-media-token"}
+
+
+@pytest.mark.parametrize("uploaded", [
+    {"photos": {}},
+    {"photos": {"photo": {"url": "https://unsafe.example/private"}}},
+    {"photos": {"photo": {"token": "  "}}},
+    {"photos": {"a": {"token": "x"}, "b": {"token": "y"}}},
+    {"photos": ["invalid"]},
+])
+def test_max_image_upload_rejects_missing_ambiguous_photo_tokens(uploaded) -> None:
+    with pytest.raises(MessengerTransportError) as caught:
+        MaxBotSender._upload_payload({}, uploaded, media_type="image")
+    assert caught.value.safe_code == "max.image_upload.token_missing"
+    assert "unsafe.example" not in str(caught.value)
+
+
+def test_max_image_upload_photos_do_not_change_audio_contract() -> None:
+    with pytest.raises(MessengerTransportError):
+        MaxBotSender._upload_payload(
+            {},
+            {"photos": {"one": {"token": "image-only-token"}}},
+            media_type="audio",
+        )
