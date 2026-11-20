@@ -59,9 +59,14 @@ def _github_json(path: str) -> dict[str, Any]:
         if exc.code in (401, 403, 404):
             raise LiveReleaseBlocked("github_actions_read_credentials_required") from None
         raise LiveReleaseBlocked("github_evidence_http_failure") from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        # Never print auth headers, exceptions (may contain a token or URL), or
-        # any remote response body to public CI logs.
+    except urllib.error.URLError as exc:
+        # Never expose auth headers, token-bearing exceptions or response body.
+        raise LiveReleaseBlocked("github_evidence_unavailable") from exc
+    except TimeoutError as exc:
+        raise LiveReleaseBlocked("github_evidence_unavailable") from exc
+    except OSError as exc:
+        raise LiveReleaseBlocked("github_evidence_unavailable") from exc
+    except ValueError as exc:
         raise LiveReleaseBlocked("github_evidence_unavailable") from exc
     if not isinstance(result, dict):
         raise LiveReleaseBlocked("github_response_invalid")
