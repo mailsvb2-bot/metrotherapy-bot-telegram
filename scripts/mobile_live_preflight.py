@@ -137,7 +137,22 @@ def _load_config(target: str) -> tuple[Path, dict[str, Any]]:
     missing = [name for name in ("telegram", "vk", "max") if name not in messengers]
     if missing:
         raise RuntimeError("mobile live config missing messengers: " + ",".join(missing))
+    for name in ("telegram", "vk", "max"):
+        messenger = messengers[name]
+        if not isinstance(messenger, dict) or not _locator_audio_valid(messenger.get("audio_attachment_locator")):
+            raise RuntimeError("mobile live config requires audio_attachment_locator: " + name)
     return path, data
+
+
+
+def _locator_audio_valid(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("using"), str)
+        and bool(value["using"].strip())
+        and isinstance(value.get("value"), str)
+        and bool(value["value"].strip())
+    )
 
 
 def _probe_adb(udid: str) -> None:
