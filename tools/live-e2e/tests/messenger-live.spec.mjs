@@ -182,7 +182,13 @@ async function confirmDone(page, platform) {
   await sendText(page, 'done');
 }
 
-async function runAudioJourney(page, platform) {
+async function runAudioJourney(page, platform, target) {
+  // Evidence of an actual newly received audio attachment is mandatory.
+  // A text response saying "audio sent" is not enough.
+  const audioSelector = target?.audio_selector;
+  if (typeof audioSelector !== 'string' || !audioSelector.trim()) {
+    throw new Error('LIVE_AUDIO_SELECTOR_MISSING: ' + platform + ' in live-targets.json');
+  }
   await resetToMenu(page);
   await action(
     page,
@@ -219,9 +225,16 @@ async function runAudioJourney(page, platform) {
     );
   }
 
+  const audioLocator = page.locator(audioSelector);
+  const previousAudioCount = await audioLocator.count();
   let before = await bodyText(page);
   await chooseScore(page, platform, 0);
   await waitForNewFragment(page, before, ['аудио', 'аудиотранс', 'Прослушал'], 90_000);
+  await expect.poll(async () => await audioLocator.count(), {
+    message: 'LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED: ' + platform,
+    timeout: 90_000,
+    intervals: [500, 1000, 2000],
+  }).toBeGreaterThan(previousAudioCount);
 
   before = await bodyText(page);
   await confirmDone(page, platform);
@@ -250,7 +263,7 @@ for (const platform of ['telegram', 'vk', 'max']) {
       await page.goto(targets[platform].url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
       await composer(page);
       await runSafePublicJourney(page);
-      if (EXERCISE_AUDIO) await runAudioJourney(page, platform);
+      if (EXERCISE_AUDIO) await runAudioJourney(page, platform, targets[platform]);
       await expect(page.locator('body')).toBeVisible();
       console.log('LIVE_MESSENGER_OK platform=' + platform + ' audio=' + Number(EXERCISE_AUDIO));
     } finally {
