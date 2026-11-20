@@ -66,6 +66,28 @@ Use `driver: "command"` for platforms where the preferred native stack is not Ap
 
 This avoids pretending HarmonyOS is merely another Android target.
 
+## Windows Android phone bootstrap
+
+For a physical Android phone attached to a Windows 10/11 runner, use the repository bootstrap instead of assembling ADB, Java, Node and Appium manually:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_android_live_e2e.ps1
+```
+
+The bootstrap is deliberately user-local and does not require `winget`. It:
+
+- reuses or installs official Google Android Platform Tools;
+- proves that the configured target is a physical, authorized ADB device;
+- installs a dedicated portable Node.js 22 runtime and Appium 3 runtime;
+- installs Eclipse Temurin JDK tooling and the Android SDK platform matching the connected device;
+- installs UiAutomator2 and chooses a pre-6 driver only for Android API levels below 26;
+- requires pre-installed Telegram, VK and MAX and resolves their launcher activities;
+- starts real Appium sessions for all three pre-installed apps with `appium:noReset=true`;
+- writes `~/metrotherapy-mobile-e2e/targets/android-phone.json` outside the repository;
+- stores no OTPs, passwords, recovery codes, session exports or payment credentials.
+
+The generated target uses `scripts/android_live_device_probe.py` for physical-device checks covering notification permission, application switching, deep-link handling and state restoration. Keep the phone unlocked during the first bootstrap. Enable the phone network/VPN before running the live messenger journey.
+
 ## Runner-local configuration
 
 Each device stores its configuration outside the repository:
