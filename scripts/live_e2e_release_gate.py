@@ -52,9 +52,16 @@ def _github_json(path: str) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             result = json.load(response)
+    except urllib.error.HTTPError as exc:
+        # The repository is private: an anonymous GitHub API request returns
+        # HTTP 404 even when its actions exist. Read-only Actions access is
+        # required on the production server, never a write-capable token.
+        if exc.code in (401, 403, 404):
+            raise LiveReleaseBlocked("github_actions_read_credentials_required") from None
+        raise LiveReleaseBlocked("github_evidence_http_failure") from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         # Never print auth headers, exceptions (may contain a token or URL), or
-        # any remote response body to the public CI logs.
+        # any remote response body to public CI logs.
         raise LiveReleaseBlocked("github_evidence_unavailable") from exc
     if not isinstance(result, dict):
         raise LiveReleaseBlocked("github_response_invalid")
@@ -110,7 +117,9 @@ def main() -> int:
             "Required: real Windows 10/11 authenticated Telegram/VK/MAX audio "
             "journeys and physical Android/iOS device E2E on this exact commit. "
             "Provision runners and authenticated test profiles; skipped, queued "
-            "and synthetic runs cannot authorize deployment.",
+            "and synthetic runs cannot authorize deployment. "
+            "Private GitHub repo: provision METRO_GITHUB_READ_TOKEN with "
+            "Actions:read and Metadata:read on the production server.",
             file=sys.stderr,
         )
         return 1
