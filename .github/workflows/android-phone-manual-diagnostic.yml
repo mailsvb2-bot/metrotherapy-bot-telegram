@@ -1,0 +1,64 @@
+name: Android Phone Manual Diagnostic (Windows CMD)
+
+# This diagnostic is deliberately separate from the mandatory main/push mobile
+# release gate. It reuses the canonical preflight/journey/summary scripts.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metrotherapy-android-phone-manual
+  cancel-in-progress: false
+
+jobs:
+  android-phone-manual:
+    if: github.ref == 'refs/heads/main'
+    name: manual diagnostic / Android Phone / Telegram VK MAX
+    runs-on:
+      - self-hosted
+      - Windows
+      - X64
+      - metrotherapy-android-phone-manual
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: 'C:\Android\Sdk'
+      ANDROID_SDK_ROOT: 'C:\Android\Sdk'
+      METRO_MOBILE_LIVE_TARGET: android-phone
+      METRO_MOBILE_EXERCISE_AUDIO: '1'
+    steps:
+      - name: Checkout trusted main without persisted token
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Windows toolchain and prepare adb path
+        shell: cmd
+        run: |
+          python --version
+          if errorlevel 1 exit /b 1
+          if not exist "C:\Android\Sdk\platform-tools\adb.exe" exit /b 1
+          "C:\Android\Sdk\platform-tools\adb.exe" devices
+          if errorlevel 1 exit /b 1
+          echo C:\Android\Sdk\platform-tools>>"%GITHUB_PATH%"
+          if errorlevel 1 exit /b 1
+
+      - name: Preflight physical phone and Appium
+        shell: cmd
+        run: |
+          python scripts/mobile_live_preflight.py --target android-phone
+          if errorlevel 1 exit /b 1
+
+      - name: Run canonical Telegram VK MAX audio journeys
+        shell: cmd
+        run: |
+          python scripts/mobile_live_journey.py --target android-phone
+          if errorlevel 1 exit /b 1
+
+      - name: Publish sanitized summary
+        if: always()
+        shell: cmd
+        run: |
+          python scripts/mobile_live_summary.py --target android-phone --display-name "Android Phone (manual CMD)" --runner-label metrotherapy-android-phone-manual --tier required
+          if errorlevel 1 exit /b 1

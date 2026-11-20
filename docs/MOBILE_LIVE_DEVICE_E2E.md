@@ -66,6 +66,40 @@ Use `driver: "command"` for platforms where the preferred native stack is not Ap
 
 This avoids pretending HarmonyOS is merely another Android target.
 
+## Windows CMD manual Android phone diagnostic
+
+The separate `.github/workflows/android-phone-manual-diagnostic.yml` is a
+**manual-only** diagnostic for a physical Android phone attached to a Windows
+x64 computer. It runs on `workflow_dispatch` from `main`, uses
+`shell: cmd`, and executes the **same** canonical
+`mobile_live_preflight.py`, `mobile_live_journey.py` and
+`mobile_live_summary.py` scripts. No PowerShell or alternate journey engine.
+
+It requests the complete PRE -> real audio attachment -> done -> POST journey
+for Telegram, VK and MAX. Its runner uses the distinct label
+`metrotherapy-android-phone-manual`; **do not add**
+`metrotherapy-android-phone-live` to the manual runner. The mandatory
+`mobile-device-live-e2e.yml` push/scheduled gate is unchanged. A manual
+diagnostic pass is NOT accepted as exact-SHA mandatory release evidence.
+
+On the Windows host, `C:\\Android\\Sdk\\platform-tools\\adb.exe` must exist,
+`python` must be on the runner account's PATH, Appium must already be
+listening on `127.0.0.1:4723`, and the authorized physical phone must be
+attached. Provision `METRO_MOBILE_LIVE_CONFIG` or the standard
+`%USERPROFILE%\\metrotherapy-mobile-e2e\\targets\\android-phone.json`
+outside the checkout. This configuration requires real Telegram/VK/MAX
+authenticated accounts, nonempty Appium capabilities and audio attachment
+locators, plus real device-check probes. A successful bare Appium session
+does not meet this prerequisite.
+
+**Security:** a self-hosted runner executes workflow-controlled code with
+the permissions of its Windows account. A special label and manual trigger
+do **not** sandbox it, prevent future workflow changes from targeting its
+label, or protect other user files. Use a separate low-privilege OS account
+on a dedicated or isolated machine with USB access and no personal secrets,
+or do not register a runner on a personal workstation. Do not run it as a
+privileged Windows service. Review workflow changes before each manual run.
+
 ## Runner-local configuration
 
 Each device stores its configuration outside the repository:
