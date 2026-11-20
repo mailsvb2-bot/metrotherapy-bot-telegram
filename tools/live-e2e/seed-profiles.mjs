@@ -64,7 +64,12 @@ const rl = readline.createInterface({ input, output });
 const targets = {};
 try {
   for (const platform of ['telegram', 'vk', 'max']) {
-    targets[platform] = { url: await seedOne(platform, rl) };
+    targets[platform] = {
+      url: await seedOne(platform, rl),
+      // Override per messenger if its native audio bubble uses another selector.
+      // The live gate checks for a *new attachment*, not text claiming audio sent.
+      audio_selector: 'audio, [data-testid*="audio"], [class*="audio-message"]',
+    };
     output.write('[' + platform + '] session saved.\n');
   }
 } finally {
