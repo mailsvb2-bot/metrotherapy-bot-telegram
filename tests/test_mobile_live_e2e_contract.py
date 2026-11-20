@@ -15,7 +15,8 @@ def test_mobile_device_workflow_separates_required_and_optional_tiers() -> None:
     assert "required-mobile:" in source
     assert "optional-mobile:" in source
     assert source.count("fail-fast: false") == 2
-    assert "LIVE_REQUIRED_MOBILE_E2E_ENABLED" in source
+    assert "LIVE_REQUIRED_MOBILE_E2E_ENABLED" not in source
+    assert "METRO_MOBILE_EXERCISE_AUDIO: '1'" in source
     assert "LIVE_OPTIONAL_DEVICE_E2E_ENABLED" in source
     assert "include_optional" in source
 

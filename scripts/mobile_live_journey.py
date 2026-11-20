@@ -339,10 +339,20 @@ def _audio_journey(driver: Appium, messenger: dict[str, Any], platform_name: str
             ("оцените состояние", "Перед"),
         )
 
+    audio_locator = _locator(messenger.get("audio_attachment_locator"))
+    if audio_locator is None:
+        raise RuntimeError("LIVE_AUDIO_ATTACHMENT_LOCATOR_MISSING: " + messenger_name)
+    using, value = audio_locator
+    before_audio_count = len(driver.elements(using, value))
     before = driver.source()
     if not _click_labels(driver, ("0",)):
         _send_text(driver, messenger, platform_name, "0")
     _wait_new_fragment(driver, before, ("аудио", "аудиотранс", "Прослушал"), 90)
+    deadline = time.monotonic() + 90
+    while len(driver.elements(using, value)) <= before_audio_count:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED: " + messenger_name)
+        time.sleep(0.75)
 
     before = driver.source()
     if not _click_labels(driver, ("✅ Прослушал", "Прослушал")):

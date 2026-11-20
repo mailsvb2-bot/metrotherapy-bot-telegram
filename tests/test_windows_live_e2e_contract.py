@@ -41,12 +41,12 @@ def test_messenger_e2e_is_two_independent_windows_10_and_11_jobs() -> None:
     assert "Get-CimInstance Win32_OperatingSystem" in source
     assert "[regex]::Escape($expected)" in source
     assert "PROCESSOR_ARCHITECTURE" in source
-    assert "LIVE_MESSENGER_E2E_ENABLED" in source
+    assert "LIVE_MESSENGER_E2E_ENABLED" not in source
     assert "github.ref == 'refs/heads/main'" in source
     assert "persist-credentials: false" in source
     assert "exercise_audio" in source
     assert "METRO_LIVE_EXERCISE_AUDIO" in source
-    assert "github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true" in source
+    assert "METRO_LIVE_EXERCISE_AUDIO: '1'" in source
 
 
 def test_messenger_e2e_does_not_upload_private_browser_artifacts() -> None:

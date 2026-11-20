@@ -1,0 +1,63 @@
+# Mandatory authenticated Telegram / VK / MAX live E2E release gate
+
+The existing Windows-browser and physical mobile-device live workflows are
+mandatory on every push to `main`. They exercise a finite, non-paid journey:
+menu -> free practice -> score BEFORE -> **new audio attachment in the client**
+-> "Прослушал" -> score AFTER. A textual "audio sent" message is not sufficient.
+
+## Deployment behavior
+
+`scripts/immutable_deploy.sh` refuses to switch to a **new SHA** unless
+`scripts/e2e_release_gate.py --sha <40-character commit>` has verified:
+
+- successful non-skipped authenticated Windows 10 **and** 11 jobs, each testing
+  Telegram, VK and MAX;
+- successful non-skipped *physical* Android phone, Android tablet, iPhone and
+  iPad jobs, each testing Telegram, VK and MAX;
+- workflow `push` runs for that exact SHA (not an older successful run);
+- each required job completed successfully, not merely its parent workflow.
+
+`queued`, `skipped`, missing profiles, missing devices, missing permission,
+invalid evidence, API failures and timeouts **block new deployments**.
+Previously running production remains unchanged. A failed live gate is not
+permission to disable the gate or to mark the release healthy.
+
+## One-time operator setup (not yet automatically provisioned)
+
+1. Provision persistent Windows 10 and 11 x64 self-hosted GitHub runners with
+   the existing `metrotherapy-win10-live` / `metrotherapy-win11-live`
+   labels. Run `scripts/bootstrap_windows_live_e2e.ps1` for the corresponding
+   Windows version, then `npm --prefix tools/live-e2e run seed` interactively.
+   Use **dedicated test accounts** in all three messengers. Configure each
+   `C:\\metrotherapy-e2e\\live-targets.json` entry with an
+   `audio_selector` matching the actual incoming audio bubble; the seed
+   provides a starting selector which must be validated for each UI.
+2. Provision the four labeled physical-device GitHub runners already defined
+   in `.github/workflows/mobile-device-live-e2e.yml`. Each device requires
+   a persistent authenticated Telegram/VK/MAX session, Appium, real ADB or
+   xctrace proof, and per-messenger `audio_attachment_locator` using the
+   existing locator shape `{"using":"xpath","value":"..."}`. Required mobile
+   jobs may **not** substitute command-only proof.
+3. The repository is **private**. Supply a fine-grained GitHub credential
+   with only **Metadata:read** and **Actions:read** for this repository as
+   `METRO_GITHUB_READ_TOKEN` in the protected production environment file
+   `/etc/metrotherapy/metrotherapy.env`. Do not commit it, echo it, or add
+   repository write scope. The server uses this credential only to read run
+   and job conclusions from GitHub.
+4. Verify the job runs in GitHub Actions on the exact proposed `main` SHA.
+   Once the required live evidence is green, the ordinary immutable deployment
+   can pass this additional pre-switch gate.
+
+## Important limitations
+
+These existing live workflows use the configured **live chat URLs**. A green
+workflow proves real client behavior against whichever bot version those
+URLs actually reach. Matching the workflow source SHA does **not by itself**
+prove that the already-deployed bot ran that SHA. To validate *candidate*
+code before publication, a staging deployment pinned to that candidate
+SHA (or a version-bound staged rollout with rollback) is still required.
+Do not describe the above as a candidate-build E2E proof until deployment
+identity is attested independently.
+
+No payment or refund transactions are automated. Browser screenshots,
+videos and traces are disabled to protect test-account privacy.

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       exercise_audio:
-        description: 'Run the finite real audio demo journey in Telegram/VK/MAX'
+        description: 'Deprecated: release always runs the finite real audio journey'
         required: false
         default: false
         type: boolean
@@ -22,7 +22,8 @@ concurrency:
 
 jobs:
   real-client-journeys:
-    if: (github.event_name == 'workflow_dispatch' || vars.LIVE_MESSENGER_E2E_ENABLED == '1') && github.ref == 'refs/heads/main'
+    # Always run on main: missing real runners leave the release unverified.
+    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -48,7 +49,7 @@ jobs:
       METRO_LIVE_BROWSER_CHANNEL: 'msedge'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       METRO_LIVE_OS: ${{ matrix.os_key }}
-      METRO_LIVE_EXERCISE_AUDIO: ${{ github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true && '1' || '0' }}
+      METRO_LIVE_EXERCISE_AUDIO: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

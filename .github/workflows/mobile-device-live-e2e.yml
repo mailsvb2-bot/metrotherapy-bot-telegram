@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       exercise_audio:
-        description: 'Run finite PRE -> audio -> done -> POST journey'
+        description: 'Deprecated: required physical devices always run PRE -> audio -> done -> POST'
         required: false
         default: false
         type: boolean
@@ -27,7 +27,8 @@ concurrency:
 
 jobs:
   required-mobile:
-    if: (github.event_name == 'workflow_dispatch' || vars.LIVE_REQUIRED_MOBILE_E2E_ENABLED == '1') && github.ref == 'refs/heads/main'
+    # No opt-out for required physical device proof on main.
+    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -52,7 +53,7 @@ jobs:
     timeout-minutes: 45
     env:
       METRO_MOBILE_LIVE_TARGET: ${{ matrix.target }}
-      METRO_MOBILE_EXERCISE_AUDIO: ${{ github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true && '1' || '0' }}
+      METRO_MOBILE_EXERCISE_AUDIO: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
