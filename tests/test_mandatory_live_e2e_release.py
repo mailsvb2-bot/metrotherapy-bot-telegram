@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "live_e2e_release_gate.py"
+SCRIPT = ROOT / "scripts" / "e2e_release_gate.py"
 DEPLOY = ROOT / "scripts" / "immutable_deploy.sh"
 WINDOWS = ROOT / ".github" / "workflows" / "live-messenger-e2e.yml"
 MOBILE = ROOT / ".github" / "workflows" / "mobile-device-live-e2e.yml"
@@ -16,7 +16,7 @@ SHA = "a" * 40
 
 
 def _module():
-    spec = importlib.util.spec_from_file_location("live_e2e_gate_contract", SCRIPT)
+    spec = importlib.util.spec_from_file_location("e2e_gate_contract", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -72,8 +72,8 @@ def test_gate_rejects_invalid_release_identity(sha: str) -> None:
 
 def test_mandatory_gate_is_before_release_build_and_switch() -> None:
     source = DEPLOY.read_text(encoding="utf-8")
-    assert "scripts/live_e2e_release_gate.py" in source
-    gate = source.index('"$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/live_e2e_release_gate.py"')
+    assert "scripts/e2e_release_gate.py" in source
+    gate = source.index('"$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py"')
     build = source.index('build_release "$NEW_SHA"', gate)
     switch = source.index('"$RELEASE_MANAGER" switch', build)
     assert gate < build < switch
