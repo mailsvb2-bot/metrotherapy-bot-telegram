@@ -8,7 +8,7 @@ menu -> free practice -> score BEFORE -> **new audio attachment in the client**
 ## Deployment behavior
 
 `scripts/immutable_deploy.sh` refuses to switch to a **new SHA** unless
-`scripts/live_e2e_release_gate.py --sha <40-character commit>` has verified:
+`scripts/e2e_release_gate.py --sha <40-character commit>` has verified:
 
 - successful non-skipped authenticated Windows 10 **and** 11 jobs, each testing
   Telegram, VK and MAX;
