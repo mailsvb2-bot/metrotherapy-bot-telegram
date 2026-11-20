@@ -445,7 +445,7 @@ fi
 # No GitHub flag, skip, synthetic test or stale evidence can bypass this.
 if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
   run_bounded 120 "mandatory live messenger and device evidence for $NEW_SHA" \
-    "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/live_e2e_release_gate.py" --sha "$NEW_SHA"
+    "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$NEW_SHA"
 fi
 sync_deploy_webhook_service
 build_release "$NEW_SHA"
