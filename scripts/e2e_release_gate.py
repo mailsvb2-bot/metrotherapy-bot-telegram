@@ -93,7 +93,7 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
         # An earlier green result cannot hide a newer failed/restarted run.
         latest = max(exact, key=lambda run: (str(run.get("created_at", "")), int(run.get("run_attempt", 1))))
         if latest.get("status") != "completed" or latest.get("conclusion") != "success":
-            raise LiveReleaseBlocked(f"live_workflow_not_green:{workflow}")
+            raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
         run_id = latest.get("id")
         if not isinstance(run_id, int) or run_id <= 0:
             raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
