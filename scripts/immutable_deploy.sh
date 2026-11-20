@@ -439,6 +439,14 @@ if [ "$BOOTSTRAP_CURRENT" -eq 1 ] || [ "$SYSTEMD_CHANGED" -eq 1 ]; then
   restart_runtime_and_wait
 fi
 
+# Fail closed before building or switching any new production release.
+# The exact GitHub commit must have completed authentic Telegram/VK/MAX
+# browser and physical-device journeys (including audio) on real runners.
+# No GitHub flag, skip, synthetic test or stale evidence can bypass this.
+if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+  run_bounded 120 "mandatory live messenger and device evidence for $NEW_SHA" \
+    "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/live_e2e_release_gate.py" --sha "$NEW_SHA"
+fi
 sync_deploy_webhook_service
 build_release "$NEW_SHA"
 CANDIDATE_DIR="$RELEASES_DIR/$NEW_SHA"
