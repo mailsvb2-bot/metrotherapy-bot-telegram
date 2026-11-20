@@ -260,6 +260,10 @@ def main() -> int:
         raise RuntimeError(f"unsupported transport: {transport}")
 
     driver = str(data.get("driver", "appium")).strip().lower()
+    # Required Android/iOS proof must inspect the actual UI. The command
+    # driver is reserved for optional native-platform contours.
+    if target in ("android-phone", "android-tablet", "ios-iphone", "ipados-ipad") and driver != "appium":
+        raise RuntimeError("required mobile live evidence must use Appium UI automation")
     if driver == "appium":
         appium_url = str(data.get("appium_url", "")).strip()
         if not appium_url:
