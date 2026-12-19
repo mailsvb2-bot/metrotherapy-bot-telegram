@@ -5,7 +5,9 @@ import logging
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
+from handlers import admin_release, admin_visual_creatives
 from handlers.admin_inline_common import AdminCtx
+from services.admin_permissions import SALES_DESK_PERMISSION, VISUAL_CREATIVE_PERMISSION
 
 from handlers.admin_reports import (
     ab,
@@ -47,14 +49,15 @@ _HANDLERS = {
     "admin:funnel2": funnel2.run,
     "admin:giftshare": giftshare.run,
     "admin:growth:autopilot": _run_growth_autopilot,
-    "admin:sales": sales_desk.run,
+    SALES_DESK_PERMISSION: sales_desk.run,
+    VISUAL_CREATIVE_PERMISSION: admin_visual_creatives.open_panel,
     "admin:segments": segments.run,
     "admin:behavior": behavior.run,
     "admin:retention": retention.run,
     "admin:state:last": state_last.run,
     "admin:messenger:overview": messenger_overview.run,
     "admin:system:checks": system_checks.run,
-    "admin:release:gate": system_checks.run,
+    "admin:release:gate": admin_release.run,
     "admin:money:today": money_clients.run,
     "admin:money:week": money_clients.run,
     "admin:money:month": money_clients.run,

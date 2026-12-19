@@ -9,7 +9,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, ReplyKeyboardRemove
 
-from keyboards.inline import kb_main
+from keyboards.inline import kb_main_async
 from services.gift_store import set_target, get_target, clear_target
 from services.payments.ui import kb, kb_back, kb_gift_tariffs, pick_user_keyboard
 from services.pending import consume_pending, set_pending, peek_pending
@@ -123,7 +123,7 @@ async def gift_pick_cancel(message: Message) -> None:
         "✅ Хорошо. Выбор подарка отменён.",
         reply_markup=ReplyKeyboardRemove(),
     )
-    await message.answer('Главное меню:', reply_markup=kb_main(user_id=uid))
+    await message.answer('Главное меню:', reply_markup=await kb_main_async(user_id=uid))
 
 
 async def gift_users_shared(message: Message, state: FSMContext) -> None:
@@ -232,7 +232,7 @@ async def deliver_gift_message(message: Message, code: str) -> None:
         )
         await message.answer(
             "Главное меню:",
-            reply_markup=kb_main(user_id=user_id),
+            reply_markup=await kb_main_async(user_id=user_id),
         )
 
     clear_target(user_id)

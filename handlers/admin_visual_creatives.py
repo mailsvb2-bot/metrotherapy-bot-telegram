@@ -8,7 +8,10 @@ from pathlib import Path
 
 from aiogram import Router
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, FSInputFile, Message
+
+from handlers.admin_inline_common import AdminCtx, safe_edit_admin
 
 from services.admin import (
     can_use_scoped_admin_permission,
@@ -27,6 +30,7 @@ from services.metrotherapy_visual_creatives import (
     visual_wait_seconds,
 )
 from services.visual_creative_capability import (
+    visual_creative_configuration_snapshot,
     visual_creative_country_code,
     visual_creative_enabled,
     visual_creative_studio_enabled,
@@ -74,6 +78,28 @@ def _can_use_visual_creatives(user_id: int) -> bool:
 
 def _can_use_creative_studio(user_id: int) -> bool:
     return bool(visual_creative_studio_enabled() and _can_use_visual_creatives(user_id))
+
+
+async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) -> bool:
+    status = visual_creative_configuration_snapshot()
+    lines = ["🎨 Visual Creative Engine", ""]
+    if not status["visual_creative_enabled"]:
+        lines.append("Генерация отключена. Для включения обратитесь к администратору.")
+    elif not status["visual_creative_ready"]:
+        lines.append("Генерация включена, но подключение не настроено. Обратитесь к администратору.")
+    else:
+        lines.extend((
+            "/creative_image — создать изображение по описанию",
+            "/creative_video — создать видео по описанию",
+            "/creative_status — проверить готовность по номеру задачи",
+        ))
+        if status["visual_creative_studio_enabled"]:
+            lines.extend((
+                "/creative_concepts — подобрать варианты по идее",
+                "/creative_pack — создать материал из выбранного варианта",
+            ))
+    await safe_edit_admin(cb, state, "\n".join(lines))
+    return True
 
 
 def _parse_pack_payload(raw: str) -> tuple[str, int, str]:

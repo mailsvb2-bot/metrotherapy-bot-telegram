@@ -57,7 +57,7 @@ async def kb_debug_cmd(message: Message) -> None:
     is_superadmin = user_id in set(ADMIN_IDS)
 
     blocks: list[tuple[str, object]] = [
-        ("Главное меню", kb_inline.kb_main(user_id)),
+        ("Главное меню", await kb_inline.kb_main_async(user_id)),
         ("Панель (staff)", kb_inline.kb_staff_menu(roles=roles, is_superadmin=is_superadmin)),
         ("Тарифы (admin)", kb_tariffs_nav()),
         (

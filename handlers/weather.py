@@ -10,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 
 import asyncio
 
-from keyboards.inline import kb_back_main, kb_main, kb_weather
+from keyboards.inline import kb_back_main, kb_main_async, kb_weather
 from services.weather import get_weather_text_async, set_location, set_city
 from services.pending import consume_pending, set_pending, peek_pending
 from services.events import log_event
@@ -89,7 +89,7 @@ async def weather_location(message: Message):
     await message.answer(
         "✅ Спасибо! Я сохранил Вашу локацию. Теперь погода будет точнее.\n\n"
         + (await get_weather_text_async(uid)),
-        reply_markup=kb_main(user_id=uid),
+        reply_markup=await kb_main_async(user_id=uid),
     )
 
 
@@ -124,5 +124,5 @@ async def weather_city_input(message: Message):
     await message.answer(
         f"✅ Город принят: {info}.\n\n{txt}\n\n"
         "Если Вы захотите изменить город — нажмите «Погода» и выберите «Изменить город».",
-        reply_markup=kb_main(user_id=uid),
+        reply_markup=await kb_main_async(user_id=uid),
     )

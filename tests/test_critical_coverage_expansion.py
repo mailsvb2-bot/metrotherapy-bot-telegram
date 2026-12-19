@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import asyncio
 import json
 import sqlite3
@@ -567,7 +569,7 @@ async def test_gift_menu_target_selection_and_legacy_block(
 async def test_gift_cancel_and_shared_user_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gift, "Message", FakeMessage)
     monkeypatch.setattr(gift, "ReplyKeyboardRemove", lambda: "remove")
-    monkeypatch.setattr(gift, "kb_main", lambda **kwargs: ("main", kwargs))
+    monkeypatch.setattr(gift, "kb_main_async", AsyncMock(side_effect=lambda **kwargs: ("main", kwargs)))
     monkeypatch.setattr(gift, "kb_gift_tariffs", lambda **kwargs: ("tariffs", kwargs))
     monkeypatch.setattr(gift, "kb", lambda rows: rows)
 
@@ -659,7 +661,7 @@ async def test_gift_delivery_success_and_platform_fallback(
     monkeypatch.setattr(gift, "Message", FakeMessage)
     monkeypatch.setattr(gift, "get_gift_template", lambda: "От {from_name}: {link}")
     monkeypatch.setattr(gift, "_gift_share_keyboard", lambda code, text: ("share", code, text))
-    monkeypatch.setattr(gift, "kb_main", lambda **kwargs: ("main", kwargs))
+    monkeypatch.setattr(gift, "kb_main_async", AsyncMock(side_effect=lambda **kwargs: ("main", kwargs)))
     events: list[tuple[int, str, dict[str, Any]]] = []
     cleared: list[int] = []
     monkeypatch.setattr(

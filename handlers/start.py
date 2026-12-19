@@ -10,7 +10,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from handlers.menu import send_main_menu
-from keyboards.inline import kb_demo_kind, kb_main
+from keyboards.inline import kb_demo_kind, kb_main_async
 from services.acquisition_attribution import start_attribution_meta
 from services.events import log_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
@@ -137,7 +137,7 @@ async def _open_main_menu_fail_open(message: Message, *, fallback_text: str = ST
         )
 
     try:
-        await message.answer(fallback_text, reply_markup=kb_main(user_id=_user_id(message)))
+        await message.answer(fallback_text, reply_markup=await kb_main_async(user_id=_user_id(message)))
     except TelegramAPIError:
         log.exception("Fallback /start answer failed", extra={"user_id": _user_id(message)})
         raise
@@ -164,7 +164,7 @@ async def start_cmd(message: Message):
     token = normalize_gift_token(payload)
     if is_gift_token(token):
         text = await asyncio.to_thread(_claim_gift_safe, message, token)
-        await message.answer(text, reply_markup=kb_main(user_id=_user_id(message)))
+        await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
         await _open_main_menu_fail_open(message)
         return
 
@@ -207,7 +207,7 @@ async def start_cmd(message: Message):
 async def claim_gift_text(message: Message):
     token = normalize_gift_token(message.text or "")
     text = await asyncio.to_thread(_claim_gift_safe, message, token)
-    await message.answer(text, reply_markup=kb_main(user_id=_user_id(message)))
+    await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
 
 
 @router.message(F.text.casefold().in_({"start", "/start", "старт", "начать", "начать заново", "меню", "menu"}))
@@ -256,7 +256,7 @@ async def progress_cmd(message: Message):
 @router.message(Command("help"))
 async def help_cmd(message: Message):
     await asyncio.to_thread(_log_safe, _user_id(message), "funnel_help_command", {})
-    await message.answer(HELP_TEXT, reply_markup=kb_main(user_id=_user_id(message)))
+    await message.answer(HELP_TEXT, reply_markup=await kb_main_async(user_id=_user_id(message)))
 
 
 @router.message(Command("site"))

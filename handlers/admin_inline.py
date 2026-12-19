@@ -26,7 +26,7 @@ from handlers.admin_inline_users import handle as handle_users
 from keyboards.inline import kb_staff_menu
 from services.admin import is_admin
 from services.admin_permissions import admin_callback_allowed
-from services.roles import ROLE_ADMIN, ROLE_MARKETING
+from services.roles import ROLE_ADMIN
 
 router = Router()
 
@@ -39,7 +39,7 @@ def _load_admin_ctx(uid: int) -> AdminCtx | None:
     if not roles:
         return None
 
-    from services.admin_permissions import SALES_DESK_PERMISSION, get_allowed_perms
+    from services.admin_permissions import get_allowed_perms
 
     superadmin = is_superadmin(int(uid))
     allowed = None
@@ -51,30 +51,6 @@ def _load_admin_ctx(uid: int) -> AdminCtx | None:
         is_superadmin=superadmin,
         allowed_perms=allowed,
     )
-    can_see_sales = (
-        superadmin
-        or allowed is None
-        or SALES_DESK_PERMISSION in allowed
-    ) and (ROLE_MARKETING in roles or ROLE_ADMIN in roles or superadmin)
-    if can_see_sales and not any(
-        button.callback_data == "admin:sales"
-        for row in staff_kb.inline_keyboard
-        for button in row
-    ):
-        insert_at = 0
-        for index, row in enumerate(staff_kb.inline_keyboard):
-            if row and row[0].callback_data == "admin:growth:autopilot":
-                insert_at = index + 1
-                break
-        staff_kb.inline_keyboard.insert(
-            insert_at,
-            [
-                InlineKeyboardButton(
-                    text="🧑‍💼 Sales Desk",
-                    callback_data="admin:sales",
-                )
-            ],
-        )
     return AdminCtx(
         uid=int(uid),
         roles=roles,
@@ -116,9 +92,6 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
     staff_kb = ctx.staff_kb
     data = cb.data or ""
 
-    if await admin_nav_back(cb, state):
-        return
-
     if not admin_callback_allowed(
         callback_data=data,
         roles=roles,
@@ -136,6 +109,10 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
             "Доступ к этому разделу отозван или не назначен.",
             show_alert=True,
         )
+        return
+
+    if await admin_nav_back(cb, state, ctx):
+        await safe_answer_callback(cb)
         return
 
     tariffs_ctx = admin_inline_tariffs.TariffsCtx(
