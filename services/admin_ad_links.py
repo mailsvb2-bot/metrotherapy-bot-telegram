@@ -60,6 +60,20 @@ def _click_tracking_base_url() -> str:
     return raw.rstrip("/")
 
 
+def growth_measurement_origin() -> str:
+    """Canonical HTTPS origin for the opt-in form, never a request-supplied host."""
+    from urllib.parse import urlsplit
+
+    try:
+        base = urlsplit(_click_tracking_base_url())
+        if (base.scheme != "https" or not base.hostname or base.username is not None
+                or base.password is not None or base.query or base.fragment):
+            return ""
+    except ValueError:
+        return ""
+    return f"https://{base.netloc}"
+
+
 def _rowdict(row: Any | None) -> dict[str, Any] | None:
     if row is None:
         return None

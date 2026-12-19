@@ -67,18 +67,20 @@ The public aiohttp ingress handles:
 ```text
 GET /pay/r/{payload}
 GET /pay/r/{payload}/{platform}
+POST /pay/r/{payload}/{platform}
 ```
 
-The first route records a best-effort `ad_click_redirect` event and renders a small messenger chooser. The user can choose Telegram, VK, or MAX. The second route records `messenger_choice` and returns a `302` to the canonical deep link for that platform while preserving the same payload.
+The first route shows the same Telegram, VK and MAX choices without recording a visit. The ordinary GET (or HEAD) path does not record campaign events or carry campaign attribution into the bot; functional links such as gifts still work. For a registered `ad_<id>` on a configured HTTPS origin, the visitor may explicitly choose the separate “с учётом перехода” button. Only that same-origin POST records the existing first-party click and messenger-choice events and passes the registered campaign reference into the bot. Both options offer the same product.
 
 Safety rules:
 
-- if event logging fails, the user path still works;
-- no IP address is stored by this feature;
-- only sanitized payload, attribution fields, chosen messenger, user agent, and referer are recorded;
-- the chooser sends `Referrer-Policy: no-referrer` and `Cache-Control: no-store`;
-- Telegram polling/webhook behavior is not changed;
-- `/a/{payload}` remains a direct Telegram compatibility redirect.
+- no advertising platform is called, no provider click ID or user-agent/referer is collected by this route, and there is no tracking cookie;
+- the local events carry `measurement_scope=first_party_link_v1`; this applies only to the transition, not to later marketing or external conversion uploads;
+- the event totals now count consented transitions, not every landing visit;
+- direct compatibility links at `/a/{payload}` still open Telegram, without campaign measurement;
+- the chooser and redirects send `Referrer-Policy: no-referrer` and `Cache-Control: no-store`;
+- the established referral, gift, bot and webhook entry points are unchanged. This is not a claim about infrastructure access logs or third-party messaging services.
+
 
 ## Creative diagnostics
 

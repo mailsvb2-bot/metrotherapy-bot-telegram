@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import re
+import sqlite3
 from html import escape
 from typing import Any
 from urllib.parse import quote
 
 from services.acquisition_attribution import start_attribution_meta
-from services.admin_ad_links import build_start_url
+from services.admin_ad_links import build_start_url, resolve_ad_link_payload
 from services.events import log_runtime_event
 from services.messenger.links import build_entry_targets
 
 _MAX_PAYLOAD_LEN = 512
-_MAX_FIELD_LEN = 160
 _PLATFORM_ORDER = {"telegram": 0, "vk": 1, "max": 2}
 
 
@@ -19,12 +20,6 @@ def clean_click_payload(payload: Any) -> str:
     text = text.replace("\n", " ").replace("\r", " ")
     text = " ".join(text.split())
     return text[:_MAX_PAYLOAD_LEN]
-
-
-def _clean_meta_value(value: Any, *, limit: int = _MAX_FIELD_LEN) -> str:
-    text = str(value or "").strip().replace("\n", " ").replace("\r", " ")
-    text = " ".join(text.split())
-    return text[:limit]
 
 
 def build_click_redirect_target(payload: Any) -> str:
@@ -51,17 +46,45 @@ def build_choice_path(payload: Any, platform: str) -> str:
     return f"/pay/r/{quote(cleaned_payload, safe='')}/{quote(cleaned_platform, safe='')}"
 
 
-def render_messenger_choice_html(payload: Any) -> str:
+def entry_payload_without_measurement(payload: Any) -> str:
+    """Keep functional referrals, gifts and device hand-offs, but not campaign data."""
+    token = clean_click_payload(payload)
+    return token if re.fullmatch(r"(?:ref|gift|bridge)_[A-Za-z0-9_-]{1,57}", token) else ""
+
+
+def has_registered_ad_payload(payload: Any) -> bool:
+    token = clean_click_payload(payload)
+    if not re.fullmatch(r"ad_[1-9][0-9]{0,17}", token):
+        return False
+    try:
+        return bool(resolve_ad_link_payload(token))
+    except (sqlite3.Error, OSError):
+        return False
+    except RuntimeError:
+        return False
+
+
+def render_messenger_choice_html(payload: Any, *, allow_measurement: bool = False) -> str:
     targets = build_choice_targets(payload)
     buttons = "".join(
         (
-            '<a class="messenger" href="'
+            '<div class="choices"><a class="messenger" href="'
             + escape(build_choice_path(payload, item["platform"]), quote=True)
-            + '">'
-            + escape(item["title"])
-            + "</a>"
+            + '">' + escape(item["title"]) + ' · без рекламного учёта</a>'
+            + (
+                '<form method="post" action="' + escape(build_choice_path(payload, item["platform"]), quote=True)
+                + '"><button type="submit" name="measurement" value="allow">Открыть '
+                + escape(item["title"]) + ' с учётом перехода</button></form>'
+                if allow_measurement else ""
+            ) + '</div>'
         )
         for item in targets
+    )
+    notice = (
+        "<p>Если выберете кнопку с учётом перехода, Метротерапия запишет источник "
+        "и выбранный мессенджер, а бот сможет связать вход с этой ссылкой. "
+        "Мы не отправляем эти сведения рекламной площадке. Без учёта доступны те же практики.</p>"
+        if allow_measurement else ""
     )
     return (
         "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
@@ -75,7 +98,7 @@ def render_messenger_choice_html(payload: Any) -> str:
         "small{display:block;margin-top:18px;color:#7b8794;line-height:1.4}</style></head><body><main class=\"card\">"
         "<h1>Где вам удобнее проходить аудиопрактики?</h1>"
         "<p>Выберите привычный мессенджер. Устанавливать отдельное приложение не нужно.</p>"
-        + buttons
+        + notice + buttons
         + "<small>Метротерапия — цифровые аудиопрактики для повседневной саморегуляции. "
         "Сервис не заменяет медицинскую или психологическую помощь.</small></main></body></html>"
     )
@@ -84,26 +107,25 @@ def render_messenger_choice_html(payload: Any) -> str:
 def record_click_redirect(
     payload: Any,
     *,
-    request_meta: dict[str, Any] | None = None,
     redirect_target: str = "telegram_start",
+    first_party_opt_in: bool = False,
 ) -> dict[str, Any]:
     cleaned_payload = clean_click_payload(payload)
     meta = start_attribution_meta(cleaned_payload)
     meta["payload"] = cleaned_payload
     meta["click_event"] = "ad_click_redirect"
-    meta["redirect_target"] = _clean_meta_value(redirect_target, limit=64) or "telegram_start"
-    for key, value in (request_meta or {}).items():
-        if key in {"user_agent", "referer"}:
-            cleaned = _clean_meta_value(value)
-            if cleaned:
-                meta[key] = cleaned
+    if first_party_opt_in:
+        meta["measurement_scope"] = "first_party_link_v1"
+    meta["redirect_target"] = "messenger_choice" if redirect_target == "messenger_choice" else "telegram_start"
     log_runtime_event(0, event_type="ad_click_redirect", payload=meta, source="growth_redirect")
     return meta
 
 
-def record_choice_landing(payload: Any, *, request_meta: dict[str, Any] | None = None) -> dict[str, Any]:
+def record_choice_landing(
+    payload: Any, *, first_party_opt_in: bool = False,
+) -> dict[str, Any]:
     return record_click_redirect(
-        payload, request_meta=request_meta, redirect_target="messenger_choice"
+        payload, redirect_target="messenger_choice", first_party_opt_in=first_party_opt_in
     )
 
 
@@ -111,7 +133,7 @@ def record_messenger_choice(
     payload: Any,
     *,
     platform: str,
-    request_meta: dict[str, Any] | None = None,
+    first_party_opt_in: bool = False,
 ) -> dict[str, Any]:
     cleaned_payload = clean_click_payload(payload)
     cleaned_platform = str(platform or "").strip().lower()[:32]
@@ -119,10 +141,7 @@ def record_messenger_choice(
     meta["payload"] = cleaned_payload
     meta["messenger"] = cleaned_platform
     meta["choice_event"] = "messenger_choice"
-    for key, value in (request_meta or {}).items():
-        if key in {"user_agent", "referer"}:
-            cleaned = _clean_meta_value(value)
-            if cleaned:
-                meta[key] = cleaned
+    if first_party_opt_in:
+        meta["measurement_scope"] = "first_party_link_v1"
     log_runtime_event(0, event_type="messenger_choice", payload=meta, source="growth_redirect")
     return meta

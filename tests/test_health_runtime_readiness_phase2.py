@@ -329,37 +329,28 @@ async def test_http_handlers_and_growth_redirect(monkeypatch: pytest.MonkeyPatch
     assert (await health_server._health(SimpleNamespace())).status == 201
     assert (await health_server._ready(SimpleNamespace())).status == 503
 
-    calls: list[tuple[str, dict[str, str]]] = []
-    monkeypatch.setattr(health_server, "build_click_redirect_target", lambda payload: f"https://example/{payload}")
-    monkeypatch.setattr(
-        health_server,
-        "record_click_redirect",
-        lambda payload, request_meta: calls.append((payload, request_meta)),
-    )
-    request = SimpleNamespace(
-        match_info={"payload": "abc"},
-        headers={"User-Agent": "ua", "Referer": "ref"},
-    )
-    response = await health_server._growth_click_redirect(request)
-    assert response.location == "https://example/abc"
-    assert calls == [("abc", {"user_agent": "ua", "referer": "ref"})]
+    from aiohttp.web import HTTPFound
 
-    head_request = SimpleNamespace(
-        method="HEAD",
-        match_info={"payload": "head-probe"},
-        headers={"User-Agent": "probe", "Referer": ""},
-    )
-    response = await health_server._growth_click_redirect(head_request)
-    assert response.location == "https://example/head-probe"
-    assert calls == [("abc", {"user_agent": "ua", "referer": "ref"})]
+    tokens: list[str] = []
+    calls: list[tuple[Any, ...]] = []
 
-    monkeypatch.setattr(
-        health_server,
-        "record_click_redirect",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("skip")),
-    )
-    response = await health_server._growth_click_redirect(request)
-    assert response.location == "https://example/abc"
+    def target(payload: str) -> str:
+        tokens.append(payload)
+        return f"https://example/{payload}"
+
+    async def record(*args: Any, **kwargs: Any) -> None:
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(health_server, "build_click_redirect_target", target)
+    monkeypatch.setattr(health_server, "_record_growth_best_effort", record)
+    for method, payload in (("GET", "ad_47"), ("HEAD", "src_vendor"), ("GET", "gift_abc")):
+        request = SimpleNamespace(method=method, match_info={"payload": payload},
+                                  headers={"User-Agent": "unused", "Referer": "unused"})
+        with pytest.raises(HTTPFound) as redirected:
+            await health_server._growth_click_redirect(request)
+        assert redirected.value.headers["Referrer-Policy"] == "no-referrer"
+    assert tokens == ["", "", "gift_abc"]
+    assert calls == []
 
 
 class FakeRouter:

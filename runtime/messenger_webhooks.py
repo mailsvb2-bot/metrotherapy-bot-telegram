@@ -140,6 +140,7 @@ def _register_growth_routes(app: web.Application) -> None:
     # Keep /a/ for direct/internal compatibility while using /pay/r publicly.
     app.router.add_get("/a/{payload}", growth_click_redirect)
     app.router.add_get("/pay/r/{payload}/{platform}", growth_platform_redirect)
+    app.router.add_post("/pay/r/{payload}/{platform}", growth_platform_redirect)
     app.router.add_get("/pay/r/{payload}", growth_choice_landing)
 
 

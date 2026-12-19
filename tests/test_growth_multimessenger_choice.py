@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
@@ -60,42 +59,142 @@ def test_growth_events_track_landing_and_messenger_choice(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_growth_choice_http_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_growth_choice_http_handlers_do_not_track_reads_and_require_explicit_post(
+    monkeypatch: pytest.MonkeyPatch, messenger_settings: None,
+) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(health_server, "render_messenger_choice_html", lambda payload: f"<html>{payload}</html>")
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    monkeypatch.setattr(health_server, "has_registered_ad_payload", lambda payload: payload == "ad_47")
+    monkeypatch.setattr(health_server, "record_choice_landing", lambda payload, **_kwargs: calls.append(("landing", payload)))
     monkeypatch.setattr(
-        health_server,
-        "record_choice_landing",
-        lambda payload, request_meta: calls.append(("landing", payload)),
+        health_server, "record_messenger_choice", lambda payload, platform, **_kwargs: calls.append((platform, payload)),
     )
-    request = SimpleNamespace(
-        method="GET",
-        match_info={"payload": "src_partner__camp_x"},
-        headers={"User-Agent": "pytest", "Referer": "ref"},
-    )
-    response = await health_server.growth_choice_landing(request)
-    assert response.status == 200
-    assert "src_partner__camp_x" in response.text
-    assert calls == [("landing", "src_partner__camp_x")]
+    app = web.Application()
+    messenger_webhooks._register_growth_routes(app)
+    form = b"measurement=allow"
 
-    monkeypatch.setattr(
-        health_server,
-        "build_platform_redirect_target",
-        lambda payload, platform: f"https://example/{platform}?start={payload}" if platform in {"telegram", "vk", "max"} else "",
-    )
-    monkeypatch.setattr(
-        health_server,
-        "record_messenger_choice",
-        lambda payload, platform, request_meta: calls.append((platform, payload)),
-    )
-    request.match_info = {"payload": "src_partner__camp_x", "platform": "max"}
-    redirect = await health_server.growth_platform_redirect(request)
-    assert redirect.location == "https://example/max?start=src_partner__camp_x"
-    assert calls[-1] == ("max", "src_partner__camp_x")
+    def headers(origin="https://metrotherapy.ru", site="same-origin"):
+        return {"Origin": origin, "Sec-Fetch-Site": site,
+                "Content-Type": "application/x-www-form-urlencoded"}
 
-    request.match_info = {"payload": "src_partner__camp_x", "platform": "bad"}
-    with pytest.raises(web.HTTPNotFound):
-        await health_server.growth_platform_redirect(request)
+    async with TestClient(TestServer(app)) as client:
+        for method in ("get", "head"):
+            page = await getattr(client, method)("/pay/r/ad_47?yclid=provider-click-sample")
+            assert page.status == 200 and page.headers["Referrer-Policy"] == "no-referrer"
+            if method == "get":
+                html = await page.text()
+                assert "с учётом перехода" in html and "без рекламного учёта" in html
+                assert "provider-click-sample" not in html and 'method="post"' in html
+        unknown = await client.get("/pay/r/src_claimed__camp_forged")
+        assert 'method="post"' not in await unknown.text()
+        for platform in ("telegram", "vk", "max"):
+            link = await client.get(f"/pay/r/ad_47/{platform}", allow_redirects=False)
+            assert link.status == 302 and "ad_47" not in link.headers["Location"]
+            assert link.headers["Cache-Control"] == "no-store"
+        old = await client.get("/a/ad_47", allow_redirects=False)
+        assert "ad_47" not in old.headers["Location"]
+        gift = await client.get("/pay/r/gift_9a/max", allow_redirects=False)
+        assert "gift_9a" in gift.headers["Location"], "functional deep links are not marketing"
+        for forged in (headers("https://elsewhere.invalid"), headers(site="cross-site")):
+            denied = await client.post("/pay/r/ad_47/max", headers=forged, data=form, allow_redirects=False)
+            assert denied.status == 403
+        bad = await client.post("/pay/r/ad_47/max", headers=headers(), data=b"measurement=wrong", allow_redirects=False)
+        assert bad.status == 400
+        unregistered = await client.post("/pay/r/ad_48/max", headers=headers(), data=form, allow_redirects=False)
+        assert unregistered.status == 303 and "ad_48" not in unregistered.headers["Location"]
+        unavailable = await client.post("/pay/r/ad_47/invalid", headers=headers(), data=form, allow_redirects=False)
+        assert unavailable.status == 404
+        assert calls == []
+        allowed = await client.post("/pay/r/ad_47/max?yclid=provider-click-sample", headers=headers(),
+                                    data=form, allow_redirects=False)
+        assert allowed.status == 303 and allowed.headers["Location"] == "https://max.ru/metrotherapy?start=ad_47"
+        assert allowed.headers["Referrer-Policy"] == "no-referrer"
+        assert calls == [("landing", "ad_47"), ("max", "ad_47")]
+
+    # Consent is one-shot: no cookie or durable IP/user-agent identity.
+    assert "Set-Cookie" not in allowed.headers
+
+
+@pytest.mark.asyncio
+async def test_registered_consent_records_only_first_party_events(monkeypatch, messenger_settings):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from services.admin_ad_links import create_ad_link
+    from services.db import db
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    link = create_ad_link("telegram_ads", campaign="privacy_consent_e2e", creative="image")
+    token = link["payload"]
+    app = web.Application()
+    messenger_webhooks._register_growth_routes(app)
+
+    def saved_events():
+        with db() as conn:
+            return conn.execute(
+                "SELECT user_id, name, meta FROM events WHERE meta LIKE ? ORDER BY id",
+                ("%privacy_consent_e2e%",),
+            ).fetchall()
+
+    async with TestClient(TestServer(app)) as client:
+        await client.get(f"/pay/r/{token}?yclid=example", allow_redirects=False)
+        await client.get(f"/pay/r/{token}/telegram", allow_redirects=False)
+        assert not saved_events()
+        response = await client.post(f"/pay/r/{token}/telegram?yclid=example",
+                                     headers={"Origin": "https://metrotherapy.ru", "Referer": "https://referer.invalid"},
+                                     data={"measurement": "allow"}, allow_redirects=False)
+        assert response.status == 303 and token in response.headers["Location"]
+    rows = saved_events()
+    assert [(row["user_id"], row["name"]) for row in rows] == [(0, "ad_click_redirect"), (0, "messenger_choice")]
+    for item in rows:
+        meta = json.loads(item["meta"])
+        assert meta["campaign"] == "privacy_consent_e2e"
+        assert meta["measurement_scope"] == "first_party_link_v1"
+        assert not ({"yclid", "referer", "user_agent", "click_id"} & meta.keys())
+
+
+@pytest.mark.asyncio
+async def test_opt_in_analytics_outage_does_not_block_messenger(monkeypatch, messenger_settings):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    monkeypatch.setattr(health_server, "has_registered_ad_payload", lambda _: True)
+
+    def offline(*_args, **_kwargs):
+        raise OSError("analytics unavailable")
+
+    monkeypatch.setattr(health_server, "record_choice_landing", offline)
+    monkeypatch.setattr(health_server, "record_messenger_choice", offline)
+    app = web.Application()
+    messenger_webhooks._register_growth_routes(app)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post("/pay/r/ad_47/vk", headers={"Origin": "https://metrotherapy.ru"},
+                                     data={"measurement": "allow"}, allow_redirects=False)
+        assert response.status == 303 and response.headers["Location"].startswith("https://vk.com/")
+
+
+def test_registered_campaign_and_canonical_https_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.admin_ad_links import growth_measurement_origin
+
+    looked_up = []
+    monkeypatch.setattr(growth_click_tracking, "resolve_ad_link_payload",
+                        lambda payload: looked_up.append(payload) or {"source": "local"} if payload == "ad_47" else None)
+    for payload in ("src_vendor", "ad_00047", "ad_-1", "ad_922337203685477580799"):
+        assert not growth_click_tracking.has_registered_ad_payload(payload)
+    assert growth_click_tracking.has_registered_ad_payload("ad_47")
+    assert looked_up == ["ad_47"]
+
+    def disconnected(_payload):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(growth_click_tracking, "resolve_ad_link_payload", disconnected)
+    assert not growth_click_tracking.has_registered_ad_payload("ad_47")
+    for url in ("http://metrotherapy.ru", "https://user:pass@metrotherapy.ru", "https://metrotherapy.ru?token=x", "https://[broken"):
+        monkeypatch.setenv("GROWTH_CLICK_BASE_URL", url)
+        assert not growth_measurement_origin()
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru/pay")
+    assert growth_measurement_origin() == "https://metrotherapy.ru"
 
 
 def test_acquisition_payloads_become_common_start_entrypoints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,16 +246,10 @@ def test_messenger_choice_is_visible_in_creative_diagnostics() -> None:
 
 
 def test_public_growth_routes_include_choice_and_platform_redirect() -> None:
-    class Router:
-        def __init__(self) -> None:
-            self.paths: list[tuple[str, object]] = []
-
-        def add_get(self, path: str, handler: object) -> None:
-            self.paths.append((path, handler))
-
-    app = SimpleNamespace(router=Router())
+    app = web.Application()
     messenger_webhooks._register_growth_routes(app)
-    paths = [path for path, _handler in app.router.paths]
-    assert "/a/{payload}" in paths
-    assert "/pay/r/{payload}" in paths
-    assert "/pay/r/{payload}/{platform}" in paths
+    routes = {(route.method, route.resource.canonical) for route in app.router.routes()}
+    assert ("GET", "/a/{payload}") in routes
+    assert ("GET", "/pay/r/{payload}") in routes
+    assert ("GET", "/pay/r/{payload}/{platform}") in routes
+    assert ("POST", "/pay/r/{payload}/{platform}") in routes
