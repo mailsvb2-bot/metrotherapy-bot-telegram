@@ -121,12 +121,13 @@ async def ad_results_cmd(message: Message) -> None:
     if uid is None or message.chat.type != "private":
         return
     parts = (message.text or "").split()
-    if len(parts) != 2:
-        await message.answer("Использование: /ad_results ID")
+    if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] not in {"1", "7", "30"}):
+        await message.answer("Использование: /ad_results ID [1|7|30], по умолчанию 7 дней")
         return
     try:
         text = await asyncio.to_thread(build_provider_campaign_report,
-                                       campaign_id=bounded_int(parts[1]), staff_id=uid)
+                                       campaign_id=bounded_int(parts[1]), staff_id=uid,
+                                       days=int(parts[2]) if len(parts) == 3 else 7)
     except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
         text = str(exc)
     await message.answer(text)

@@ -204,7 +204,7 @@ class YandexCampaigns:
             rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
             if rows.fieldnames != fields:
                 raise ValueError("unexpected report header")
-            totals: dict[str, int] = {"impressions": 0, "clicks": 0, "spend_minor": 0}
+            totals: dict[str, int] = {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0}
             for row in rows:
                 if None in row or any(value is None for value in row.values()) or row["CampaignId"] != str(campaign_id):
                     raise ValueError("unexpected campaign")
@@ -212,6 +212,7 @@ class YandexCampaigns:
                     raise ValueError("invalid counters")
                 if not re.fullmatch(r"[0-9]{1,15}(?:[.][0-9]{1,2})?", row["Cost"]):
                     raise ValueError("invalid cost")
+                totals["row_count"] += 1
                 totals["impressions"] += int(row["Impressions"])
                 totals["clicks"] += int(row["Clicks"])
                 totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)

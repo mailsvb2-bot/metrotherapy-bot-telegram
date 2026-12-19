@@ -419,13 +419,13 @@ def build_growth_action_card_report(period: str = "today", card_id: str | None =
     return format_growth_action_card(find_growth_action_card(cards, card_id), period=period_value)
 
 
-def build_provider_campaign_report(*, campaign_id: int, staff_id: int) -> str:
+def build_provider_campaign_report(*, campaign_id: int, staff_id: int, days: int = 7) -> str:
     """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
     from zoneinfo import ZoneInfo
 
     from services.admin import is_superadmin, staff_roles
     from services.admin_permissions import admin_callback_allowed, get_allowed_perms
-    from services.growth_yandex_campaigns import YandexCampaigns
+    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns
 
     owner = is_superadmin(staff_id)
     if not admin_callback_allowed(
@@ -435,10 +435,17 @@ def build_provider_campaign_report(*, campaign_id: int, staff_id: int) -> str:
         allowed_perms=None if owner else get_allowed_perms(staff_id),
     ):
         raise PermissionError("Нет доступа к рекламным отчётам.")
+    if type(days) is not int or days not in {1, 7, 30}:
+        raise CampaignBlocked("Выберите 1, 7 или 30 завершённых дней.")
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
-    since, until = today - timedelta(days=7), today - timedelta(days=1)
+    since, until = today - timedelta(days=days), today - timedelta(days=1)
     report = YandexCampaigns.from_env().results(campaign_id, since, until)
-    spend = f"{int(report['spend_minor']) // 100}.{int(report['spend_minor']) % 100:02d}"
+    if not report["row_count"]:
+        return (f"Яндекс Директ · кампания #{campaign_id}\n"
+                f"Период (МСК): {since} — {until}\n"
+                "В отчёте нет строк. Расходы, показы и клики не подтверждены.")
+    spend_minor = int(report["spend_minor"])
+    spend = f"{spend_minor // 100}.{spend_minor % 100:02d}"
     state = {"OFF": "выключена", "ON": "активна (это не подтверждает показы)",
              "SUSPENDED": "остановлена", "ENDED": "завершена", "ARCHIVED": "в архиве"}
     moderation = {"DRAFT": "черновик", "MODERATION": "на модерации",

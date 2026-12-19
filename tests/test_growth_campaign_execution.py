@@ -231,6 +231,55 @@ def test_provider_report_returns_real_contract_numbers_not_attribution_estimate(
     assert calls == ["get", "reports"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days,begin,empty", [("1", "2026-12-19", False), ("30", "2026-11-20", True)])
+async def test_ad_results_command_uses_closed_moscow_dates_and_distinguishes_empty_reports(
+    test_provider, monkeypatch, days, begin, empty,
+):
+    from datetime import UTC, datetime
+
+    from handlers.admin import ad_results_cmd
+    from services import growth_autopilot as service
+
+    _, calls = test_provider
+    original = direct.requests.post
+    monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
+
+    def reply(url, **kwargs):
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        criteria = kwargs["json"]["params"]["SelectionCriteria"]
+        assert (criteria["DateFrom"], criteria["DateTo"]) == (begin, "2026-12-19")
+        calls.append("reports")
+        header = b"CampaignId\tImpressions\tClicks\tCost\n"
+        return SimpleNamespace(status_code=200, content=header if empty else header + b"765\t0\t0\t0.00\n")
+
+    monkeypatch.setattr(direct.requests, "post", reply)
+    message = SimpleNamespace(
+        text=f"/ad_results 765 {days}", from_user=SimpleNamespace(id=1),
+        chat=SimpleNamespace(type="private"), answer=AsyncMock(),
+    )
+    await ad_results_cmd(message)
+    shown = message.answer.await_args.args[0]
+    assert ("не подтверждены" in shown) is empty
+    assert ("0.00 ₽" in shown) is not empty
+    assert calls == ["get", "reports"]
+
+
+@pytest.mark.asyncio
+async def test_ad_results_rejects_bad_period_without_provider_call(test_provider):
+    from handlers.admin import ad_results_cmd
+
+    _, calls = test_provider
+    message = SimpleNamespace(
+        text="/ad_results 765 100", from_user=SimpleNamespace(id=1),
+        chat=SimpleNamespace(type="private"), answer=AsyncMock(),
+    )
+    await ad_results_cmd(message)
+    assert "1|7|30" in message.answer.await_args.args[0]
+    assert calls == []
+
+
 @pytest.mark.parametrize("data", [
     b"CampaignId\tImpressions\tClicks\tCost\n766\t1\t1\t0.00\n",
     b"CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t--\n",
