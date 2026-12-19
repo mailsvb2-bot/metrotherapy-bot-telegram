@@ -578,8 +578,13 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             if "weekly_budget_minor" in evidence:
                 rubles, kopecks = divmod(evidence["weekly_budget_minor"], 100)
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
-            subject = (f"видео прикреплено к черновику объявления #{evidence['ad_id']}." if evidence.get("video_attached")
-                       else f"кампания #{evidence['campaign_id']} остановлена.{detail}")
+            if evidence.get("video_attached"):
+                subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
+            elif evidence.get("state") == "ON":
+                subject = (f"кампания #{evidence['campaign_id']} сейчас включена.{detail} "
+                           "Фактические показы этой сверкой не подтверждены.")
+            else:
+                subject = f"кампания #{evidence['campaign_id']} остановлена.{detail}"
             await safe_edit(
                 cb, f"Директ подтвердил: {subject} Это сверка текущего состояния. Повторное действие не отправлялось.",
                 reply_markup=_kb(period),
@@ -602,7 +607,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
 
         return await run_controls(cb, state, ctx)
     if data == "admin:growth:autopilot:campaigns":
-        from services.growth_apply_gateway import campaign_action_permission
+        from services.growth_apply_gateway import CAMPAIGN_STATE_RECONCILIATION_ACTIONS, campaign_action_permission
 
         snapshot = await asyncio.to_thread(_apply_snapshot_builder())
         keyboard = _kb(period)
@@ -635,7 +640,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             right = campaign_action_permission(row["action_type"])
             if (
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
-                and (row["action_type"] in {"campaign_pause", "budget_change"} or row.get("video_reconciliation"))
+                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS or row.get("video_reconciliation"))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
                 keyboard.inline_keyboard.insert(0, [

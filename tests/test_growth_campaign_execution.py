@@ -1675,3 +1675,70 @@ async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(te
     else:
         assert result["status"] == "verified" and calls[-3:] == ["get", "update", "get"]
         assert result["state"] == "SUSPENDED" and result["weekly_budget_minor"] == (45000 if kind == "above_cap_reduce" else 55050)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["observed", "state", "cap", "not_accepted", "not_paid", "foreign", "role_revoked"])
+async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    campaign["State"] = "SUSPENDED"
+    original = direct.requests.post
+
+    def fake(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "resume":
+            raise requests.Timeout("fixture: acknowledgement lost")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", fake)
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    pending = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+        gateway.execute_campaign_change(request_id=pending["id"], actor=1)
+    if kind == "state":
+        campaign["State"] = "SUSPENDED"
+    if kind == "cap":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
+    if kind == "not_accepted":
+        campaign["Status"] = "MODERATION"
+    if kind == "not_paid":
+        campaign["StatusPayment"] = "DISALLOWED"
+    if kind == "foreign":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "not-approved-account")
+    if kind == "role_revoked":
+        def revoke_on_read(*args, **kwargs):
+            res = fake(*args, **kwargs)
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+            return res
+        monkeypatch.setattr(direct.requests, "post", revoke_on_read)
+    if kind == "observed":
+        edit = AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={gateway.campaign_action_permission("campaign_resume")})
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns",
+                             message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        await growth_autopilot.run(cb, None, ctx, None)
+        cb.data = next(b.callback_data for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in buttons if b.text == f"Сверить в Директе #{row['id']}")
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "сейчас включена" in edit.await_args.args[1] and "показы этой сверкой не подтверждены" in edit.await_args.args[1]
+        assert "500.00 ₽" in edit.await_args.args[1] and "Повторное действие не отправлялось" in edit.await_args.args[1]
+        with pytest.raises(direct.CampaignBlocked, match="не ожидает сверки"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    else:
+        expected = PermissionError if kind == "role_revoked" else direct.CampaignBlocked if kind == "foreign" else direct.CampaignUnconfirmed
+        with pytest.raises(expected):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == (["get", "resume"] if kind == "foreign" else ["get", "resume", "get"])
+    with gateway.db() as conn:
+        recorded = conn.execute("SELECT status,evidence_json FROM growth_apply_executions WHERE request_id=?",
+                                (row["id"],)).fetchone()
+        assert recorded["status"] == ("verified" if kind == "observed" else "unknown")
+        if kind == "observed":
+            import json
+            proof = json.loads(recorded["evidence_json"])
+            assert proof["state"] == "ON" and proof["weekly_budget_minor"] == 50000 and proof["observed_only"] is True

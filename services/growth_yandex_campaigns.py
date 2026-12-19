@@ -377,16 +377,23 @@ class YandexCampaigns:
         if record.get("Status") != "ACCEPTED" or record.get("StatusPayment") != "ALLOWED":
             raise CampaignBlocked("Кампания не прошла проверку готовности к показам.")
 
-    def reconcile_suspended_campaign(
-        self, campaign_id: int, *, expected_weekly_minor: int | None,
+    def reconcile_campaign_state(
+        self, campaign_id: int, *, resumed: bool, expected_weekly_minor: int | None,
     ) -> dict[str, Any]:
         row = self.read(campaign_id)
-        if row.get("State") != "SUSPENDED":
-            raise CampaignUnconfirmed("Директ пока не подтвердил остановку кампании.")
-        evidence: dict[str, Any] = {"campaign_id": campaign_id, "state": "SUSPENDED", "observed_only": True}
+        desired = "ON" if resumed else "SUSPENDED"
+        if row.get("State") != desired:
+            raise CampaignUnconfirmed(
+                "Директ пока не подтвердил включение кампании." if resumed
+                else "Директ пока не подтвердил остановку кампании."
+            )
+        if resumed and (expected_weekly_minor is None or row.get("Type") != "UNIFIED_CAMPAIGN"
+                        or row.get("Status") != "ACCEPTED" or row.get("StatusPayment") != "ALLOWED"):
+            raise CampaignUnconfirmed("Включение видно, но готовность кампании к показам не подтверждена.")
+        evidence: dict[str, Any] = {"campaign_id": campaign_id, "state": desired, "observed_only": True}
         if expected_weekly_minor is not None:
             if row.get("Currency") != "RUB" or self._budget_minor(row) != expected_weekly_minor:
-                raise CampaignUnconfirmed("Остановка видна, но согласованный бюджет не подтверждён.")
+                raise CampaignUnconfirmed("Состояние видно, но согласованный бюджет не подтверждён.")
             evidence["weekly_budget_minor"] = expected_weekly_minor
         return evidence
 

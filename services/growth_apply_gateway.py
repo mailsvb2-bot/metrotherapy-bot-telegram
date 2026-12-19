@@ -817,6 +817,10 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     return {"status": status, **evidence}
 
 
+
+CAMPAIGN_STATE_RECONCILIATION_ACTIONS = frozenset({"campaign_pause", "campaign_resume", "budget_change"})
+
+
 def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     """Record a fresh, matching provider state without repeating an uncertain write."""
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
@@ -837,7 +841,7 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     require_campaign_operator(actor, action)
     payload = json.loads(row["payload_json"])
     video_proof = _video_recovery_evidence(row["evidence_json"]) if action == "creative_attach" else {}
-    if action not in {"campaign_pause", "budget_change"} and not (
+    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (
         video_proof and payload.get("video_id") and payload["video_id"] == video_proof.get("video_id")
         and payload.get("ad_id") == video_proof.get("ad_id")
     ):
@@ -854,9 +858,10 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
             campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(video_proof["video_creative_id"]),
         )
     else:
-        evidence = adapter.reconcile_suspended_campaign(
+        evidence = adapter.reconcile_campaign_state(
             campaign_id,
-            expected_weekly_minor=bounded_int(payload.get("weekly_budget_minor")) if action == "budget_change" else None,
+            resumed=action == "campaign_resume",
+            expected_weekly_minor=bounded_int(payload.get("weekly_budget_minor")) if action != "campaign_pause" else None,
         )
     require_campaign_operator(actor, action)
     if _campaign_adapter() != adapter:
