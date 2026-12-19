@@ -234,36 +234,17 @@ def record_payment_conversion_dry_run_safe(
         )
 
 
-def _rowdict(row: Any) -> dict[str, Any]:
-    if isinstance(row, dict):
-        return dict(row)
-    if hasattr(row, "keys"):
-        return {str(key): row[key] for key in row.keys()}
-    return {}
-
-
-def conversion_hub_snapshot(period: str = "today", *, limit: int = 20) -> dict[str, Any]:
+def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
+    """Admin read model: aggregate local previews without reading individual records."""
     normalized_period = normalize_period(period)
     start = _period_start(normalized_period)
     with db() as conn:
         ensure_schema(conn)
-        where = "WHERE mode='dry_run'"
+        where = "WHERE mode='dry_run' AND status='planned' AND dispatch_allowed=0"
         params: list[Any] = []
         if start:
             where += " AND COALESCE(created_at, '') >= ?"
             params.append(start)
-        rows = conn.execute(
-            f"""
-            SELECT id, conversion_type, source_platform, source_event, external_event_id,
-                   user_id, amount_minor, currency, target_provider, mode, status,
-                   dispatch_allowed, idempotency_key, created_at
-            FROM growth_conversion_outbox
-            {where}
-            ORDER BY id DESC
-            LIMIT ?
-            """.strip(),
-            tuple(params + [int(limit)]),
-        ).fetchall()
         count_rows = conn.execute(
             f"""
             SELECT conversion_type, COUNT(*) AS n
@@ -274,7 +255,6 @@ def conversion_hub_snapshot(period: str = "today", *, limit: int = 20) -> dict[s
             tuple(params),
         ).fetchall()
 
-    latest = [_rowdict(row) for row in rows]
     counts = {
         str(row["conversion_type"] if hasattr(row, "keys") else row[0]):
         int((row["n"] if hasattr(row, "keys") else row[1]) or 0)
@@ -287,7 +267,6 @@ def conversion_hub_snapshot(period: str = "today", *, limit: int = 20) -> dict[s
         "dispatch_allowed": False,
         "total": sum(counts.values()),
         "counts": counts,
-        "latest": latest,
     }
 
 

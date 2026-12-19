@@ -188,13 +188,12 @@ def payment_conversion_type(*, gift: bool = False) -> str:
 
 def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
-    latest = list(snapshot.get("latest") or [])
     lines = [
         "🧪 Conversion Hub",
-        "dry-run outbox: фиксирует конверсии, но ничего не отправляет наружу",
+        "Локальный подсчёт. События не отправляются в рекламные кабинеты.",
         "",
         f"Период: {snapshot.get('period')}",
-        f"Всего planned: {safe_int(snapshot.get('total'))}",
+        f"Всего подготовлено локально: {safe_int(snapshot.get('total'))}",
         f"Payment success: {safe_int(counts.get('payment_success'))}",
         f"Gift paid: {safe_int(counts.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
@@ -206,11 +205,4 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         "— sender/flush наружу отсутствует;",
         "— ошибки Growth-контура не влияют на оплату и выдачу доступа.",
     ]
-    if latest:
-        lines += ["", "Последние конверсии:"]
-        for item in latest[:8]:
-            lines.append(
-                f"#{safe_int(item.get('id'))} {item.get('conversion_type')} / {item.get('source_platform')} "
-                f"/ user={safe_int(item.get('user_id'))} / amount={safe_int(item.get('amount_minor'))} {item.get('currency')}"
-            )
     return "\n".join(lines)
