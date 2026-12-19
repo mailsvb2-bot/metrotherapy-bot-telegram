@@ -15,7 +15,8 @@ import requests
 # Official Direct Campaigns API; personal credentials and URLs never come from a request.
 _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
-_FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment", "DailyBudget", "Statistics"]
+_FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
+_ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
 _DIRECT_MINOR_RATIO = 10_000  # ruble millionths per kopeck
 
 
@@ -39,7 +40,7 @@ class YandexCampaigns:
     account: str
     token: str = field(repr=False)
     allowed_ids: frozenset[int]
-    max_daily_minor: int
+    max_weekly_minor: int
 
     @classmethod
     def from_env(cls) -> YandexCampaigns:
@@ -49,7 +50,7 @@ class YandexCampaigns:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or not token or not raw_ids:
             raise CampaignBlocked("Кабинет Директа и список управляемых кампаний не настроены.")
         ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(","))
-        raw_cap = os.getenv("GROWTH_YANDEX_MAX_DAILY_MINOR", "0").strip()
+        raw_cap = os.getenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "0").strip()
         max_daily = bounded_int(raw_cap) if raw_cap != "0" else 0
         return cls(account, token, ids, max_daily)
 
@@ -57,10 +58,10 @@ class YandexCampaigns:
         if campaign_id not in self.allowed_ids:
             raise CampaignBlocked("Кампания не входит в список разрешённых.")
 
-    def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _call(self, method: str, params: dict[str, Any], *, endpoint: str = _ENDPOINT) -> dict[str, Any]:
         try:
             response = requests.post(
-                _ENDPOINT, json={"method": method, "params": params},
+                endpoint, json={"method": method, "params": params},
                 headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account},
                 timeout=(3, 10), allow_redirects=False,
             )
@@ -83,7 +84,10 @@ class YandexCampaigns:
         return self._read_campaign(campaign_id)
 
     def _read_campaign(self, campaign_id: int) -> dict[str, Any]:
-        result = self._call("get", {"SelectionCriteria": {"Ids": [campaign_id]}, "FieldNames": _FIELDS})
+        result = self._call("get", {
+            "SelectionCriteria": {"Ids": [campaign_id]}, "FieldNames": _FIELDS,
+            "UnifiedCampaignFieldNames": ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"],
+        })
         rows = result.get("Campaigns")
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
             raise CampaignBlocked("Кампания не найдена в указанном кабинете.")
@@ -92,7 +96,7 @@ class YandexCampaigns:
             raise CampaignBlocked("Ответ не соответствует выбранной кампании.")
         return row
 
-    def validate_draft(self, name: Any, start_date: Any, daily_minor: Any) -> dict[str, Any]:
+    def validate_draft(self, name: Any, start_date: Any, weekly_minor: Any) -> dict[str, Any]:
         text = " ".join(str(name or "").split())
         if not 1 <= len(text) <= 120:
             raise CampaignBlocked("Название черновика должно быть от 1 до 120 символов.")
@@ -103,24 +107,20 @@ class YandexCampaigns:
         today = datetime.now(ZoneInfo("Europe/Moscow")).date()
         if not 0 <= (start - today).days <= 31:
             raise CampaignBlocked("Дата начала должна быть в пределах ближайших 32 дней.")
-        minor = bounded_int(daily_minor)
-        if minor > min(self.max_daily_minor, 10**12):
+        minor = bounded_int(weekly_minor)
+        if minor > min(self.max_weekly_minor, 10**12):
             raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
-        return {"draft_name": text, "start_date": start.isoformat(), "daily_budget_minor": minor}
+        return {"draft_name": text, "start_date": start.isoformat(), "weekly_budget_minor": minor}
 
     def create_draft(
         self, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
-        draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("daily_budget_minor"))
+        draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"))
         name = f"{draft['draft_name']} [Metro #{request_id}]"
         authorize()
         reply = self._call("add", {"Campaigns": [{
             "Name": name, "StartDate": draft["start_date"], "TimeZone": "Europe/Moscow",
-            "DailyBudget": {"Amount": draft["daily_budget_minor"] * _DIRECT_MINOR_RATIO, "Mode": "DISTRIBUTED"},
-            "UnifiedCampaign": {"BiddingStrategy": {
-                "Search": {"BiddingStrategyType": "HIGHEST_POSITION"},
-                "Network": {"BiddingStrategyType": "SERVING_OFF"},
-            }},
+            "UnifiedCampaign": self._bidding_strategy(draft["weekly_budget_minor"]),
         }]})
         rows = reply.get("AddResults")
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
@@ -139,13 +139,13 @@ class YandexCampaigns:
         if (
             observed.get("Status") != "DRAFT" or observed.get("State") != "OFF"
             or observed.get("Type") != "UNIFIED_CAMPAIGN" or observed.get("Name") != name
-            or observed.get("Currency") != "RUB" or self._budget_minor(observed) != draft["daily_budget_minor"]
+            or observed.get("Currency") != "RUB" or self._budget_minor(observed) != draft["weekly_budget_minor"]
         ):
             raise CampaignUnconfirmed("Директ не подтвердил выключенный черновик с заданным бюджетом.")
         return {"campaign_id": campaign_id, "state": "OFF", "changed": True,
-                "daily_budget_minor": draft["daily_budget_minor"], "draft": True}
+                "weekly_budget_minor": draft["weekly_budget_minor"], "draft": True}
 
-    def results(self, campaign_id: int, since: date, until: date) -> dict[str, int]:
+    def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)
         if campaign.get("Currency") != "RUB" or not 0 <= (until - since).days <= 31:
             raise CampaignBlocked("Отчёт поддерживает только рубли и период до 32 дней.")
@@ -159,7 +159,7 @@ class YandexCampaigns:
                                                       "Values": [str(campaign_id)]}]},
                     "FieldNames": fields, "ReportName": f"metro-{campaign_id}-{since}-{until}",
                     "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "DateRangeType": "CUSTOM_DATE",
-                    "Format": "TSV", "IncludeVAT": "YES", "IncludeDiscount": "YES",
+                    "Format": "TSV", "IncludeVAT": "YES", "IncludeSubscriptionDiscount": "YES",
                 }},
                 headers={
                     "Authorization": f"Bearer {self.token}", "Client-Login": self.account,
@@ -178,7 +178,7 @@ class YandexCampaigns:
             rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
             if rows.fieldnames != fields:
                 raise ValueError("unexpected report header")
-            totals = {"impressions": 0, "clicks": 0, "spend_minor": 0}
+            totals: dict[str, int] = {"impressions": 0, "clicks": 0, "spend_minor": 0}
             for row in rows:
                 if None in row or any(value is None for value in row.values()) or row["CampaignId"] != str(campaign_id):
                     raise ValueError("unexpected campaign")
@@ -189,7 +189,7 @@ class YandexCampaigns:
                 totals["impressions"] += int(row["Impressions"])
                 totals["clicks"] += int(row["Clicks"])
                 totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
-            return totals
+            return {**totals, "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
 
@@ -199,27 +199,26 @@ class YandexCampaigns:
     ) -> dict[str, Any]:
         before = self.read(campaign_id)
         selection = {"SelectionCriteria": {"Ids": [campaign_id]}}
+        if action == "campaign_launch":
+            return self._submit_for_moderation(before, campaign_id, payload, authorize)
         if action == "campaign_pause":
             method, params, desired = "suspend", selection, "SUSPENDED"
             if before.get("State") == desired:
                 return {"campaign_id": campaign_id, "state": desired, "changed": False}
             if before.get("State") != "ON":
                 raise CampaignBlocked("Остановить можно только кампанию с показами.")
-        elif action in {"campaign_launch", "campaign_resume", "budget_change"}:
-            previous_minor = bounded_int(payload.get("previous_daily_minor"))
-            desired_minor = bounded_int(payload.get("daily_budget_minor"))
-            self._check_budget(before, previous_minor, desired_minor,
-                               expected_state="OFF" if action == "campaign_launch" else "SUSPENDED")
-            if action in {"campaign_resume", "campaign_launch"}:
+        elif action in {"campaign_resume", "budget_change"}:
+            previous_minor = bounded_int(payload.get("previous_weekly_minor"))
+            desired_minor = bounded_int(payload.get("weekly_budget_minor"))
+            self._check_budget(before, previous_minor, desired_minor, expected_state="SUSPENDED")
+            if action == "campaign_resume":
                 if previous_minor != desired_minor or before.get("Status") != "ACCEPTED" or before.get("StatusPayment") != "ALLOWED":
                     raise CampaignBlocked("Кампания не прошла проверку готовности к показам.")
                 method, params, desired = "resume", selection, "ON"
             else:
-                mode = before["DailyBudget"]["Mode"]
                 method = "update"
-                params = {"Campaigns": [{"Id": campaign_id, "DailyBudget": {
-                    "Amount": desired_minor * _DIRECT_MINOR_RATIO, "Mode": mode,
-                }}]}
+                params = {"Campaigns": [{"Id": campaign_id,
+                                         "UnifiedCampaign": self._bidding_strategy(desired_minor)}]}
                 desired = "SUSPENDED"
         else:
             raise CampaignBlocked("Действие не поддерживается Директом в этом контуре.")
@@ -243,22 +242,82 @@ class YandexCampaigns:
         ):
             raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
-                **({"daily_budget_minor": desired_minor} if action != "campaign_pause" else {})}
+                **({"weekly_budget_minor": desired_minor} if action != "campaign_pause" else {})}
+
+    def _submit_for_moderation(
+        self, before: dict[str, Any], campaign_id: int, payload: dict[str, Any],
+        authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        cap = bounded_int(payload.get("weekly_budget_minor"))
+        ad_id = bounded_int(payload.get("ad_id"))
+        self._check_budget(before, cap, cap, expected_state="OFF")
+        if before.get("Status") != "DRAFT":
+            raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
+        if self._single_ad(campaign_id, ad_id).get("Status") != "DRAFT":
+            raise CampaignBlocked("Выбранное объявление уже не черновик.")
+        authorize()
+        reply = self._call("moderate", {"SelectionCriteria": {"Ids": [ad_id]}}, endpoint=_ADS_ENDPOINT)
+        rows = reply.get("ModerateResults")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise CampaignUnconfirmed("Нет подтверждения приёма на модерацию.")
+        if rows[0].get("Errors"):
+            raise CampaignBlocked("Директ отклонил отправку на модерацию.")
+        if type(rows[0].get("Id")) is not int or rows[0]["Id"] != ad_id:
+            raise CampaignUnconfirmed("Директ не подтвердил нужное объявление.")
+        try:
+            status = self._single_ad(campaign_id, ad_id).get("Status")
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Не удалось повторно найти отправленное объявление.") from exc
+        if status not in {"MODERATION", "ACCEPTED", "REJECTED"}:
+            raise CampaignUnconfirmed("Директ пока не подтвердил статус модерации.")
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "changed": True}
+
+    def _single_ad(self, campaign_id: int, ad_id: int) -> dict[str, Any]:
+        result = self._call("get", {
+            "SelectionCriteria": {"CampaignIds": [campaign_id]},
+            "FieldNames": ["Id", "CampaignId", "Status"], "Page": {"Limit": 2},
+        }, endpoint=_ADS_ENDPOINT)
+        rows = result.get("Ads")
+        if (result.get("LimitedBy") is not None or not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(rows[0], dict) or type(rows[0].get("Id")) is not int
+                or rows[0]["Id"] != ad_id or type(rows[0].get("CampaignId")) is not int
+                or rows[0]["CampaignId"] != campaign_id):
+            raise CampaignBlocked("Первая отправка требует ровно одно указанное объявление в кампании.")
+        return rows[0]
+
+    @staticmethod
+    def _bidding_strategy(minor: int) -> dict[str, Any]:
+        return {"BiddingStrategy": {
+            "Search": {"BiddingStrategyType": "HIGHEST_POSITION",
+                       "HighestPosition": {"WeeklySpendLimit": minor * _DIRECT_MINOR_RATIO}},
+            "Network": {"BiddingStrategyType": "SERVING_OFF"},
+        }}
 
     @staticmethod
     def _budget_minor(record: dict[str, Any]) -> int:
-        budget = record.get("DailyBudget")
-        if not isinstance(budget, dict) or budget.get("Mode") not in {"STANDARD", "DISTRIBUTED"}:
+        unified = record.get("UnifiedCampaign")
+        if (not isinstance(unified, dict) or unified.get("PackageBiddingStrategy") is not None
+                or "WeeklyBudgetRollover" not in unified
+                or (unified["WeeklyBudgetRollover"] is not None
+                    and (type(unified["WeeklyBudgetRollover"]) is not int or unified["WeeklyBudgetRollover"] != 0))):
             return 0
-        value = budget.get("Amount")
-        return value // _DIRECT_MINOR_RATIO if type(value) is int and value % _DIRECT_MINOR_RATIO == 0 else 0
+        strategy = unified.get("BiddingStrategy")
+        if not isinstance(strategy, dict):
+            return 0
+        search, network = strategy.get("Search"), strategy.get("Network")
+        if (not isinstance(search, dict) or search.get("BiddingStrategyType") != "HIGHEST_POSITION"
+                or not isinstance(network, dict) or network.get("BiddingStrategyType") != "SERVING_OFF"):
+            return 0
+        limit = search.get("HighestPosition")
+        value = limit.get("WeeklySpendLimit") if isinstance(limit, dict) else None
+        return value // _DIRECT_MINOR_RATIO if type(value) is int and value > 0 and value % _DIRECT_MINOR_RATIO == 0 else 0
 
     def _check_budget(
         self, record: dict[str, Any], previous: int, desired: int, *, expected_state: str,
     ) -> None:
         if (
-            record.get("Type") not in {"TEXT_CAMPAIGN", "UNIFIED_CAMPAIGN"} or record.get("Currency") != "RUB"
+            record.get("Type") != "UNIFIED_CAMPAIGN" or record.get("Currency") != "RUB"
             or record.get("State") != expected_state or self._budget_minor(record) != previous
-            or not 0 < desired <= min(self.max_daily_minor, 10**12)
+            or not 0 < desired <= min(self.max_weekly_minor, 10**12)
         ):
             raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")

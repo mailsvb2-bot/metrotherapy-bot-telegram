@@ -71,21 +71,22 @@ async def ad_request_cmd(message: Message) -> None:
             row = await asyncio.to_thread(
                 create_campaign_change, action="campaign_create", campaign_id=0, actor=uid,
                 submission_id=str(message.message_id), start_date=parts[2],
-                daily_budget_minor=bounded_int(parts[3]), draft_name=" ".join(parts[4:]),
+                weekly_budget_minor=bounded_int(parts[3]), draft_name=" ".join(parts[4:]),
             )
         elif len(parts) == 3 and parts[1] == "pause":
             row = await asyncio.to_thread(create_campaign_change, action="campaign_pause",
                                           campaign_id=bounded_int(parts[2]), actor=uid, submission_id=str(message.message_id))
-        elif len(parts) == 4 and parts[1] in {"resume", "launch"}:
+        elif (len(parts) == 4 and parts[1] == "resume") or (len(parts) == 5 and parts[1] == "launch"):
             cap = bounded_int(parts[3])
             row = await asyncio.to_thread(
                 create_campaign_change, action=f"campaign_{parts[1]}", campaign_id=bounded_int(parts[2]),
-                actor=uid, submission_id=str(message.message_id), previous_daily_minor=cap, daily_budget_minor=cap,
+                actor=uid, submission_id=str(message.message_id), previous_weekly_minor=cap, weekly_budget_minor=cap,
+                ad_id=bounded_int(parts[4]) if parts[1] == "launch" else 0,
             )
         elif len(parts) == 5 and parts[1] == "budget":
             row = await asyncio.to_thread(
                 create_campaign_change, action="budget_change", campaign_id=bounded_int(parts[2]),
-                actor=uid, submission_id=str(message.message_id), previous_daily_minor=bounded_int(parts[3]), daily_budget_minor=bounded_int(parts[4]),
+                actor=uid, submission_id=str(message.message_id), previous_weekly_minor=bounded_int(parts[3]), weekly_budget_minor=bounded_int(parts[4]),
             )
         else:
             await message.answer("Откройте «Управление рекламой» в панели: там формат команд и заявки.")

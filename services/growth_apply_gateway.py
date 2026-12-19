@@ -416,8 +416,8 @@ def require_campaign_operator(user_id: int, action: str) -> None:
 
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
-    previous_daily_minor: int = 0, daily_budget_minor: int = 0, submission_id: str = "",
-    draft_name: str = "", start_date: str = "",
+    previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
+    draft_name: str = "", start_date: str = "", ad_id: int = 0,
 ) -> dict[str, Any]:
     """Record an immutable account/campaign intent; never contacts the network."""
     from uuid import uuid4
@@ -430,21 +430,23 @@ def create_campaign_change(
         campaign_id = bounded_int(campaign_id)
         adapter.require_target(campaign_id)
     payload: dict[str, Any] = {
-        "intent": "direct_campaign_v1", "account": adapter.account, "risk": "high",
+        "intent": "direct_campaign_weekly_v2", "account": adapter.account, "risk": "high",
         "submission": f"{actor}:{submission_id or uuid4().hex}",
     }
     if action == "campaign_create":
-        payload.update(adapter.validate_draft(draft_name, start_date, daily_budget_minor))
+        payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
         campaign_id = 0
     elif action != "campaign_pause":
-        before = bounded_int(previous_daily_minor)
-        after = bounded_int(daily_budget_minor)
-        if max(before, after) > 10**12 or after > adapter.max_daily_minor:
+        before = bounded_int(previous_weekly_minor)
+        after = bounded_int(weekly_budget_minor)
+        if max(before, after) > 10**12 or after > adapter.max_weekly_minor:
             raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
         if (action in {"campaign_resume", "campaign_launch"} and before != after) or (action == "budget_change" and before == after):
             raise CampaignBlocked("Суммы не соответствуют выбранному действию.")
-        payload.update(previous_daily_minor=before, daily_budget_minor=after,
+        payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
                        delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
+    if action == "campaign_launch":
+        payload["ad_id"] = bounded_int(ad_id)
     return create_apply_request(
         action_type=action, target_platform="yandex_direct", target_ref=str(campaign_id),
         payload=payload, requested_by=actor,
@@ -471,12 +473,12 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     if reviewer <= 0 or requester <= 0 or reviewer == requester or not can_review_growth_apply(reviewer):
         raise CampaignBlocked("Нужно действующее согласование другого сотрудника.")
     payload = json.loads(request["payload_json"])
-    if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_v1":
+    if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_weekly_v2":
         raise CampaignBlocked("Старая заявка не привязана к рекламному кабинету.")
     # Revalidate the actual budget rather than trusting deltas from a record.
     if action == "budget_change":
-        before = bounded_int(payload.get("previous_daily_minor"))
-        after = bounded_int(payload.get("daily_budget_minor"))
+        before = bounded_int(payload.get("previous_weekly_minor"))
+        after = bounded_int(payload.get("weekly_budget_minor"))
         payload = {**payload, "delta_minor": after - before, "delta_pct": abs(after - before) * 100 / before}
     if not evaluate_apply_policy(
         action_type=action, payload=payload, requester_id=requester,
@@ -489,7 +491,7 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     if action == "campaign_create":
         if request.get("target_ref") != "0":
             raise CampaignBlocked("Черновик не может заменять существующую кампанию.")
-        adapter.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("daily_budget_minor"))
+        adapter.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"))
         campaign_id = 0
     else:
         campaign_id = bounded_int(request["target_ref"])
@@ -512,9 +514,10 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
         raise ValueError("Заявка не найдена.")
     adapter, campaign_id, payload = _authorized_campaign_execution(request, actor)
     return {"account": adapter.account, "campaign_id": campaign_id, "action": request["action_type"],
-            "previous_daily_minor": payload.get("previous_daily_minor"),
-            "daily_budget_minor": payload.get("daily_budget_minor"),
-            "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date")}
+            "previous_weekly_minor": payload.get("previous_weekly_minor"),
+            "weekly_budget_minor": payload.get("weekly_budget_minor"),
+            "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
+            "ad_id": payload.get("ad_id")}
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:

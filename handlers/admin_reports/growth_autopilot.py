@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from secrets import token_hex
 from typing import Any, Callable
 from time import time
 
@@ -260,9 +261,10 @@ def _request_text(preview: dict[str, Any]) -> str:
         "dispatch_allowed=False",
         "Одобрение не отправляет запрос в рекламный кабинет.",
         *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
+        *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
         *([f"Кабинет: {payload.get('account')}",
-           f"Лимит в копейках: {payload.get('previous_daily_minor') or '—'} → {payload.get('daily_budget_minor') or '—'}"]
-          if payload.get("intent") == "direct_campaign_v1" else []),
+           f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
+          if payload.get("intent") == "direct_campaign_weekly_v2" else []),
     ])
 
 
@@ -364,6 +366,7 @@ async def _alert_failure(cb: CallbackQuery, exc: BaseException) -> None:
 
 
 _CAMPAIGN_EXECUTION_KEY = "admin_campaign_execution_pending"
+_CAMPAIGN_CANCEL = "admin:growth:autopilot:apply:cancel_execution"
 
 
 async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, data: str) -> bool:
@@ -378,35 +381,48 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
         await safe_answer_callback(cb, "Доступно только в личном чате.", show_alert=True)
         return True
     try:
-        request_id = int(data.rsplit(":", 1)[-1])
         if ":run:" in data:
+            request_id = int(data.rsplit(":", 1)[-1])
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
             view = await asyncio.to_thread(preview_campaign_execution, request_id=request_id, actor=ctx.uid)
-            await state.update_data({_CAMPAIGN_EXECUTION_KEY: [ctx.uid, request_id, int(time()) + 120]})
+            nonce = token_hex(5)
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: [
+                ctx.uid, request_id, message.message_id, nonce, int(time()) + 120,
+            ]})
             target = f"кампания #{view['campaign_id']}" if view["campaign_id"] else (
                 f"черновик «{view['draft_name']}», дата {view['start_date']}"
             )
+            if view["ad_id"]:
+                target += f", объявление #{view['ad_id']}"
             await safe_edit(
                 cb, f"Директ, кабинет {view['account']}, {target}\n"
                     f"Действие: {view['action']}\n"
-                    f"Бюджет (коп.): {view['previous_daily_minor'] or '—'} → {view['daily_budget_minor'] or '—'}\n\n"
-                    "Подтверждение отправит запрос в Директ. Возобновление показов может привести к расходам.",
+                    f"Недельный бюджет (коп.): {view['previous_weekly_minor'] or '—'} → {view['weekly_budget_minor'] or '—'}\n\n"
+                    "Подтверждение отправит запрос в Директ. После одобрения Директом показы могут начаться автоматически и привести к расходам.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="Подтвердить действие в Директе",
-                                          callback_data=f"admin:growth:autopilot:apply:go:{request_id}")],
-                    [InlineKeyboardButton(text="Не исполнять", callback_data="admin:growth:autopilot:apply:today")],
+                                          callback_data=f"admin:growth:autopilot:apply:go:{request_id}:{nonce}")],
+                    [InlineKeyboardButton(text="Не исполнять", callback_data=_CAMPAIGN_CANCEL)],
                 ]),
             )
         else:
+            _, raw_id, nonce = data.rsplit(":", 2)
             pending = (await state.get_data()).get(_CAMPAIGN_EXECUTION_KEY)
-            if (not isinstance(pending, list) or len(pending) != 3
-                    or pending[:2] != [ctx.uid, request_id] or pending[2] <= int(time())):
+            if (not raw_id.isascii() or not raw_id.isdecimal() or not isinstance(pending, list) or len(pending) != 5
+                    or pending[:4] != [ctx.uid, int(raw_id), message.message_id, nonce] or pending[4] <= int(time())):
                 raise ValueError("Подтверждение отсутствует или истекло.")
             await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
             await safe_answer_callback(cb, "Проверяю состояние в Директе.")
+            request_id = int(raw_id)
             result = await asyncio.to_thread(execute_campaign_change, request_id=request_id, actor=ctx.uid)
             label = {"verified": "Состояние подтверждено", "blocked": "Изменение не выполнено",
                      "unknown": "Не подтверждено. Проверьте кабинет вручную"}[result["status"]]
             detail = result.get("reason") or result.get("state", "")
+            if result.get("moderation"):
+                label = "Статус объявления подтверждён"
+                detail = {"MODERATION": "На модерации", "ACCEPTED": "Модерация пройдена",
+                          "REJECTED": "Отклонено модерацией"}[result["moderation"]]
+                detail += ". Показы не подтверждены."
             if result.get("draft"):
                 detail = f"Создан выключенный черновик #{result['campaign_id']}. Объявления не опубликованы."
             await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
@@ -424,6 +440,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
 
     if data.startswith(("admin:growth:autopilot:apply:run:", "admin:growth:autopilot:apply:go:")):
         return await _handle_campaign_execution(cb, state, ctx, data)
+    if data == _CAMPAIGN_CANCEL:
+        await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
+        await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
+        return True
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 
@@ -446,9 +466,9 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             "/ad_request draft ГГГГ-ММ-ДД БЮДЖЕТ НАЗВАНИЕ — создать выключенный черновик\n\n"
             "Для существующих кампаний из списка разрешённых:\n"
             "/ad_request pause ID — остановить показы\n"
-            "/ad_request launch ID БЮДЖЕТ — запустить готовую кампанию после модерации\n"
+            "/ad_request launch ID БЮДЖЕТ ID_ОБЪЯВЛЕНИЯ — отправить готовый черновик на модерацию\n"
             "/ad_request resume ID БЮДЖЕТ — возобновить показы\n"
-            "/ad_request budget ID СТАРЫЙ НОВЫЙ — изменить дневной бюджет остановленной кампании\n"
+            "/ad_request budget ID СТАРЫЙ НОВЫЙ — изменить недельный бюджет остановленной кампании\n"
             "/ad_results ID — получить расходы, показы и клики за 7 завершённых дней\n\n"
             "Суммы в копейках. Сначала заявка и согласование, потом отдельное подтверждение исполнения.",
             reply_markup=keyboard,

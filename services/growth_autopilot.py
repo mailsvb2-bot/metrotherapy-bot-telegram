@@ -438,10 +438,16 @@ def build_provider_campaign_report(*, campaign_id: int, staff_id: int) -> str:
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     since, until = today - timedelta(days=7), today - timedelta(days=1)
     report = YandexCampaigns.from_env().results(campaign_id, since, until)
-    spend = f"{report['spend_minor'] // 100}.{report['spend_minor'] % 100:02d}"
+    spend = f"{int(report['spend_minor']) // 100}.{int(report['spend_minor']) % 100:02d}"
+    state = {"OFF": "выключена", "ON": "активна (это не подтверждает показы)",
+             "SUSPENDED": "остановлена", "ENDED": "завершена", "ARCHIVED": "в архиве"}
+    moderation = {"DRAFT": "черновик", "MODERATION": "на модерации",
+                  "ACCEPTED": "есть принятые объявления", "REJECTED": "отклонена"}
     return "\n".join((
         f"Яндекс Директ · кампания #{campaign_id}", f"Период (МСК): {since} — {until}",
-        f"Расход по отчёту с НДС и скидками: {spend} ₽",
+        f"Кампания: {state.get(str(report['state']), 'статус неизвестен')}",
+        f"Модерация: {moderation.get(str(report['moderation']), 'статус неизвестен')}",
+        f"Расход по отчёту с НДС и с учётом абонемента: {spend} ₽",
         f"Показы: {report['impressions']}", f"Клики: {report['clicks']}",
         "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
     ))

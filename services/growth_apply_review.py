@@ -110,7 +110,7 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
     )
     status = str(request.get("status") or "")
     can_execute = False
-    if status == "approved" and payload.get("intent") == "direct_campaign_v1":
+    if status == "approved" and payload.get("intent") == "direct_campaign_weekly_v2":
         try:
             from services.growth_apply_gateway import preview_campaign_execution
 
