@@ -10,6 +10,8 @@ DISPATCH_ALLOWED = False
 
 _ALLOWED_ACTION_TYPES = frozenset({
     "budget_change",
+    "campaign_create",
+    "campaign_launch",
     "campaign_pause",
     "campaign_resume",
     "creative_rotate",
@@ -33,6 +35,8 @@ class ApplyPolicy:
     allow_creative_rotate: bool = False
     require_distinct_approver: bool = True
     kill_switch_enabled: bool = True
+    allow_campaign_create: bool = False
+    allow_campaign_launch: bool = False
 
 
 def _clean(value: Any, *, limit: int = 160) -> str:
@@ -143,6 +147,10 @@ def evaluate_apply_policy(
             violations.append("budget_delta_pct_exceeds_limit")
     elif normalized_type in {"campaign_pause", "campaign_resume"} and not policy.allow_pause_resume:
         violations.append("pause_resume_disabled")
+    elif normalized_type == "campaign_launch" and not policy.allow_campaign_launch:
+        violations.append("campaign_launch_disabled")
+    elif normalized_type == "campaign_create" and not policy.allow_campaign_create:
+        violations.append("campaign_create_disabled")
     elif normalized_type == "creative_rotate" and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
 

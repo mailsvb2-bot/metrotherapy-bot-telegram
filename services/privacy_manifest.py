@@ -272,6 +272,12 @@ _POLICIES = (
         "administrative approval and security audit",
     ),
     _policy(
+        "growth_apply_executions",
+        ("executor_id",),
+        "retain",
+        "administrative advertising execution audit",
+    ),
+    _policy(
         "growth_apply_confirmations",
         ("admin_id",),
         "retain",

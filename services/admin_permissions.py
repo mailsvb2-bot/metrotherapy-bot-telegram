@@ -7,6 +7,11 @@ from core.time_utils import utc_now
 from services.db import db
 
 GROWTH_APPLY_REVIEW_PERMISSION = "admin:growth:apply:review"
+GROWTH_AD_LAUNCH_PERMISSION = "admin:growth:ads:launch"
+GROWTH_AD_CREATE_PERMISSION = "admin:growth:ads:create"
+GROWTH_AD_PAUSE_PERMISSION = "admin:growth:ads:pause"
+GROWTH_AD_RESUME_PERMISSION = "admin:growth:ads:resume"
+GROWTH_AD_BUDGET_PERMISSION = "admin:growth:ads:budget"
 SALES_DESK_PERMISSION = "admin:sales"
 SALES_WRITE_PERMISSION = "admin:sales:write"
 SALES_MESSAGE_PERMISSION = "admin:sales:message"
@@ -31,6 +36,11 @@ _SUPPORT_PERMISSIONS = {
 _MARKETING_PERMISSIONS = {
     "admin:growth:autopilot",
     GROWTH_APPLY_REVIEW_PERMISSION,
+    GROWTH_AD_LAUNCH_PERMISSION,
+    GROWTH_AD_CREATE_PERMISSION,
+    GROWTH_AD_PAUSE_PERMISSION,
+    GROWTH_AD_RESUME_PERMISSION,
+    GROWTH_AD_BUDGET_PERMISSION,
     SALES_DESK_PERMISSION,
     SALES_WRITE_PERMISSION,
     SALES_MESSAGE_PERMISSION,
@@ -237,6 +247,11 @@ PERMS: list[PermItem] = [
     PermItem("admin:growth:autopilot", "🤖 Growth Autopilot"),
     PermItem("admin:adlinks", "📣 Рекламные ссылки"),
     PermItem(GROWTH_APPLY_REVIEW_PERMISSION, "🛡 Review Growth Apply"),
+    PermItem(GROWTH_AD_LAUNCH_PERMISSION, "Реклама: запустить подготовленную кампанию"),
+    PermItem(GROWTH_AD_CREATE_PERMISSION, "Реклама: создать черновик кампании"),
+    PermItem(GROWTH_AD_PAUSE_PERMISSION, "Реклама: остановить кампанию"),
+    PermItem(GROWTH_AD_RESUME_PERMISSION, "Реклама: возобновить показы"),
+    PermItem(GROWTH_AD_BUDGET_PERMISSION, "Реклама: изменить бюджет"),
     PermItem(SALES_DESK_PERMISSION, "🧑‍💼 Sales Desk (просмотр)"),
     PermItem(SALES_WRITE_PERMISSION, "✍️ Sales Desk (изменение)"),
     PermItem(SALES_MESSAGE_PERMISSION, "✉️ Sales Desk (сообщения)"),

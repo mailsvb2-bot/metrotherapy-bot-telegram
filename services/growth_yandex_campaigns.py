@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import csv
+import io
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable
+
+import requests
+
+# Official Direct Campaigns API; personal credentials and URLs never come from a request.
+_ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
+_REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
+_FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment", "DailyBudget", "Statistics"]
+_DIRECT_MINOR_RATIO = 10_000  # ruble millionths per kopeck
+
+
+class CampaignBlocked(ValueError):
+    """No mutation was attempted, or a provider returned an explicit item rejection."""
+
+
+class CampaignUnconfirmed(RuntimeError):
+    """The provider did not return verifiable evidence. Never retry the mutation blindly."""
+
+
+def bounded_int(value: Any) -> int:
+    text = str(value or "")
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", text):
+        raise CampaignBlocked("Некорректный номер кампании или сумма.")
+    return int(text)
+
+
+@dataclass(frozen=True)
+class YandexCampaigns:
+    account: str
+    token: str = field(repr=False)
+    allowed_ids: frozenset[int]
+    max_daily_minor: int
+
+    @classmethod
+    def from_env(cls) -> YandexCampaigns:
+        account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
+        token = os.getenv("GROWTH_YANDEX_TOKEN", "").strip()
+        raw_ids = os.getenv("GROWTH_YANDEX_CAMPAIGN_IDS", "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or not token or not raw_ids:
+            raise CampaignBlocked("Кабинет Директа и список управляемых кампаний не настроены.")
+        ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(","))
+        raw_cap = os.getenv("GROWTH_YANDEX_MAX_DAILY_MINOR", "0").strip()
+        max_daily = bounded_int(raw_cap) if raw_cap != "0" else 0
+        return cls(account, token, ids, max_daily)
+
+    def require_target(self, campaign_id: int) -> None:
+        if campaign_id not in self.allowed_ids:
+            raise CampaignBlocked("Кампания не входит в список разрешённых.")
+
+    def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            response = requests.post(
+                _ENDPOINT, json={"method": method, "params": params},
+                headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account},
+                timeout=(3, 10), allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise CampaignUnconfirmed("Ответ Директа не подтверждён.")
+            result = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from exc
+        if not isinstance(result, dict):
+            raise CampaignUnconfirmed("Директ вернул неизвестный формат.")
+        if isinstance(result.get("error"), dict):
+            raise CampaignBlocked("Директ отклонил запрос.")
+        data = result.get("result")
+        if not isinstance(data, dict):
+            raise CampaignUnconfirmed("Директ не вернул результат.")
+        return data
+
+    def read(self, campaign_id: int) -> dict[str, Any]:
+        self.require_target(campaign_id)
+        return self._read_campaign(campaign_id)
+
+    def _read_campaign(self, campaign_id: int) -> dict[str, Any]:
+        result = self._call("get", {"SelectionCriteria": {"Ids": [campaign_id]}, "FieldNames": _FIELDS})
+        rows = result.get("Campaigns")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise CampaignBlocked("Кампания не найдена в указанном кабинете.")
+        row = rows[0]
+        if type(row.get("Id")) is not int or row["Id"] != campaign_id:
+            raise CampaignBlocked("Ответ не соответствует выбранной кампании.")
+        return row
+
+    def validate_draft(self, name: Any, start_date: Any, daily_minor: Any) -> dict[str, Any]:
+        text = " ".join(str(name or "").split())
+        if not 1 <= len(text) <= 120:
+            raise CampaignBlocked("Название черновика должно быть от 1 до 120 символов.")
+        try:
+            start = date.fromisoformat(str(start_date))
+        except ValueError as exc:
+            raise CampaignBlocked("Укажите дату начала как ГГГГ-ММ-ДД.") from exc
+        today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        if not 0 <= (start - today).days <= 31:
+            raise CampaignBlocked("Дата начала должна быть в пределах ближайших 32 дней.")
+        minor = bounded_int(daily_minor)
+        if minor > min(self.max_daily_minor, 10**12):
+            raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
+        return {"draft_name": text, "start_date": start.isoformat(), "daily_budget_minor": minor}
+
+    def create_draft(
+        self, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("daily_budget_minor"))
+        name = f"{draft['draft_name']} [Metro #{request_id}]"
+        authorize()
+        reply = self._call("add", {"Campaigns": [{
+            "Name": name, "StartDate": draft["start_date"], "TimeZone": "Europe/Moscow",
+            "DailyBudget": {"Amount": draft["daily_budget_minor"] * _DIRECT_MINOR_RATIO, "Mode": "DISTRIBUTED"},
+            "UnifiedCampaign": {"BiddingStrategy": {
+                "Search": {"BiddingStrategyType": "HIGHEST_POSITION"},
+                "Network": {"BiddingStrategyType": "SERVING_OFF"},
+            }},
+        }]})
+        rows = reply.get("AddResults")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise CampaignUnconfirmed("Нет подтверждения создания черновика.")
+        if rows[0].get("Errors"):
+            raise CampaignBlocked("Директ отклонил создание черновика.")
+        campaign_id = rows[0].get("Id")
+        if type(campaign_id) is not int or campaign_id <= 0:
+            raise CampaignUnconfirmed("Не получен номер черновика Директа.")
+        try:
+            # One read of the new id returned by the account, not arbitrary use
+            # of unlisted ids. Future updates still need the allowlist.
+            observed = self._read_campaign(campaign_id)
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Новый черновик не подтверждён повторным чтением.") from exc
+        if (
+            observed.get("Status") != "DRAFT" or observed.get("State") != "OFF"
+            or observed.get("Type") != "UNIFIED_CAMPAIGN" or observed.get("Name") != name
+            or observed.get("Currency") != "RUB" or self._budget_minor(observed) != draft["daily_budget_minor"]
+        ):
+            raise CampaignUnconfirmed("Директ не подтвердил выключенный черновик с заданным бюджетом.")
+        return {"campaign_id": campaign_id, "state": "OFF", "changed": True,
+                "daily_budget_minor": draft["daily_budget_minor"], "draft": True}
+
+    def results(self, campaign_id: int, since: date, until: date) -> dict[str, int]:
+        campaign = self.read(campaign_id)
+        if campaign.get("Currency") != "RUB" or not 0 <= (until - since).days <= 31:
+            raise CampaignBlocked("Отчёт поддерживает только рубли и период до 32 дней.")
+        fields = ["CampaignId", "Impressions", "Clicks", "Cost"]
+        try:
+            response = requests.post(
+                _REPORTS_ENDPOINT,
+                json={"params": {
+                    "SelectionCriteria": {"DateFrom": since.isoformat(), "DateTo": until.isoformat(),
+                                          "Filter": [{"Field": "CampaignId", "Operator": "IN",
+                                                      "Values": [str(campaign_id)]}]},
+                    "FieldNames": fields, "ReportName": f"metro-{campaign_id}-{since}-{until}",
+                    "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "DateRangeType": "CUSTOM_DATE",
+                    "Format": "TSV", "IncludeVAT": "YES", "IncludeDiscount": "YES",
+                }},
+                headers={
+                    "Authorization": f"Bearer {self.token}", "Client-Login": self.account,
+                    "processingMode": "online", "returnMoneyInMicros": "false",
+                    "skipReportHeader": "true", "skipReportSummary": "true",
+                },
+                timeout=(3, 10), allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise CampaignUnconfirmed("Отчёт Директа недоступен.") from exc
+        if response.status_code in {201, 202}:
+            raise CampaignUnconfirmed("Директ ещё готовит отчёт. Запросите позже.")
+        if response.status_code != 200 or len(response.content) > 65536:
+            raise CampaignUnconfirmed("Нет подтверждённого отчёта Директа.")
+        try:
+            rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
+            if rows.fieldnames != fields:
+                raise ValueError("unexpected report header")
+            totals = {"impressions": 0, "clicks": 0, "spend_minor": 0}
+            for row in rows:
+                if row["CampaignId"] != str(campaign_id):
+                    raise ValueError("unexpected campaign")
+                if not all(re.fullmatch(r"[0-9]{1,18}", row[k]) for k in ("Impressions", "Clicks")):
+                    raise ValueError("invalid counters")
+                if not re.fullmatch(r"[0-9]{1,15}(?:[.][0-9]{1,2})?", row["Cost"]):
+                    raise ValueError("invalid cost")
+                totals["impressions"] += int(row["Impressions"])
+                totals["clicks"] += int(row["Clicks"])
+                totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
+            return totals
+        except (KeyError, ValueError, TypeError, InvalidOperation, csv.Error) as exc:
+            raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
+
+    def execute(
+        self, action: str, campaign_id: int, payload: dict[str, Any],
+        *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        before = self.read(campaign_id)
+        selection = {"SelectionCriteria": {"Ids": [campaign_id]}}
+        if action == "campaign_pause":
+            method, params, desired = "suspend", selection, "SUSPENDED"
+            if before.get("State") == desired:
+                return {"campaign_id": campaign_id, "state": desired, "changed": False}
+            if before.get("State") != "ON":
+                raise CampaignBlocked("Остановить можно только кампанию с показами.")
+        elif action in {"campaign_launch", "campaign_resume", "budget_change"}:
+            previous_minor = bounded_int(payload.get("previous_daily_minor"))
+            desired_minor = bounded_int(payload.get("daily_budget_minor"))
+            self._check_budget(before, previous_minor, desired_minor,
+                               expected_state="OFF" if action == "campaign_launch" else "SUSPENDED")
+            if action in {"campaign_resume", "campaign_launch"}:
+                if previous_minor != desired_minor or before.get("Status") != "ACCEPTED" or before.get("StatusPayment") != "ALLOWED":
+                    raise CampaignBlocked("Кампания не прошла проверку готовности к показам.")
+                method, params, desired = "resume", selection, "ON"
+            else:
+                mode = before["DailyBudget"]["Mode"]
+                method = "update"
+                params = {"Campaigns": [{"Id": campaign_id, "DailyBudget": {
+                    "Amount": desired_minor * _DIRECT_MINOR_RATIO, "Mode": mode,
+                }}]}
+                desired = "SUSPENDED"
+        else:
+            raise CampaignBlocked("Действие не поддерживается Директом в этом контуре.")
+
+        authorize()  # Recheck the kill switch, actor, approval and binding after the read.
+        result = self._call(method, params)
+        rows = result.get(f"{method.title()}Results")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise CampaignUnconfirmed("Нет подтверждения операции от Директа.")
+        if rows[0].get("Errors"):
+            raise CampaignBlocked("Директ отклонил изменение кампании.")
+        if type(rows[0].get("Id")) is not int or rows[0]["Id"] != campaign_id:
+            raise CampaignUnconfirmed("Директ не подтвердил нужную кампанию.")
+        # An action receipt is insufficient; verify the exact desired state.
+        try:
+            after = self.read(campaign_id)
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Повторное чтение кампании не подтвердилось.") from exc
+        if after.get("State") != desired or (
+            action != "campaign_pause" and self._budget_minor(after) != desired_minor
+        ):
+            raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
+        return {"campaign_id": campaign_id, "state": desired, "changed": True,
+                **({"daily_budget_minor": desired_minor} if action != "campaign_pause" else {})}
+
+    @staticmethod
+    def _budget_minor(record: dict[str, Any]) -> int:
+        budget = record.get("DailyBudget")
+        if not isinstance(budget, dict) or budget.get("Mode") not in {"STANDARD", "DISTRIBUTED"}:
+            return 0
+        value = budget.get("Amount")
+        return value // _DIRECT_MINOR_RATIO if type(value) is int and value % _DIRECT_MINOR_RATIO == 0 else 0
+
+    def _check_budget(
+        self, record: dict[str, Any], previous: int, desired: int, *, expected_state: str,
+    ) -> None:
+        if (
+            record.get("Type") not in {"TEXT_CAMPAIGN", "UNIFIED_CAMPAIGN"} or record.get("Currency") != "RUB"
+            or record.get("State") != expected_state or self._budget_minor(record) != previous
+            or not 0 < desired <= min(self.max_daily_minor, 10**12)
+        ):
+            raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")

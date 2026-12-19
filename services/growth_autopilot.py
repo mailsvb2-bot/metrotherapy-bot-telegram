@@ -417,3 +417,31 @@ def build_growth_action_card_report(period: str = "today", card_id: str | None =
     period_value = str(snapshot.get("period") or normalize_period(period))
     cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
     return format_growth_action_card(find_growth_action_card(cards, card_id), period=period_value)
+
+
+def build_provider_campaign_report(*, campaign_id: int, staff_id: int) -> str:
+    """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
+    from zoneinfo import ZoneInfo
+
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import admin_callback_allowed, get_allowed_perms
+    from services.growth_yandex_campaigns import YandexCampaigns
+
+    owner = is_superadmin(staff_id)
+    if not admin_callback_allowed(
+        callback_data="admin:growth:autopilot",
+        roles=staff_roles(staff_id),
+        is_superadmin=owner,
+        allowed_perms=None if owner else get_allowed_perms(staff_id),
+    ):
+        raise PermissionError("Нет доступа к рекламным отчётам.")
+    today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    since, until = today - timedelta(days=7), today - timedelta(days=1)
+    report = YandexCampaigns.from_env().results(campaign_id, since, until)
+    spend = f"{report['spend_minor'] // 100}.{report['spend_minor'] % 100:02d}"
+    return "\n".join((
+        f"Яндекс Директ · кампания #{campaign_id}", f"Период (МСК): {since} — {until}",
+        f"Расход по отчёту с НДС и скидками: {spend} ₽",
+        f"Показы: {report['impressions']}", f"Клики: {report['clicks']}",
+        "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
+    ))

@@ -43,6 +43,7 @@ def _is_known_admin_route(data: str) -> bool:
         or data.startswith("admin:tariffs:")
         or data.startswith("admin:money:payment:")
         or data.startswith("admin:adlinks:create:")
+        or data.startswith("admin:growth:autopilot:")
     )
 
 

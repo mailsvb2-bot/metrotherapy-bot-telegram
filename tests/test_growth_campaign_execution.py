@@ -1,0 +1,323 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import requests
+
+from handlers import admin
+from handlers.admin_inline_common import AdminCtx
+from handlers.admin_reports import growth_autopilot
+from services import growth_apply_gateway as gateway
+from services import growth_apply_review as review
+from services import growth_yandex_campaigns as direct
+
+
+@pytest.fixture
+def test_provider(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import contextmanager
+
+    from services.migrations.growth_apply_execution_v1 import apply as migrate_execution
+    from services.migrations.growth_apply_gateway_v3 import apply as migrate_requests
+    from services.migrations.growth_apply_review_confirmations_v4 import apply as migrate_review
+
+    path = tmp_path / "campaigns.db"
+
+    @contextmanager
+    def isolated_db():
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    with isolated_db() as conn:
+        migrate_requests(conn)
+        migrate_review(conn)
+        migrate_execution(conn)
+    monkeypatch.setattr(gateway, "db", isolated_db)
+    monkeypatch.setattr(review, "db", isolated_db)
+
+    state = {"Id": 765, "Type": "TEXT_CAMPAIGN", "Currency": "RUB", "State": "ON",
+             "Status": "ACCEPTED", "StatusPayment": "ALLOWED",
+             "DailyBudget": {"Amount": 500_000_000, "Mode": "STANDARD"}}
+    methods = []
+    for k, v in {
+        "GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
+        "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
+        "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
+        "GROWTH_YANDEX_MAX_DAILY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
+        "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr("services.admin.is_superadmin", lambda uid: uid == 3)
+    monkeypatch.setattr("services.admin.staff_roles", lambda uid: {"marketing"} if uid == 1 else set())
+    monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda uid, perm: uid == 1)
+    monkeypatch.setattr(review, "is_superadmin", lambda uid: uid == 2)
+
+    def simulate(url, *, json, **kwargs):
+        assert url == "https://api.direct.yandex.com/json/v501/campaigns"
+        assert not kwargs["allow_redirects"]
+        assert kwargs["headers"]["Client-Login"] == "test-agency"
+        method, params = json["method"], json["params"]
+        methods.append(method)
+        if method == "get":
+            assert params["SelectionCriteria"]["Ids"] == [765]
+            result = {"Campaigns": [dict(state)]}
+        else:
+            if method == "suspend":
+                state["State"] = "SUSPENDED"
+            elif method == "resume":
+                state["State"] = "ON"
+            elif method == "update":
+                state["DailyBudget"] = params["Campaigns"][0]["DailyBudget"]
+            else:
+                pytest.fail(f"unexpected mutation {method}")
+            result = {f"{method.title()}Results": [{"Id": 765}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", simulate)
+    return state, methods
+
+
+def _approve(row):
+    prepare = review.prepare_review_confirmation(request_id=row["id"], decision="approve", admin_id=2)
+    return review.consume_review_confirmation(token=prepare["token"], admin_id=2)["request"]
+
+
+def test_same_message_is_deduplicated_but_later_intent_can_be_reviewed(test_provider):
+    _, calls = test_provider
+    def create(ref):
+        return gateway.create_campaign_change(action="campaign_pause", campaign_id=765,
+                                              actor=1, submission_id=ref)
+
+    assert create("50")["id"] == create("50")["id"]
+    assert create("50")["id"] != create("51")["id"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_command_review_preview_and_provider_proof_are_separate(test_provider, monkeypatch):
+    state, calls = test_provider
+    msg = SimpleNamespace(text="/ad_request pause 765", from_user=SimpleNamespace(id=1),
+                          message_id=5, chat=SimpleNamespace(type="private"), answer=AsyncMock())
+    await admin.ad_request_cmd(msg)
+    latest = gateway.apply_gateway_snapshot()["latest"][0]
+    assert latest["status"] == "pending_review"
+    assert calls == []
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert calls == []
+    assert _approve(latest)["status"] == "approved"
+    assert calls == []
+    preview = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert preview["campaign_id"] == 765 and preview["account"] == "test-agency"
+    assert calls == []
+    result = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert result == {"status": "verified", "state": "SUSPENDED", "campaign_id": 765, "changed": True}
+    assert state["State"] == "SUSPENDED"
+    assert calls == ["get", "suspend", "get"]
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert calls == ["get", "suspend", "get"]
+    assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+
+
+def test_resume_and_budget_check_absolute_bound_and_fresh_provider_state(test_provider):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    change = gateway.create_campaign_change(action="budget_change", campaign_id=765, actor=1,
+                                            previous_daily_minor=50000, daily_budget_minor=60000)
+    _approve(change)
+    assert gateway.execute_campaign_change(request_id=change["id"], actor=1)["status"] == "verified"
+    assert state["DailyBudget"]["Amount"] == 600_000_000
+    resume = gateway.create_campaign_change(action="campaign_resume", campaign_id=765, actor=1,
+                                            previous_daily_minor=60000, daily_budget_minor=60000)
+    _approve(resume)
+    state["DailyBudget"]["Amount"] = 900_000_000
+    assert gateway.execute_campaign_change(request_id=resume["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get", "update", "get", "get"]
+    assert state["State"] == "SUSPENDED"
+
+
+def test_revoking_action_or_kill_switch_during_read_prevents_write(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def change_permission(*args, **kwargs):
+        res = original(*args, **kwargs)
+        monkeypatch.setenv("GROWTH_APPLY_KILL_SWITCH", "true")
+        return res
+
+    monkeypatch.setattr(direct.requests, "post", change_permission)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get"]
+
+
+def test_unknown_response_blocks_repeating_same_campaign(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def lose_reply(*args, **kwargs):
+        res = original(*args, **kwargs)
+        if kwargs["json"]["method"] == "suspend":
+            raise requests.Timeout
+        return res
+
+    monkeypatch.setattr(direct.requests, "post", lose_reply)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    new = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=new["id"], actor=1)
+    assert calls == ["get", "suspend"]
+
+
+def test_dispatch_disabled_by_default_and_cannot_borrow_review_permission(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(PermissionError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=2)
+    monkeypatch.delenv("GROWTH_AD_EXECUTION_ENABLED")
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_rejects_confirmation_without_preview(monkeypatch):
+    cb = SimpleNamespace(message=Mock(), data="admin:growth:autopilot:apply:go:987")
+    cb.message.chat.type = "private"
+    monkeypatch.setattr(growth_autopilot, "Message", Mock)
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    execute = Mock(side_effect=AssertionError("unexpected execution"))
+    monkeypatch.setattr(gateway, "execute_campaign_change", execute)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    await growth_autopilot.run(cb, SimpleNamespace(get_data=AsyncMock(return_value={})), ctx, None)
+    execute.assert_not_called()
+    assert "отсутствует" in answer.await_args.args[1]
+
+
+def test_provider_report_returns_real_contract_numbers_not_attribution_estimate(test_provider, monkeypatch):
+    from services.growth_autopilot import build_provider_campaign_report
+
+    _, calls = test_provider
+    original = direct.requests.post
+
+    def fake_report(url, **kwargs):
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        assert not kwargs["allow_redirects"]
+        params = kwargs["json"]["params"]
+        assert params["SelectionCriteria"]["Filter"][0]["Values"] == ["765"]
+        assert params["IncludeVAT"] == "YES"
+        calls.append("reports")
+        return SimpleNamespace(status_code=200,
+                               content=b"CampaignId\tImpressions\tClicks\tCost\n765\t42\t3\t12.34\n")
+
+    monkeypatch.setattr(direct.requests, "post", fake_report)
+    report = build_provider_campaign_report(campaign_id=765, staff_id=1)
+    assert "12.34 ₽" in report and "Клики: 3" in report
+    assert calls == ["get", "reports"]
+
+
+@pytest.mark.parametrize("data", [
+    b"CampaignId\tImpressions\tClicks\tCost\n766\t1\t1\t0.00\n",
+    b"CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t--\n",
+])
+def test_provider_report_rejects_foreign_or_missing_cost(test_provider, monkeypatch, data):
+    from services.growth_autopilot import build_provider_campaign_report
+
+    original = direct.requests.post
+    monkeypatch.setattr(direct.requests, "post", lambda url, **kwargs:
+                        SimpleNamespace(status_code=200, content=data)
+                        if url.endswith("/reports") else original(url, **kwargs))
+    with pytest.raises(direct.CampaignUnconfirmed):
+        build_provider_campaign_report(campaign_id=765, staff_id=1)
+
+
+def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, monkeypatch):
+    from datetime import date, timedelta
+
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    create = gateway.create_campaign_change(
+        action="campaign_create", campaign_id=0, actor=1, daily_budget_minor=50000,
+        draft_name="Тестовый черновик", start_date=(date.today() + timedelta(days=2)).isoformat(),
+    )
+    _approve(create)
+    assert calls == []
+
+    def fixture(url, *, json, **_kwargs):
+        assert url.endswith("/campaigns")
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            item, = json["params"]["Campaigns"]
+            assert set(item) == {"Name", "StartDate", "TimeZone", "DailyBudget", "UnifiedCampaign"}
+            state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
+                         Status="DRAFT", DailyBudget=item["DailyBudget"])
+            result = {"AddResults": [{"Id": 999}]}
+        else:
+            assert method == "get"
+            assert json["params"]["SelectionCriteria"]["Ids"] == [999]
+            result = {"Campaigns": [state]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    result = gateway.execute_campaign_change(request_id=create["id"], actor=1)
+    assert result["status"] == "verified" and result["draft"] and result["campaign_id"] == 999
+    assert calls == ["add", "get"]
+    with pytest.raises(ValueError):
+        gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+
+
+def test_launch_requires_approved_ads_and_fresh_budget(test_provider, monkeypatch):
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    state.update(State="OFF", Status="MODERATION")
+    def request():
+        return _approve(gateway.create_campaign_change(
+            action="campaign_launch", campaign_id=765, actor=1,
+            previous_daily_minor=50000, daily_budget_minor=50000,
+        ))
+
+    assert gateway.execute_campaign_change(request_id=request()["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get"]
+    state["Status"] = "ACCEPTED"
+    assert gateway.execute_campaign_change(request_id=request()["id"], actor=1)["status"] == "verified"
+    assert calls == ["get", "get", "resume", "get"]
+
+
+def test_review_or_provider_binding_changes_block_execution(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "can_review_growth_apply", lambda _uid: False)
+        with pytest.raises(direct.CampaignBlocked, match="согласование"):
+            gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "different-client")
+    with pytest.raises(direct.CampaignBlocked, match="кабинет изменился"):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+
+
+def test_http_ack_with_wrong_id_is_not_success(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def wrong_id(*args, **kwargs):
+        if kwargs["json"]["method"] == "suspend":
+            calls.append("wrong id")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"SuspendResults": [{"Id": 766}]}})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", wrong_id)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    assert calls == ["get", "wrong id"]

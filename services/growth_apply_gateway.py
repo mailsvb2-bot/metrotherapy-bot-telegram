@@ -59,6 +59,8 @@ def current_apply_policy() -> ApplyPolicy:
         max_abs_budget_delta_minor=max(0, _env_int("GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR")),
         max_budget_delta_pct=max(0.0, _env_float("GROWTH_APPLY_MAX_BUDGET_DELTA_PCT")),
         allow_pause_resume=_env_bool("GROWTH_APPLY_ALLOW_PAUSE_RESUME", False),
+        allow_campaign_launch=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", False),
+        allow_campaign_create=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", False),
         allow_creative_rotate=_env_bool("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", False),
         require_distinct_approver=_env_bool("GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER", True),
         kill_switch_enabled=_env_bool("GROWTH_APPLY_KILL_SWITCH", True),
@@ -318,6 +320,16 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
         counts = conn.execute(
             "SELECT status, COUNT(*) AS n FROM growth_apply_requests GROUP BY status"
         ).fetchall()
+        latest = [_rowdict(row) for row in rows]
+        if latest and table_exists(conn, "growth_apply_executions"):
+            marks = ",".join("?" for _ in latest)
+            attempts = conn.execute(
+                f"SELECT request_id, status FROM growth_apply_executions WHERE request_id IN ({marks})",
+                tuple(row["id"] for row in latest),
+            ).fetchall()
+            by_id = {_rowdict(row)["request_id"]: _rowdict(row)["status"] for row in attempts}
+            for row in latest:
+                row["execution_status"] = by_id.get(row["id"])
     return {
         "ok": True,
         "mode": GATEWAY_MODE,
@@ -328,7 +340,7 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             str(_rowdict(row).get("status")): int(_rowdict(row).get("n") or 0)
             for row in counts
         },
-        "latest": [_rowdict(row) for row in rows],
+        "latest": latest,
     }
 
 
@@ -355,10 +367,214 @@ def build_apply_gateway_report() -> str:
         f"rejected: {int(counts.get('rejected') or 0)}",
         f"expired: {int(counts.get('expired') or 0)}",
         "",
-        "Approved означает только прохождение review. Исполняющего adapter в этом контуре нет.",
+        "Approved — только согласование. Исполнение запускается отдельно и проверяется по ответу кабинета.",
     ]
     for item in snapshot["latest"][:8]:
         lines.append(
             f"#{item.get('id')} {item.get('action_type')} / {item.get('target_platform')} / {item.get('status')}"
         )
     return "\n".join(lines)
+
+
+def _campaign_adapter():
+    from services.growth_yandex_campaigns import YandexCampaigns
+
+    return YandexCampaigns.from_env()
+
+
+def campaign_action_permission(action: str) -> str | None:
+    from services.admin_permissions import (
+        GROWTH_AD_BUDGET_PERMISSION,
+        GROWTH_AD_CREATE_PERMISSION,
+        GROWTH_AD_LAUNCH_PERMISSION,
+        GROWTH_AD_PAUSE_PERMISSION,
+        GROWTH_AD_RESUME_PERMISSION,
+    )
+
+    return {
+        "campaign_create": GROWTH_AD_CREATE_PERMISSION,
+        "campaign_launch": GROWTH_AD_LAUNCH_PERMISSION,
+        "campaign_pause": GROWTH_AD_PAUSE_PERMISSION,
+        "campaign_resume": GROWTH_AD_RESUME_PERMISSION,
+        "budget_change": GROWTH_AD_BUDGET_PERMISSION,
+    }.get(action)
+
+
+
+def require_campaign_operator(user_id: int, action: str) -> None:
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import has_explicit_allowed_perm
+
+    permission = campaign_action_permission(action)
+    if not permission or not (is_superadmin(user_id) or (
+        staff_roles(user_id) & {"admin", "marketing"}
+        and has_explicit_allowed_perm(user_id, permission)
+    )):
+        raise PermissionError("Нет права на это рекламное действие.")
+
+
+def create_campaign_change(
+    *, action: str, campaign_id: int, actor: int,
+    previous_daily_minor: int = 0, daily_budget_minor: int = 0, submission_id: str = "",
+    draft_name: str = "", start_date: str = "",
+) -> dict[str, Any]:
+    """Record an immutable account/campaign intent; never contacts the network."""
+    from uuid import uuid4
+
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    require_campaign_operator(actor, action)
+    adapter = _campaign_adapter()
+    if action != "campaign_create":
+        campaign_id = bounded_int(campaign_id)
+        adapter.require_target(campaign_id)
+    payload: dict[str, Any] = {
+        "intent": "direct_campaign_v1", "account": adapter.account, "risk": "high",
+        "submission": f"{actor}:{submission_id or uuid4().hex}",
+    }
+    if action == "campaign_create":
+        payload.update(adapter.validate_draft(draft_name, start_date, daily_budget_minor))
+        campaign_id = 0
+    elif action != "campaign_pause":
+        before = bounded_int(previous_daily_minor)
+        after = bounded_int(daily_budget_minor)
+        if max(before, after) > 10**12 or after > adapter.max_daily_minor:
+            raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
+        if (action in {"campaign_resume", "campaign_launch"} and before != after) or (action == "budget_change" and before == after):
+            raise CampaignBlocked("Суммы не соответствуют выбранному действию.")
+        payload.update(previous_daily_minor=before, daily_budget_minor=after,
+                       delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
+    return create_apply_request(
+        action_type=action, target_platform="yandex_direct", target_ref=str(campaign_id),
+        payload=payload, requested_by=actor,
+    )
+
+
+def _authorized_campaign_execution(request: dict[str, Any], actor: int):
+    from services.growth_apply_review import can_review_growth_apply
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    action = str(request.get("action_type") or "")
+    require_campaign_operator(actor, action)
+    if (
+        not _env_bool("GROWTH_AD_EXECUTION_ENABLED", False)
+        or request.get("status") != "approved"
+        or request.get("decision_reason") != "telegram_two_step_approve"
+        or request.get("target_platform") != "yandex_direct"
+        or not request.get("expires_at")
+        or datetime.fromisoformat(request["expires_at"]) <= _utc_now()
+    ):
+        raise CampaignBlocked("Исполнение отключено, согласование отсутствует или истекло.")
+    reviewer = int(request.get("decided_by") or 0)
+    requester = int(request.get("requested_by") or 0)
+    if reviewer <= 0 or requester <= 0 or reviewer == requester or not can_review_growth_apply(reviewer):
+        raise CampaignBlocked("Нужно действующее согласование другого сотрудника.")
+    payload = json.loads(request["payload_json"])
+    if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_v1":
+        raise CampaignBlocked("Старая заявка не привязана к рекламному кабинету.")
+    # Revalidate the actual budget rather than trusting deltas from a record.
+    if action == "budget_change":
+        before = bounded_int(payload.get("previous_daily_minor"))
+        after = bounded_int(payload.get("daily_budget_minor"))
+        payload = {**payload, "delta_minor": after - before, "delta_pct": abs(after - before) * 100 / before}
+    if not evaluate_apply_policy(
+        action_type=action, payload=payload, requester_id=requester,
+        approver_id=reviewer, policy=current_apply_policy(),
+    )["policy_passed"]:
+        raise CampaignBlocked("Действующие ограничения не разрешают исполнение.")
+    adapter = _campaign_adapter()
+    if payload.get("account") != adapter.account:
+        raise CampaignBlocked("Рекламный кабинет изменился после согласования.")
+    if action == "campaign_create":
+        if request.get("target_ref") != "0":
+            raise CampaignBlocked("Черновик не может заменять существующую кампанию.")
+        adapter.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("daily_budget_minor"))
+        campaign_id = 0
+    else:
+        campaign_id = bounded_int(request["target_ref"])
+        adapter.require_target(campaign_id)
+    return adapter, campaign_id, payload
+
+
+def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]:
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        request = _rowdict(conn.execute(
+            "SELECT * FROM growth_apply_requests WHERE id=?", (request_id,),
+        ).fetchone())
+        if conn.execute(
+            "SELECT request_id FROM growth_apply_executions WHERE request_id=?", (request_id,),
+        ).fetchone():
+            raise ValueError("Заявка уже исполнялась. Проверьте статус в списке.")
+    if not request:
+        raise ValueError("Заявка не найдена.")
+    adapter, campaign_id, payload = _authorized_campaign_execution(request, actor)
+    return {"account": adapter.account, "campaign_id": campaign_id, "action": request["action_type"],
+            "previous_daily_minor": payload.get("previous_daily_minor"),
+            "daily_budget_minor": payload.get("daily_budget_minor"),
+            "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date")}
+
+
+def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
+    """One explicit, durable attempt, separate from approval; never retry uncertain effects."""
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    with db() as conn:
+        ensure_schema(conn)
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        request = _rowdict(conn.execute(
+            "SELECT * FROM growth_apply_requests WHERE id=?", (request_id,),
+        ).fetchone())
+    if not request:
+        raise ValueError("Заявка не найдена.")
+    adapter, campaign_id, payload = _authorized_campaign_execution(request, actor)
+    target_key = f"yandex_direct:{adapter.account}:{campaign_id}"
+    with db() as conn, tx(conn):
+        claimed = conn.execute(
+            """INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
+               VALUES (?, ?, ?, 'claimed', ?) ON CONFLICT DO NOTHING""",
+            (request_id, actor, target_key, _utc_now().isoformat()),
+        )
+        if claimed.rowcount != 1:
+            raise CampaignBlocked("Заявка уже исполнялась или кампания ждёт сверки. Повтора не будет.")
+        _audit(conn, request_id=request_id, event_type="execution_claimed", actor_id=actor,
+               before_status="approved", after_status="approved", details={})
+
+    def authorize() -> None:
+        with db() as conn:
+            current = _rowdict(conn.execute("SELECT * FROM growth_apply_requests WHERE id=?", (request_id,)).fetchone())
+        if current != request:
+            raise CampaignBlocked("Данные заявки изменились. Нужно повторное согласование.")
+        fresh, bound_id, _ = _authorized_campaign_execution(current, actor)
+        if fresh != adapter or bound_id != campaign_id:
+            raise CampaignBlocked("Настройки рекламного кабинета изменились во время проверки.")
+
+    try:
+        # Even a read against the provider needs a current, explicitly initiated claim.
+        authorize()
+        if request["action_type"] == "campaign_create":
+            evidence = adapter.create_draft(request_id, payload, authorize=authorize)
+        else:
+            evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize)
+        status = "verified"
+    except (CampaignBlocked, PermissionError) as exc:
+        status, evidence = "blocked", {"reason": str(exc)}
+    except CampaignUnconfirmed as exc:
+        status, evidence = "unknown", {"reason": str(exc)}
+    except (OSError, RuntimeError, ValueError):
+        log.exception("Campaign execution did not finish cleanly: request=%s", request_id)
+        status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
+
+    with db() as conn, tx(conn):
+        updated = conn.execute(
+            """UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?
+               WHERE request_id=? AND status='claimed' AND executor_id=?""",
+            (status, stable_json(evidence), _utc_now().isoformat(), request_id, actor),
+        )
+        if updated.rowcount != 1:
+            raise GrowthApplyGatewayUnavailable("Не подтверждена запись результата исполнения.")
+        _audit(conn, request_id=request_id, event_type=f"execution_{status}", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return {"status": status, **evidence}

@@ -109,11 +109,21 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
         policy=current_apply_policy(),
     )
     status = str(request.get("status") or "")
+    can_execute = False
+    if status == "approved" and payload.get("intent") == "direct_campaign_v1":
+        try:
+            from services.growth_apply_gateway import preview_campaign_execution
+
+            preview_campaign_execution(request_id=request_id, actor=reviewer_id)
+            can_execute = True
+        except (ValueError, PermissionError, RuntimeError, sqlite3.Error):
+            pass
     return {
         "request": request,
         "evaluation": evaluation,
         "can_approve": status == "pending_review" and bool(evaluation.get("policy_passed")),
         "can_reject": status == "pending_review",
+        "can_execute_campaign": can_execute,
     }
 
 

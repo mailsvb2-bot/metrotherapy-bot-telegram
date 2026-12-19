@@ -78,6 +78,7 @@ def kb_staff_menu(
     if ROLE_MARKETING in roles or ROLE_ADMIN in roles or is_superadmin:
         rows += [
             [InlineKeyboardButton(text="🤖 Growth Autopilot", callback_data="admin:growth:autopilot")],
+            [InlineKeyboardButton(text="📣 Управление рекламой", callback_data="admin:growth:autopilot:campaigns")],
             [InlineKeyboardButton(text="🧑‍💼 Sales Desk", callback_data=SALES_DESK_PERMISSION)],
             [InlineKeyboardButton(text="🎨 Visual Creative Engine", callback_data=VISUAL_CREATIVE_PERMISSION)],
             [InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")],
