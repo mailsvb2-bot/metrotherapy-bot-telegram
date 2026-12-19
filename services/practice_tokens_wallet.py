@@ -170,6 +170,22 @@ def insert_ledger(
     return int(row["id"] if row else 0)
 
 
+def _credit_wallet_in_conn(conn: Any, user_id: int, tokens: int) -> int:
+    """Credit the current row and capture the resulting ledger balance atomically."""
+    row = conn.execute(
+        """
+        UPDATE practice_wallets
+        SET available_tokens=available_tokens+?, updated_at=CURRENT_TIMESTAMP
+        WHERE user_id=?
+        RETURNING available_tokens
+        """.strip(),
+        (int(tokens), int(user_id)),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("practice_wallet_missing_during_credit")
+    return int(row["available_tokens"])
+
+
 def grant_tokens(
     user_id: int,
     *,
@@ -191,12 +207,7 @@ def grant_tokens(
             existing = conn.execute("SELECT id FROM practice_ledger WHERE idempotency_key=?", (key,)).fetchone()
             if existing:
                 return False, get_wallet_in_conn(conn, uid), int(existing["id"])
-            wallet = get_wallet_in_conn(conn, uid)
-            balance = int(wallet.available_tokens) + tokens
-            conn.execute(
-                "UPDATE practice_wallets SET available_tokens=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=?",
-                (balance, uid),
-            )
+            balance = _credit_wallet_in_conn(conn, uid, tokens)
             ledger_id = insert_ledger(
                 conn, user_id=uid, event_type="grant", amount=tokens, balance_after=balance,
                 reason="payment_succeeded", source=source, package_id=package_id,
@@ -346,12 +357,7 @@ def grant_tokens_for_payment(
                     raise RuntimeError("payment_token_grant_claim_failed")
                 return False, get_wallet_in_conn(conn, uid), _validated_existing(concurrent)
 
-            wallet = get_wallet_in_conn(conn, uid)
-            balance = int(wallet.available_tokens) + int(package.tokens)
-            conn.execute(
-                "UPDATE practice_wallets SET available_tokens=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=?",
-                (balance, uid),
-            )
+            balance = _credit_wallet_in_conn(conn, uid, int(package.tokens))
             ledger_id = insert_ledger(
                 conn,
                 user_id=uid,
