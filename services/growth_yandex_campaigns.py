@@ -21,6 +21,8 @@ _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
 _GROUPS_ENDPOINT = "https://api.direct.yandex.com/json/v501/adgroups"
 _KEYWORDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywords"
+_VIDEOS_ENDPOINT = "https://api.direct.yandex.com/json/v501/advideos"
+_CREATIVES_ENDPOINT = "https://api.direct.yandex.com/json/v501/creatives"
 _ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
 _DIRECT_MINOR_RATIO = 10_000  # ruble millionths per kopeck
 
@@ -33,6 +35,14 @@ class CampaignUnconfirmed(RuntimeError):
     """The provider did not return verifiable evidence. Never retry the mutation blindly."""
 
 
+class CampaignVideoUnconfirmed(CampaignUnconfirmed):
+    """The creative ID is known even though the attach result is not."""
+
+    def __init__(self, *, ad_id: int, video_id: str, creative_id: int):
+        super().__init__(f"Видеорасширение #{creative_id} создано, но прикрепление не подтверждено. Повтора не будет.")
+        self.observation = {"ad_id": ad_id, "video_id": video_id, "video_creative_id": creative_id}
+
+
 class CampaignSelectionRequired(CampaignBlocked):
     """The operator must pick one of the configured campaigns."""
 
@@ -42,6 +52,12 @@ def bounded_int(value: Any) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,17}", text):
         raise CampaignBlocked("Некорректный номер кампании или сумма.")
     return int(text)
+
+
+def normalized_video_id(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", value):
+        raise CampaignBlocked("Некорректный ID видео в Директе.")
+    return value
 
 
 def validate_ad_draft(
@@ -346,20 +362,24 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor} if action != "campaign_pause" else {})}
 
-    def moderation_candidate(self, campaign_id: int) -> dict[str, Any]:
+    def moderation_candidate(
+        self, campaign_id: int, *, approved_video: Callable[[int, int], int | None],
+    ) -> dict[str, Any]:
         before = self.read(campaign_id)
         cap = self._budget_minor(before)
         self._check_budget(before, cap, cap, expected_state="OFF")
         if before.get("Status") != "DRAFT":
             raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
         ad_id = bounded_int(self._single_ad(campaign_id, None)["Id"])
-        snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before)
+        snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before,
+                                            approved_video_creative_id=approved_video(campaign_id, ad_id))
         name = before.get("Name")
         return {"account": self.account, "campaign_id": campaign_id, "ad_id": ad_id, "weekly_budget_minor": cap,
                 "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "", "snapshot": snapshot}
 
     def moderation_snapshot(
         self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
+        approved_video_creative_id: int | None = None,
     ) -> dict[str, Any]:
         before = self.read(campaign_id) if campaign is None else campaign
         self._check_budget(before, cap, cap, expected_state="OFF")
@@ -393,8 +413,9 @@ class YandexCampaigns:
         creative = ad.get("ResponsiveAd")
         if not isinstance(creative, dict) or creative.get("Href") != direct_landing_url() or "AdImages" not in creative:
             raise CampaignBlocked("Страница или изображения объявления не подтверждены.")
-        if "VideoExtensions" not in creative or creative["VideoExtensions"] not in (None, {"Items": []}):
-            raise CampaignBlocked("Видео в объявлении не подтверждено этим контуром согласования.")
+        expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
+        if self._video_extensions(creative) != expected_videos:
+            raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
         title = self._single_copy(creative.get("Titles"), "Title")
         text = self._single_copy(creative.get("Texts"), "Text")
         images = creative["AdImages"]
@@ -412,7 +433,8 @@ class YandexCampaigns:
         if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
             raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
         return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
-                "landing_url": creative["Href"], "image_hash": image_hash or "none"}
+                "landing_url": creative["Href"], "image_hash": image_hash or "none",
+                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
 
     @staticmethod
     def _single_copy(rows: Any, key: str) -> str:
@@ -428,7 +450,9 @@ class YandexCampaigns:
         cap = bounded_int(payload.get("weekly_budget_minor"))
         ad_id = bounded_int(payload.get("ad_id"))
         try:
-            snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before)
+            approved_video = payload.get("video_creative_id")
+            snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before,
+                                               approved_video_creative_id=bounded_int(approved_video) if approved_video else None)
         except CampaignUnconfirmed as exc:
             raise CampaignBlocked("Не удалось сверить согласованный черновик. Отправки не было.") from exc
         if any(payload.get(key) != value for key, value in snapshot.items()):
@@ -551,6 +575,68 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ не подтвердил номер созданного объекта.")
         return value
 
+    def require_ready_video(self, video_id: str) -> None:
+        row = self._one_provider_row(self._call("get", {
+            "SelectionCriteria": {"Ids": [video_id]}, "FieldNames": ["Id", "Status"], "Page": {"Limit": 1},
+        }, endpoint=_VIDEOS_ENDPOINT), "AdVideos")
+        if row.get("Id") != video_id or row.get("Status") != "READY":
+            raise CampaignBlocked("Директ не подтвердил готовность этого видео в кабинете.")
+
+    @staticmethod
+    def _video_extensions(creative: Any) -> list[int]:
+        if not isinstance(creative, dict) or "VideoExtensions" not in creative:
+            raise CampaignBlocked("Список видео в объявлении не подтверждён.")
+        raw = creative["VideoExtensions"]
+        items = [] if raw is None else raw.get("Items") if isinstance(raw, dict) else None
+        if not isinstance(items, list) or not all(
+            isinstance(item, dict) and type(item.get("CreativeId")) is int and item["CreativeId"] > 0
+            for item in items
+        ):
+            raise CampaignBlocked("Список видео в объявлении не подтверждён.")
+        return [item["CreativeId"] for item in items]
+
+    def _read_video_draft(self, campaign_id: int, ad_id: int, expected: list[int]) -> None:
+        campaign = self.read(campaign_id)
+        if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
+            raise CampaignBlocked("Видео можно прикрепить только в выключенном черновике.")
+        ad = self._single_ad(campaign_id, ad_id)
+        if ad.get("Type") != "RESPONSIVE_AD" or ad.get("State") != "OFF" or ad.get("Status") != "DRAFT":
+            raise CampaignBlocked("Объявление должно быть комбинаторным черновиком.")
+        if self._video_extensions(ad.get("ResponsiveAd")) != expected:
+            raise CampaignBlocked("Видео в объявлении не соответствует ожидаемому состоянию.")
+
+    def attach_draft_video(
+        self, campaign_id: int, ad_id: int, video_id: str, *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        video_id = normalized_video_id(video_id)
+        self._read_video_draft(campaign_id, ad_id, [])
+        self.require_ready_video(video_id)
+        authorize()
+        creative_id = self._added_id(self._call("add", {"Creatives": [
+            {"VideoExtensionCreative": {"VideoId": video_id}},
+        ]}, endpoint=_CREATIVES_ENDPOINT))
+        try:
+            self._read_video_draft(campaign_id, ad_id, [])
+            authorize()
+            result = self._call("update", {"Ads": [{
+                "Id": ad_id, "ResponsiveAd": {"VideoExtensionIds": {"Items": [creative_id]}},
+            }]}, endpoint=_ADS_ENDPOINT)
+            attached = self._one_provider_row(result, "UpdateResults")
+            if attached.get("Errors") or type(attached.get("Id")) is not int or attached["Id"] != ad_id:
+                raise CampaignUnconfirmed("Директ не подтвердил прикрепление.")
+            self._read_video_draft(campaign_id, ad_id, [creative_id])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            raise CampaignVideoUnconfirmed(ad_id=ad_id, video_id=video_id, creative_id=creative_id) from exc
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id, "video_creative_id": creative_id,
+                "video_attached": True, "changed": True}
+
+    def reconcile_draft_video(
+        self, campaign_id: int, ad_id: int, video_id: str, creative_id: int,
+    ) -> dict[str, Any]:
+        self._read_video_draft(campaign_id, ad_id, [creative_id])
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
+                "video_creative_id": creative_id, "video_attached": True, "observed_only": True}
+
     def attach_draft_image(
         self, campaign_id: int, ad_id: int, image: bytes, *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
@@ -607,7 +693,7 @@ class YandexCampaigns:
         result = self._call("get", {
             "SelectionCriteria": {"CampaignIds": [campaign_id]},
             "FieldNames": ["Id", "CampaignId", "AdGroupId", "Type", "State", "Status"],
-            "ResponsiveAdFieldNames": ["AdImages", "Titles", "Texts", "Href", "VideoExtensions"] if with_copy else ["AdImages"], "Page": {"Limit": 2},
+            "ResponsiveAdFieldNames": ["AdImages", "Titles", "Texts", "Href", "VideoExtensions"] if with_copy else ["AdImages", "VideoExtensions"], "Page": {"Limit": 2},
         }, endpoint=_ADS_ENDPOINT)
         rows = result.get("Ads")
         if (result.get("LimitedBy") is not None or not isinstance(rows, list) or len(rows) != 1

@@ -54,6 +54,7 @@ def _format_candidate(candidate: dict[str, Any]) -> str:
         f"Регион: #{snapshot['region_id']} · Фраза: {escape(snapshot['keyword'])}",
         f"Ставка: {_rubles(snapshot['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Изображение: {escape(image) if image != 'none' else 'не прикреплено'}",
+        f"Видеорасширение: #{snapshot['video_creative_id']}" if "video_creative_id" in snapshot else "Видео: не прикреплено",
         "",
         "Кнопка ниже только создаёт заявку. После отдельного согласования и исполнения "
         "Директ может начать показы, если объявление пройдёт модерацию.",

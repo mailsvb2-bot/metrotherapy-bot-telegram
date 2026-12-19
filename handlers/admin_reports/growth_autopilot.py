@@ -267,6 +267,8 @@ def _request_text(preview: dict[str, Any]) -> str:
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
         *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
+        *([f"Готовое видео Директа: {payload['video_id']}"] if payload.get("video_id") else []),
+        *([f"Видеорасширение Директа: #{payload['video_creative_id']}"] if payload.get("video_creative_id") else []),
         *([f"Кабинет: {payload.get('account')}",
            f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
           if payload.get("intent") == "direct_campaign_weekly_v2" else []),
@@ -411,6 +413,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 target += "\n" + _prepared_ad_summary(view["ad_draft"])
             if view["creative_job_id"]:
                 target += f", креатив {view['creative_job_id']}"
+            if view.get("video_id"):
+                target += f", видео {view['video_id']}"
             await safe_edit(
                 cb, f"Директ, кабинет {view['account']}, {target}\n"
                     f"Действие: {view['action']}\n"
@@ -443,6 +447,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             if result.get("ad_draft_ready"):
                 detail = (f"Группа #{result['group_id']}, фраза и объявление #{result['ad_id']} сохранены. "
                           "Модерация и показы не запускались.")
+            if result.get("video_attached"):
+                detail = f"Видео прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("image_attached"):
                 detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("draft"):
@@ -567,9 +573,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             if "weekly_budget_minor" in evidence:
                 rubles, kopecks = divmod(evidence["weekly_budget_minor"], 100)
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
+            subject = (f"видео прикреплено к черновику объявления #{evidence['ad_id']}." if evidence.get("video_attached")
+                       else f"кампания #{evidence['campaign_id']} остановлена.{detail}")
             await safe_edit(
-                cb, f"Директ подтвердил: кампания #{evidence['campaign_id']} остановлена.{detail} "
-                    "Это сверка текущего состояния. Повторное действие не отправлялось.",
+                cb, f"Директ подтвердил: {subject} Это сверка текущего состояния. Повторное действие не отправлялось.",
                 reply_markup=_kb(period),
             )
         return True
@@ -600,7 +607,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             right = campaign_action_permission(row["action_type"])
             if (
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
-                and row["action_type"] in {"campaign_pause", "budget_change"}
+                and (row["action_type"] in {"campaign_pause", "budget_change"} or row.get("video_reconciliation"))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
                 keyboard.inline_keyboard.insert(0, [

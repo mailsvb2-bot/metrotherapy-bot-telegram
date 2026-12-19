@@ -93,6 +93,7 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
             "/creative_video — создать видео по описанию",
             "/creative_status — проверить готовность по номеру задачи",
             "/creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — оформить прикрепление готового изображения в Директе",
+            "/creative_attach_video ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ВИДЕО — оформить прикрепление подготовленного в Директе видео",
         ))
         if status["visual_creative_studio_enabled"]:
             lines.extend((
@@ -294,6 +295,32 @@ async def creative_attach(message: Message) -> None:
         await message.answer(str(exc))
         return
     await message.answer(f"Заявка #{row['id']} на прикрепление. Изображение не отправлено в Директ.")
+
+
+@router.message(Command("creative_attach_video"))
+async def creative_attach_video(message: Message) -> None:
+    from services.growth_apply_gateway import create_campaign_change
+    from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private":
+        return
+    if not _can_use_visual_creatives(uid):
+        await message.answer("Недоступно.")
+        return
+    parts = _command_payload(message).split()
+    if len(parts) != 3:
+        await message.answer("Использование: /creative_attach_video ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ГОТОВОГО_ВИДЕО_ДИРЕКТА")
+        return
+    try:
+        row = await asyncio.to_thread(
+            create_campaign_change, action="creative_attach", campaign_id=bounded_int(parts[0]), actor=uid,
+            submission_id=f"creative-video:{message.message_id}", ad_id=bounded_int(parts[1]), video_id=parts[2],
+        )
+    except (PermissionError, ValueError, CampaignUnconfirmed) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"Заявка #{row['id']} на прикрепление видео. Объявление не менялось.")
 
 
 @router.message(Command("creative_concepts"))

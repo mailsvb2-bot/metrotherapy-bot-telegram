@@ -1174,3 +1174,140 @@ async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_pro
         assert calls.count("moderate") == 1 and "resume" not in calls
         await admin_inline.admin_gate(cb, state)
         assert "устарела" in answer.await_args.args[1]
+
+
+@pytest.mark.parametrize("kind", ["approved", "pending_video", "foreign_video", "existing_video",
+                                  "lost_update_reply", "wrong_update", "changed_before_moderation"])
+def test_ready_video_attachment_and_moderation_share_review_gateway(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT")
+    original = direct.requests.post
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None,
+            "VideoExtensions": {"Items": [{"CreativeId": 123}]} if kind == "existing_video" else None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+
+    def fixture(url, *, json, **kwargs):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        calls.append(method + " " + url.rsplit("/", 1)[-1])
+        if url.endswith("/advideos"):
+            assert method == "get" and json["params"]["SelectionCriteria"]["Ids"] == ["ready-video"]
+            data = {"AdVideos": [{"Id": "foreign-video" if kind == "foreign_video" else "ready-video",
+                                   "Status": "CONVERTING" if kind == "pending_video" else "READY"}]}
+        elif url.endswith("/creatives"):
+            assert method == "add"
+            assert json["params"] == {"Creatives": [{"VideoExtensionCreative": {"VideoId": "ready-video"}}]}
+            data = {"AddResults": [{"Id": 311}]}
+        elif url.endswith("/adgroups"):
+            assert method == "get"
+            data = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            assert method == "get"
+            data = {"Keywords": [phrase]}
+        elif method == "update":
+            assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"VideoExtensionIds": {"Items": [311]}}}]}
+            copy["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
+            if kind == "lost_update_reply":
+                raise requests.Timeout("mock: response lost after video attachment")
+            data = {"UpdateResults": [{"Id": 29 if kind == "wrong_update" else 27}]}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            data = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert method == "get" and "VideoExtensions" in json["params"]["ResponsiveAdFieldNames"]
+            data = {"Ads": [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+
+    def request_video():
+        return gateway.create_campaign_change(
+            action="creative_attach", campaign_id=765, actor=1, ad_id=27, video_id="ready-video",
+        )
+
+    if kind in {"pending_video", "foreign_video"}:
+        with pytest.raises(direct.CampaignBlocked, match="готовность"):
+            request_video()
+        assert calls == ["get advideos"] and gateway.apply_gateway_snapshot()["latest"] == []
+        return
+    row = _approve(request_video())
+    assert calls == ["get advideos"]
+    assert gateway.preview_campaign_execution(request_id=row["id"], actor=1)["video_id"] == "ready-video"
+    evidence = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind == "existing_video":
+        assert evidence["status"] == "blocked" and "add creatives" not in calls
+        return
+    if kind in {"lost_update_reply", "wrong_update"}:
+        assert evidence["status"] == "unknown"
+        assert calls.count("update ads") == calls.count("add creatives") == 1
+        with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+            gateway.execute_campaign_change(request_id=row["id"], actor=1)
+        assert gateway.apply_gateway_snapshot()["latest"][0]["video_reconciliation"] is True
+        copy["VideoExtensions"] = None
+        with pytest.raises(direct.CampaignBlocked, match="не соответствует"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
+        reconciled = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+        assert reconciled["video_attached"] and reconciled["observed_only"]
+        assert calls.count("update ads") == calls.count("add creatives") == 1
+        return
+    assert evidence["status"] == "verified" and evidence["video_creative_id"] == 311
+    assert "moderate ads" not in calls
+    candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+    assert candidate["snapshot"]["video_creative_id"] == 311
+    submission = _approve(gateway.create_campaign_change(
+        action="campaign_launch", campaign_id=765, actor=1, ad_id=27, weekly_budget_minor=50000,
+        previous_weekly_minor=50000, reviewed_moderation=candidate,
+    ))
+    if kind == "changed_before_moderation":
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 999}]}
+    outcome = gateway.execute_campaign_change(request_id=submission["id"], actor=1)
+    if kind == "changed_before_moderation":
+        assert outcome["status"] == "blocked" and "moderate ads" not in calls
+    else:
+        assert outcome["moderation"] == "MODERATION"
+        assert calls.count("moderate ads") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["requested", "unready", "bad_args", "no_visual_right", "group"])
+async def test_video_request_is_private_and_never_mutates_from_command(test_provider, monkeypatch, kind):
+    from handlers import admin_visual_creatives
+
+    _, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setattr(admin_visual_creatives, "_can_use_visual_creatives", lambda uid: uid == 1 and kind != "no_visual_right")
+
+    def get_only(url, *, json, **_):
+        assert url.endswith("/advideos") and json["method"] == "get"
+        calls.append("get")
+        data = {"AdVideos": [{"Id": "ready-video", "Status": "NEW" if kind == "unready" else "READY"}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", get_only)
+    message = SimpleNamespace(
+        text="/creative_attach_video 765 27 ready-video" if kind != "bad_args" else "/creative_attach_video 765",
+        message_id=39, from_user=SimpleNamespace(id=1), answer=AsyncMock(),
+        chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
+    )
+    await admin_visual_creatives.creative_attach_video(message)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "requested":
+        assert "Объявление не менялось" in message.answer.await_args.args[0]
+        assert len(latest) == 1 and latest[0]["status"] == "pending_review"
+    elif kind == "group":
+        message.answer.assert_not_awaited()
+    else:
+        assert len(latest) == 0 and message.answer.await_count == 1
+    assert calls == (["get"] if kind in {"requested", "unready"} else [])
