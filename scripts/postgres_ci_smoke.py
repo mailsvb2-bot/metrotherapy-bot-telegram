@@ -5,6 +5,7 @@ import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -28,7 +29,7 @@ from services.payments.telegram_stars_refunds import (
     preview_stars_refund,
 )
 from services.practice_token_contract import package_by_id, telegram_stars_price
-from services.practice_tokens import get_wallet, grant_tokens_for_payment
+from services.practice_tokens import get_wallet, grant_tokens, grant_tokens_for_payment
 from services.schema import init_db
 
 
@@ -126,6 +127,64 @@ def _exercise_concurrent_payment_grant() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED concurrent payment provenance contract")
 
 
+def _exercise_concurrent_distinct_wallet_credits() -> None:
+    user_id = 9_500_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    suffix = uuid.uuid4().hex
+    provider = "postgres_ci"
+    payment_id = f"postgres-ci-wallet-payment-{suffix}"
+    manual_key = f"postgres-ci-wallet-manual-{suffix}"
+    package_id = "practice_start_7"
+    paid_tokens = package_by_id(package_id).tokens
+    ensure_account(user_id)
+    get_wallet(user_id)  # Test concurrent credits to an existing wallet, not first-time creation.
+    start = Barrier(3, timeout=15)
+
+    def pay() -> tuple[bool, int | None]:
+        start.wait()
+        inserted, _, ledger_id = grant_tokens_for_payment(
+            user_id=user_id, provider=provider, provider_payment_id=payment_id, package_id=package_id,
+        )
+        return inserted, ledger_id
+
+    def manual() -> tuple[bool, int | None]:
+        start.wait()
+        inserted, _, ledger_id = grant_tokens(
+            user_id, package_id=package_id, amount=4, idempotency_key=manual_key,
+        )
+        return inserted, ledger_id
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(manual), pool.submit(pay), pool.submit(pay)]
+        (manual_added, manual_id), *payments = [future.result() for future in futures]
+
+    if not manual_added or sum(added for added, _ in payments) != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet credit applied count")
+    payment_ledger_id = payments[0][1]
+    if payment_ledger_id is None or any(ledger_id != payment_ledger_id for _, ledger_id in payments):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet payment replay ledger")
+    total = 4 + paid_tokens
+    wallet = get_wallet(user_id)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, amount, balance_after FROM practice_ledger WHERE user_id=? ORDER BY id", (wallet.user_id,),
+        ).fetchall()
+        lots = conn.execute(
+            "SELECT granted_tokens FROM practice_token_lots WHERE user_id=?", (wallet.user_id,),
+        ).fetchall()
+        receipt = conn.execute(
+            "SELECT ledger_id, tokens_granted FROM payment_token_grants WHERE provider=? AND provider_payment_id=?",
+            (provider, payment_id),
+        ).fetchone()
+    if wallet.available_tokens != total or sorted(row["granted_tokens"] for row in lots) != sorted((4, paid_tokens)):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet balance and lots")
+    if len(rows) != 2 or {row["id"]: row["amount"] for row in rows} != {manual_id: 4, payment_ledger_id: paid_tokens}:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet ledger amounts")
+    if rows[0]["balance_after"] != rows[0]["amount"] or rows[1]["balance_after"] != total:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet ledger running balance")
+    if not receipt or (receipt["ledger_id"], receipt["tokens_granted"]) != (payment_ledger_id, paid_tokens):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED mixed wallet receipt")
+
+
 def _exercise_payment_retry_claim_concurrency() -> None:
     payment_id = f"postgres-ci-payment-retry-{uuid.uuid4().hex}"
     payload = {
@@ -200,6 +259,7 @@ def main() -> int:
     _, charge_id = _exercise_payment_and_refund()
     _assert_ledgers(charge_id)
     _exercise_concurrent_payment_grant()
+    _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
