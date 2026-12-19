@@ -419,7 +419,7 @@ def build_growth_action_card_report(period: str = "today", card_id: str | None =
     return format_growth_action_card(find_growth_action_card(cards, card_id), period=period_value)
 
 
-def build_provider_campaign_report(*, campaign_id: int, staff_id: int, days: int = 7) -> str:
+def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
     """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
     from zoneinfo import ZoneInfo
 
@@ -439,7 +439,12 @@ def build_provider_campaign_report(*, campaign_id: int, staff_id: int, days: int
         raise CampaignBlocked("Выберите 1, 7 или 30 завершённых дней.")
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     since, until = today - timedelta(days=days), today - timedelta(days=1)
-    report = YandexCampaigns.from_env().results(campaign_id, since, until)
+    cabinet = YandexCampaigns.from_env()
+    if campaign_id is None:
+        if len(cabinet.allowed_ids) != 1:
+            raise CampaignBlocked("Настроено несколько кампаний. Выберите ID: /ad_results ID [1|7|30].")
+        campaign_id, = cabinet.allowed_ids
+    report = cabinet.results(campaign_id, since, until)
     if not report["row_count"]:
         return (f"Яндекс Директ · кампания #{campaign_id}\n"
                 f"Период (МСК): {since} — {until}\n"

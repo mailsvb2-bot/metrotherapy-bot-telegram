@@ -186,6 +186,8 @@ def _home_row() -> list[InlineKeyboardButton]:
 def _kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="report")
     rows.extend(_growth_nav(active)[:3])
+    rows.append([InlineKeyboardButton(text="📊 Фактические расходы · Директ",
+                                      callback_data="admin:growth:autopilot:direct:7")])
     rows.append([InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")])
     rows.append([InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")])
     rows.append(_home_row())
@@ -462,6 +464,24 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data == _CAMPAIGN_CANCEL:
         await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
         await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
+        return True
+    if data.startswith("admin:growth:autopilot:direct:"):
+        from services.growth_autopilot import build_provider_campaign_report
+        from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+        days = data.rsplit(":", 1)[-1]
+        if days not in {"1", "7", "30"}:
+            await safe_answer_callback(cb, "Выберите 1, 7 или 30 завершённых дней.", show_alert=True)
+            return True
+        try:
+            text = await asyncio.to_thread(build_provider_campaign_report, staff_id=ctx.uid, days=int(days))
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+        rows = [[InlineKeyboardButton(text=f"{n} дн.", callback_data=f"admin:growth:autopilot:direct:{n}")
+                 for n in (1, 7, 30)]]
+        rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot",
+                                          callback_data="admin:growth:autopilot:report:today")])
+        await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission

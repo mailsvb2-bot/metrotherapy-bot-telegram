@@ -685,3 +685,46 @@ def test_ad_draft_declines_worldwide_targeting_and_landing_switch(test_provider,
     with pytest.raises(direct.CampaignBlocked, match="Страница объявления изменилась"):
         gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["confirmed", "empty", "unavailable", "multiple", "invalid"])
+async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, monkeypatch, kind):
+    _, calls = test_provider
+    original = direct.requests.post
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручная оценка: 999 ₽")
+
+    def reports(url, **kwargs):
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        calls.append("reports")
+        assert kwargs["json"]["params"]["SelectionCriteria"]["Filter"][0]["Values"] == ["765"]
+        content = b"CampaignId\tImpressions\tClicks\tCost\n"
+        if kind == "confirmed":
+            content += b"765\t0\t0\t0.00\n"
+        return SimpleNamespace(status_code=202 if kind == "unavailable" else 200, content=content)
+
+    monkeypatch.setattr(direct.requests, "post", reports)
+    if kind == "multiple":
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    cb = SimpleNamespace(data="admin:growth:autopilot:report:today")
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if "Фактические расходы" in b.text)
+    assert calls == []
+    cb.data = button.callback_data if kind != "invalid" else "admin:growth:autopilot:direct:100"
+    await growth_autopilot.run(cb, None, ctx, None)
+    if kind == "invalid":
+        assert "1, 7 или 30" in answer.await_args.args[1] and calls == []
+    else:
+        text = edit.await_args.args[1]
+        assert "999" not in text
+        expected = {"confirmed": "0.00 ₽", "empty": "не подтверждены",
+                    "unavailable": "ещё готовит", "multiple": "Выберите ID"}
+        assert expected[kind] in text
+        assert calls == ([] if kind == "multiple" else ["get", "reports"])
