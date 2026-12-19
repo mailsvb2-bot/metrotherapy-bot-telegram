@@ -346,6 +346,18 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor} if action != "campaign_pause" else {})}
 
+    def moderation_candidate(self, campaign_id: int) -> dict[str, Any]:
+        before = self.read(campaign_id)
+        cap = self._budget_minor(before)
+        self._check_budget(before, cap, cap, expected_state="OFF")
+        if before.get("Status") != "DRAFT":
+            raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
+        ad_id = bounded_int(self._single_ad(campaign_id, None)["Id"])
+        snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before)
+        name = before.get("Name")
+        return {"account": self.account, "campaign_id": campaign_id, "ad_id": ad_id, "weekly_budget_minor": cap,
+                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "", "snapshot": snapshot}
+
     def moderation_snapshot(
         self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -381,6 +393,8 @@ class YandexCampaigns:
         creative = ad.get("ResponsiveAd")
         if not isinstance(creative, dict) or creative.get("Href") != direct_landing_url() or "AdImages" not in creative:
             raise CampaignBlocked("Страница или изображения объявления не подтверждены.")
+        if "VideoExtensions" not in creative or creative["VideoExtensions"] not in (None, {"Items": []}):
+            raise CampaignBlocked("Видео в объявлении не подтверждено этим контуром согласования.")
         title = self._single_copy(creative.get("Titles"), "Title")
         text = self._single_copy(creative.get("Texts"), "Text")
         images = creative["AdImages"]
@@ -589,16 +603,16 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "ad_id": ad_id, "image_hash": image_hash,
                 "image_attached": True, "changed": True}
 
-    def _single_ad(self, campaign_id: int, ad_id: int, *, with_copy: bool = False) -> dict[str, Any]:
+    def _single_ad(self, campaign_id: int, ad_id: int | None, *, with_copy: bool = False) -> dict[str, Any]:
         result = self._call("get", {
             "SelectionCriteria": {"CampaignIds": [campaign_id]},
             "FieldNames": ["Id", "CampaignId", "AdGroupId", "Type", "State", "Status"],
-            "ResponsiveAdFieldNames": ["AdImages", "Titles", "Texts", "Href"] if with_copy else ["AdImages"], "Page": {"Limit": 2},
+            "ResponsiveAdFieldNames": ["AdImages", "Titles", "Texts", "Href", "VideoExtensions"] if with_copy else ["AdImages"], "Page": {"Limit": 2},
         }, endpoint=_ADS_ENDPOINT)
         rows = result.get("Ads")
         if (result.get("LimitedBy") is not None or not isinstance(rows, list) or len(rows) != 1
                 or not isinstance(rows[0], dict) or type(rows[0].get("Id")) is not int
-                or rows[0]["Id"] != ad_id or type(rows[0].get("CampaignId")) is not int
+                or (ad_id is not None and rows[0]["Id"] != ad_id) or type(rows[0].get("CampaignId")) is not int
                 or rows[0]["CampaignId"] != campaign_id):
             raise CampaignBlocked("Первая отправка требует ровно одно указанное объявление в кампании.")
         return rows[0]

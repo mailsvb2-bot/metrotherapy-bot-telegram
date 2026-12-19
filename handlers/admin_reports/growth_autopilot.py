@@ -577,6 +577,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         from handlers.admin_campaign_draft import run as run_draft
 
         return await run_draft(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:launch:"):
+        from handlers.admin_campaign_launch import run as run_launch
+
+        return await run_launch(cb, state, ctx)
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 
@@ -586,6 +590,11 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         if ctx.is_superadmin or create_perm in (ctx.allowed_perms or set()):
             keyboard.inline_keyboard.insert(0, [
                 InlineKeyboardButton(text="Новый черновик Директа", callback_data="admin:growth:autopilot:draft:start")
+            ])
+        launch_perm = campaign_action_permission("campaign_launch")
+        if ctx.is_superadmin or launch_perm in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Заявка на модерацию", callback_data="admin:growth:autopilot:launch:list:0")
             ])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])

@@ -418,11 +418,36 @@ def require_campaign_operator(user_id: int, action: str) -> None:
         raise PermissionError("Нет права на это рекламное действие.")
 
 
+def _require_moderation_policy() -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    policy = current_apply_policy()
+    if policy.kill_switch_enabled or not policy.allow_campaign_launch:
+        raise CampaignBlocked("Отправка на модерацию отключена.")
+
+
+def list_moderation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "campaign_launch")
+    _require_moderation_policy()
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise ValueError("Некорректная страница списка кампаний.")
+    return _campaign_adapter().campaign_choices(offset)
+
+
+def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    require_campaign_operator(actor, "campaign_launch")
+    _require_moderation_policy()
+    return _campaign_adapter().moderation_candidate(bounded_int(campaign_id))
+
+
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
     previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
     ad_draft: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
+    reviewed_moderation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -467,11 +492,17 @@ def create_campaign_change(
         payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
                        delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
     if action == "campaign_launch":
-        policy = current_apply_policy()
-        if policy.kill_switch_enabled or not policy.allow_campaign_launch:
-            raise CampaignBlocked("Отправка на модерацию отключена.")
+        _require_moderation_policy()
         payload["ad_id"] = bounded_int(ad_id)
-        payload.update(adapter.moderation_snapshot(campaign_id, payload["ad_id"], after))
+        if reviewed_moderation is not None and (
+            reviewed_moderation.get("account") != adapter.account or reviewed_moderation.get("campaign_id") != campaign_id
+            or reviewed_moderation.get("ad_id") != payload["ad_id"] or reviewed_moderation.get("weekly_budget_minor") != after
+        ):
+            raise CampaignBlocked("Кабинет, объявление или лимит изменились. Откройте проверку заново.")
+        snapshot = adapter.moderation_snapshot(campaign_id, payload["ad_id"], after)
+        if reviewed_moderation is not None and reviewed_moderation.get("snapshot") != snapshot:
+            raise CampaignBlocked("Черновик изменился после предпросмотра. Откройте проверку заново.")
+        payload.update(snapshot)
         payload["moderation_review"] = "bound_v1"
     return create_apply_request(
         action_type=action, target_platform="yandex_direct", target_ref=str(campaign_id),

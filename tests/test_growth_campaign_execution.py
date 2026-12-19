@@ -333,7 +333,7 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
 
 
 @pytest.mark.parametrize("drift", [
-    None, "second_ad", "headline", "region", "bid", "image", "landing", "retargeting", "keyword_inventory",
+    None, "second_ad", "headline", "region", "bid", "image", "video", "missing_video_field", "landing", "retargeting", "keyword_inventory",
     "empty_copy", "invalid_bid", "foreign_ad_type", "invalid_image", "campaign_state", "legacy_approval",
 ])
 def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_provider, monkeypatch, drift):
@@ -343,7 +343,7 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
     state.update(State="OFF", Status="DRAFT")
     campaign_call = direct.requests.post
     copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
-            "Href": "https://metrotherapy.ru/listen", "AdImages": None}
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
     ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
           "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
     inventory = [ad]
@@ -393,6 +393,10 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
         copy["Titles"] = [{"Title": "Другой текст"}]
     elif drift == "image":
         copy["AdImages"] = {"Items": [{"ImageHash": "another-image"}]}
+    elif drift == "video":
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 312}]}
+    elif drift == "missing_video_field":
+        del copy["VideoExtensions"]
     elif drift == "region":
         group["RegionIds"] = [5]
     elif drift == "bid":
@@ -1054,3 +1058,119 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
         assert "Только подтверждённая часть" in text and "2.00 ₽" in text and "1 из 2" in text
     elif kind == "none":
         assert ": 0.00 ₽" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approved", "changed_copy", "changed_budget", "stale", "group", "revoked",
+                                  "different_account", "policy_off", "multiple_ads", "cancel", "unknown_callback"])
+async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_launch as launch, admin_inline
+
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "false" if kind == "policy_off" else "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    original = direct.requests.post
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+
+    def fixture(url, *, json, **kwargs):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            if json["params"]["FieldNames"] == ["Id", "Name"]:
+                calls.append("list")
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                return SimpleNamespace(status_code=200, json=lambda: {"result": {
+                    "Campaigns": [{"Id": 765, "Name": campaign["Name"]}],
+                }})
+            return original(url, json=json, **kwargs)
+        calls.append(method)
+        if url.endswith("/adgroups"):
+            assert method == "get"
+            data = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            assert method == "get"
+            data = {"Keywords": [phrase]}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            data = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert method == "get" and url.endswith("/ads")
+            data = {"Ads": [ad, {**ad, "Id": 28}] if kind == "multiple_ads" else [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(launch, "safe_edit", edit)
+    monkeypatch.setattr(launch, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_launch")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private")))
+    await admin_inline.admin_gate(cb, state)
+    entry = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                 for b in row if b.text == "Заявка на модерацию")
+    assert calls == []
+    cb.data = entry.callback_data if kind != "unknown_callback" else f"{launch.PREFIX}:unknown"
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"policy_off", "unknown_callback", "group"}:
+        assert calls == [] and answer.await_count == 1
+        return
+
+    target = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert "Метротерапия · декабрь" in target.text and calls == ["list"]
+    cb.data = target.callback_data
+    await admin_inline.admin_gate(cb, state)
+    if kind == "multiple_ads":
+        assert "ровно одно" in answer.await_args.args[1] and gateway.apply_gateway_snapshot()["latest"] == []
+        return
+    assert "500.00 ₽" in edit.await_args.args[1] and "Спокойный вечер" in edit.await_args.args[1]
+    assert "может начать показы" in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and "moderate" not in calls
+    markup = edit.await_args.kwargs["reply_markup"]
+    cb.data = next(b.callback_data for row in markup.inline_keyboard for b in row
+                   if b.text == ("Отмена" if kind == "cancel" else "Подать заявку"))
+    assert len(cb.data.encode()) <= 64
+    if kind == "changed_copy":
+        copy["Titles"] = [{"Title": "Другой текст"}]
+    elif kind == "changed_budget":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 550_000_000
+    elif kind == "stale":
+        monkeypatch.setattr(launch, "time", lambda: 10**12)
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "different_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-cabinet")
+
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    assert "moderate" not in calls
+    if kind == "cancel":
+        assert latest == [] and "отменена" in edit.await_args.args[1]
+    elif kind != "approved":
+        assert latest == [] and answer.await_count == 1
+    else:
+        assert len(latest) == 1 and latest[0]["status"] == "pending_review"
+        request = latest[0]
+        with pytest.raises(direct.CampaignBlocked, match="согласование отсутствует"):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        _approve(request)
+        assert "moderate" not in calls
+        result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        assert result["moderation"] == "MODERATION"
+        assert calls.count("moderate") == 1 and "resume" not in calls
+        await admin_inline.admin_gate(cb, state)
+        assert "устарела" in answer.await_args.args[1]
