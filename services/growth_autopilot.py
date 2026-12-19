@@ -419,13 +419,9 @@ def build_growth_action_card_report(period: str = "today", card_id: str | None =
     return format_growth_action_card(find_growth_action_card(cards, card_id), period=period_value)
 
 
-def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
-    """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
-    from zoneinfo import ZoneInfo
-
+def _require_provider_report(staff_id: int) -> None:
     from services.admin import is_superadmin, staff_roles
     from services.admin_permissions import admin_callback_allowed, get_allowed_perms
-    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns
 
     owner = is_superadmin(staff_id)
     if not admin_callback_allowed(
@@ -435,6 +431,24 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         allowed_perms=None if owner else get_allowed_perms(staff_id),
     ):
         raise PermissionError("Нет доступа к рекламным отчётам.")
+
+
+def list_provider_report_campaigns(*, staff_id: int, offset: int = 0) -> tuple[list[tuple[int, str]], bool]:
+    from services.growth_yandex_campaigns import YandexCampaigns
+
+    _require_provider_report(staff_id)
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise ValueError("Некорректная страница списка кампаний.")
+    return YandexCampaigns.from_env().campaign_choices(offset)
+
+
+def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
+    """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
+    from zoneinfo import ZoneInfo
+
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, YandexCampaigns
+
+    _require_provider_report(staff_id)
     if type(days) is not int or days not in {1, 7, 30}:
         raise CampaignBlocked("Выберите 1, 7 или 30 завершённых дней.")
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
@@ -442,7 +456,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
     cabinet = YandexCampaigns.from_env()
     if campaign_id is None:
         if len(cabinet.allowed_ids) != 1:
-            raise CampaignBlocked("Настроено несколько кампаний. Выберите ID: /ad_results ID [1|7|30].")
+            raise CampaignSelectionRequired("Выберите кампанию.")
         campaign_id, = cabinet.allowed_ids
     report = cabinet.results(campaign_id, since, until)
     if not report["row_count"]:

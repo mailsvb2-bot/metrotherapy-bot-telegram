@@ -699,6 +699,13 @@ async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, m
     monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручная оценка: 999 ₽")
 
     def reports(url, **kwargs):
+        params = kwargs["json"]["params"]
+        if params.get("FieldNames") == ["Id", "Name"]:
+            calls.append("campaign_choices")
+            assert set(params["SelectionCriteria"]["Ids"]) == {765, 766}
+            return SimpleNamespace(status_code=200, json=lambda: {
+                "result": {"Campaigns": [{"Id": 766, "Name": "Демо"}, {"Id": 765, "Name": "Основная кампания"}]},
+            })
         if not url.endswith("/reports"):
             return original(url, **kwargs)
         calls.append("reports")
@@ -725,6 +732,48 @@ async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, m
         text = edit.await_args.args[1]
         assert "999" not in text
         expected = {"confirmed": "0.00 ₽", "empty": "не подтверждены",
-                    "unavailable": "ещё готовит", "multiple": "Выберите ID"}
+                    "unavailable": "ещё готовит", "multiple": "Выберите кампанию"}
         assert expected[kind] in text
-        assert calls == ([] if kind == "multiple" else ["get", "reports"])
+        assert calls == (["campaign_choices"] if kind == "multiple" else ["get", "reports"])
+    if kind == "multiple":
+        chosen = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in row if "Основная кампания" in b.text)
+        cb.data = chosen.callback_data
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert calls == ["campaign_choices", "get", "reports"]
+        assert "кампания #765" in edit.await_args.args[1]
+        one_day = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in row if b.text == "1 дн.")
+        assert one_day.callback_data.endswith(":1:765")
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766")
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "не входит в список" in edit.await_args.args[1]
+        assert calls == ["campaign_choices", "get", "reports"]
+
+
+@pytest.mark.parametrize("kind", ["ordered", "foreign", "duplicate", "empty", "limit", "malformed"])
+def test_direct_chooser_bounds_provider_results(monkeypatch, kind):
+    adapter = direct.YandexCampaigns("test", "unused", frozenset(range(100, 112)), 1)
+    assert adapter.campaign_choices(16) == ([], False)
+    rows = [{"Id": 102, "Name": "   Основная   "}, {"Id": 101, "Name": "Резерв"}]
+    if kind == "foreign":
+        rows[1] = {"Id": 999, "Name": "Не из этого списка"}
+    elif kind == "duplicate":
+        rows[1] = rows[0]
+    elif kind == "empty":
+        rows = []
+    elif kind == "malformed":
+        rows[0] = None
+
+    def fake_call(self, method, params):
+        assert self is adapter and method == "get"
+        assert params["SelectionCriteria"]["Ids"] == list(range(100, 108))
+        return {"Campaigns": rows, **({"LimitedBy": 2} if kind == "limit" else {})}
+
+    monkeypatch.setattr(direct.YandexCampaigns, "_call", fake_call)
+    if kind in {"foreign", "duplicate", "limit", "malformed"}:
+        with pytest.raises(direct.CampaignUnconfirmed):
+            adapter.campaign_choices(0)
+    else:
+        expected = [] if kind == "empty" else [(101, "Резерв"), (102, "Основная")]
+        assert adapter.campaign_choices(0) == (expected, True)

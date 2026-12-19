@@ -454,6 +454,68 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
     return True
 
 
+_DIRECT_REPORT = "admin:growth:autopilot:direct"
+_DIRECT_REPORT_BACK = "admin:growth:autopilot:report:today"
+
+
+def _direct_report_button(text: str, suffix: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=f"{_DIRECT_REPORT}:{suffix}")
+
+
+async def _show_direct_choices(
+    cb: CallbackQuery, ctx: AdminCtx, days: str, offset: int,
+) -> None:
+    from services.growth_autopilot import list_provider_report_campaigns
+    from services.growth_yandex_campaigns import CampaignUnconfirmed
+
+    rows = []
+    try:
+        choices, has_next = await asyncio.to_thread(list_provider_report_campaigns, staff_id=ctx.uid, offset=offset)
+        rows = [[_direct_report_button(f"{name or 'Без названия'} · #{campaign_id}", f"{days}:{campaign_id}")]
+                for campaign_id, name in choices]
+        text = f"Выберите кампанию Директа · {days} дн." if choices else "На этой странице нет доступных кампаний."
+        pages = []
+        if offset:
+            pages.append(_direct_report_button("← Назад", f"list:{days}:{offset - 8}"))
+        if has_next:
+            pages.append(_direct_report_button("Далее →", f"list:{days}:{offset + 8}"))
+        if pages:
+            rows.append(pages)
+    except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
+        text = str(exc)
+    rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+    await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_autopilot import build_provider_campaign_report
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, CampaignUnconfirmed, bounded_int
+
+    parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
+    if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():
+        await _show_direct_choices(cb, ctx, parts[1], int(parts[2]))
+        return True
+    days = parts[0]
+    if len(parts) > 2 or days not in {"1", "7", "30"}:
+        await safe_answer_callback(cb, "Выберите 1, 7 или 30 завершённых дней.", show_alert=True)
+        return True
+    campaign_id = None
+    try:
+        campaign_id = bounded_int(parts[1]) if len(parts) == 2 else None
+        text = await asyncio.to_thread(build_provider_campaign_report, staff_id=ctx.uid, days=int(days), campaign_id=campaign_id)
+    except CampaignSelectionRequired:
+        await _show_direct_choices(cb, ctx, days, 0)
+        return True
+    except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+        text = str(exc)
+    rows = [[_direct_report_button(f"{n} дн.", f"{n}:{campaign_id}" if campaign_id else str(n)) for n in (1, 7, 30)]]
+    if campaign_id:
+        rows.append([_direct_report_button("Выбрать другую кампанию", f"list:{days}:0")])
+    rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+    await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    return True
+
+
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     del log
     data = str(getattr(cb, "data", "") or "")
@@ -465,24 +527,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
         await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
         return True
-    if data.startswith("admin:growth:autopilot:direct:"):
-        from services.growth_autopilot import build_provider_campaign_report
-        from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
-
-        days = data.rsplit(":", 1)[-1]
-        if days not in {"1", "7", "30"}:
-            await safe_answer_callback(cb, "Выберите 1, 7 или 30 завершённых дней.", show_alert=True)
-            return True
-        try:
-            text = await asyncio.to_thread(build_provider_campaign_report, staff_id=ctx.uid, days=int(days))
-        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            text = str(exc)
-        rows = [[InlineKeyboardButton(text=f"{n} дн.", callback_data=f"admin:growth:autopilot:direct:{n}")
-                 for n in (1, 7, 30)]]
-        rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot",
-                                          callback_data="admin:growth:autopilot:report:today")])
-        await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-        return True
+    if data.startswith(_DIRECT_REPORT + ":"):
+        return await _show_direct_report(cb, ctx, data)
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 

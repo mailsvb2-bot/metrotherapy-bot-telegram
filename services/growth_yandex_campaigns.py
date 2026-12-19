@@ -32,6 +32,10 @@ class CampaignUnconfirmed(RuntimeError):
     """The provider did not return verifiable evidence. Never retry the mutation blindly."""
 
 
+class CampaignSelectionRequired(CampaignBlocked):
+    """The operator must pick one of the configured campaigns."""
+
+
 def bounded_int(value: Any) -> int:
     text = str(value or "")
     if not re.fullmatch(r"[1-9][0-9]{0,17}", text):
@@ -108,6 +112,27 @@ class YandexCampaigns:
     def read(self, campaign_id: int) -> dict[str, Any]:
         self.require_target(campaign_id)
         return self._read_campaign(campaign_id)
+
+    def campaign_choices(self, offset: int) -> tuple[list[tuple[int, str]], bool]:
+        page_size = 8
+        ids = sorted(self.allowed_ids)[offset:offset + page_size]
+        if not ids:
+            return [], False
+        result = self._call("get", {"SelectionCriteria": {"Ids": ids}, "FieldNames": ["Id", "Name"]})
+        rows = result.get("Campaigns")
+        if not isinstance(rows, list) or result.get("LimitedBy") is not None:
+            raise CampaignUnconfirmed("Список кампаний Директа не подтверждён.")
+        names: dict[int, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise CampaignUnconfirmed("Список кампаний Директа не подтверждён.")
+            campaign_id, name = row.get("Id"), row.get("Name")
+            if type(campaign_id) is not int or campaign_id not in ids or campaign_id in names or not isinstance(name, str):
+                raise CampaignUnconfirmed("Список кампаний Директа не подтверждён.")
+            names[campaign_id] = " ".join(name.split())[:50]
+        return [(campaign_id, names[campaign_id]) for campaign_id in ids if campaign_id in names], (
+            offset + page_size < len(self.allowed_ids)
+        )
 
     def _read_campaign(self, campaign_id: int) -> dict[str, Any]:
         result = self._call("get", {
