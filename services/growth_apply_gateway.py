@@ -660,6 +660,36 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
 
 
+def _check_monthly_spend_before_write(action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str) -> None:
+    """Optional account spend guard. It never replaces a provider-side hard limit."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+
+    if action not in {"campaign_launch", "campaign_resume", "budget_change"}:
+        return
+    budget = bounded_int(payload.get("weekly_budget_minor"))
+    if action == "budget_change" and budget <= bounded_int(payload.get("previous_weekly_minor")):
+        return
+    if not raw_threshold:
+        return
+    try:
+        threshold = bounded_int(raw_threshold)
+    except CampaignBlocked as exc:
+        raise CampaignBlocked("Некорректный месячный порог. Повышение расходов заблокировано.") from exc
+    checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    # Read through today, rather than only the finished days shown in the reporting screen.
+    try:
+        recorded, expected = adapter.monthly_spend(checked_day.replace(day=1), checked_day)
+    except (CampaignBlocked, CampaignUnconfirmed) as exc:
+        raise CampaignBlocked("Месячный расход Директа не подтверждён. Повышение расходов заблокировано.") from exc
+    if not expected or set(recorded) != set(expected):
+        raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
+    if sum(recorded.values()) + budget > threshold:
+        raise CampaignBlocked("Месячного порога не хватает на согласованный недельный лимит.")
+    if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
+        raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
+
+
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     """One explicit, durable attempt, separate from approval; never retry uncertain effects."""
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, CampaignVideoUnconfirmed, bounded_int
@@ -718,7 +748,15 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         elif request["action_type"] == "campaign_create":
             evidence = adapter.create_draft(request_id, payload, authorize=authorize)
         else:
-            evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize)
+            def authorize_provider_write() -> None:
+                authorize()
+                month_threshold = os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
+                _check_monthly_spend_before_write(request["action_type"], payload, adapter, month_threshold)
+                authorize()
+                if os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold:
+                    raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")
+
+            evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize_provider_write)
         status = "verified"
     except (CampaignBlocked, PermissionError) as exc:
         status, evidence = "blocked", {"reason": str(exc)}

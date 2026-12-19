@@ -1442,3 +1442,70 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         assert payload["ad_text"] == "Спокойный вечер"
         await admin_inline.admin_gate(cb, state)
         assert "устарела" in answer.await_args.args[1]
+
+
+@pytest.mark.parametrize("kind", ["within", "near", "incomplete", "empty", "unavailable", "invalid",
+                                  "changed_during_read", "midnight", "pause", "reduce", "increase"])
+def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatch, kind):
+    from datetime import date, datetime, timezone
+
+    campaign, calls = test_provider
+    action = {"pause": "campaign_pause", "reduce": "budget_change", "increase": "budget_change"}.get(kind, "campaign_resume")
+    campaign["State"] = "ON" if kind == "pause" else "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "invalid" if kind == "invalid" else "100000")
+    now = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)
+    clock = [now]
+    monkeypatch.setattr(gateway, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(review, "_utc_now", lambda: clock[0])
+    observations = []
+
+    def spend(self, since, until):
+        observations.append((since, until))
+        assert self.allowed_ids == frozenset({765})
+        if kind == "unavailable":
+            raise direct.CampaignUnconfirmed("mock report unavailable")
+        if kind == "changed_during_read":
+            monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "99000")
+        if kind == "midnight":
+            clock[0] = datetime(2026, 12, 20, 21, tzinfo=timezone.utc)
+        if kind in {"empty", "incomplete"}:
+            return {}, frozenset({765})
+        return {765: 50001 if kind == "near" else 45000 if kind == "increase" else 50000}, frozenset({765})
+
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", spend)
+    budget = {"reduce": 45000, "increase": 55000}.get(kind, 50000)
+    row = _approve(gateway.create_campaign_change(
+        action=action, campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=budget,
+    ))
+    assert observations == [] and calls == []
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind in {"pause", "reduce", "invalid"}:
+        assert observations == []
+    else:
+        assert observations == [(date(2026, 12, 1), date(2026, 12, 20))]
+    if kind in {"pause", "reduce", "within", "increase"}:
+        assert result["status"] == "verified"
+        assert calls == ["get", {"pause": "suspend", "reduce": "update", "increase": "update"}.get(kind, "resume"), "get"]
+    else:
+        assert result["status"] == "blocked" and calls == ["get"]
+        assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "blocked"
+
+
+def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeypatch):
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "60000")
+    fake_snapshot = {"ad_title": "Метротерапия", "ad_text": "Спокойный вечер"}
+
+    def snapshot(*args, **kwargs):
+        return fake_snapshot.copy()
+
+    monkeypatch.setattr(direct.YandexCampaigns, "moderation_snapshot", snapshot)
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_: ({765: 10001}, frozenset({765})))
+    state.update(State="OFF", Status="DRAFT")
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_launch", campaign_id=765, actor=1, ad_id=27, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "blocked" and "порога не хватает" in result["reason"]
+    assert calls == ["get"]
