@@ -188,6 +188,7 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows.extend(_growth_nav(active)[:3])
     rows.append([InlineKeyboardButton(text="📊 Фактические расходы · Директ",
                                       callback_data="admin:growth:autopilot:direct:7")])
+    rows.append([_direct_report_button("📊 Расход с начала месяца", "month")])
     rows.append([InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")])
     rows.append([InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")])
     rows.append(_home_row())
@@ -497,6 +498,17 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
 
     if not _private_callback(cb):
         await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+        return True
+    if data == f"{_DIRECT_REPORT}:month":
+        from services.growth_autopilot import build_provider_monthly_spend_report
+
+        try:
+            text = await asyncio.to_thread(build_provider_monthly_spend_report, staff_id=ctx.uid)
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK),
+        ]]))
         return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
     if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():

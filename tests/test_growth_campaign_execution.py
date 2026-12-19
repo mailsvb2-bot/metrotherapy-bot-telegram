@@ -983,3 +983,74 @@ async def test_draft_requires_current_right_private_chat_and_uncancelled_form(te
                                           answer=sent, reply_to_message=SimpleNamespace(message_id=100)), state)
     assert "Нет права" in sent.await_args.args[0]
     assert await state.get_state() is None and calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["reached", "partial", "none", "first_day", "waiting", "foreign", "duplicates",
+                                  "currency", "missing_campaign", "zero", "no_threshold", "bad_threshold"])
+async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zero(test_provider, monkeypatch, kind):
+    from datetime import datetime, timezone
+
+    found = []
+    first_day = datetime(2026, 12, 31, 21, tzinfo=timezone.utc)  # January 1 in Moscow
+    normal_day = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)  # December 20 in Moscow
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: first_day if kind == "first_day" else normal_day)
+    monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766,765")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {"no_threshold": "", "bad_threshold": "-1"}.get(kind, "1000"))
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручной расход 999 ₽")
+
+    def report(url, *, json, **_):
+        if url.endswith("/campaigns"):
+            found.append("get")
+            assert json == {"method": "get", "params": {"SelectionCriteria": {"Ids": [765, 766]}, "FieldNames": ["Id", "Currency"]}}
+            campaigns = [{"Id": 765, "Currency": "RUB"}, {"Id": 766, "Currency": "RUB"}]
+            if kind == "currency":
+                campaigns[1]["Currency"] = "USD"
+            if kind == "missing_campaign":
+                campaigns.pop()
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": campaigns}})
+        found.append("report")
+        assert url.endswith("/reports")
+        assert json["params"]["SelectionCriteria"] == {
+            "DateFrom": "2026-12-01", "DateTo": "2026-12-19",
+            "Filter": [{"Field": "CampaignId", "Operator": "IN", "Values": ["765", "766"]}],
+        }
+        assert json["params"]["IncludeVAT"] == json["params"]["IncludeSubscriptionDiscount"] == "YES"
+        body = {
+            "partial": b"765\t1\t1\t2.00\n",
+            "none": b"",
+            "foreign": b"999\t1\t1\t0.00\n",
+            "duplicates": b"765\t1\t1\t2.00\n765\t1\t1\t3.00\n",
+            "zero": b"765\t0\t0\t0.00\n766\t0\t0\t0.00\n",
+        }.get(kind, b"765\t10\t2\t9.01\n766\t8\t1\t1.03\n")
+        return SimpleNamespace(status_code=202 if kind == "waiting" else 200,
+                               content=b"CampaignId\tImpressions\tClicks\tCost\n" + body)
+
+    monkeypatch.setattr(direct.requests, "post", report)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    cb = SimpleNamespace(data="admin:growth:autopilot:report:today",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if "Расход с начала месяца" in b.text)
+    assert found == []
+    cb.data = button.callback_data
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    expected = {
+        "reached": "Порог уже достигнут", "partial": "нельзя определить", "none": "Расход не подтверждён",
+        "first_day": "ещё нет завершённых дней", "waiting": "ещё готовит", "foreign": "не подтверждены",
+        "duplicates": "не подтверждены", "currency": "подтвердить валюту", "missing_campaign": "Не подтверждён полный список",
+        "zero": "Расход по отчёту с НДС и с учётом абонемента: 0.00 ₽", "no_threshold": "Порог наблюдения не настроен",
+        "bad_threshold": "Порог наблюдения задан некорректно",
+    }
+    assert expected[kind].lower() in text.lower() and "999 ₽" not in text
+    assert found == ([] if kind == "first_day" else ["get"] if kind in {"currency", "missing_campaign"} else ["get", "report"])
+    if kind == "reached":
+        assert "10.04 ₽" in text
+    elif kind == "partial":
+        assert "Только подтверждённая часть" in text and "2.00 ₽" in text and "1 из 2" in text
+    elif kind == "none":
+        assert ": 0.00 ₽" not in text

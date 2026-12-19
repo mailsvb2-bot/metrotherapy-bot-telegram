@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal
+from hashlib import sha256
 from typing import Any, Callable
 
 import requests
@@ -198,17 +199,49 @@ class YandexCampaigns:
 
     def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)
-        if campaign.get("Currency") != "RUB" or not 0 <= (until - since).days <= 31:
-            raise CampaignBlocked("Отчёт поддерживает только рубли и период до 32 дней.")
+        if campaign.get("Currency") != "RUB":
+            raise CampaignBlocked("Отчёт поддерживает только рубли.")
+        totals = self._report_totals((campaign_id,), since, until).get(campaign_id)
+        return {**(totals or {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0}),
+                "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
+
+    def monthly_spend(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int]]:
+        ids = tuple(sorted(self.allowed_ids))
+        if not 1 <= len(ids) <= 50:
+            raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
+        result = self._call("get", {"SelectionCriteria": {"Ids": list(ids)}, "FieldNames": ["Id", "Currency"]})
+        rows = result.get("Campaigns")
+        if not isinstance(rows, list) or result.get("LimitedBy") is not None:
+            raise CampaignUnconfirmed("Не удалось подтвердить валюту всех кампаний.")
+        verified: set[int] = set()
+        for row in rows:
+            if (
+                not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] not in ids
+                or row["Id"] in verified or row.get("Currency") != "RUB"
+            ):
+                raise CampaignUnconfirmed("Не удалось подтвердить валюту всех кампаний.")
+            verified.add(row["Id"])
+        if verified != self.allowed_ids:
+            raise CampaignUnconfirmed("Не подтверждён полный список кампаний для отчёта.")
+        aggregates = self._report_totals(ids, since, until)
+        return {cid: totals["spend_minor"] for cid, totals in aggregates.items()}, self.allowed_ids
+
+    def _report_totals(
+        self, ids: tuple[int, ...], since: date, until: date,
+    ) -> dict[int, dict[str, int]]:
+        if not 0 <= (until - since).days <= 31:
+            raise CampaignBlocked("Отчёт поддерживает период до 32 дней.")
         fields = ["CampaignId", "Impressions", "Clicks", "Cost"]
+        valid_ids = {str(campaign_id): campaign_id for campaign_id in ids}
+        report_key = next(iter(valid_ids)) if len(ids) == 1 else sha256(",".join(valid_ids).encode()).hexdigest()[:20]
         try:
             response = requests.post(
                 _REPORTS_ENDPOINT,
                 json={"params": {
                     "SelectionCriteria": {"DateFrom": since.isoformat(), "DateTo": until.isoformat(),
                                           "Filter": [{"Field": "CampaignId", "Operator": "IN",
-                                                      "Values": [str(campaign_id)]}]},
-                    "FieldNames": fields, "ReportName": f"metro-{campaign_id}-{since}-{until}",
+                                                      "Values": list(valid_ids)}]},
+                    "FieldNames": fields, "ReportName": f"metro-{report_key}-{since}-{until}",
                     "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "DateRangeType": "CUSTOM_DATE",
                     "Format": "TSV", "IncludeVAT": "YES", "IncludeSubscriptionDiscount": "YES",
                 }},
@@ -229,10 +262,14 @@ class YandexCampaigns:
             rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
             if rows.fieldnames != fields:
                 raise ValueError("unexpected report header")
-            totals: dict[str, int] = {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0}
+            aggregates: dict[int, dict[str, int]] = {}
             for row in rows:
-                if None in row or any(value is None for value in row.values()) or row["CampaignId"] != str(campaign_id):
+                if None in row or any(value is None for value in row.values()) or row["CampaignId"] not in valid_ids:
                     raise ValueError("unexpected campaign")
+                campaign_id = valid_ids[row["CampaignId"]]
+                if len(ids) > 1 and campaign_id in aggregates:
+                    raise ValueError("duplicate campaign total")
+                totals = aggregates.setdefault(campaign_id, {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0})
                 if not all(re.fullmatch(r"[0-9]{1,18}", row[k]) for k in ("Impressions", "Clicks")):
                     raise ValueError("invalid counters")
                 if not re.fullmatch(r"[0-9]{1,15}(?:[.][0-9]{1,2})?", row["Cost"]):
@@ -241,7 +278,7 @@ class YandexCampaigns:
                 totals["impressions"] += int(row["Impressions"])
                 totals["clicks"] += int(row["Clicks"])
                 totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
-            return {**totals, "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
+            return aggregates
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
 
