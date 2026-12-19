@@ -270,17 +270,79 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor} if action != "campaign_pause" else {})}
 
+    def moderation_snapshot(
+        self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        before = self.read(campaign_id) if campaign is None else campaign
+        self._check_budget(before, cap, cap, expected_state="OFF")
+        if before.get("Status") != "DRAFT":
+            raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
+        ad = self._single_ad(campaign_id, ad_id, with_copy=True)
+        if ad.get("Type") != "RESPONSIVE_AD" or ad.get("State") != "OFF" or ad.get("Status") != "DRAFT":
+            raise CampaignBlocked("На согласование принимается только комбинаторный черновик.")
+        group_id = bounded_int(ad.get("AdGroupId"))
+        group = self._one_provider_row(self._call("get", {
+            "SelectionCriteria": {"CampaignIds": [campaign_id]},
+            "FieldNames": ["Id", "CampaignId", "RegionIds", "Type"],
+            "UnifiedAdGroupFieldNames": ["OfferRetargeting"], "Page": {"Limit": 2},
+        }, endpoint=_GROUPS_ENDPOINT), "AdGroups")
+        regions = group.get("RegionIds")
+        if (group.get("Id") != group_id or group.get("CampaignId") != campaign_id
+                or group.get("Type") != "UNIFIED_AD_GROUP"
+                or group.get("UnifiedAdGroup") != {"OfferRetargeting": "NO"}
+                or not isinstance(regions, list) or len(regions) != 1):
+            raise CampaignBlocked("Нужна одна согласуемая группа с одним регионом без ретаргетинга.")
+        phrase = self._one_provider_row(self._call("get", {
+            "SelectionCriteria": {"AdGroupIds": [group_id]},
+            "FieldNames": ["Id", "AdGroupId", "CampaignId", "Status", "Keyword", "Bid"],
+            "Page": {"Limit": 2},
+        }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
+        bid = phrase.get("Bid")
+        if (phrase.get("CampaignId") != campaign_id or phrase.get("AdGroupId") != group_id
+                or phrase.get("Status") != "DRAFT" or type(bid) is not int
+                or bid <= 0 or bid % _DIRECT_MINOR_RATIO or bid // _DIRECT_MINOR_RATIO > cap):
+            raise CampaignBlocked("Не подтверждена единственная ключевая фраза и её ставка.")
+        creative = ad.get("ResponsiveAd")
+        if not isinstance(creative, dict) or creative.get("Href") != direct_landing_url() or "AdImages" not in creative:
+            raise CampaignBlocked("Страница или изображения объявления не подтверждены.")
+        title = self._single_copy(creative.get("Titles"), "Title")
+        text = self._single_copy(creative.get("Texts"), "Text")
+        images = creative["AdImages"]
+        image_hash = ""
+        if images is not None:
+            rows = images.get("Items") if isinstance(images, dict) else None
+            if not isinstance(rows, list) or len(rows) > 1 or any(not isinstance(row, dict) for row in rows):
+                raise CampaignBlocked("Нужен черновик не более чем с одним изображением.")
+            if rows:
+                image_hash = rows[0].get("ImageHash")
+                if not isinstance(image_hash, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", image_hash):
+                    raise CampaignBlocked("Идентификатор изображения не подтверждён.")
+        snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
+                                     keyword=phrase.get("Keyword"), title=title, text=text)
+        if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
+            raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
+        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
+                "landing_url": creative["Href"], "image_hash": image_hash or "none"}
+
+    @staticmethod
+    def _single_copy(rows: Any, key: str) -> str:
+        if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                and isinstance(rows[0].get(key), str)):
+            return rows[0][key]
+        raise CampaignBlocked("Нужен один заголовок и один текст объявления.")
+
     def _submit_for_moderation(
         self, before: dict[str, Any], campaign_id: int, payload: dict[str, Any],
         authorize: Callable[[], None],
     ) -> dict[str, Any]:
         cap = bounded_int(payload.get("weekly_budget_minor"))
         ad_id = bounded_int(payload.get("ad_id"))
-        self._check_budget(before, cap, cap, expected_state="OFF")
-        if before.get("Status") != "DRAFT":
-            raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
-        if self._single_ad(campaign_id, ad_id).get("Status") != "DRAFT":
-            raise CampaignBlocked("Выбранное объявление уже не черновик.")
+        try:
+            snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=before)
+        except CampaignUnconfirmed as exc:
+            raise CampaignBlocked("Не удалось сверить согласованный черновик. Отправки не было.") from exc
+        if any(payload.get(key) != value for key, value in snapshot.items()):
+            raise CampaignBlocked("Черновик или настройки изменились. Нужно новое согласование.")
         authorize()
         reply = self._call("moderate", {"SelectionCriteria": {"Ids": [ad_id]}}, endpoint=_ADS_ENDPOINT)
         rows = reply.get("ModerateResults")

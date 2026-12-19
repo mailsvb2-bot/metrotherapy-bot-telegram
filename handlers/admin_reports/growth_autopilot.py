@@ -262,7 +262,7 @@ def _request_text(preview: dict[str, Any]) -> str:
         "Одобрение не отправляет запрос в рекламный кабинет.",
         *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
-        *([_prepared_ad_summary(payload)] if request.get("action_type") == "ad_draft_prepare" and payload.get("ad_title") else []),
+        *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
         *([f"Кабинет: {payload.get('account')}",
            f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
@@ -271,9 +271,11 @@ def _request_text(preview: dict[str, Any]) -> str:
 
 
 def _prepared_ad_summary(payload: dict[str, Any]) -> str:
+    image = payload.get("image_hash")
     return (f"Регион Директа: {payload['region_id']}; ставка: {payload['bid_minor']} коп.\n"
             f"Фраза: {payload['keyword']}\nЗаголовок: {payload['ad_title']}\n"
-            f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}")
+            f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}"
+            + (f"\nИзображение Директа: {image if image != 'none' else 'нет'}" if image else ""))
 
 
 def _request_kb(

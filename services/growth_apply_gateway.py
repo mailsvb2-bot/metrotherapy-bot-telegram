@@ -467,7 +467,12 @@ def create_campaign_change(
         payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
                        delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
     if action == "campaign_launch":
+        policy = current_apply_policy()
+        if policy.kill_switch_enabled or not policy.allow_campaign_launch:
+            raise CampaignBlocked("Отправка на модерацию отключена.")
         payload["ad_id"] = bounded_int(ad_id)
+        payload.update(adapter.moderation_snapshot(campaign_id, payload["ad_id"], after))
+        payload["moderation_review"] = "bound_v1"
     return create_apply_request(
         action_type=action, target_platform="yandex_direct", target_ref=str(campaign_id),
         payload=payload, requested_by=actor,
@@ -496,6 +501,8 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     payload = json.loads(request["payload_json"])
     if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_weekly_v2":
         raise CampaignBlocked("Старая заявка не привязана к рекламному кабинету.")
+    if action == "campaign_launch" and payload.get("moderation_review") != "bound_v1":
+        raise CampaignBlocked("Старая заявка не содержит согласованного снимка объявления.")
     # Revalidate the actual budget rather than trusting deltas from a record.
     if action == "budget_change":
         before = bounded_int(payload.get("previous_weekly_minor"))
@@ -544,7 +551,7 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "weekly_budget_minor": payload.get("weekly_budget_minor"),
             "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
             "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id"),
-            "ad_draft": payload if request["action_type"] == "ad_draft_prepare" else None}
+            "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:

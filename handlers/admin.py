@@ -60,7 +60,7 @@ async def users(message: Message):
 async def ad_request_cmd(message: Message) -> None:
     """Create a review request through the existing guarded gateway."""
     from services.growth_apply_gateway import create_campaign_change
-    from services.growth_yandex_campaigns import bounded_int
+    from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
 
     uid = _message_user_id(message)
     if uid is None or message.chat.type != "private":
@@ -106,7 +106,7 @@ async def ad_request_cmd(message: Message) -> None:
     except PermissionError:
         await message.answer("Нет права на это рекламное действие.")
         return
-    except ValueError as exc:
+    except (ValueError, CampaignUnconfirmed) as exc:
         await message.answer(str(exc))
         return
     await message.answer(f"Заявка #{row['id']}. Статус: {row['status']}. Команда не выполняет действие в кабинете.")

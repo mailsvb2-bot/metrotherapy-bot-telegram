@@ -283,23 +283,44 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
         gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
 
 
-def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_provider, monkeypatch):
+@pytest.mark.parametrize("drift", [
+    None, "second_ad", "headline", "region", "bid", "image", "landing", "retargeting", "keyword_inventory",
+    "empty_copy", "invalid_bid", "foreign_ad_type", "invalid_image", "campaign_state", "legacy_approval",
+])
+def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_provider, monkeypatch, drift):
     state, calls = test_provider
     monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
     state.update(State="OFF", Status="DRAFT")
     campaign_call = direct.requests.post
-    ad = {"Id": 27, "CampaignId": 765, "Status": "DRAFT"}
-    inventory = [ad, {"Id": 28, "CampaignId": 765, "Status": "DRAFT"}]
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    inventory = [ad]
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
 
     def fixture(url, *, json, **kwargs):
         if url.endswith("/campaigns"):
             return campaign_call(url, json=json, **kwargs)
-        assert url.endswith("/ads")
-        if json["method"] == "get":
+        if url.endswith("/keywords"):
+            assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"AdGroupIds": [25]}
+            calls.append("get keywords")
+            result = {"Keywords": [phrase] * (2 if drift == "keyword_inventory" and "change" in calls else 1)}
+        elif url.endswith("/adgroups"):
+            assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"CampaignIds": [765]}
+            calls.append("get groups")
+            result = {"AdGroups": [group]}
+        elif json["method"] == "get":
+            assert url.endswith("/ads")
             assert json["params"]["SelectionCriteria"] == {"CampaignIds": [765]}
             calls.append("get ads")
             result = {"Ads": inventory}
         else:
+            assert url.endswith("/ads")
             assert json == {"method": "moderate", "params": {"SelectionCriteria": {"Ids": [27]}}}
             calls.append("moderate")
             ad["Status"] = "MODERATION"
@@ -307,22 +328,57 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
         return SimpleNamespace(status_code=200, json=lambda: {"result": result})
 
     monkeypatch.setattr(direct.requests, "post", fixture)
+    first = _approve(gateway.create_campaign_change(
+        action="campaign_launch", campaign_id=765, actor=1, ad_id=27,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    preview = gateway.preview_campaign_execution(request_id=first["id"], actor=1)
+    assert preview["ad_draft"]["ad_title"] == "Метротерапия" and preview["ad_draft"]["bid_minor"] == 2500
+    preflight = ["get", "get ads", "get groups", "get keywords"]
+    assert calls == preflight, "submitting or approving the review must never write to Direct"
 
-    def request():
-        return _approve(gateway.create_campaign_change(
-            action="campaign_launch", campaign_id=765, actor=1, ad_id=27,
-            previous_weekly_minor=50000, weekly_budget_minor=50000,
-        ))
-
-    first = request()
-    assert calls == []
-    assert gateway.execute_campaign_change(request_id=first["id"], actor=1)["status"] == "blocked"
-    assert calls == ["get", "get ads"]
-    inventory.pop()
-    result = gateway.execute_campaign_change(request_id=request()["id"], actor=1)
-    assert result == {"status": "verified", "campaign_id": 765, "ad_id": 27,
-                      "moderation": "MODERATION", "changed": True}
-    assert calls == ["get", "get ads", "get", "get ads", "moderate", "get ads"]
+    calls.append("change")
+    if drift == "second_ad":
+        inventory.append({"Id": 28, "CampaignId": 765, "Status": "DRAFT"})
+    elif drift == "headline":
+        copy["Titles"] = [{"Title": "Другой текст"}]
+    elif drift == "image":
+        copy["AdImages"] = {"Items": [{"ImageHash": "another-image"}]}
+    elif drift == "region":
+        group["RegionIds"] = [5]
+    elif drift == "bid":
+        phrase["Bid"] = 20_000_000
+    elif drift == "landing":
+        copy["Href"] = "https://metrotherapy.ru/different"
+    elif drift == "retargeting":
+        group["UnifiedAdGroup"]["OfferRetargeting"] = "YES"
+    elif drift == "empty_copy":
+        copy["Texts"] = []
+    elif drift == "invalid_bid":
+        phrase["Bid"] = 20_000_001
+    elif drift == "foreign_ad_type":
+        ad["Type"] = "TEXT_AD"
+    elif drift == "invalid_image":
+        copy["AdImages"] = {"Items": [{"ImageHash": "not valid!"}]}
+    elif drift == "campaign_state":
+        state["Status"] = "ACCEPTED"
+    elif drift == "legacy_approval":
+        import json
+        with gateway.db() as conn:
+            payload = json.loads(first["payload_json"])
+            del payload["moderation_review"]
+            conn.execute("UPDATE growth_apply_requests SET payload_json=? WHERE id=?", (json.dumps(payload), first["id"]))
+        with pytest.raises(direct.CampaignBlocked, match="Старая заявка"):
+            gateway.execute_campaign_change(request_id=first["id"], actor=1)
+        assert calls == [*preflight, "change"]
+        return
+    result = gateway.execute_campaign_change(request_id=first["id"], actor=1)
+    if drift is not None:
+        assert result["status"] == "blocked" and "moderate" not in calls
+    else:
+        assert result == {"status": "verified", "campaign_id": 765, "ad_id": 27,
+                          "moderation": "MODERATION", "changed": True}
+        assert calls == [*preflight, "change", *preflight, "moderate", "get ads"]
 
 
 def test_resume_blocks_rollover_and_legacy_budget_approval(test_provider):
