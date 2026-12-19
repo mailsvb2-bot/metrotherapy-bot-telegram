@@ -436,12 +436,33 @@ def _require_moderation_policy() -> None:
         raise CampaignBlocked("Отправка на модерацию отключена.")
 
 
-def list_moderation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
-    require_campaign_operator(actor, "campaign_launch")
-    _require_moderation_policy()
+def _list_campaign_choices(offset: int) -> tuple[list[tuple[int, str]], bool]:
     if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
         raise ValueError("Некорректная страница списка кампаний.")
     return _campaign_adapter().campaign_choices(offset)
+
+
+def list_moderation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "campaign_launch")
+    _require_moderation_policy()
+    return _list_campaign_choices(offset)
+
+
+def list_preparation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "ad_draft_prepare")
+    return _list_campaign_choices(offset)
+
+
+def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str]]:
+    require_campaign_operator(actor, "ad_draft_prepare")
+    return _campaign_adapter().target_regions(query)
+
+
+def preview_ad_preparation(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    require_campaign_operator(actor, "ad_draft_prepare")
+    return _campaign_adapter().preparation_candidate(bounded_int(campaign_id))
 
 
 def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int | None:
@@ -484,6 +505,7 @@ def create_campaign_change(
     ad_draft: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
+    reviewed_preparation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -509,6 +531,11 @@ def create_campaign_change(
         details = validate_ad_draft(**(ad_draft or {})) if ad_draft else None
         if details is None or not details["bid_minor"] <= cap <= min(adapter.max_weekly_minor, 10**12):
             raise CampaignBlocked("Ставка или недельный лимит вне разрешённого диапазона.")
+        if reviewed_preparation is not None and (
+            reviewed_preparation.get("weekly_budget_minor") != cap
+            or adapter.preparation_candidate(campaign_id) != reviewed_preparation
+        ):
+            raise CampaignBlocked("Черновик, бюджет или страница изменились. Подготовьте заявку заново.")
         payload.update(details, landing_url=direct_landing_url(), weekly_budget_minor=cap)
     elif action == "creative_attach":
         from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image

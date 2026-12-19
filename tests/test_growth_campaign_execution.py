@@ -1311,3 +1311,134 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
     else:
         assert len(latest) == 0 and message.answer.await_count == 1
     assert calls == (["get"] if kind in {"requested", "unready"} else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
+                                  "revoked", "private_only", "cancel", "different_account"])
+async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_prepare as form, admin_inline
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    original = direct.requests.post
+    groups = []
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "preparation request and review must never write to Direct"
+        if url.endswith("/campaigns"):
+            if json["params"]["FieldNames"] == ["Id", "Name"]:
+                calls.append("list")
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                return SimpleNamespace(status_code=200, json=lambda: {"result": {
+                    "Campaigns": [{"Id": 765, "Name": campaign["Name"]}],
+                }})
+            return original(url, json=json, **kwargs)
+        if url.endswith("/adgroups"):
+            calls.append("groups")
+            assert json["params"]["SelectionCriteria"]["CampaignIds"] == [765]
+            result = {"AdGroups": groups}
+        else:
+            assert url.endswith("/dictionaries")
+            assert json["params"] == {"DictionaryNames": ["GeoRegions"]}
+            assert kwargs["headers"]["Accept-Language"] == "ru"
+            calls.append("regions")
+            result = {"GeoRegions": [
+                {"GeoRegionId": 11, "GeoRegionName": "Нижегородская область", "ParentId": None},
+                {"GeoRegionId": 47, "GeoRegionName": "Нижний Новгород", "ParentId": 11},
+                {"GeoRegionId": 999, "GeoRegionName": "Великий Новгород", "ParentId": None},
+            ]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("ad_draft_prepare")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="supergroup" if kind == "private_only" else "private")
+    sent = AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100, 130)])
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=chat, answer=sent))
+    await admin_inline.admin_gate(cb, state)
+    cb.data = next(b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                   for b in row if b.text == "Подготовить объявление")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "private_only":
+        assert "личном чате" in answer.await_args.args[1] and calls == []
+        return
+    cb.data = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "названием региона" in sent.await_args.args[0]
+
+    async def reply(text, message_id):
+        await admin_inline.admin_campaign_prepare_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await reply("Нижний Новгород", 99)
+    assert "regions" not in calls
+    await reply("Неизвестный город" if kind == "no_region" else "Нижний Новгород", 100)
+    if kind == "no_region":
+        assert "Совпадений нет" in sent.await_args.args[0]
+        return
+    choices = sent.await_args.kwargs["reply_markup"].inline_keyboard
+    picked = next(b for row in choices for b in row if "Нижегородская область" in b.text)
+    cb.data = picked.callback_data
+    assert len(cb.data.encode()) <= 64
+    await admin_inline.admin_gate(cb, state)
+    if kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        await reply("25", 102)
+        assert "Нет права" in sent.await_args.args[0] and await state.get_state() is None
+        return
+    if kind == "invalid_bid":
+        await reply("500,01", 102)
+        assert "Ставка должна" in sent.await_args_list[-2].args[0]
+        await reply("25,50", 104)
+        counter = 105
+    else:
+        await reply("25,50", 102)
+        counter = 103
+    for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Спокойный вечер")):
+        await reply(text, counter + i)
+    assert "25.50 ₽" in sent.await_args.args[0] and "Нижний Новгород" in sent.await_args.args[0]
+    assert gateway.apply_gateway_snapshot()["latest"] == []
+    cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard
+                   for b in row if b.text == ("Отмена" if kind == "cancel" else "Подать заявку"))
+    if kind == "budget_drift":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 550_000_000
+    elif kind == "another_group":
+        groups.append({"Id": 50})
+    elif kind == "different_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "not-original")
+        # Expected different credentials but never a provider write.
+        def mock_changed(url, *, json, **kwargs):
+            kwargs["headers"]["Client-Login"] = "test-agency"
+            return fixture(url, json=json, **kwargs)
+        monkeypatch.setattr(direct.requests, "post", mock_changed)
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "cancel":
+        assert not latest and "закрыта" in edit.await_args.args[1]
+    elif kind in {"budget_drift", "another_group", "different_account"}:
+        assert not latest and answer.await_count == 1
+    else:
+        assert "Директ не изменялся" in edit.await_args.args[1]
+        assert len(latest) == 1 and latest[0]["action_type"] == "ad_draft_prepare" and latest[0]["status"] == "pending_review"
+        with gateway.db() as conn:
+            stored = conn.execute("SELECT payload_json FROM growth_apply_requests WHERE id=?", (latest[0]["id"],)).fetchone()
+        import json
+        payload = json.loads(stored["payload_json"])
+        assert (payload["region_id"], payload["bid_minor"], payload["weekly_budget_minor"]) == (47, 2550, 50000)
+        assert payload["ad_text"] == "Спокойный вечер"
+        await admin_inline.admin_gate(cb, state)
+        assert "устарела" in answer.await_args.args[1]

@@ -152,6 +152,13 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
     await safe_answer_callback(cb, "", show_alert=False)
 
 
+@router.message(AdminManageState.waiting_campaign_prepare)
+async def admin_campaign_prepare_input(msg: Message, state: FSMContext) -> None:
+    from handlers.admin_campaign_prepare import handle_text
+
+    await handle_text(msg, state)
+
+
 @router.message(AdminManageState.waiting_campaign_draft)
 async def admin_campaign_draft_input(msg: Message, state: FSMContext) -> None:
     from handlers.admin_campaign_draft import handle_text

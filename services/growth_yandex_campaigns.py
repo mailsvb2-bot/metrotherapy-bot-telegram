@@ -19,6 +19,7 @@ _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
 _IMAGES_ENDPOINT = "https://api.direct.yandex.com/json/v501/adimages"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
+_DICTIONARIES_ENDPOINT = "https://api.direct.yandex.com/json/v501/dictionaries"
 _GROUPS_ENDPOINT = "https://api.direct.yandex.com/json/v501/adgroups"
 _KEYWORDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywords"
 _VIDEOS_ENDPOINT = "https://api.direct.yandex.com/json/v501/advideos"
@@ -109,7 +110,7 @@ class YandexCampaigns:
         try:
             response = requests.post(
                 endpoint, json={"method": method, "params": params},
-                headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account},
+                headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account, "Accept-Language": "ru"},
                 timeout=(3, 10), allow_redirects=False,
             )
             if response.status_code != 200:
@@ -150,6 +151,61 @@ class YandexCampaigns:
         return [(campaign_id, names[campaign_id]) for campaign_id in ids if campaign_id in names], (
             offset + page_size < len(self.allowed_ids)
         )
+
+    def target_regions(self, query: str) -> list[tuple[int, str]]:
+        def key(value: str) -> str:
+            return " ".join(value.casefold().replace("ё", "е").split())
+
+        search = key(query)
+        if not 2 <= len(search) <= 64 or not any(char.isalpha() for char in search):
+            raise CampaignBlocked("Введите название региона или города, от 2 до 64 символов.")
+        data = self._call("get", {"DictionaryNames": ["GeoRegions"]}, endpoint=_DICTIONARIES_ENDPOINT)
+        rows = data.get("GeoRegions")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 50000:
+            raise CampaignUnconfirmed("Справочник регионов Директа не подтверждён.")
+        index: dict[int, tuple[str, int | None]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise CampaignUnconfirmed("Справочник регионов Директа не подтверждён.")
+            rid, name, parent = row.get("GeoRegionId"), row.get("GeoRegionName"), row.get("ParentId")
+            if type(rid) is not int or rid in index or not isinstance(name, str) or not name.strip():
+                raise CampaignUnconfirmed("Справочник регионов Директа не подтверждён.")
+            index[rid] = (" ".join(name.split()), parent if type(parent) is int else None)
+        matches = []
+        for rid, (name, parent) in index.items():
+            n = key(name)
+            if rid > 0 and search in n:
+                parent_name = index.get(parent, ("", None))[0]
+                label = f"{name} · {parent_name}" if parent_name and parent_name != name else name
+                matches.append((n != search, not n.startswith(search), label, rid))
+        return [(rid, label[:70]) for _, _, label, rid in sorted(matches)[:8]]
+
+    @staticmethod
+    def _preparation_group_query(campaign_id: int) -> dict[str, Any]:
+        return {"SelectionCriteria": {"CampaignIds": [campaign_id]},
+                "FieldNames": ["Id", "CampaignId", "Name", "RegionIds", "Type"],
+                "UnifiedAdGroupFieldNames": ["OfferRetargeting"], "Page": {"Limit": 2}}
+
+    def _require_empty_ad_groups(self, group_query: dict[str, Any]) -> None:
+        existing = self._call("get", group_query, endpoint=_GROUPS_ENDPOINT)
+        if existing.get("LimitedBy") is not None or existing.get("AdGroups") != []:
+            raise CampaignBlocked("Подготовка допускается только в черновике без групп.")
+
+    def _preparation_budget(self, campaign: dict[str, Any]) -> int:
+        cap = self._budget_minor(campaign)
+        self._check_budget(campaign, cap, cap, expected_state="OFF")
+        if campaign.get("Status") != "DRAFT":
+            raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
+        return cap
+
+    def preparation_candidate(self, campaign_id: int) -> dict[str, Any]:
+        campaign = self.read(campaign_id)
+        cap = self._preparation_budget(campaign)
+        self._require_empty_ad_groups(self._preparation_group_query(campaign_id))
+        name = campaign.get("Name")
+        return {"account": self.account, "campaign_id": campaign_id, "weekly_budget_minor": cap,
+                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "",
+                "landing_url": direct_landing_url()}
 
     def _read_campaign(self, campaign_id: int) -> dict[str, Any]:
         result = self._call("get", {
@@ -487,15 +543,11 @@ class YandexCampaigns:
         group_name = f"Metro · заявка #{request_id}"
         region, keyword = prepared["region_id"], prepared["keyword"]
         bid = prepared["bid_minor"] * _DIRECT_MINOR_RATIO
-        group_query = {"SelectionCriteria": {"CampaignIds": [campaign_id]},
-                       "FieldNames": ["Id", "CampaignId", "Name", "RegionIds", "Type"],
-                       "UnifiedAdGroupFieldNames": ["OfferRetargeting"], "Page": {"Limit": 2}}
+        group_query = self._preparation_group_query(campaign_id)
 
         def check_campaign() -> None:
-            row = self.read(campaign_id)
-            self._check_budget(row, cap, cap, expected_state="OFF")
-            if row.get("Status") != "DRAFT":
-                raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
+            if self._preparation_budget(self.read(campaign_id)) != cap:
+                raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")
 
         def group_is_exact(row: dict[str, Any], group_id: int) -> bool:
             return (row.get("Id") == group_id and row.get("CampaignId") == campaign_id
@@ -504,9 +556,7 @@ class YandexCampaigns:
                     and row.get("UnifiedAdGroup") == {"OfferRetargeting": "NO"})
 
         check_campaign()
-        existing = self._call("get", group_query, endpoint=_GROUPS_ENDPOINT)
-        if existing.get("LimitedBy") is not None or existing.get("AdGroups") != []:
-            raise CampaignBlocked("Подготовка допускается только в черновике без групп.")
+        self._require_empty_ad_groups(group_query)
         authorize()
         group_id = self._added_id(self._call("add", {"AdGroups": [{
             "Name": group_name, "CampaignId": campaign_id, "RegionIds": [region],
