@@ -8,6 +8,13 @@ _EVENT_TO_CONVERSION = {
     "sub_menu_open": "tariff_open",
 }
 
+# Campaign labels used for internal aggregate analysis. Neither event details,
+# advertising click identifiers nor free-form start payloads belong in the outbox.
+_LOCAL_ATTRIBUTION_KEYS = frozenset({
+    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content",
+})
+
+
 
 def safe_int(value: Any) -> int:
     try:
@@ -44,7 +51,6 @@ def map_event_to_conversion(
     if event_id <= 0 or conversion_type is None:
         return None
 
-    meta = parse_event_meta(event_row.get("meta") or event_row.get("payload"))
     return {
         "conversion_type": conversion_type,
         "source_platform": "telegram",
@@ -53,11 +59,10 @@ def map_event_to_conversion(
         "user_id": safe_int(event_row.get("user_id")),
         "amount_minor": 0,
         "currency": "RUB",
-        "attribution": dict(attribution or {}),
+        "attribution": {key: value for key, value in (attribution or {}).items() if key in _LOCAL_ATTRIBUTION_KEYS},
         "payload": {
             "event_id": event_id,
             "event_created_at": str(event_row.get("created_at") or event_row.get("ts") or ""),
-            "event_meta": meta,
         },
         "target_provider": "none",
     }

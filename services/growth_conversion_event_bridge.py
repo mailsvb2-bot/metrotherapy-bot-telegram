@@ -73,7 +73,7 @@ def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, 
     placeholders = ",".join("?" for _ in names)
     rows = conn.execute(
         f"""
-        SELECT id, user_id, name, event, meta, created_at, ts
+        SELECT id, user_id, name, event, created_at, ts
         FROM events
         WHERE id > ?
           AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
