@@ -152,6 +152,13 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
     await safe_answer_callback(cb, "", show_alert=False)
 
 
+@router.message(AdminManageState.waiting_campaign_video)
+async def admin_campaign_video_input(msg: Message, state: FSMContext) -> None:
+    from handlers.admin_campaign_video import handle_text
+
+    await handle_text(msg, state)
+
+
 @router.message(AdminManageState.waiting_campaign_budget)
 async def admin_campaign_budget_input(msg: Message, state: FSMContext) -> None:
     from handlers.admin_campaign_controls import handle_budget_text

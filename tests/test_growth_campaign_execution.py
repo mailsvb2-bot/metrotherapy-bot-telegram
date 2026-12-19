@@ -1742,3 +1742,107 @@ async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(te
             import json
             proof = json.loads(recorded["evidence_json"])
             assert proof["state"] == "ON" and proof["weekly_budget_minor"] == 50000 and proof["observed_only"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["catalog", "manual", "bad_id", "unready", "revoked", "stale_draft",
+                                  "catalog_changed", "duplicate_ids", "multiple_ads", "cancel", "group"])
+async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_video as form, admin_inline
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метро <видео>")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    named = '[{"id":"ready-video","name":"Обложка <номер один>"}]'
+    monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON",
+                      named if kind != "duplicate_ids" else '[{"id":"x","name":"1"},{"id":"x","name":"2"}]')
+    original = direct.requests.post
+    ads = [{"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+            "ResponsiveAd": {"VideoExtensions": None}}]
+    if kind == "multiple_ads":
+        ads.append({**ads[0], "Id": 99})
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "an unapproved UI request must never mutate Direct"
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/ads"):
+            data = {"Ads": ads}
+        else:
+            assert url.endswith("/advideos") and json["params"]["SelectionCriteria"]["Ids"] == ["ready-video"]
+            data = {"AdVideos": [{"Id": "ready-video", "Status": "NEW" if kind == "unready" else "READY"}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, sent, alert = AsyncMock(), AsyncMock(return_value=SimpleNamespace(message_id=7)), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
+                                                 answer=sent))
+
+    def control(mock, label):
+        return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = control(edit, "Прикрепить готовое видео")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "group":
+        assert not calls and alert.await_count == 1
+        return
+    cb.data = control(edit, "Метро")
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"duplicate_ids", "multiple_ads"}:
+        assert alert.await_count == 1 and not gateway.apply_gateway_snapshot()["latest"]
+        return
+    if kind in {"manual", "bad_id"}:
+        cb.data = control(edit, "Ввести ID")
+        await admin_inline.admin_gate(cb, state)
+        msg = SimpleNamespace(chat=cb.message.chat, from_user=cb.from_user, answer=sent, text="ready-video",
+                              reply_to_message=SimpleNamespace(message_id=9))
+        await admin_inline.admin_campaign_video_input(msg, state)
+        assert sent.await_count == 1, "an unrelated message cannot become a video ID"
+        msg.reply_to_message.message_id = 7
+        if kind == "bad_id":
+            msg.text = "https://invalid.example/video"
+        await admin_inline.admin_campaign_video_input(msg, state)
+        if kind == "bad_id":
+            assert "Некорректный ID" in sent.await_args.args[0]
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            return
+        assert "черновик объявления #27" in sent.await_args.args[0].lower()
+        cb.data = control(sent, "Подать заявку")
+    else:
+        cb.data = control(edit, "Обложка")
+        await admin_inline.admin_gate(cb, state)
+        assert "Метро &lt;видео&gt;" in edit.await_args.args[1] and "Обложка &lt;номер один&gt;" in edit.await_args.args[1]
+        cb.data = control(edit, "Отмена" if kind == "cancel" else "Подать заявку")
+    assert len(cb.data.encode()) <= 64
+    if kind == "stale_draft":
+        ads[0]["Id"] = 28
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "catalog_changed":
+        monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "[]")
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind in {"manual", "catalog"}:
+        row, = latest
+        assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
+        assert "Объявление не менялось" in edit.await_args.args[1]
+        await admin_inline.admin_gate(cb, state)
+        assert alert.await_count == 1
+        assert calls == ["get", "get", "ads", "advideos", "get", "ads"]
+    else:
+        assert not latest
+        assert alert.await_count == (0 if kind == "cancel" else 1)

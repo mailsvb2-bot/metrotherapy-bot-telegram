@@ -676,7 +676,9 @@ class YandexCampaigns:
             raise CampaignBlocked("Список видео в объявлении не подтверждён.")
         return [item["CreativeId"] for item in items]
 
-    def _read_video_draft(self, campaign_id: int, ad_id: int, expected: list[int]) -> None:
+    def _read_video_draft(
+        self, campaign_id: int, ad_id: int | None, expected: list[int],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         campaign = self.read(campaign_id)
         if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
             raise CampaignBlocked("Видео можно прикрепить только в выключенном черновике.")
@@ -685,6 +687,13 @@ class YandexCampaigns:
             raise CampaignBlocked("Объявление должно быть комбинаторным черновиком.")
         if self._video_extensions(ad.get("ResponsiveAd")) != expected:
             raise CampaignBlocked("Видео в объявлении не соответствует ожидаемому состоянию.")
+        return campaign, ad
+
+    def video_attachment_candidate(self, campaign_id: int) -> dict[str, Any]:
+        campaign, ad = self._read_video_draft(campaign_id, None, [])
+        name = campaign.get("Name")
+        return {"account": self.account, "campaign_id": campaign_id, "ad_id": bounded_int(ad["Id"]),
+                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
 
     def attach_draft_video(
         self, campaign_id: int, ad_id: int, video_id: str, *, authorize: Callable[[], None],

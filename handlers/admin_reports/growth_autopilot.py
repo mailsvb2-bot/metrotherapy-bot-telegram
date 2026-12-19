@@ -598,6 +598,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         from handlers.admin_campaign_launch import run as run_launch
 
         return await run_launch(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:video:"):
+        from handlers.admin_campaign_video import run as run_video
+
+        return await run_video(cb, state, ctx)
     if data.startswith("admin:growth:autopilot:prep:"):
         from handlers.admin_campaign_prepare import run as run_prepare
 
@@ -631,6 +635,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         for action_key, action, label in [
             ("resume", "campaign_resume", "Заявка на возобновление"),
             ("budget", "budget_change", "Изменить недельный бюджет"),
+            ("video", "creative_attach", "Прикрепить готовое видео"),
         ]:
             if ctx.is_superadmin or campaign_action_permission(action) in (ctx.allowed_perms or set()):
                 keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
