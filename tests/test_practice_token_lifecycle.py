@@ -322,3 +322,34 @@ def test_delivery_mode_is_account_native_across_linked_messengers():
 
     assert set_delivery_mode(linked.user_id, "both") == "both"
     assert get_delivery_mode(910012) == "both"
+
+
+def test_wallet_credit_reconciles_grants_with_lots_and_receipts():
+    from services.db import db
+
+    user_id = 97137
+    manual_key = "lifecycle:credit:manual"
+    payment_id = "lifecycle-credit-payment"
+    applied, first, manual_ledger_id = grant_tokens(
+        user_id, package_id="practice_start_7", amount=4, idempotency_key=manual_key,
+    )
+    assert applied and first.available_tokens == 4
+    applied, total, payment_ledger_id = grant_tokens_for_payment(
+        user_id=user_id, provider="test", provider_payment_id=payment_id, package_id="practice_start_7",
+    )
+    assert applied and total.available_tokens == 11
+    applied, repeated, same_ledger_id = grant_tokens_for_payment(
+        user_id=user_id, provider="test", provider_payment_id=payment_id, package_id="practice_start_7",
+    )
+    assert not applied and repeated.available_tokens == 11 and same_ledger_id == payment_ledger_id
+    with db() as conn:
+        ledger = conn.execute(
+            "SELECT id, amount, balance_after FROM practice_ledger WHERE user_id=? ORDER BY id", (total.user_id,),
+        ).fetchall()
+        lots = conn.execute(
+            "SELECT granted_tokens FROM practice_token_lots WHERE user_id=? ORDER BY id", (total.user_id,),
+        ).fetchall()
+    assert [(row["id"], row["amount"], row["balance_after"]) for row in ledger] == [
+        (manual_ledger_id, 4, 4), (payment_ledger_id, 7, 11),
+    ]
+    assert [row["granted_tokens"] for row in lots] == [4, 7]
