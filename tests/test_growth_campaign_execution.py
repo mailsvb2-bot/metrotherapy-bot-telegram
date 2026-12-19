@@ -490,3 +490,93 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
     ))
     assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "blocked"
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_ad_reply", [False, True])
+async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, lose_ad_reply):
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    stages = {"AdGroups": [], "Keywords": [], "Ads": []}
+    http = direct.requests.post
+
+    def provider(url, *, json, **args):
+        method, params = json["method"], json["params"]
+        if url.endswith("/campaigns"):
+            assert method == "get"
+            return http(url, json=json, **args)
+        resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[url.rsplit("/", 1)[-1]]
+        calls.append((resource, method))
+        if method == "get":
+            response = {resource: stages[resource]}
+        else:
+            assert method == "add"
+            item, = params[resource]
+            if resource == "AdGroups":
+                assert item["CampaignId"] == 765 and item["RegionIds"] == [47]
+                assert item["UnifiedAdGroup"] == {"OfferRetargeting": "NO"}
+                row = {**item, "Id": 18, "Type": "UNIFIED_AD_GROUP"}
+            elif resource == "Keywords":
+                assert item == {"AdGroupId": 18, "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+                row = {**item, "Id": 19, "Status": "DRAFT", "CampaignId": 765}
+            else:
+                assert item == {"AdGroupId": 18, "ResponsiveAd": {
+                    "Titles": ["Метротерапия"], "Texts": ["Аудио для спокойного вечера"],
+                    "Href": "https://metrotherapy.ru/listen",
+                }}
+                row = {"Id": 20, "CampaignId": 765, "AdGroupId": 18, "Type": "RESPONSIVE_AD",
+                       "State": "OFF", "Status": "DRAFT", "ResponsiveAd": {
+                           "Href": item["ResponsiveAd"]["Href"], "Titles": [{"Title": "Метротерапия"}],
+                           "Texts": [{"Text": "Аудио для спокойного вечера"}],
+                       }}
+            stages[resource].append(row)
+            if resource == "Ads" and lose_ad_reply:
+                raise direct.requests.Timeout("accepted but response lost")
+            response = {"AddResults": [{"Id": row["Id"]}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": response})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    msg = SimpleNamespace(
+        text="/ad_request prepare 765 47 50000 2500 аудио для отдыха | Метротерапия | Аудио для спокойного вечера",
+        from_user=SimpleNamespace(id=1), chat=SimpleNamespace(type="private"), message_id=70, answer=AsyncMock(),
+    )
+    await admin.ad_request_cmd(msg)
+    latest = _approve(gateway.apply_gateway_snapshot()["latest"][0])
+    assert latest["action_type"] == "ad_draft_prepare" and calls == []
+    view = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert view["ad_draft"]["ad_title"] == "Метротерапия" and view["ad_draft"]["region_id"] == 47
+    outcome = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    if lose_ad_reply:
+        assert outcome["status"] == "unknown" and "группа #18" in outcome["reason"].lower()
+        dupe = gateway.create_campaign_change(
+            action="ad_draft_prepare", campaign_id=765, actor=1, weekly_budget_minor=50000,
+            ad_draft=dict(region_id=47, bid_minor=2500, keyword="аудио для отдыха",
+                          title="Метротерапия", text="Аудио для спокойного вечера"),
+        )
+        with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
+            gateway.execute_campaign_change(request_id=_approve(dupe)["id"], actor=1)
+    else:
+        assert outcome == {"status": "verified", "campaign_id": 765, "group_id": 18, "ad_id": 20,
+                           "ad_draft_ready": True, "changed": True}
+    assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
+        ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
+    assert state["State"] == "OFF" and stages["Ads"][0]["Status"] == "DRAFT"
+
+
+def test_ad_draft_declines_worldwide_targeting_and_landing_switch(test_provider, monkeypatch):
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    fields = dict(region_id=47, bid_minor=2500, keyword="аудиокурс", title="Метротерапия", text="Спокойный вечер")
+    with pytest.raises(direct.CampaignBlocked):
+        gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1, weekly_budget_minor=50000,
+                                       ad_draft={**fields, "region_id": "0"})
+    row = _approve(gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1,
+                                                 weekly_budget_minor=50000, ad_draft=fields))
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/other")
+    with pytest.raises(direct.CampaignBlocked, match="Страница объявления изменилась"):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []

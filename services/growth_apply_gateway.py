@@ -396,6 +396,7 @@ def campaign_action_permission(action: str) -> str | None:
 
     return {
         "campaign_create": GROWTH_AD_CREATE_PERMISSION,
+        "ad_draft_prepare": GROWTH_AD_CREATE_PERMISSION,
         "campaign_launch": GROWTH_AD_LAUNCH_PERMISSION,
         "campaign_pause": GROWTH_AD_PAUSE_PERMISSION,
         "campaign_resume": GROWTH_AD_RESUME_PERMISSION,
@@ -420,6 +421,7 @@ def require_campaign_operator(user_id: int, action: str) -> None:
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
     previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
+    ad_draft: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
@@ -439,6 +441,14 @@ def create_campaign_change(
     if action == "campaign_create":
         payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
         campaign_id = 0
+    elif action == "ad_draft_prepare":
+        from services.growth_yandex_campaigns import direct_landing_url, validate_ad_draft
+
+        cap = bounded_int(weekly_budget_minor)
+        details = validate_ad_draft(**(ad_draft or {})) if ad_draft else None
+        if details is None or not details["bid_minor"] <= cap <= min(adapter.max_weekly_minor, 10**12):
+            raise CampaignBlocked("Ставка или недельный лимит вне разрешённого диапазона.")
+        payload.update(details, landing_url=direct_landing_url(), weekly_budget_minor=cap)
     elif action == "creative_attach":
         from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
 
@@ -507,6 +517,11 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     else:
         campaign_id = bounded_int(request["target_ref"])
         adapter.require_target(campaign_id)
+        if action == "ad_draft_prepare":
+            from services.growth_yandex_campaigns import direct_landing_url
+
+            if payload.get("landing_url") != direct_landing_url():
+                raise CampaignBlocked("Страница объявления изменилась после согласования.")
     return adapter, campaign_id, payload
 
 
@@ -528,7 +543,8 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "previous_weekly_minor": payload.get("previous_weekly_minor"),
             "weekly_budget_minor": payload.get("weekly_budget_minor"),
             "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
-            "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id")}
+            "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id"),
+            "ad_draft": payload if request["action_type"] == "ad_draft_prepare" else None}
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
@@ -569,7 +585,9 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     try:
         # Even a read against the provider needs a current, explicitly initiated claim.
         authorize()
-        if request["action_type"] == "creative_attach":
+        if request["action_type"] == "ad_draft_prepare":
+            evidence = adapter.prepare_ad_draft(campaign_id, request_id, payload, authorize=authorize)
+        elif request["action_type"] == "creative_attach":
             from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
 
             try:

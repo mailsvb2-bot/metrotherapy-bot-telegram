@@ -262,11 +262,18 @@ def _request_text(preview: dict[str, Any]) -> str:
         "Одобрение не отправляет запрос в рекламный кабинет.",
         *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
+        *([_prepared_ad_summary(payload)] if request.get("action_type") == "ad_draft_prepare" and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
         *([f"Кабинет: {payload.get('account')}",
            f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
           if payload.get("intent") == "direct_campaign_weekly_v2" else []),
     ])
+
+
+def _prepared_ad_summary(payload: dict[str, Any]) -> str:
+    return (f"Регион Директа: {payload['region_id']}; ставка: {payload['bid_minor']} коп.\n"
+            f"Фраза: {payload['keyword']}\nЗаголовок: {payload['ad_title']}\n"
+            f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}")
 
 
 def _request_kb(
@@ -395,6 +402,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             )
             if view["ad_id"]:
                 target += f", объявление #{view['ad_id']}"
+            if view.get("ad_draft"):
+                target += "\n" + _prepared_ad_summary(view["ad_draft"])
             if view["creative_job_id"]:
                 target += f", креатив {view['creative_job_id']}"
             await safe_edit(
@@ -426,6 +435,9 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 detail = {"MODERATION": "На модерации", "ACCEPTED": "Модерация пройдена",
                           "REJECTED": "Отклонено модерацией"}[result["moderation"]]
                 detail += ". Показы не подтверждены."
+            if result.get("ad_draft_ready"):
+                detail = (f"Группа #{result['group_id']}, фраза и объявление #{result['ad_id']} сохранены. "
+                          "Модерация и показы не запускались.")
             if result.get("image_attached"):
                 detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("draft"):
@@ -470,6 +482,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             "📣 Управление рекламой · Яндекс Директ\n\n"
             "/ad_request draft ГГГГ-ММ-ДД БЮДЖЕТ НАЗВАНИЕ — создать выключенный черновик\n\n"
             "Для существующих кампаний из списка разрешённых:\n"
+            "/ad_request prepare ID РЕГИОН БЮДЖЕТ СТАВКА ФРАЗА | ЗАГОЛОВОК | ТЕКСТ — создать группу и объявление без показов\n"
             "/ad_request pause ID — остановить показы\n"
             "/ad_request launch ID БЮДЖЕТ ID_ОБЪЯВЛЕНИЯ — отправить готовый черновик на модерацию\n"
             "/ad_request resume ID БЮДЖЕТ — возобновить показы\n"

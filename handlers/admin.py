@@ -73,6 +73,18 @@ async def ad_request_cmd(message: Message) -> None:
                 submission_id=str(message.message_id), start_date=parts[2],
                 weekly_budget_minor=bounded_int(parts[3]), draft_name=" ".join(parts[4:]),
             )
+        elif len(parts) >= 2 and parts[1] == "prepare":
+            command = (message.text or "").split(maxsplit=6)
+            values = [value.strip() for value in command[-1].split("|")]
+            if len(command) != 7 or len(values) != 3:
+                raise ValueError("Формат: /ad_request prepare КАМПАНИЯ РЕГИОН БЮДЖЕТ СТАВКА ФРАЗА | ЗАГОЛОВОК | ТЕКСТ")
+            keyword, title, text = values
+            row = await asyncio.to_thread(
+                create_campaign_change, action="ad_draft_prepare", campaign_id=bounded_int(command[2]), actor=uid,
+                submission_id=str(message.message_id), weekly_budget_minor=bounded_int(command[4]),
+                ad_draft={"region_id": command[3], "bid_minor": command[5], "keyword": keyword,
+                          "title": title, "text": text},
+            )
         elif len(parts) == 3 and parts[1] == "pause":
             row = await asyncio.to_thread(create_campaign_change, action="campaign_pause",
                                           campaign_id=bounded_int(parts[2]), actor=uid, submission_id=str(message.message_id))

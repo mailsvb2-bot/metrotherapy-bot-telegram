@@ -18,6 +18,8 @@ _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
 _IMAGES_ENDPOINT = "https://api.direct.yandex.com/json/v501/adimages"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
+_GROUPS_ENDPOINT = "https://api.direct.yandex.com/json/v501/adgroups"
+_KEYWORDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywords"
 _ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
 _DIRECT_MINOR_RATIO = 10_000  # ruble millionths per kopeck
 
@@ -35,6 +37,28 @@ def bounded_int(value: Any) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,17}", text):
         raise CampaignBlocked("Некорректный номер кампании или сумма.")
     return int(text)
+
+
+def validate_ad_draft(
+    *, region_id: Any, bid_minor: Any, keyword: Any, title: Any, text: Any,
+) -> dict[str, Any]:
+    region, bid = bounded_int(region_id), bounded_int(bid_minor)
+    phrase, headline, description = (" ".join(str(value or "").split()) for value in (keyword, title, text))
+    if not re.fullmatch(r"[А-Яа-яЁёA-Za-z0-9]{1,35}(?: [А-Яа-яЁёA-Za-z0-9]{1,35}){0,6}", phrase):
+        raise CampaignBlocked("Ключевая фраза: 1–7 слов без операторов.")
+    for value, limit, word_limit in ((headline, 56, 22), (description, 81, 23)):
+        if not 1 <= len(value) <= limit or any(len(word) > word_limit for word in value.split()):
+            raise CampaignBlocked("Заголовок — до 56, текст — до 81 символа; проверьте длину слов.")
+    if any(char in headline + description for char in "<>#{}"):
+        raise CampaignBlocked("В заголовке и тексте нельзя использовать HTML и шаблоны подстановки.")
+    return {"region_id": region, "bid_minor": bid, "keyword": phrase, "ad_title": headline, "ad_text": description}
+
+
+def direct_landing_url() -> str:
+    url = os.getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/[A-Za-z0-9/_-]{0,160}", url):
+        raise CampaignBlocked("Укажите разрешённую HTTPS-страницу Метротерапии для объявления.")
+    return url
 
 
 @dataclass(frozen=True)
@@ -274,6 +298,107 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ пока не подтвердил статус модерации.")
         return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "changed": True}
 
+    def prepare_ad_draft(
+        self, campaign_id: int, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        prepared = validate_ad_draft(region_id=payload.get("region_id"), bid_minor=payload.get("bid_minor"),
+                                     keyword=payload.get("keyword"), title=payload.get("ad_title"),
+                                     text=payload.get("ad_text"))
+        cap = bounded_int(payload.get("weekly_budget_minor"))
+        landing = direct_landing_url()
+        if landing != payload.get("landing_url") or prepared["bid_minor"] > cap:
+            raise CampaignBlocked("Страница или согласованный лимит изменились.")
+        group_name = f"Metro · заявка #{request_id}"
+        region, keyword = prepared["region_id"], prepared["keyword"]
+        bid = prepared["bid_minor"] * _DIRECT_MINOR_RATIO
+        group_query = {"SelectionCriteria": {"CampaignIds": [campaign_id]},
+                       "FieldNames": ["Id", "CampaignId", "Name", "RegionIds", "Type"],
+                       "UnifiedAdGroupFieldNames": ["OfferRetargeting"], "Page": {"Limit": 2}}
+
+        def check_campaign() -> None:
+            row = self.read(campaign_id)
+            self._check_budget(row, cap, cap, expected_state="OFF")
+            if row.get("Status") != "DRAFT":
+                raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
+
+        def group_is_exact(row: dict[str, Any], group_id: int) -> bool:
+            return (row.get("Id") == group_id and row.get("CampaignId") == campaign_id
+                    and row.get("Name") == group_name and row.get("RegionIds") == [region]
+                    and row.get("Type") == "UNIFIED_AD_GROUP"
+                    and row.get("UnifiedAdGroup") == {"OfferRetargeting": "NO"})
+
+        check_campaign()
+        existing = self._call("get", group_query, endpoint=_GROUPS_ENDPOINT)
+        if existing.get("LimitedBy") is not None or existing.get("AdGroups") != []:
+            raise CampaignBlocked("Подготовка допускается только в черновике без групп.")
+        authorize()
+        group_id = self._added_id(self._call("add", {"AdGroups": [{
+            "Name": group_name, "CampaignId": campaign_id, "RegionIds": [region],
+            "UnifiedAdGroup": {"OfferRetargeting": "NO"},
+        }]}, endpoint=_GROUPS_ENDPOINT))
+        try:
+            group = self._one_provider_row(self._call("get", group_query, endpoint=_GROUPS_ENDPOINT), "AdGroups")
+            if not group_is_exact(group, group_id):
+                raise CampaignUnconfirmed("Новая группа не подтверждена.")
+            check_campaign()
+            authorize()
+            keyword_id = self._added_id(self._call("add", {"Keywords": [{
+                "AdGroupId": group_id, "Keyword": keyword, "Bid": bid,
+            }]}, endpoint=_KEYWORDS_ENDPOINT))
+            row = self._one_provider_row(self._call("get", {
+                "SelectionCriteria": {"AdGroupIds": [group_id]},
+                "FieldNames": ["Id", "CampaignId", "AdGroupId", "Keyword", "Bid", "Status"],
+                "Page": {"Limit": 2},
+            }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
+            if any(row.get(k) != v for k, v in {"Id": keyword_id, "CampaignId": campaign_id,
+                                               "AdGroupId": group_id, "Keyword": keyword,
+                                               "Bid": bid, "Status": "DRAFT"}.items()):
+                raise CampaignUnconfirmed("Ключевая фраза не подтверждена.")
+            check_campaign()
+            authorize()
+            ad_id = self._added_id(self._call("add", {"Ads": [{
+                "AdGroupId": group_id, "ResponsiveAd": {
+                    "Titles": [prepared["ad_title"]], "Texts": [prepared["ad_text"]], "Href": landing,
+                },
+            }]}, endpoint=_ADS_ENDPOINT))
+            ad = self._single_ad(campaign_id, ad_id, with_copy=True)
+            creative = ad.get("ResponsiveAd")
+            if (ad.get("AdGroupId") != group_id or ad.get("Type") != "RESPONSIVE_AD"
+                    or ad.get("State") != "OFF" or ad.get("Status") != "DRAFT"
+                    or not isinstance(creative, dict) or creative.get("Href") != landing
+                    or not self._matches_copy(creative.get("Titles"), "Title", prepared["ad_title"])
+                    or not self._matches_copy(creative.get("Texts"), "Text", prepared["ad_text"])):
+                raise CampaignUnconfirmed("Директ не подтвердил нужный выключенный черновик объявления.")
+            check_campaign()
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            raise CampaignUnconfirmed(
+                f"Группа #{group_id} создана, но черновик подготовлен не полностью или не подтверждён. Повтора не будет."
+            ) from exc
+        return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
+                "ad_draft_ready": True, "changed": True}
+
+    @staticmethod
+    def _matches_copy(rows: Any, key: str, expected: str) -> bool:
+        return isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) and rows[0].get(key) == expected
+
+    @staticmethod
+    def _one_provider_row(result: dict[str, Any], key: str) -> dict[str, Any]:
+        rows = result.get(key)
+        if (result.get("LimitedBy") is not None or not isinstance(rows, list)
+                or len(rows) != 1 or not isinstance(rows[0], dict)):
+            raise CampaignUnconfirmed("Директ не подтвердил единственный ожидаемый объект.")
+        return rows[0]
+
+    @classmethod
+    def _added_id(cls, result: dict[str, Any]) -> int:
+        row = cls._one_provider_row(result, "AddResults")
+        if row.get("Errors"):
+            raise CampaignBlocked("Директ отклонил создание объекта.")
+        value = row.get("Id")
+        if type(value) is not int or value <= 0:
+            raise CampaignUnconfirmed("Директ не подтвердил номер созданного объекта.")
+        return value
+
     def attach_draft_image(
         self, campaign_id: int, ad_id: int, image: bytes, *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
@@ -326,11 +451,11 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "ad_id": ad_id, "image_hash": image_hash,
                 "image_attached": True, "changed": True}
 
-    def _single_ad(self, campaign_id: int, ad_id: int) -> dict[str, Any]:
+    def _single_ad(self, campaign_id: int, ad_id: int, *, with_copy: bool = False) -> dict[str, Any]:
         result = self._call("get", {
             "SelectionCriteria": {"CampaignIds": [campaign_id]},
-            "FieldNames": ["Id", "CampaignId", "Type", "State", "Status"],
-            "ResponsiveAdFieldNames": ["AdImages"], "Page": {"Limit": 2},
+            "FieldNames": ["Id", "CampaignId", "AdGroupId", "Type", "State", "Status"],
+            "ResponsiveAdFieldNames": ["AdImages", "Titles", "Texts", "Href"] if with_copy else ["AdImages"], "Page": {"Limit": 2},
         }, endpoint=_ADS_ENDPOINT)
         rows = result.get("Ads")
         if (result.get("LimitedBy") is not None or not isinstance(rows, list) or len(rows) != 1
