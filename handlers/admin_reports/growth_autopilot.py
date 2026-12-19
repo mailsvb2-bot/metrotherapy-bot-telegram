@@ -487,10 +487,17 @@ async def _show_direct_choices(
     await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
+def _private_callback(cb: CallbackQuery) -> bool:
+    return getattr(getattr(getattr(cb, "message", None), "chat", None), "type", None) == "private"
+
+
 async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
     from services.growth_autopilot import build_provider_campaign_report
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, CampaignUnconfirmed, bounded_int
 
+    if not _private_callback(cb):
+        await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+        return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
     if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():
         await _show_direct_choices(cb, ctx, parts[1], int(parts[2]))
@@ -529,13 +536,56 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
     if data.startswith(_DIRECT_REPORT + ":"):
         return await _show_direct_report(cb, ctx, data)
+    if data.startswith("admin:growth:autopilot:apply:recheck:"):
+        if not _private_callback(cb):
+            await safe_answer_callback(cb, "Сверка доступна только в личном чате с ботом.", show_alert=True)
+            return True
+        from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, reconcile_campaign_change
+        from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+
+        try:
+            request_id = bounded_int(data.rsplit(":", 1)[-1])
+            evidence = await asyncio.to_thread(reconcile_campaign_change, request_id=request_id, actor=ctx.uid)
+        except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
+            await _alert_failure(cb, exc)
+        except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось записать сверку. Повтора не будет.", show_alert=True)
+        else:
+            detail = ""
+            if "weekly_budget_minor" in evidence:
+                rubles, kopecks = divmod(evidence["weekly_budget_minor"], 100)
+                detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
+            await safe_edit(
+                cb, f"Директ подтвердил: кампания #{evidence['campaign_id']} остановлена.{detail} "
+                    "Это сверка текущего состояния. Повторное действие не отправлялось.",
+                reply_markup=_kb(period),
+            )
+        return True
+    if data.startswith("admin:growth:autopilot:draft:"):
+        from handlers.admin_campaign_draft import run as run_draft
+
+        return await run_draft(cb, state, ctx)
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 
         snapshot = await asyncio.to_thread(_apply_snapshot_builder())
         keyboard = _kb(period)
+        create_perm = campaign_action_permission("campaign_create")
+        if ctx.is_superadmin or create_perm in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Новый черновик Директа", callback_data="admin:growth:autopilot:draft:start")
+            ])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
+            if (
+                row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
+                and row["action_type"] in {"campaign_pause", "budget_change"}
+                and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
+            ):
+                keyboard.inline_keyboard.insert(0, [
+                    InlineKeyboardButton(text=f"Сверить в Директе #{row['id']}",
+                                         callback_data=f"admin:growth:autopilot:apply:recheck:{row['id']}")
+                ])
             if (
                 row["status"] == "approved" and row["target_platform"] == "yandex_direct"
                 and not row.get("execution_status") and right

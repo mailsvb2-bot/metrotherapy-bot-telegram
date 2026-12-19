@@ -245,6 +245,19 @@ class YandexCampaigns:
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
 
+    def reconcile_suspended_campaign(
+        self, campaign_id: int, *, expected_weekly_minor: int | None,
+    ) -> dict[str, Any]:
+        row = self.read(campaign_id)
+        if row.get("State") != "SUSPENDED":
+            raise CampaignUnconfirmed("Директ пока не подтвердил остановку кампании.")
+        evidence: dict[str, Any] = {"campaign_id": campaign_id, "state": "SUSPENDED", "observed_only": True}
+        if expected_weekly_minor is not None:
+            if row.get("Currency") != "RUB" or self._budget_minor(row) != expected_weekly_minor:
+                raise CampaignUnconfirmed("Остановка видна, но согласованный бюджет не подтверждён.")
+            evidence["weekly_budget_minor"] = expected_weekly_minor
+        return evidence
+
     def execute(
         self, action: str, campaign_id: int, payload: dict[str, Any],
         *, authorize: Callable[[], None],

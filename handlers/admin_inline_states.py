@@ -10,3 +10,4 @@ class AdminManageState(StatesGroup):
     waiting_admin_user = State()
     waiting_sales_note = State()
     waiting_sales_message = State()
+    waiting_campaign_draft = State()

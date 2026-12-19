@@ -630,3 +630,52 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         _audit(conn, request_id=request_id, event_type=f"execution_{status}", actor_id=actor,
                before_status="approved", after_status="approved", details=evidence)
     return {"status": status, **evidence}
+
+
+def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
+    """Record a fresh, matching provider state without repeating an uncertain write."""
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        row = _rowdict(conn.execute(
+            """SELECT r.action_type, r.target_platform, r.target_ref, r.payload_json,
+                      e.target_key, e.status, e.evidence_json
+               FROM growth_apply_requests r JOIN growth_apply_executions e ON e.request_id=r.id
+               WHERE r.id=?""",
+            (request_id,),
+        ).fetchone())
+    if row.get("status") != "unknown" or row.get("target_platform") != "yandex_direct":
+        raise CampaignBlocked("Заявка не ожидает сверки. Повторного исполнения не будет.")
+    action = row["action_type"]
+    require_campaign_operator(actor, action)
+    if action not in {"campaign_pause", "budget_change"}:
+        raise CampaignBlocked("Для этой операции нужна ручная сверка в Директе.")
+    payload = json.loads(row["payload_json"])
+    adapter = _campaign_adapter()
+    campaign_id = bounded_int(row["target_ref"])
+    if (
+        payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != adapter.account
+        or row["target_key"] != f"yandex_direct:{adapter.account}:{campaign_id}"
+    ):
+        raise CampaignBlocked("Кабинет или кампания не совпадают с заявкой.")
+    evidence = adapter.reconcile_suspended_campaign(
+        campaign_id,
+        expected_weekly_minor=bounded_int(payload.get("weekly_budget_minor")) if action == "budget_change" else None,
+    )
+    require_campaign_operator(actor, action)
+    if _campaign_adapter() != adapter:
+        raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
+    evidence["observed_at"] = _utc_now().isoformat()
+    with db() as conn, tx(conn):
+        updated = conn.execute(
+            """UPDATE growth_apply_executions SET status='verified', evidence_json=?
+               WHERE request_id=? AND status='unknown' AND evidence_json=? AND target_key=?""",
+            (stable_json(evidence), request_id, row["evidence_json"], row["target_key"]),
+        )
+        if updated.rowcount != 1:
+            raise CampaignUnconfirmed("Статус заявки уже изменился. Откройте список заново.")
+        _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return evidence

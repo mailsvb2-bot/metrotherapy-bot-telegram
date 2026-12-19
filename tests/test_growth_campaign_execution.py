@@ -719,7 +719,8 @@ async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, m
     if kind == "multiple":
         monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
     ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
-    cb = SimpleNamespace(data="admin:growth:autopilot:report:today")
+    cb = SimpleNamespace(data="admin:growth:autopilot:report:today",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
     await growth_autopilot.run(cb, None, ctx, None)
     button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
                   for b in row if "Фактические расходы" in b.text)
@@ -777,3 +778,208 @@ def test_direct_chooser_bounds_provider_results(monkeypatch, kind):
     else:
         expected = [] if kind == "empty" else [(101, "Резерв"), (102, "Основная")]
         assert adapter.campaign_choices(0) == (expected, True)
+
+
+@pytest.mark.asyncio
+async def test_unknown_pause_can_be_reconciled_without_repeating_provider_write(test_provider, monkeypatch):
+    state, calls = test_provider
+    original = direct.requests.post
+
+    def lost_receipt(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "suspend":
+            raise requests.Timeout("mock: response lost after suspend")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", lost_receipt)
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    pending = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+        gateway.execute_campaign_change(request_id=pending["id"], actor=1)
+    assert calls == ["get", "suspend"]
+    with pytest.raises(PermissionError):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=777)
+    assert calls == ["get", "suspend"]
+    state["State"] = "ON"
+    with pytest.raises(direct.CampaignUnconfirmed, match="не подтвердил остановку"):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    state["State"] = "SUSPENDED"
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={gateway.campaign_action_permission("campaign_pause")})
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in buttons if b.text == f"Сверить в Директе #{row['id']}")
+    cb.data = button.callback_data
+    await growth_autopilot.run(cb, None, ctx, None)
+    assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+    with pytest.raises(direct.CampaignBlocked, match="не ожидает сверки"):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == ["get", "suspend", "get", "get"]
+
+    with gateway.db() as conn:
+        assert conn.execute(
+            "SELECT status FROM growth_apply_executions WHERE request_id=?", (row["id"],),
+        ).fetchone()["status"] == "verified"
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM growth_apply_audit WHERE request_id=? AND event_type='execution_reconciled'",
+            (row["id"],),
+        ).fetchone()["n"] == 1
+
+
+def test_reconcile_budget_requires_exact_amount_and_account_binding(test_provider, monkeypatch):
+    state, calls = test_provider
+    original = direct.requests.post
+    state["State"] = "SUSPENDED"
+
+    def lost_receipt(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "update":
+            raise requests.Timeout("mock: response lost after budget update")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", lost_receipt)
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=55000,
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    with monkeypatch.context() as settings:
+        settings.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "a-different-account")
+        with pytest.raises(direct.CampaignBlocked, match="не совпадают"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == ["get", "update"]
+    with monkeypatch.context() as settings:
+        settings.setitem(state, "Currency", "USD")
+        with pytest.raises(direct.CampaignUnconfirmed, match="бюджет не подтверждён"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    result = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert result["weekly_budget_minor"] == 55000 and result["observed_only"] is True
+    assert calls == ["get", "update", "get", "get"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct:7", "apply:recheck:42"])
+async def test_direct_provider_data_never_shown_in_admin_group(test_provider, monkeypatch, route):
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=3, roles={"admin"}, staff_kb=None, is_superadmin=True, allowed_perms=None)
+    cb = SimpleNamespace(data=f"admin:growth:autopilot:{route}",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup")))
+    assert await growth_autopilot.run(cb, None, ctx, None)
+    assert "только в личном чате" in answer.await_args.args[1]
+    assert calls == []
+    edit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ad_draft_button_creates_review_request_without_direct_write(test_provider, monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_draft as form
+    from handlers import admin_inline
+
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_create")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="private")
+    sent = AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100, 105)])
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=chat, answer=sent))
+    await admin_inline.admin_gate(cb, state)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if b.text == "Новый черновик Директа")
+    cb.data = button.callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "названием" in sent.await_args.args[0]
+
+    async def reply(text, message_id):
+        await admin_inline.admin_campaign_draft_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await reply("Не ответ на форму", 99)
+    assert sent.await_count == 1
+    await reply("Практики в декабре", 100)
+    assert "в рублях" in sent.await_args.args[0]
+    await reply("-10", 101)
+    assert "положительная" in sent.await_args.args[0]
+    await reply("500,50", 102)
+    dates = sent.await_args.kwargs["reply_markup"].inline_keyboard
+    cb.data = dates[0][1].callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "500.50 ₽" in edit.await_args.args[1] and "Практики в декабре" in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == []
+    cb.data = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert len(cb.data.encode()) <= 64
+    submit = cb.data
+    await admin_inline.admin_gate(cb, state)
+    assert "В Директ ничего не отправлено" in edit.await_args.args[1]
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    assert len(latest) == 1
+    assert latest[0]["action_type"] == "campaign_create" and latest[0]["status"] == "pending_review"
+    cb.data = submit
+    await admin_inline.admin_gate(cb, state)
+    assert "устарел" in answer.await_args.args[1]
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1 and calls == []
+
+
+@pytest.mark.asyncio
+async def test_draft_requires_current_right_private_chat_and_uncancelled_form(test_provider, monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_draft as form
+    from handlers.admin_inline_states import AdminManageState
+
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="supergroup")
+    sent = AsyncMock(return_value=SimpleNamespace(message_id=100))
+    cb = SimpleNamespace(data=form.PREFIX + ":start", message=SimpleNamespace(chat=chat, answer=sent))
+    await form.run(cb, state, ctx)
+    assert "только в личном" in answer.await_args.args[1] and await state.get_state() is None
+
+    chat.type = "private"
+    await state.set_state(AdminManageState.waiting_sales_note)
+    await form.run(cb, state, ctx)
+    assert "другой ввод" in answer.await_args.args[1]
+    await state.set_state(None)
+    await form.run(cb, state, ctx)
+    cancel = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    token = cancel.rsplit(":", 1)[-1]
+    cb.data = f"{form.PREFIX}:submit:{token}"
+    await form.run(cb, state, ctx)
+    assert "Сначала заполните" in answer.await_args.args[1]
+    cb.data = cancel
+    await form.run(cb, state, ctx)
+    assert await state.get_state() is None and "не создана" in edit.await_args.args[1]
+    cb.data = form.PREFIX + ":start"
+    await form.run(cb, state, ctx)
+    monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    await form.handle_text(SimpleNamespace(chat=chat, text="Практики", from_user=SimpleNamespace(id=1),
+                                          answer=sent, reply_to_message=SimpleNamespace(message_id=100)), state)
+    assert "Нет права" in sent.await_args.args[0]
+    assert await state.get_state() is None and calls == []

@@ -152,6 +152,13 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
     await safe_answer_callback(cb, "", show_alert=False)
 
 
+@router.message(AdminManageState.waiting_campaign_draft)
+async def admin_campaign_draft_input(msg: Message, state: FSMContext) -> None:
+    from handlers.admin_campaign_draft import handle_text
+
+    await handle_text(msg, state)
+
+
 @router.message(AdminManageState.waiting_tariffs_text)
 async def admin_tariffs_input(msg: Message, state: FSMContext):
     uid = msg.from_user.id if msg.from_user else None
