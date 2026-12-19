@@ -12,3 +12,4 @@ class AdminManageState(StatesGroup):
     waiting_sales_message = State()
     waiting_campaign_draft = State()
     waiting_campaign_prepare = State()
+    waiting_campaign_budget = State()

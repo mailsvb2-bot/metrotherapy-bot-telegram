@@ -597,10 +597,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         from handlers.admin_campaign_prepare import run as run_prepare
 
         return await run_prepare(cb, state, ctx)
-    if data.startswith("admin:growth:autopilot:pause:"):
-        from handlers.admin_campaign_pause import run as run_pause
+    if data.startswith(("admin:growth:autopilot:pause:", "admin:growth:autopilot:resume:", "admin:growth:autopilot:budget:")):
+        from handlers.admin_campaign_controls import run as run_controls
 
-        return await run_pause(cb, state, ctx)
+        return await run_controls(cb, state, ctx)
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 
@@ -623,6 +623,14 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             ])
         if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
             keyboard.inline_keyboard.insert(0, [_pause_campaign_button()])
+        for action_key, action, label in [
+            ("resume", "campaign_resume", "Заявка на возобновление"),
+            ("budget", "budget_change", "Изменить недельный бюджет"),
+        ]:
+            if ctx.is_superadmin or campaign_action_permission(action) in (ctx.allowed_perms or set()):
+                keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                    text=label, callback_data=f"admin:growth:autopilot:{action_key}:list:0",
+                )])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
             if (

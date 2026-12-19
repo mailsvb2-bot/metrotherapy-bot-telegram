@@ -1523,7 +1523,7 @@ async def test_pause_button_uses_the_same_approval_and_never_stops_before_confir
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
-    from handlers import admin_campaign_pause as pause, admin_inline
+    from handlers import admin_campaign_controls as pause, admin_inline
 
     campaign, calls = test_provider
     campaign["Name"] = "Декабрь <выдача>"
@@ -1579,3 +1579,99 @@ async def test_pause_button_uses_the_same_approval_and_never_stops_before_confir
     assert campaign["State"] == "ON" and "suspend" not in calls
     assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["state"] == "SUSPENDED"
     assert calls[-3:] == ["get", "suspend", "get"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["resume", "budget", "drift", "resume_disallowed", "bad_reply",
+                                  "wrong_prompt", "oversize", "budget_policy_off", "resume_monthly_forbidden",
+                                  "revoked_input", "form_conflict", "above_cap_reduce"])
+async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_controls as controls, admin_inline
+    from handlers.admin_inline_states import AdminManageState
+
+    campaign, calls = test_provider
+    campaign.update(Name="Декабрь", State="SUSPENDED")
+    if kind == "above_cap_reduce":
+        monkeypatch.setenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "45000")
+    mode = "resume" if kind.startswith("resume") else "budget"
+    capability = "campaign_resume" if mode == "resume" else "budget_change"
+    edit, sent, alert = AsyncMock(), AsyncMock(return_value=SimpleNamespace(message_id=7)), AsyncMock()
+    monkeypatch.setattr(controls, "safe_edit", edit)
+    monkeypatch.setattr(controls, "safe_answer_callback", alert)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission(capability)})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private"), answer=sent))
+
+    def button(mock, label):
+        return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = button(edit, "Заявка на возобновление" if mode == "resume" else "Изменить недельный бюджет")
+    if kind == "budget_policy_off":
+        monkeypatch.setenv("GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR", "0")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "budget_policy_off":
+        assert alert.await_count == 1 and not calls
+        return
+    cb.data = button(edit, "Декабрь")
+    if kind == "resume_disallowed":
+        campaign["StatusPayment"] = "DRAFT"
+    elif kind == "form_conflict":
+        await state.set_state(AdminManageState.waiting_campaign_prepare)
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"resume_disallowed", "form_conflict"}:
+        assert alert.await_count == 1 and calls == ["get", "get"] and not sent.await_count
+        return
+    if mode == "budget":
+        assert "500.00 ₽" in edit.await_args.args[1] and "Например" not in edit.await_args.args[1]
+        assert isinstance(sent.await_args.kwargs["reply_markup"], controls.ForceReply)
+        msg = SimpleNamespace(chat=cb.message.chat, from_user=cb.from_user, answer=sent,
+                              reply_to_message=SimpleNamespace(message_id=44 if kind == "wrong_prompt" else 7),
+                              text={"bad_reply": "сто рублей", "oversize": "800", "above_cap_reduce": "450"}.get(kind, "550,50"))
+        if kind == "revoked_input":
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        await admin_inline.admin_campaign_budget_input(msg, state)
+        if kind in {"bad_reply", "wrong_prompt", "revoked_input"}:
+            assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == ["get", "get"]
+            if kind == "bad_reply":
+                assert "сумму в рублях" in sent.await_args.args[0]
+            elif kind == "wrong_prompt":
+                assert sent.await_count == 1
+            else:
+                assert "Нет права" in sent.await_args.args[0] and await state.get_state() is None
+            return
+        assert {"oversize": "800.00 ₽", "above_cap_reduce": "450.00 ₽"}.get(kind, "550.50 ₽") in sent.await_args.args[0]
+    else:
+        assert "500.00 ₽" in edit.await_args.args[1] and "платные показы" in edit.await_args.args[1]
+    cb.data = button(sent if mode == "budget" else edit, "Подать заявку")
+    if kind == "drift":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
+    elif kind == "resume_monthly_forbidden":
+        monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
+        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_: ({765: 99999}, frozenset({765})))
+    await admin_inline.admin_gate(cb, state)
+    rows = gateway.apply_gateway_snapshot()["latest"]
+    assert calls == ["get", "get", "get"] and campaign["State"] == "SUSPENDED"
+    if kind in {"oversize", "drift"}:
+        assert not rows and alert.await_count == 1
+        return
+    row, = rows
+    assert row["action_type"] == capability and row["status"] == "pending_review"
+    _approve(row)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind == "resume_monthly_forbidden":
+        assert result["status"] == "blocked" and "resume" not in calls
+    elif mode == "resume":
+        assert result["status"] == "verified" and calls[-3:] == ["get", "resume", "get"]
+        assert result["state"] == "ON" and result["weekly_budget_minor"] == 50000
+    else:
+        assert result["status"] == "verified" and calls[-3:] == ["get", "update", "get"]
+        assert result["state"] == "SUSPENDED" and result["weekly_budget_minor"] == (45000 if kind == "above_cap_reduce" else 55050)

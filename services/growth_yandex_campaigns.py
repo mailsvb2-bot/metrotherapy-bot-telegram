@@ -354,6 +354,29 @@ class YandexCampaigns:
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
 
+    def campaign_control_candidate(self, campaign_id: int, action: str) -> dict[str, Any]:
+        current = self.read(campaign_id)
+        name = current.get("Name")
+        snapshot = {"account": self.account, "campaign_id": campaign_id,
+                    "name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
+        if action == "campaign_pause":
+            if current.get("State") != "ON":
+                raise CampaignBlocked("Кампания не включена. Открывать заявку на остановку не нужно.")
+            return snapshot
+        cap = self._budget_minor(current)
+        # A stopped campaign above the newly configured maximum must still be
+        # eligible to request a decrease; only the proposed budget is capped.
+        check_cap = min(cap, self.max_weekly_minor) if action == "budget_change" else cap
+        self._check_budget(current, cap, check_cap, expected_state="SUSPENDED")
+        if action == "campaign_resume":
+            self._require_resumable(current)
+        return {**snapshot, "weekly_budget_minor": cap}
+
+    @staticmethod
+    def _require_resumable(record: dict[str, Any]) -> None:
+        if record.get("Status") != "ACCEPTED" or record.get("StatusPayment") != "ALLOWED":
+            raise CampaignBlocked("Кампания не прошла проверку готовности к показам.")
+
     def reconcile_suspended_campaign(
         self, campaign_id: int, *, expected_weekly_minor: int | None,
     ) -> dict[str, Any]:
@@ -386,8 +409,9 @@ class YandexCampaigns:
             desired_minor = bounded_int(payload.get("weekly_budget_minor"))
             self._check_budget(before, previous_minor, desired_minor, expected_state="SUSPENDED")
             if action == "campaign_resume":
-                if previous_minor != desired_minor or before.get("Status") != "ACCEPTED" or before.get("StatusPayment") != "ALLOWED":
-                    raise CampaignBlocked("Кампания не прошла проверку готовности к показам.")
+                if previous_minor != desired_minor:
+                    raise CampaignBlocked("Возобновление не меняет согласованный бюджет.")
+                self._require_resumable(before)
                 method, params, desired = "resume", selection, "ON"
             else:
                 method = "update"

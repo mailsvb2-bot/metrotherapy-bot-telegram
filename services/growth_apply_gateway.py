@@ -453,37 +453,31 @@ def list_preparation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[i
     return _list_campaign_choices(offset)
 
 
-def _require_pause_policy() -> None:
+def _require_campaign_control(actor: int, action: str) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked
 
+    if action not in {"campaign_pause", "campaign_resume", "budget_change"}:
+        raise CampaignBlocked("Неизвестное действие кампании.")
+    require_campaign_operator(actor, action)
     policy = current_apply_policy()
-    if policy.kill_switch_enabled or not policy.allow_pause_resume:
-        raise CampaignBlocked("Остановка через бота отключена. При необходимости остановите показы в кабинете.")
+    if policy.kill_switch_enabled:
+        raise CampaignBlocked("Управление рекламой через бота отключено.")
+    if action in {"campaign_pause", "campaign_resume"} and not policy.allow_pause_resume:
+        raise CampaignBlocked("Остановка и возобновление через бота отключены. Проверьте кабинет.")
+    if action == "budget_change" and (policy.max_abs_budget_delta_minor <= 0 or policy.max_budget_delta_pct <= 0):
+        raise CampaignBlocked("Изменения бюджета через бота отключены.")
 
 
-def list_pause_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
-    require_campaign_operator(actor, "campaign_pause")
-    _require_pause_policy()
+def list_campaign_control_choices(*, actor: int, action: str, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    _require_campaign_control(actor, action)
     return _list_campaign_choices(offset)
 
 
-def _pause_preview(adapter, campaign_id: int) -> dict[str, Any]:
-    from services.growth_yandex_campaigns import CampaignBlocked
-
-    current = adapter.read(campaign_id)
-    if current.get("State") != "ON":
-        raise CampaignBlocked("Кампания не включена. Открывать заявку на остановку не нужно.")
-    name = current.get("Name")
-    return {"account": adapter.account, "campaign_id": campaign_id,
-            "name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
-
-
-def preview_campaign_pause(*, actor: int, campaign_id: int) -> dict[str, Any]:
+def preview_campaign_control(*, actor: int, action: str, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
-    require_campaign_operator(actor, "campaign_pause")
-    _require_pause_policy()
-    return _pause_preview(_campaign_adapter(), bounded_int(campaign_id))
+    _require_campaign_control(actor, action)
+    return _campaign_adapter().campaign_control_candidate(bounded_int(campaign_id), action)
 
 
 def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str]]:
@@ -538,7 +532,7 @@ def create_campaign_change(
     ad_draft: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
-    reviewed_preparation: dict[str, Any] | None = None, reviewed_pause: dict[str, Any] | None = None,
+    reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -587,12 +581,7 @@ def create_campaign_change(
         else:
             payload.update(creative_job_id=creative_job_id,
                            creative_sha256=sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest())
-    elif action == "campaign_pause":
-        if reviewed_pause is not None:
-            _require_pause_policy()
-            if reviewed_pause != _pause_preview(adapter, campaign_id):
-                raise CampaignBlocked("Кампания или кабинет изменились. Откройте проверку заново.")
-    else:
+    elif action != "campaign_pause":
         before = bounded_int(previous_weekly_minor)
         after = bounded_int(weekly_budget_minor)
         if max(before, after) > 10**12 or after > adapter.max_weekly_minor:
@@ -601,6 +590,15 @@ def create_campaign_change(
             raise CampaignBlocked("Суммы не соответствуют выбранному действию.")
         payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
                        delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
+    if reviewed_control is not None:
+        _require_campaign_control(actor, action)
+        actual = adapter.campaign_control_candidate(campaign_id, action)
+        if reviewed_control != actual or actual.get("weekly_budget_minor") != payload.get("previous_weekly_minor"):
+            raise CampaignBlocked("Кампания, бюджет или кабинет изменились. Откройте проверку заново.")
+        evaluation = evaluate_apply_policy(action_type=action, payload=payload, requester_id=actor,
+                                           approver_id=None, policy=current_apply_policy())
+        if not evaluation["policy_passed"]:
+            raise CampaignBlocked("Действие или сумма превышает ограничения политики.")
     if action == "campaign_launch":
         _require_moderation_policy()
         payload["ad_id"] = bounded_int(ad_id)
