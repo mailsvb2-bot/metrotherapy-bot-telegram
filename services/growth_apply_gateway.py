@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import os
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -563,8 +564,8 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         status, evidence = "blocked", {"reason": str(exc)}
     except CampaignUnconfirmed as exc:
         status, evidence = "unknown", {"reason": str(exc)}
-    except (OSError, RuntimeError, ValueError):
-        log.exception("Campaign execution did not finish cleanly: request=%s", request_id)
+    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+        log.exception("Campaign execution storage unavailable: request=%s", request_id)
         status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
 
     with db() as conn, tx(conn):

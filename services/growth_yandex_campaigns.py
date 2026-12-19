@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Callable
 
 import requests
@@ -180,7 +180,7 @@ class YandexCampaigns:
                 raise ValueError("unexpected report header")
             totals = {"impressions": 0, "clicks": 0, "spend_minor": 0}
             for row in rows:
-                if row["CampaignId"] != str(campaign_id):
+                if None in row or any(value is None for value in row.values()) or row["CampaignId"] != str(campaign_id):
                     raise ValueError("unexpected campaign")
                 if not all(re.fullmatch(r"[0-9]{1,18}", row[k]) for k in ("Impressions", "Clicks")):
                     raise ValueError("invalid counters")
@@ -190,7 +190,7 @@ class YandexCampaigns:
                 totals["clicks"] += int(row["Clicks"])
                 totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
             return totals
-        except (KeyError, ValueError, TypeError, InvalidOperation, csv.Error) as exc:
+        except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
 
     def execute(

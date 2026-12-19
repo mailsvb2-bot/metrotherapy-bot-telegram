@@ -367,7 +367,11 @@ _CAMPAIGN_EXECUTION_KEY = "admin_campaign_execution_pending"
 
 
 async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, data: str) -> bool:
-    from services.growth_apply_gateway import execute_campaign_change, preview_campaign_execution
+    from services.growth_apply_gateway import (
+        GrowthApplyGatewayUnavailable,
+        execute_campaign_change,
+        preview_campaign_execution,
+    )
 
     message = cb.message
     if not isinstance(message, Message) or message.chat.type != "private":
@@ -408,7 +412,7 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
     except (ValueError, PermissionError) as exc:
         await _alert_failure(cb, exc)
-    except (RuntimeError, sqlite3.Error, OSError):
+    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
         await safe_answer_callback(cb, "Исполнение не подтверждено. Проверьте кабинет.", show_alert=True)
     return True
 
