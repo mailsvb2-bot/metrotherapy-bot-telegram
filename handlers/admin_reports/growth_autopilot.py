@@ -262,6 +262,7 @@ def _request_text(preview: dict[str, Any]) -> str:
         "Одобрение не отправляет запрос в рекламный кабинет.",
         *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
+        *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
         *([f"Кабинет: {payload.get('account')}",
            f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
           if payload.get("intent") == "direct_campaign_weekly_v2" else []),
@@ -394,6 +395,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             )
             if view["ad_id"]:
                 target += f", объявление #{view['ad_id']}"
+            if view["creative_job_id"]:
+                target += f", креатив {view['creative_job_id']}"
             await safe_edit(
                 cb, f"Директ, кабинет {view['account']}, {target}\n"
                     f"Действие: {view['action']}\n"
@@ -423,6 +426,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 detail = {"MODERATION": "На модерации", "ACCEPTED": "Модерация пройдена",
                           "REJECTED": "Отклонено модерацией"}[result["moderation"]]
                 detail += ". Показы не подтверждены."
+            if result.get("image_attached"):
+                detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("draft"):
                 detail = f"Создан выключенный черновик #{result['campaign_id']}. Объявления не опубликованы."
             await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
@@ -469,6 +474,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             "/ad_request launch ID БЮДЖЕТ ID_ОБЪЯВЛЕНИЯ — отправить готовый черновик на модерацию\n"
             "/ad_request resume ID БЮДЖЕТ — возобновить показы\n"
             "/ad_request budget ID СТАРЫЙ НОВЫЙ — изменить недельный бюджет остановленной кампании\n"
+            "/creative_attach ID ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — прикрепить изображение из студии к черновику\n"
             "/ad_results ID — получить расходы, показы и клики за 7 завершённых дней\n\n"
             "Суммы в копейках. Сначала заявка и согласование, потом отдельное подтверждение исполнения.",
             reply_markup=keyboard,

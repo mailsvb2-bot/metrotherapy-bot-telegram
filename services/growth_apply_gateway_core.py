@@ -15,6 +15,7 @@ _ALLOWED_ACTION_TYPES = frozenset({
     "campaign_pause",
     "campaign_resume",
     "creative_rotate",
+    "creative_attach",
 })
 
 _ALLOWED_STATUSES = frozenset({
@@ -151,7 +152,7 @@ def evaluate_apply_policy(
         violations.append("campaign_launch_disabled")
     elif normalized_type == "campaign_create" and not policy.allow_campaign_create:
         violations.append("campaign_create_disabled")
-    elif normalized_type == "creative_rotate" and not policy.allow_creative_rotate:
+    elif normalized_type in {"creative_rotate", "creative_attach"} and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
 
     risk = _clean(normalized_payload.get("risk"), limit=16).lower() or "high"

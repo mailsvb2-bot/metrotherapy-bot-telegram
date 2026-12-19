@@ -11,6 +11,7 @@ GROWTH_AD_LAUNCH_PERMISSION = "admin:growth:ads:launch"
 GROWTH_AD_CREATE_PERMISSION = "admin:growth:ads:create"
 GROWTH_AD_PAUSE_PERMISSION = "admin:growth:ads:pause"
 GROWTH_AD_RESUME_PERMISSION = "admin:growth:ads:resume"
+GROWTH_AD_CREATIVE_PERMISSION = "admin:growth:ads:creative"
 GROWTH_AD_BUDGET_PERMISSION = "admin:growth:ads:budget"
 SALES_DESK_PERMISSION = "admin:sales"
 SALES_WRITE_PERMISSION = "admin:sales:write"
@@ -41,6 +42,7 @@ _MARKETING_PERMISSIONS = {
     GROWTH_AD_PAUSE_PERMISSION,
     GROWTH_AD_RESUME_PERMISSION,
     GROWTH_AD_BUDGET_PERMISSION,
+    GROWTH_AD_CREATIVE_PERMISSION,
     SALES_DESK_PERMISSION,
     SALES_WRITE_PERMISSION,
     SALES_MESSAGE_PERMISSION,
@@ -251,6 +253,7 @@ PERMS: list[PermItem] = [
     PermItem(GROWTH_AD_CREATE_PERMISSION, "Реклама: создать черновик кампании"),
     PermItem(GROWTH_AD_PAUSE_PERMISSION, "Реклама: остановить кампанию"),
     PermItem(GROWTH_AD_RESUME_PERMISSION, "Реклама: возобновить показы"),
+    PermItem(GROWTH_AD_CREATIVE_PERMISSION, "Реклама: прикрепить изображение к черновику"),
     PermItem(GROWTH_AD_BUDGET_PERMISSION, "Реклама: изменить бюджет"),
     PermItem(SALES_DESK_PERMISSION, "🧑‍💼 Sales Desk (просмотр)"),
     PermItem(SALES_WRITE_PERMISSION, "✍️ Sales Desk (изменение)"),

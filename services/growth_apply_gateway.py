@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import logging
 import sqlite3
 import os
@@ -387,6 +388,7 @@ def campaign_action_permission(action: str) -> str | None:
     from services.admin_permissions import (
         GROWTH_AD_BUDGET_PERMISSION,
         GROWTH_AD_CREATE_PERMISSION,
+        GROWTH_AD_CREATIVE_PERMISSION,
         GROWTH_AD_LAUNCH_PERMISSION,
         GROWTH_AD_PAUSE_PERMISSION,
         GROWTH_AD_RESUME_PERMISSION,
@@ -398,6 +400,7 @@ def campaign_action_permission(action: str) -> str | None:
         "campaign_pause": GROWTH_AD_PAUSE_PERMISSION,
         "campaign_resume": GROWTH_AD_RESUME_PERMISSION,
         "budget_change": GROWTH_AD_BUDGET_PERMISSION,
+        "creative_attach": GROWTH_AD_CREATIVE_PERMISSION,
     }.get(action)
 
 
@@ -417,9 +420,9 @@ def require_campaign_operator(user_id: int, action: str) -> None:
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
     previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
-    draft_name: str = "", start_date: str = "", ad_id: int = 0,
+    draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
 ) -> dict[str, Any]:
-    """Record an immutable account/campaign intent; never contacts the network."""
+    """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
 
     from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
@@ -436,6 +439,14 @@ def create_campaign_change(
     if action == "campaign_create":
         payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
         campaign_id = 0
+    elif action == "creative_attach":
+        from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
+
+        policy = current_apply_policy()
+        if not policy.allow_creative_rotate or policy.kill_switch_enabled:
+            raise CampaignBlocked("Прикрепление креативов отключено.")
+        payload.update(ad_id=bounded_int(ad_id), creative_job_id=creative_job_id,
+                       creative_sha256=sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest())
     elif action != "campaign_pause":
         before = bounded_int(previous_weekly_minor)
         after = bounded_int(weekly_budget_minor)
@@ -517,12 +528,12 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "previous_weekly_minor": payload.get("previous_weekly_minor"),
             "weekly_budget_minor": payload.get("weekly_budget_minor"),
             "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
-            "ad_id": payload.get("ad_id")}
+            "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id")}
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     """One explicit, durable attempt, separate from approval; never retry uncertain effects."""
-    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
 
     with db() as conn:
         ensure_schema(conn)
@@ -558,7 +569,19 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     try:
         # Even a read against the provider needs a current, explicitly initiated claim.
         authorize()
-        if request["action_type"] == "campaign_create":
+        if request["action_type"] == "creative_attach":
+            from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
+
+            try:
+                image = read_metrotherapy_ad_image(job_id=str(payload.get("creative_job_id") or ""),
+                                                  staff_id=int(request["requested_by"]))
+            except ValueError as exc:
+                raise CampaignBlocked(str(exc)) from exc
+            if sha256(image).hexdigest() != payload.get("creative_sha256"):
+                raise CampaignBlocked("Изображение изменилось после согласования. Нужна новая заявка.")
+            evidence = adapter.attach_draft_image(campaign_id, bounded_int(payload.get("ad_id")), image,
+                                                  authorize=authorize)
+        elif request["action_type"] == "campaign_create":
             evidence = adapter.create_draft(request_id, payload, authorize=authorize)
         else:
             evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize)

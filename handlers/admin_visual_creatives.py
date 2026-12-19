@@ -92,6 +92,7 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
             "/creative_image — создать изображение по описанию",
             "/creative_video — создать видео по описанию",
             "/creative_status — проверить готовность по номеру задачи",
+            "/creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — оформить прикрепление готового изображения в Директе",
         ))
         if status["visual_creative_studio_enabled"]:
             lines.extend((
@@ -154,7 +155,7 @@ async def _send_job(message: Message, job) -> None:
             await message.answer("Креатив создан, но файл безопасно получить не удалось.")
             return
 
-        caption = f"Готово · {job.provider} · {job.model or 'default'}"
+        caption = f"Готово · {job.provider} · {job.model or 'default'}\nЗадача: {job.id}"
         try:
             if job.kind == "video":
                 await message.answer_video(FSInputFile(path), caption=caption)
@@ -267,6 +268,32 @@ async def creative_status(message: Message) -> None:
         return
 
     await _send_job(message, job)
+
+
+@router.message(Command("creative_attach"))
+async def creative_attach(message: Message) -> None:
+    from services.growth_apply_gateway import create_campaign_change
+    from services.growth_yandex_campaigns import bounded_int
+
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private":
+        return
+    if not _can_use_visual_creatives(uid):
+        await message.answer("Недоступно.")
+        return
+    parts = _command_payload(message).split()
+    if len(parts) != 3:
+        await message.answer("Использование: /creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ")
+        return
+    try:
+        row = await asyncio.to_thread(
+            create_campaign_change, action="creative_attach", campaign_id=bounded_int(parts[0]), actor=uid,
+            submission_id=f"creative:{message.message_id}", ad_id=bounded_int(parts[1]), creative_job_id=parts[2],
+        )
+    except (PermissionError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"Заявка #{row['id']} на прикрепление. Изображение не отправлено в Директ.")
 
 
 @router.message(Command("creative_concepts"))

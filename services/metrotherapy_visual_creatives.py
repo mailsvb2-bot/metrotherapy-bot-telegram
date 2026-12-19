@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import io
+import logging
 import os
+import re
+
+from PIL import Image, UnidentifiedImageError
 
 from services.visual_creative_gateway import (
     VisualCreativeBrief,
+    VisualCreativeGatewayError,
     VisualCreativeJob,
     download_visual,
     poll_visual,
     submit_visual,
 )
+
+
+log = logging.getLogger(__name__)
 
 
 def build_metrotherapy_visual_brief(*, concept: str, kind: str, country_code: str = "", preferred_provider: str = "") -> VisualCreativeBrief:
@@ -69,10 +78,41 @@ def materialize_metrotherapy_visual(job: VisualCreativeJob):
     return download_visual(job)
 
 
+def read_metrotherapy_ad_image(*, job_id: str, staff_id: int) -> bytes:
+    """Load an already generated image from the existing per-staff creative owner."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
+        raise ValueError("Некорректный номер креатива.")
+    try:
+        job = poll_metrotherapy_visual(job_id=job_id, scope_id=f"staff:{staff_id}")
+        if job.kind != "image" or job.status != "succeeded" or not job.asset_ready:
+            raise ValueError("Нужно готовое изображение из вашей студии креативов.")
+        path = materialize_metrotherapy_visual(job)
+    except VisualCreativeGatewayError as exc:
+        raise ValueError("Изображение недоступно в вашей студии креативов.") from exc
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(6 * 1024 * 1024 + 1)
+        if len(data) > 6 * 1024 * 1024:
+            raise ValueError("Изображение больше 6 МБ.")
+        with Image.open(io.BytesIO(data), formats=["PNG", "JPEG"]) as image:
+            if min(image.size) < 450 or max(image.size) > 5000 or getattr(image, "n_frames", 1) != 1:
+                raise ValueError("Нужен один кадр JPEG или PNG: от 450 до 5000 пикселей по каждой стороне.")
+            image.verify()
+        return data
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Нужно неповреждённое изображение JPEG или PNG.") from exc
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Unable to remove temporary ad image")
+
+
 __all__ = [
     "build_metrotherapy_visual_brief",
     "create_metrotherapy_visual",
     "materialize_metrotherapy_visual",
     "poll_metrotherapy_visual",
+    "read_metrotherapy_ad_image",
     "visual_wait_seconds",
 ]

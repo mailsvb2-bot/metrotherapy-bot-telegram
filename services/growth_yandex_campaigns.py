@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import os
@@ -14,6 +15,7 @@ import requests
 
 # Official Direct Campaigns API; personal credentials and URLs never come from a request.
 _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
+_IMAGES_ENDPOINT = "https://api.direct.yandex.com/json/v501/adimages"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
 _ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
@@ -272,10 +274,63 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ пока не подтвердил статус модерации.")
         return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "changed": True}
 
+    def attach_draft_image(
+        self, campaign_id: int, ad_id: int, image: bytes, *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        def read_draft(expected: list[str]) -> None:
+            campaign = self.read(campaign_id)
+            if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
+                raise CampaignBlocked("Изображение можно добавить только в выключенный черновик.")
+            ad = self._single_ad(campaign_id, ad_id)
+            creative = ad.get("ResponsiveAd")
+            if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "DRAFT"
+                    or ad.get("State") != "OFF" or not isinstance(creative, dict) or "AdImages" not in creative):
+                raise CampaignBlocked("Объявление должно быть комбинаторным черновиком.")
+            images = creative["AdImages"]
+            items = [] if images is None else images.get("Items") if isinstance(images, dict) else None
+            if (not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
+                    or [item.get("ImageHash") for item in items] != expected):
+                raise CampaignBlocked("Изображения в объявлении не соответствуют ожидаемым.")
+
+        read_draft([])
+        authorize()
+        reply = self._call("add", {"AdImages": [{
+            "Name": f"Metro campaign {campaign_id}, ad {ad_id}",
+            "ImageData": base64.b64encode(image).decode("ascii"),
+        }]}, endpoint=_IMAGES_ENDPOINT)
+        rows = reply.get("AddResults")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise CampaignUnconfirmed("Загрузка изображения не подтверждена.")
+        if rows[0].get("Errors"):
+            raise CampaignBlocked("Директ отклонил загрузку изображения.")
+        image_hash = rows[0].get("AdImageHash")
+        if not isinstance(image_hash, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", image_hash):
+            raise CampaignUnconfirmed("Директ не подтвердил идентификатор изображения.")
+
+        # The first external write already happened: no second attempt if anything
+        # after it fails, even when the ad update was explicitly rejected.
+        try:
+            read_draft([])
+            authorize()
+            result = self._call("update", {"Ads": [{
+                "Id": ad_id, "ResponsiveAd": {"AdImageHashes": {"Items": [image_hash]}},
+            }]}, endpoint=_ADS_ENDPOINT)
+            attached = result.get("UpdateResults")
+            if (not isinstance(attached, list) or len(attached) != 1 or not isinstance(attached[0], dict)
+                    or attached[0].get("Errors") or type(attached[0].get("Id")) is not int
+                    or attached[0]["Id"] != ad_id):
+                raise CampaignUnconfirmed("Прикрепление к черновику не подтверждено.")
+            read_draft([image_hash])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            raise CampaignUnconfirmed("Изображение загружено, но прикрепление не подтверждено. Проверьте Директ.") from exc
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "image_hash": image_hash,
+                "image_attached": True, "changed": True}
+
     def _single_ad(self, campaign_id: int, ad_id: int) -> dict[str, Any]:
         result = self._call("get", {
             "SelectionCriteria": {"CampaignIds": [campaign_id]},
-            "FieldNames": ["Id", "CampaignId", "Status"], "Page": {"Limit": 2},
+            "FieldNames": ["Id", "CampaignId", "Type", "State", "Status"],
+            "ResponsiveAdFieldNames": ["AdImages"], "Page": {"Limit": 2},
         }, endpoint=_ADS_ENDPOINT)
         rows = result.get("Ads")
         if (result.get("LimitedBy") is not None or not isinstance(rows, list) or len(rows) != 1

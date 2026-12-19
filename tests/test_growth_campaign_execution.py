@@ -399,3 +399,94 @@ async def test_cancelled_confirmation_cannot_write_from_old_message(monkeypatch)
     await growth_autopilot.run(cb, state, ctx, None)
     execute.assert_not_called()
     assert "отсутствует" in alert.await_args.args[1]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_attachment", [False, True])
+async def test_creative_studio_attaches_only_approved_image_to_draft(test_provider, monkeypatch, tmp_path, lost_attachment):
+    import base64
+
+    from PIL import Image
+
+    from handlers import admin_visual_creatives as ui
+    from services import metrotherapy_visual_creatives as studio
+
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setattr(ui, "_can_use_visual_creatives", lambda uid: uid == 1)
+    job = SimpleNamespace(id="my-image", kind="image", status="succeeded", asset_ready=True)
+
+    def poll(*, job_id, scope_id):
+        assert (job_id, scope_id) == ("my-image", "staff:1")
+        return job
+
+    def materialize(item):
+        assert item is job
+        path = tmp_path / "creative.png"
+        Image.new("RGB", (480, 600), "navy").save(path)
+        return path
+
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", poll)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", materialize)
+    ad = {"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF",
+          "Status": "DRAFT", "ResponsiveAd": {"AdImages": None}}
+    http = direct.requests.post
+
+    def provider(url, *, json, **args):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            assert method == "get"
+            return http(url, json=json, **args)
+        if url.endswith("/adimages"):
+            calls.append("upload")
+            item, = json["params"]["AdImages"]
+            assert method == "add" and base64.b64decode(item["ImageData"]).startswith(b"\x89PNG")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"AddResults": [{"AdImageHash": "img-abc"}]}})
+        assert url.endswith("/ads")
+        if method == "get":
+            calls.append("get ad")
+            result = {"Ads": [ad]}
+        else:
+            assert method == "update"
+            calls.append("update ad")
+            assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"AdImageHashes": {"Items": ["img-abc"]}}}]}
+            ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "img-abc"}]}
+            if lost_attachment:
+                raise direct.requests.Timeout("accepted but reply lost")
+            result = {"UpdateResults": [{"Id": 27}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    msg = SimpleNamespace(text="/creative_attach 765 27 my-image", from_user=SimpleNamespace(id=1),
+                          chat=SimpleNamespace(type="private"), message_id=1002, answer=AsyncMock())
+    await ui.creative_attach(msg)
+    latest = _approve(gateway.apply_gateway_snapshot()["latest"][0])
+    assert latest["action_type"] == "creative_attach" and calls == []
+    view = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert view["ad_id"] == 27 and view["creative_job_id"] == "my-image"
+    result = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    attempts = ["get", "get ad", "upload", "get", "get ad", "update ad"]
+    if lost_attachment:
+        assert result["status"] == "unknown" and calls == attempts
+        with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
+            gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+        assert calls == attempts
+    else:
+        assert result["status"] == "verified" and result["image_attached"]
+        assert calls == [*attempts, "get", "get ad"]
+    assert state["State"] == "OFF" and ad["Status"] == "DRAFT"
+    assert not (tmp_path / "creative.png").exists()
+
+
+def test_creative_image_content_cannot_change_after_approval(test_provider, monkeypatch):
+    from services import metrotherapy_visual_creatives as studio
+
+    _, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    asset = Mock(side_effect=[b"original-image", b"unexpected-image"])
+    monkeypatch.setattr(studio, "read_metrotherapy_ad_image", asset)
+    row = _approve(gateway.create_campaign_change(
+        action="creative_attach", campaign_id=765, actor=1, ad_id=27, creative_job_id="test-image",
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "blocked"
+    assert calls == []
