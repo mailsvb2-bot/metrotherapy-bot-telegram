@@ -453,6 +453,39 @@ def list_preparation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[i
     return _list_campaign_choices(offset)
 
 
+def _require_pause_policy() -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    policy = current_apply_policy()
+    if policy.kill_switch_enabled or not policy.allow_pause_resume:
+        raise CampaignBlocked("Остановка через бота отключена. При необходимости остановите показы в кабинете.")
+
+
+def list_pause_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "campaign_pause")
+    _require_pause_policy()
+    return _list_campaign_choices(offset)
+
+
+def _pause_preview(adapter, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    current = adapter.read(campaign_id)
+    if current.get("State") != "ON":
+        raise CampaignBlocked("Кампания не включена. Открывать заявку на остановку не нужно.")
+    name = current.get("Name")
+    return {"account": adapter.account, "campaign_id": campaign_id,
+            "name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
+
+
+def preview_campaign_pause(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    require_campaign_operator(actor, "campaign_pause")
+    _require_pause_policy()
+    return _pause_preview(_campaign_adapter(), bounded_int(campaign_id))
+
+
 def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str]]:
     require_campaign_operator(actor, "ad_draft_prepare")
     return _campaign_adapter().target_regions(query)
@@ -505,7 +538,7 @@ def create_campaign_change(
     ad_draft: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
-    reviewed_preparation: dict[str, Any] | None = None,
+    reviewed_preparation: dict[str, Any] | None = None, reviewed_pause: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -554,7 +587,12 @@ def create_campaign_change(
         else:
             payload.update(creative_job_id=creative_job_id,
                            creative_sha256=sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest())
-    elif action != "campaign_pause":
+    elif action == "campaign_pause":
+        if reviewed_pause is not None:
+            _require_pause_policy()
+            if reviewed_pause != _pause_preview(adapter, campaign_id):
+                raise CampaignBlocked("Кампания или кабинет изменились. Откройте проверку заново.")
+    else:
         before = bounded_int(previous_weekly_minor)
         after = bounded_int(weekly_budget_minor)
         if max(before, after) > 10**12 or after > adapter.max_weekly_minor:

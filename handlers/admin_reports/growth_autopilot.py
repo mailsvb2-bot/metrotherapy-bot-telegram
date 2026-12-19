@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit
-from services.admin_permissions import GROWTH_APPLY_REVIEW_PERMISSION
+from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION
 
 _PERIODS = {"today", "week", "month", "all"}
 
@@ -508,13 +508,14 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     if data == f"{_DIRECT_REPORT}:month":
         from services.growth_autopilot import build_provider_monthly_spend_report
 
+        rows = [[InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)]]
         try:
-            text = await asyncio.to_thread(build_provider_monthly_spend_report, staff_id=ctx.uid)
+            text, threshold_reached = await asyncio.to_thread(build_provider_monthly_spend_report, staff_id=ctx.uid)
+            if threshold_reached and (ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set())):
+                rows.insert(0, [_pause_campaign_button()])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
             text = str(exc)
-        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK),
-        ]]))
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
     if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():
@@ -539,6 +540,10 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
     await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     return True
+
+
+def _pause_campaign_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="Заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")
 
 
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
@@ -592,6 +597,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         from handlers.admin_campaign_prepare import run as run_prepare
 
         return await run_prepare(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:pause:"):
+        from handlers.admin_campaign_pause import run as run_pause
+
+        return await run_pause(cb, state, ctx)
     if data == "admin:growth:autopilot:campaigns":
         from services.growth_apply_gateway import campaign_action_permission
 
@@ -612,6 +621,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             keyboard.inline_keyboard.insert(0, [
                 InlineKeyboardButton(text="Заявка на модерацию", callback_data="admin:growth:autopilot:launch:list:0")
             ])
+        if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [_pause_campaign_button()])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
             if (

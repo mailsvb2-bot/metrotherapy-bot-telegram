@@ -990,7 +990,7 @@ async def test_draft_requires_current_right_private_chat_and_uncancelled_form(te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["reached", "partial", "none", "first_day", "waiting", "foreign", "duplicates",
+@pytest.mark.parametrize("kind", ["reached", "reached_no_perm", "partial_reached", "partial", "none", "first_day", "waiting", "foreign", "duplicates",
                                   "currency", "missing_campaign", "zero", "no_threshold", "bad_threshold"])
 async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zero(test_provider, monkeypatch, kind):
     from datetime import datetime, timezone
@@ -1024,6 +1024,7 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
         assert json["params"]["IncludeVAT"] == json["params"]["IncludeSubscriptionDiscount"] == "YES"
         body = {
             "partial": b"765\t1\t1\t2.00\n",
+            "partial_reached": b"765\t10\t1\t10.04\n",
             "none": b"",
             "foreign": b"999\t1\t1\t0.00\n",
             "duplicates": b"765\t1\t1\t2.00\n765\t1\t1\t3.00\n",
@@ -1033,7 +1034,7 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
                                content=b"CampaignId\tImpressions\tClicks\tCost\n" + body)
 
     monkeypatch.setattr(direct.requests, "post", report)
-    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None if kind == "reached_no_perm" else {gateway.campaign_action_permission("campaign_pause")})
     cb = SimpleNamespace(data="admin:growth:autopilot:report:today",
                          message=SimpleNamespace(chat=SimpleNamespace(type="private")))
     await growth_autopilot.run(cb, None, ctx, None)
@@ -1044,7 +1045,8 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
     await growth_autopilot.run(cb, None, ctx, None)
     text = edit.await_args.args[1]
     expected = {
-        "reached": "Порог уже достигнут", "partial": "нельзя определить", "none": "Расход не подтверждён",
+        "reached": "Подтверждённый расход достиг порога", "reached_no_perm": "достиг порога",
+        "partial_reached": "достиг порога", "partial": "нельзя определить", "none": "Расход не подтверждён",
         "first_day": "ещё нет завершённых дней", "waiting": "ещё готовит", "foreign": "не подтверждены",
         "duplicates": "не подтверждены", "currency": "подтвердить валюту", "missing_campaign": "Не подтверждён полный список",
         "zero": "Расход по отчёту с НДС и с учётом абонемента: 0.00 ₽", "no_threshold": "Порог наблюдения не настроен",
@@ -1052,6 +1054,10 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
     }
     assert expected[kind].lower() in text.lower() and "999 ₽" not in text
     assert found == ([] if kind == "first_day" else ["get"] if kind in {"currency", "missing_campaign"} else ["get", "report"])
+    controls = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    has_pause = any(b.text == "Заявка на остановку" for row in controls for b in row)
+    assert has_pause == (kind in {"reached", "partial_reached"})
+    assert not gateway.apply_gateway_snapshot()["latest"]
     if kind == "reached":
         assert "10.04 ₽" in text
     elif kind == "partial":
@@ -1509,3 +1515,67 @@ def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeyp
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert result["status"] == "blocked" and "порога не хватает" in result["reason"]
     assert calls == ["get"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["submit", "rename", "stopped", "revoked", "policy_off", "stale", "cancel", "group"])
+async def test_pause_button_uses_the_same_approval_and_never_stops_before_confirmation(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_pause as pause, admin_inline
+
+    campaign, calls = test_provider
+    campaign["Name"] = "Декабрь <выдача>"
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(pause, "safe_edit", edit)
+    monkeypatch.setattr(pause, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_pause")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private")))
+
+    def button(label):
+        return next(b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = button("Заявка на остановку")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "group":
+        assert await state.get_data() == {} and calls == [] and answer.await_count == 1
+        return
+    cb.data = button("Декабрь")
+    await admin_inline.admin_gate(cb, state)
+    assert "Декабрь &lt;выдача&gt;" in edit.await_args.args[1] and "не остановится" in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == ["get", "get"]
+    cb.data = button("Отмена" if kind == "cancel" else "Подать заявку")
+    assert len(cb.data.encode()) <= 64
+    if kind == "rename":
+        campaign["Name"] = "Другая кампания"
+    elif kind == "stopped":
+        campaign["State"] = "SUSPENDED"
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "policy_off":
+        monkeypatch.setenv("GROWTH_APPLY_ALLOW_PAUSE_RESUME", "false")
+    elif kind == "stale":
+        monkeypatch.setattr(pause, "time", lambda: 10**12)
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind != "submit":
+        assert not latest and "suspend" not in calls
+        assert answer.await_count == (0 if kind == "cancel" else 1)
+        return
+    row, = latest
+    assert row["action_type"] == "campaign_pause" and row["status"] == "pending_review"
+    assert calls == ["get", "get", "get"] and campaign["State"] == "ON"
+    await admin_inline.admin_gate(cb, state)
+    assert answer.await_count == 1
+    assert _approve(row)["status"] == "approved"
+    assert campaign["State"] == "ON" and "suspend" not in calls
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["state"] == "SUSPENDED"
+    assert calls[-3:] == ["get", "suspend", "get"]

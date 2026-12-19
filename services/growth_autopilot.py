@@ -480,7 +480,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
 
 
 
-def build_provider_monthly_spend_report(*, staff_id: int) -> str:
+def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
     """Observe the calendar month, without treating delayed reporting as a spending cap."""
     from os import getenv
     from zoneinfo import ZoneInfo
@@ -491,7 +491,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> str:
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     since, until = today.replace(day=1), today - timedelta(days=1)
     if since > until:
-        return "Яндекс Директ · с начала месяца\nВ текущем месяце ещё нет завершённых дней по МСК."
+        return "Яндекс Директ · с начала месяца\nВ текущем месяце ещё нет завершённых дней по МСК.", False
     amounts, expected = YandexCampaigns.from_env().monthly_spend(since, until)
     raw_limit = getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
     try:
@@ -514,7 +514,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> str:
     if threshold is not None:
         lines.append(f"Порог наблюдения: {money(threshold)}.")
         if confirmed >= threshold:
-            lines.append("Порог уже достигнут по полученным данным. Проверьте расходы в кабинете.")
+            lines.append("Подтверждённый расход достиг порога. Сверьте кабинет и рассмотрите остановку активных кампаний.")
         elif len(amounts) != len(expected):
             lines.append("Нельзя определить, достигнут ли порог: данные неполные.")
         else:
@@ -524,4 +524,4 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> str:
     else:
         lines.append("Порог наблюдения не настроен.")
     lines.append("Сегодняшних и ещё не загруженных расходов здесь нет. Это не остаток бюджета и не автоостановка.")
-    return "\n".join(lines)
+    return "\n".join(lines), threshold is not None and confirmed >= threshold
