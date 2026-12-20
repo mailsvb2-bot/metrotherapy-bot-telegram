@@ -36,8 +36,8 @@ class CampaignUnconfirmed(RuntimeError):
     """The provider did not return verifiable evidence. Never retry the mutation blindly."""
 
 
-class CampaignAttachmentUnconfirmed(CampaignUnconfirmed):
-    """The uploaded asset is known even though the attach result is not."""
+class CampaignReadbackUnconfirmed(CampaignUnconfirmed):
+    """Direct returned an identity, but the follow-up read did not verify it."""
 
     def __init__(self, message: str, **observation: str | int):
         super().__init__(message)
@@ -207,9 +207,10 @@ class YandexCampaigns:
                 "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "",
                 "landing_url": direct_landing_url()}
 
-    def _read_campaign(self, campaign_id: int) -> dict[str, Any]:
+    def _read_campaign(self, campaign_id: int, *, draft_fields: bool = False) -> dict[str, Any]:
         result = self._call("get", {
-            "SelectionCriteria": {"Ids": [campaign_id]}, "FieldNames": _FIELDS,
+            "SelectionCriteria": {"Ids": [campaign_id]},
+            "FieldNames": [*_FIELDS, "StartDate", "TimeZone"] if draft_fields else _FIELDS,
             "UnifiedCampaignFieldNames": ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"],
         })
         rows = result.get("Campaigns")
@@ -252,22 +253,36 @@ class YandexCampaigns:
         if rows[0].get("Errors"):
             raise CampaignBlocked("Директ отклонил создание черновика.")
         campaign_id = rows[0].get("Id")
-        if type(campaign_id) is not int or campaign_id <= 0:
+        if type(campaign_id) is not int or not 0 < campaign_id < 10**18:
             raise CampaignUnconfirmed("Не получен номер черновика Директа.")
         try:
-            # One read of the new id returned by the account, not arbitrary use
-            # of unlisted ids. Future updates still need the allowlist.
-            observed = self._read_campaign(campaign_id)
-        except CampaignBlocked as exc:
-            raise CampaignUnconfirmed("Новый черновик не подтверждён повторным чтением.") from exc
+            proof = self._created_draft_state(request_id, campaign_id, draft)
+        except (CampaignBlocked, CampaignUnconfirmed) as exc:
+            # There is a provider ID; later read it in the same account. Do
+            # not search by name or repeat Campaigns.add after an uncertain read.
+            raise CampaignReadbackUnconfirmed(
+                "Новый черновик не подтверждён повторным чтением.", created_campaign_id=campaign_id,
+            ) from exc
+        return {**proof, "changed": True}
+
+    def _created_draft_state(
+        self, request_id: int, campaign_id: int, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        observed = self._read_campaign(campaign_id, draft_fields=True)
+        budget = bounded_int(payload.get("weekly_budget_minor"))
         if (
             observed.get("Status") != "DRAFT" or observed.get("State") != "OFF"
-            or observed.get("Type") != "UNIFIED_CAMPAIGN" or observed.get("Name") != name
-            or observed.get("Currency") != "RUB" or self._budget_minor(observed) != draft["weekly_budget_minor"]
+            or observed.get("Type") != "UNIFIED_CAMPAIGN"
+            or observed.get("Name") != f"{payload['draft_name']} [Metro #{request_id}]"
+            or observed.get("StartDate") != payload["start_date"] or observed.get("TimeZone") != "Europe/Moscow"
+            or observed.get("Currency") != "RUB" or self._budget_minor(observed) != budget
         ):
-            raise CampaignUnconfirmed("Директ не подтвердил выключенный черновик с заданным бюджетом.")
-        return {"campaign_id": campaign_id, "state": "OFF", "changed": True,
-                "weekly_budget_minor": draft["weekly_budget_minor"], "draft": True}
+            raise CampaignUnconfirmed("Директ не подтвердил выключенный черновик с заданными датой и бюджетом.")
+        return {"campaign_id": campaign_id, "state": "OFF", "weekly_budget_minor": budget, "draft": True}
+
+    def reconcile_created_draft(self, request_id: int, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        # A past start date does not prevent verifying an already created draft.
+        return {**self._created_draft_state(request_id, campaign_id, payload), "observed_only": True}
 
     def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)
@@ -748,7 +763,7 @@ class YandexCampaigns:
                 raise CampaignUnconfirmed("Директ не подтвердил прикрепление.")
             self._read_video_draft(campaign_id, ad_id, [creative_id])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            raise CampaignAttachmentUnconfirmed(
+            raise CampaignReadbackUnconfirmed(
                 f"Видеорасширение #{creative_id} создано, но прикрепление не подтверждено. Повтора не будет.",
                 ad_id=ad_id, video_id=video_id, video_creative_id=creative_id,
             ) from exc
@@ -828,7 +843,7 @@ class YandexCampaigns:
                 raise CampaignUnconfirmed("Прикрепление к черновику не подтверждено.")
             self._read_image_draft(campaign_id, ad_id, [image_hash])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            raise CampaignAttachmentUnconfirmed(
+            raise CampaignReadbackUnconfirmed(
                 "Изображение загружено, но прикрепление не подтверждено. Повтора не будет.",
                 ad_id=ad_id, image_hash=image_hash, creative_sha256=sha256(image).hexdigest(),
             ) from exc

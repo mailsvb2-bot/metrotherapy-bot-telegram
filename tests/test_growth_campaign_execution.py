@@ -315,7 +315,8 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
             item, = json["params"]["Campaigns"]
             assert set(item) == {"Name", "StartDate", "TimeZone", "UnifiedCampaign"}
             state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
-                         Status="DRAFT", UnifiedCampaign={**item["UnifiedCampaign"],
+                         Status="DRAFT", StartDate=item["StartDate"], TimeZone=item["TimeZone"],
+                         UnifiedCampaign={**item["UnifiedCampaign"],
                                                           "WeeklyBudgetRollover": None})
             result = {"AddResults": [{"Id": 999}]}
         else:
@@ -2034,3 +2035,90 @@ async def test_photo_button_creates_only_a_request_pending_review(test_provider,
         assert not rows
         if kind != "cancel":
             assert alert.await_args.kwargs["show_alert"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["match", "no_id", "wrong_id", "wrong_date", "wrong_budget", "wrong_account", "active", "revoked"])
+async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_provider, monkeypatch, kind):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+    from handlers import admin_inline
+
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_create", campaign_id=0, actor=1, weekly_budget_minor=50000,
+        draft_name="Черновик для сверки", start_date=(date.today() + timedelta(days=2)).isoformat(),
+    ))
+
+    def fixture(url, *, json, **_kwargs):
+        assert url.endswith("/campaigns")
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            assert calls.count("add") == 1, "readback must never repeat an uncertain add"
+            item, = json["params"]["Campaigns"]
+            state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
+                         Status="DRAFT", StartDate=item["StartDate"], TimeZone=item["TimeZone"],
+                         UnifiedCampaign={**item["UnifiedCampaign"], "WeeklyBudgetRollover": None})
+            if kind == "no_id":
+                raise requests.Timeout("add response lost")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"AddResults": [{"Id": 999}]}})
+        assert method == "get"
+        assert json["params"]["SelectionCriteria"]["Ids"] == [999]
+        assert {"StartDate", "TimeZone"} <= set(json["params"]["FieldNames"])
+        if calls.count("get") == 1:
+            raise requests.Timeout("first read after add lost")
+        return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [state]}})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "unknown"
+    if kind == "no_id":
+        assert "created_campaign_id" not in result
+    else:
+        assert result["created_campaign_id"] == 999
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_create")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await admin_inline.admin_gate(cb, AsyncMock())
+    buttons = [b.callback_data for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons]
+    recheck = f"admin:growth:autopilot:apply:recheck:{row['id']}"
+    assert (recheck in buttons) == (kind != "no_id")
+
+    if kind == "wrong_id":
+        state["Id"] = 998
+    elif kind == "wrong_date":
+        state["StartDate"] = "2024-01-01"
+    elif kind == "wrong_budget":
+        state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] += 10000
+    elif kind == "wrong_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "some-other-account")
+    elif kind == "active":
+        state["State"] = "ON"
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    cb.data = recheck
+    await admin_inline.admin_gate(cb, AsyncMock())
+    latest = gateway.apply_gateway_snapshot()["latest"][0]
+    if kind == "match":
+        assert latest["execution_status"] == "verified"
+        assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
+        assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        with pytest.raises(ValueError):
+            gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+        assert calls == ["add", "get", "get"]
+    else:
+        assert latest["execution_status"] == "unknown"
+        assert answer.await_count == 1
+        assert calls.count("add") == 1
+        expected_gets = {"no_id": 0, "wrong_account": 1, "revoked": 1}
+        assert calls.count("get") == expected_gets.get(kind, 2)

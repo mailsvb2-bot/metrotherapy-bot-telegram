@@ -578,7 +578,9 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             if "weekly_budget_minor" in evidence:
                 rubles, kopecks = divmod(evidence["weekly_budget_minor"], 100)
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
-            if evidence.get("video_attached"):
+            if evidence.get("draft"):
+                subject = f"выключенный черновик кампании #{evidence['campaign_id']} найден.{detail}"
+            elif evidence.get("video_attached"):
                 subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
             elif evidence.get("image_attached"):
                 subject = f"изображение прикреплено к черновику объявления #{evidence['ad_id']}."
@@ -651,7 +653,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             right = campaign_action_permission(row["action_type"])
             if (
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
-                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS or row.get("attachment_reconciliation"))
+                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
+                     or row.get("attachment_reconciliation") or row.get("draft_reconciliation"))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
                 keyboard.inline_keyboard.insert(0, [

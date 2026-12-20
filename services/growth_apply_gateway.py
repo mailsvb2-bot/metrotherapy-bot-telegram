@@ -305,6 +305,15 @@ def decide_apply_request(
     return updated_data
 
 
+def _created_draft_recovery_id(raw: str) -> int | None:
+    try:
+        observation = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    target = observation.get("created_campaign_id") if isinstance(observation, dict) else None
+    return target if type(target) is int and 0 < target < 10**18 else None
+
+
 def _attachment_recovery_evidence(raw: str) -> dict[str, Any]:
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -347,6 +356,8 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
                 row["execution_status"] = attempt.get("status")
                 if row["execution_status"] == "unknown" and row["action_type"] == "creative_attach":
                     row["attachment_reconciliation"] = bool(_attachment_recovery_evidence(attempt["evidence_json"]))
+                if row["execution_status"] == "unknown" and row["action_type"] == "campaign_create":
+                    row["draft_reconciliation"] = _created_draft_recovery_id(attempt["evidence_json"]) is not None
     return {
         "ok": True,
         "mode": GATEWAY_MODE,
@@ -795,7 +806,7 @@ def _check_monthly_spend_before_write(action: str, payload: dict[str, Any], adap
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     """One explicit, durable attempt, separate from approval; never retry uncertain effects."""
-    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, CampaignAttachmentUnconfirmed, bounded_int
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, CampaignReadbackUnconfirmed, bounded_int
 
     with db() as conn:
         ensure_schema(conn)
@@ -863,7 +874,7 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         status = "verified"
     except (CampaignBlocked, PermissionError) as exc:
         status, evidence = "blocked", {"reason": str(exc)}
-    except CampaignAttachmentUnconfirmed as exc:
+    except CampaignReadbackUnconfirmed as exc:
         status, evidence = "unknown", {"reason": str(exc), **exc.observation}
     except CampaignUnconfirmed as exc:
         status, evidence = "unknown", {"reason": str(exc)}
@@ -918,16 +929,24 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         and bool(payload.get("creative_job_id")) and bool(payload.get("creative_sha256"))
         and payload["creative_sha256"] == attachment.get("creative_sha256")
     )
-    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof):
+    created_id = _created_draft_recovery_id(row["evidence_json"]) if action == "campaign_create" else None
+    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id):
         raise CampaignBlocked("Для этой операции нужна ручная сверка в Директе.")
     adapter = _campaign_adapter()
-    campaign_id = bounded_int(row["target_ref"])
+    if created_id is not None:
+        if row["target_ref"] != "0":
+            raise CampaignBlocked("Заявка на создание не относится к существующей кампании.")
+        campaign_id = 0
+    else:
+        campaign_id = bounded_int(row["target_ref"])
     if (
         payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != adapter.account
         or row["target_key"] != f"yandex_direct:{adapter.account}:{campaign_id}"
     ):
         raise CampaignBlocked("Кабинет или кампания не совпадают с заявкой.")
-    if video_proof:
+    if created_id is not None:
+        evidence = adapter.reconcile_created_draft(request_id, created_id, payload)
+    elif video_proof:
         evidence = adapter.reconcile_draft_video(
             campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(attachment["video_creative_id"]),
         )
