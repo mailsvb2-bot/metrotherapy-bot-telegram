@@ -1563,12 +1563,17 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         cb.data = _find_button(sent, "ИИ: варианты объявления")
         if kind == "ai_cancelled":
             import asyncio
-            running = asyncio.create_task(admin_inline.admin_gate(cb, state))
-            assert await asyncio.to_thread(started.wait, 5)
-            cancel = SimpleNamespace(data=_find_button(sent, "Отмена"), from_user=cb.from_user, message=cb.message)
-            await admin_inline.admin_gate(cancel, state)
-            cancelled.set()
-            await running
+            async def cancel_after_generation_starts():
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    cancel = SimpleNamespace(
+                        data=_find_button(sent, "Отмена"), from_user=cb.from_user, message=cb.message,
+                    )
+                    await admin_inline.admin_gate(cancel, state)
+                finally:
+                    cancelled.set()
+
+            await asyncio.gather(admin_inline.admin_gate(cb, state), cancel_after_generation_starts())
             assert "закрыта" in edit.await_args.args[1] and await state.get_state() is None
             assert not gateway.apply_gateway_snapshot()["latest"]
             return
