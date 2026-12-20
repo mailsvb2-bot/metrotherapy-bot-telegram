@@ -960,6 +960,8 @@ def test_direct_ai_uses_canonical_client_and_rejects_unsuitable_output(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["manual", "ai", "unavailable", "revoked"])
 async def test_ad_draft_button_creates_review_request_without_direct_write(test_provider, monkeypatch, kind):
+    import json
+
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
@@ -1041,6 +1043,96 @@ async def test_ad_draft_button_creates_review_request_without_direct_write(test_
     await admin_inline.admin_gate(cb, state)
     assert "устарел" in answer.await_args.args[1]
     assert len(gateway.apply_gateway_snapshot()["latest"]) == 1 and calls == []
+    def read_payload(request):
+        with gateway.db() as conn:
+            row = conn.execute("SELECT payload_json FROM growth_apply_requests WHERE id=?", (request["id"],)).fetchone()
+        return json.loads(row["payload_json"])
+
+    if kind != "ai":
+        assert "brief_title" not in read_payload(latest[0])
+        return
+
+    from handlers import admin_campaign_prepare as preparation
+
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+
+    selected = _ad_ideas()[1]
+    creation = latest[0]
+    assert read_payload(creation)["brief_title"] == selected["title"]
+    assert gateway._verified_draft_idea("test-agency", 765) is None
+    _approve(creation)
+    observed = {}
+
+    def provider(url, *, json, **_kwargs):
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            assert url.endswith("/campaigns") and calls == ["add"]
+            item, = json["params"]["Campaigns"]
+            assert set(item) == {"Name", "StartDate", "TimeZone", "UnifiedCampaign"}
+            observed.update(item, Id=765, Type="UNIFIED_CAMPAIGN", State="OFF", Status="DRAFT", Currency="RUB")
+            observed["UnifiedCampaign"]["WeeklyBudgetRollover"] = None
+            result = {"AddResults": [{"Id": 765}]}
+        else:
+            assert method == "get"
+            if url.endswith("/campaigns"):
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                result = {"Campaigns": [observed]}
+            elif url.endswith("/adgroups"):
+                result = {"AdGroups": []}
+            else:
+                assert url.endswith("/dictionaries")
+                result = {"GeoRegions": [{"GeoRegionId": 47, "GeoRegionName": "Нижний Новгород", "ParentId": None}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    proof = gateway.execute_campaign_change(request_id=creation["id"], actor=1)
+    assert proof["draft"] is True and proof["state"] == "OFF" and calls == ["add", "get"]
+    assert gateway._verified_draft_idea("another-account", 765) is None
+    assert gateway._verified_draft_idea("test-agency", 766) is None
+    with pytest.raises(PermissionError):
+        gateway.preview_ad_preparation(actor=9, campaign_id=765)
+
+    # Start with a new FSM, as if the operator returned another day. Reuse
+    # only the chosen brief, no additional model call or provider write.
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    sent.side_effect = [SimpleNamespace(message_id=i) for i in range(200, 220)]
+    monkeypatch.setattr(preparation, "safe_edit", edit)
+    monkeypatch.setattr(preparation, "safe_answer_callback", answer)
+    model = Mock(side_effect=AssertionError("reusing the draft must not call AI"))
+    monkeypatch.setattr(preparation, "suggest_direct_ads", model)
+    cb.data = preparation.PREFIX + ":pick:765"
+    await admin_inline.admin_gate(cb, state)
+    assert selected["angle"] in edit.await_args.args[1]
+
+    async def prep_reply(text, message_id):
+        await admin_inline.admin_campaign_prepare_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await prep_reply("Нижний Новгород", 200)
+    cb.data = sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    await admin_inline.admin_gate(cb, state)
+    await prep_reply("25,50", 202)
+    cb.data = _find_button(sent, "Взять идею черновика")
+    assert len(cb.data.encode()) <= 64
+    await admin_inline.admin_gate(cb, state)
+    for key in ("keyword", "title", "text"):
+        assert selected[key] in sent.await_args.args[0]
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+    cb.data = _find_button(sent, "Подать заявку")
+    await admin_inline.admin_gate(cb, state)
+    prepared = gateway.apply_gateway_snapshot()["latest"][0]
+    details = read_payload(prepared)
+    assert (prepared["action_type"], prepared["status"], prepared["target_ref"]) == ("ad_draft_prepare", "pending_review", "765")
+    assert (details["keyword"], details["ad_title"], details["ad_text"]) == (
+        selected["keyword"], selected["title"], selected["text"],
+    )
+    assert details["bid_minor"] == 2550 and details["region_id"] == 47
+    assert calls.count("add") == 1 and {"add", "get"} == set(calls)
+    model.assert_not_called()
+
 
 
 @pytest.mark.asyncio
@@ -2180,9 +2272,10 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
 
     state, calls = test_provider
     monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    selected = _ad_ideas()[0]
     row = _approve(gateway.create_campaign_change(
         action="campaign_create", campaign_id=0, actor=1, weekly_budget_minor=50000,
-        draft_name="Черновик для сверки", start_date=(date.today() + timedelta(days=2)).isoformat(),
+        draft_name=selected["name"], draft_idea=selected, start_date=(date.today() + timedelta(days=2)).isoformat(),
     ))
 
     def fixture(url, *, json, **_kwargs):
@@ -2208,6 +2301,7 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
     monkeypatch.setattr(direct.requests, "post", fixture)
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert result["status"] == "unknown"
+    assert gateway._verified_draft_idea("test-agency", 999) is None
     if kind == "no_id":
         assert "created_campaign_id" not in result
     else:
@@ -2245,6 +2339,7 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
     latest = gateway.apply_gateway_snapshot()["latest"][0]
     if kind == "match":
         assert latest["execution_status"] == "verified"
+        assert gateway._verified_draft_idea("test-agency", 999) == selected
         assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
         assert "Повторное действие не отправлялось" in edit.await_args.args[1]
         with pytest.raises(ValueError):

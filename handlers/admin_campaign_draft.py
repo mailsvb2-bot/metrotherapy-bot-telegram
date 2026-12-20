@@ -113,7 +113,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             f"Пример: {escape(idea['title'])} · {escape(idea['text'])}"
             for i, idea in enumerate(ideas, 1)
         )
-        await safe_edit(cb, "Идеи ИИ, не прогноз результатов. Выбор заполняет только название черновика.\n\n" + preview,
+        await safe_edit(cb, "Идеи ИИ, не прогноз результатов. Выбор сохраняет название, идею и пример для подготовки объявления.\n\n" + preview,
                         reply_markup=_menu(token, [
                             _button(f"Взять идею {i + 1}", f"idea{i}:{token}") for i in range(len(ideas))
                         ]))
@@ -126,7 +126,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             return True
         await safe_edit(cb, f"Идея: {escape(ideas[index]['name'])}\nДальше укажите свой бюджет.",
                         reply_markup=_menu(token))
-        await _prompt(message, state, {**flow, "name": ideas[index]["name"]}, "budget",
+        await _prompt(message, state, {**flow, "name": ideas[index]["name"], "draft_idea": ideas[index]}, "budget",
                       "Ответьте недельным бюджетом в рублях, например 500,50.")
         return True
     if action in {"today", "tomorrow"} and flow["step"] == "date":
@@ -157,7 +157,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         row = await asyncio.to_thread(
             create_campaign_change, action=_ACTION, campaign_id=0, actor=ctx.uid,
             submission_id=f"ui-draft:{token}", start_date=flow["date"],
-            weekly_budget_minor=flow["weekly_minor"], draft_name=flow["name"],
+            weekly_budget_minor=flow["weekly_minor"], draft_name=flow["name"], draft_idea=flow.get("draft_idea"),
         )
     except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
         await safe_answer_callback(cb, str(exc), show_alert=True)

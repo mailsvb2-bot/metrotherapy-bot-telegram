@@ -501,11 +501,48 @@ def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str
     return _campaign_adapter().target_regions(query)
 
 
+def _verified_draft_idea(account: str, campaign_id: int) -> dict[str, Any] | None:
+    from services.ai_copywriter import validate_direct_ad_idea
+
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return None
+        rows = conn.execute(
+            """SELECT r.payload_json, e.evidence_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.target_key=? AND e.status='verified' AND r.status='approved'
+                 AND r.target_platform='yandex_direct' AND r.action_type='campaign_create' AND r.target_ref='0'
+               LIMIT 2""",
+            (f"yandex_direct:{account}:{campaign_id}",),
+        ).fetchall()
+    if len(rows) != 1:
+        return None
+    try:
+        payload, proof = json.loads(rows[0]["payload_json"]), json.loads(rows[0]["evidence_json"])
+        if (not isinstance(payload, dict) or not isinstance(proof, dict)
+                or payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != account
+                or type(proof.get("campaign_id")) is not int or proof["campaign_id"] != campaign_id
+                or proof.get("draft") is not True or proof.get("state") != "OFF"):
+            return None
+        return dict(validate_direct_ad_idea({
+            "name": payload.get("draft_name"), **{key: payload.get(f"brief_{key}") for key in _DRAFT_BRIEF_FIELDS},
+        }))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+_DRAFT_BRIEF_FIELDS = ("angle", "keyword", "title", "text")
+
+
 def preview_ad_preparation(*, actor: int, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
     require_campaign_operator(actor, "ad_draft_prepare")
-    return _campaign_adapter().preparation_candidate(bounded_int(campaign_id))
+    adapter = _campaign_adapter()
+    target = bounded_int(campaign_id)
+    candidate = adapter.preparation_candidate(target)
+    idea = _verified_draft_idea(adapter.account, target)
+    return {**candidate, "draft_idea": idea} if idea else candidate
 
 
 def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int | None:
@@ -600,7 +637,7 @@ def create_campaign_change(
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
     reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None, reviewed_video: dict[str, Any] | None = None,
-    reviewed_image: dict[str, Any] | None = None,
+    reviewed_image: dict[str, Any] | None = None, draft_idea: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -608,6 +645,8 @@ def create_campaign_change(
     from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
 
     require_campaign_operator(actor, action)
+    if draft_idea is not None and action != "campaign_create":
+        raise CampaignBlocked("Идею можно сохранить только при создании черновика.")
     adapter = _campaign_adapter()
     if action != "campaign_create":
         campaign_id = bounded_int(campaign_id)
@@ -618,6 +657,13 @@ def create_campaign_change(
     }
     if action == "campaign_create":
         payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
+        if draft_idea is not None:
+            from services.ai_copywriter import validate_direct_ad_idea
+
+            idea = validate_direct_ad_idea(draft_idea)
+            if idea["name"] != payload["draft_name"]:
+                raise CampaignBlocked("Название изменилось после выбора идеи. Подготовьте черновик заново.")
+            payload.update({f"brief_{key}": idea[key] for key in _DRAFT_BRIEF_FIELDS})
         campaign_id = 0
     elif action == "ad_draft_prepare":
         from services.growth_yandex_campaigns import direct_landing_url, validate_ad_draft
@@ -882,11 +928,16 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         log.exception("Campaign execution storage unavailable: request=%s", request_id)
         status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
 
+    if (status == "verified" and request["action_type"] == "campaign_create"
+            and payload.get("brief_keyword")):
+        # A pending/unknown create still locks target 0. Only provider-confirmed
+        # creation binds this execution and its request to the actual campaign.
+        target_key = f"yandex_direct:{adapter.account}:{bounded_int(evidence['campaign_id'])}"
     with db() as conn, tx(conn):
         updated = conn.execute(
-            """UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?
+            """UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?, target_key=?
                WHERE request_id=? AND status='claimed' AND executor_id=?""",
-            (status, stable_json(evidence), _utc_now().isoformat(), request_id, actor),
+            (status, stable_json(evidence), _utc_now().isoformat(), target_key, request_id, actor),
         )
         if updated.rowcount != 1:
             raise GrowthApplyGatewayUnavailable("Не подтверждена запись результата исполнения.")
@@ -968,11 +1019,13 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     if _campaign_adapter() != adapter:
         raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
     evidence["observed_at"] = _utc_now().isoformat()
+    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id and payload.get("brief_keyword")
+                  else row["target_key"])
     with db() as conn, tx(conn):
         updated = conn.execute(
-            """UPDATE growth_apply_executions SET status='verified', evidence_json=?
+            """UPDATE growth_apply_executions SET status='verified', evidence_json=?, target_key=?
                WHERE request_id=? AND status='unknown' AND evidence_json=? AND target_key=?""",
-            (stable_json(evidence), request_id, row["evidence_json"], row["target_key"]),
+            (stable_json(evidence), target_key, request_id, row["evidence_json"], row["target_key"]),
         )
         if updated.rowcount != 1:
             raise CampaignUnconfirmed("Статус заявки уже изменился. Откройте список заново.")
