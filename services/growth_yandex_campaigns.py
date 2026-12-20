@@ -477,15 +477,19 @@ class YandexCampaigns:
 
     def moderation_snapshot(
         self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
-        approved_video_creative_id: int | None = None,
+        approved_video_creative_id: int | None = None, observe_submitted: bool = False,
     ) -> dict[str, Any]:
         before = self.read(campaign_id) if campaign is None else campaign
         self._check_budget(before, cap, cap, expected_state="OFF")
-        if before.get("Status") != "DRAFT":
-            raise CampaignBlocked("Первая отправка возможна только из выключенного черновика.")
+        allowed_status = ("MODERATION", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        if before.get("Status") not in allowed_status:
+            raise CampaignBlocked("Кампания ещё не прошла отправку на модерацию." if observe_submitted
+                                  else "Первая отправка возможна только из выключенного черновика.")
         ad = self._single_ad(campaign_id, ad_id, with_copy=True)
-        if ad.get("Type") != "RESPONSIVE_AD" or ad.get("State") != "OFF" or ad.get("Status") != "DRAFT":
-            raise CampaignBlocked("На согласование принимается только комбинаторный черновик.")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("State") != "OFF" or ad.get("Status") not in allowed_status
+                or (observe_submitted and ad["Status"] != before["Status"])):
+            raise CampaignBlocked("Не подтверждено одинаковое состояние кампании и единственного объявления."
+                                  if observe_submitted else "На согласование принимается только комбинаторный черновик.")
         group_id = bounded_int(ad.get("AdGroupId"))
         group = self._one_provider_row(self._call("get", {
             "SelectionCriteria": {"CampaignIds": [campaign_id]},
@@ -504,8 +508,9 @@ class YandexCampaigns:
             "Page": {"Limit": 2},
         }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
         bid = phrase.get("Bid")
+        keyword_statuses = ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
         if (phrase.get("CampaignId") != campaign_id or phrase.get("AdGroupId") != group_id
-                or phrase.get("Status") != "DRAFT" or type(bid) is not int
+                or phrase.get("Status") not in keyword_statuses or type(bid) is not int
                 or bid <= 0 or bid % _DIRECT_MINOR_RATIO or bid // _DIRECT_MINOR_RATIO > cap):
             raise CampaignBlocked("Не подтверждена единственная ключевая фраза и её ставка.")
         creative = ad.get("ResponsiveAd")
@@ -532,7 +537,23 @@ class YandexCampaigns:
             raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
         return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
                 "landing_url": creative["Href"], "image_hash": image_hash or "none",
+                **({"moderation": ad["Status"]} if observe_submitted else {}),
                 **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+
+    def reconcile_moderation(self, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        ad_id, cap = bounded_int(payload.get("ad_id")), bounded_int(payload.get("weekly_budget_minor"))
+        video_id = payload.get("video_creative_id")
+        try:
+            observed = self.moderation_snapshot(
+                campaign_id, ad_id, cap, observe_submitted=True,
+                approved_video_creative_id=bounded_int(video_id) if video_id is not None else None,
+            )
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Не удалось подтвердить состояние согласованного объявления.") from exc
+        status = observed.pop("moderation")
+        if any(payload.get(key) != value for key, value in observed.items()):
+            raise CampaignUnconfirmed("Объявление в Директе не совпадает с согласованным.")
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "observed_only": True}
 
     @staticmethod
     def _single_copy(rows: Any, key: str) -> str:

@@ -866,7 +866,7 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
 
 
 
-CAMPAIGN_STATE_RECONCILIATION_ACTIONS = frozenset({"campaign_pause", "campaign_resume", "budget_change"})
+CAMPAIGN_STATE_RECONCILIATION_ACTIONS = frozenset({"campaign_pause", "campaign_resume", "budget_change", "campaign_launch"})
 
 
 def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
@@ -905,6 +905,10 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         evidence = adapter.reconcile_draft_video(
             campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(video_proof["video_creative_id"]),
         )
+    elif action == "campaign_launch":
+        if payload.get("moderation_review") != "bound_v1":
+            raise CampaignBlocked("Для этой заявки нет согласованной версии объявления.")
+        evidence = adapter.reconcile_moderation(campaign_id, payload)
     else:
         evidence = adapter.reconcile_campaign_state(
             campaign_id,

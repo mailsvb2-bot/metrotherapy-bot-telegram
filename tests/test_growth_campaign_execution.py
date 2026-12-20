@@ -1068,7 +1068,8 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "changed_copy", "changed_budget", "stale", "group", "revoked",
-                                  "different_account", "policy_off", "multiple_ads", "cancel", "unknown_callback"])
+                                  "different_account", "policy_off", "multiple_ads", "cancel", "unknown_callback",
+                                  "lost_reply", "lost_reply_changed"])
 async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
@@ -1109,6 +1110,11 @@ async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_pro
         elif method == "moderate":
             assert json["params"]["SelectionCriteria"]["Ids"] == [27]
             ad["Status"] = "MODERATION"
+            if kind.startswith("lost_reply"):
+                campaign["Status"] = "MODERATION"
+                if kind == "lost_reply_changed":
+                    copy["Texts"] = [{"Text": "Изменено в рекламном кабинете"}]
+                raise requests.Timeout("mock: moderation accepted but response lost")
             data = {"ModerateResults": [{"Id": 27}]}
         else:
             assert method == "get" and url.endswith("/ads")
@@ -1166,6 +1172,34 @@ async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_pro
     assert "moderate" not in calls
     if kind == "cancel":
         assert latest == [] and "отменена" in edit.await_args.args[1]
+    elif kind.startswith("lost_reply"):
+        request = _approve(latest[0])
+        assert gateway.execute_campaign_change(request_id=request["id"], actor=1)["status"] == "unknown"
+        with pytest.raises(direct.CampaignBlocked):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        if kind == "lost_reply_changed":
+            with pytest.raises(direct.CampaignUnconfirmed, match="не совпадает"):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "unknown"
+        else:
+            campaign["Status"], ad["Status"] = "DRAFT", "DRAFT"
+            with pytest.raises(direct.CampaignUnconfirmed):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            campaign["Status"], ad["Status"] = "ACCEPTED", "MODERATION"
+            with pytest.raises(direct.CampaignUnconfirmed):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            campaign["Status"] = "MODERATION"
+            cb.data = "admin:growth:autopilot:campaigns"
+            await growth_autopilot.run(cb, None, ctx, None)
+            button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                          for b in buttons if b.text == f"Сверить в Директе #{request['id']}")
+            cb.data = button.callback_data
+            await growth_autopilot.run(cb, None, ctx, None)
+            response = edit.await_args.args[1]
+            assert "объявление #27 на модерации" in response and "Повторное действие не отправлялось" in response
+            assert "Фактические показы не подтверждены" in response
+            assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+        assert calls.count("moderate") == 1 and "resume" not in calls
     elif kind != "approved":
         assert latest == [] and answer.await_count == 1
     else:

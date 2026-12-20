@@ -580,6 +580,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
             if evidence.get("video_attached"):
                 subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
+            elif evidence.get("moderation"):
+                status = {"MODERATION": "на модерации", "ACCEPTED": "принято модерацией",
+                          "REJECTED": "отклонено модерацией"}[evidence["moderation"]]
+                subject = f"объявление #{evidence['ad_id']} {status}. Фактические показы не подтверждены."
             elif evidence.get("state") == "ON":
                 subject = (f"кампания #{evidence['campaign_id']} сейчас включена.{detail} "
                            "Фактические показы этой сверкой не подтверждены.")
