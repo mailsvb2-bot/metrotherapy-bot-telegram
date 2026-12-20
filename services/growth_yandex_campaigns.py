@@ -277,26 +277,37 @@ class YandexCampaigns:
         return {**(totals or {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0}),
                 "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
 
-    def monthly_spend(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int]]:
-        ids = tuple(sorted(self.allowed_ids))
-        if not 1 <= len(ids) <= 50:
+    def monthly_spend(
+        self, since: date, until: date, *, account_scope: bool = False,
+    ) -> tuple[dict[int, int], frozenset[int]]:
+        if not 1 <= len(self.allowed_ids) <= 50:
             raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
-        result = self._call("get", {"SelectionCriteria": {"Ids": list(ids)}, "FieldNames": ["Id", "Currency"]})
+        # Direct omits CONVERTED campaigns unless their state or IDs are
+        # requested explicitly. The write guard's spend scope is wider than
+        # its campaign allowlist; it does not gain write access to more IDs.
+        selection: dict[str, Any] = (
+            {"States": ["ARCHIVED", "CONVERTED", "ENDED", "OFF", "ON", "SUSPENDED"]}
+            if account_scope else {"Ids": sorted(self.allowed_ids)}
+        )
+        params: dict[str, Any] = {"SelectionCriteria": selection, "FieldNames": ["Id", "Currency"]}
+        if account_scope:
+            params["Page"] = {"Limit": 51}
+        result = self._call("get", params)
         rows = result.get("Campaigns")
-        if not isinstance(rows, list) or result.get("LimitedBy") is not None:
-            raise CampaignUnconfirmed("Не удалось подтвердить валюту всех кампаний.")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 50 or result.get("LimitedBy") is not None:
+            raise CampaignUnconfirmed("Не удалось подтвердить полный список кампаний.")
         verified: set[int] = set()
         for row in rows:
             if (
-                not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] not in ids
+                not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] <= 0
                 or row["Id"] in verified or row.get("Currency") != "RUB"
             ):
                 raise CampaignUnconfirmed("Не удалось подтвердить валюту всех кампаний.")
             verified.add(row["Id"])
-        if verified != self.allowed_ids:
+        if not self.allowed_ids <= verified or (not account_scope and verified != self.allowed_ids):
             raise CampaignUnconfirmed("Не подтверждён полный список кампаний для отчёта.")
-        aggregates = self._report_totals(ids, since, until)
-        return {cid: totals["spend_minor"] for cid, totals in aggregates.items()}, self.allowed_ids
+        aggregates = self._report_totals(tuple(sorted(verified)), since, until)
+        return {cid: totals["spend_minor"] for cid, totals in aggregates.items()}, frozenset(verified)
 
     def _report_totals(
         self, ids: tuple[int, ...], since: date, until: date,

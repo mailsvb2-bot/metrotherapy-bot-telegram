@@ -505,7 +505,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
 
     confirmed = sum(amounts.values())
     lines = ["Яндекс Директ · с начала месяца", f"Период (МСК): {since} — {until}",
-             f"Кампании со строками: {len(amounts)} из {len(expected)}."]
+             f"Кампании со строками: {len(amounts)} из {len(expected)} в настройках. Это не весь кабинет."]
     if amounts:
         display = "Расход по отчёту" if len(amounts) == len(expected) else "Только подтверждённая часть расходов"
         lines.append(f"{display} с НДС и с учётом абонемента: {money(confirmed)}.")
@@ -518,7 +518,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
         elif len(amounts) != len(expected):
             lines.append("Нельзя определить, достигнут ли порог: данные неполные.")
         else:
-            lines.append("По полученному отчёту порог не достигнут.")
+            lines.append("По выбранным кампаниям порог не достигнут. Перед повышением расходов бот отдельно проверит весь кабинет.")
     elif raw_limit:
         lines.append("Порог наблюдения задан некорректно.")
     else:

@@ -1059,7 +1059,7 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
     assert has_pause == (kind in {"reached", "partial_reached"})
     assert not gateway.apply_gateway_snapshot()["latest"]
     if kind == "reached":
-        assert "10.04 ₽" in text
+        assert "10.04 ₽" in text and "Это не весь кабинет" in text
     elif kind == "partial":
         assert "Только подтверждённая часть" in text and "2.00 ₽" in text and "1 из 2" in text
     elif kind == "none":
@@ -1465,7 +1465,8 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
     monkeypatch.setattr(review, "_utc_now", lambda: clock[0])
     observations = []
 
-    def spend(self, since, until):
+    def spend(self, since, until, *, account_scope=False):
+        assert account_scope
         observations.append((since, until))
         assert self.allowed_ids == frozenset({765})
         if kind == "unavailable":
@@ -1507,7 +1508,7 @@ def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeyp
         return fake_snapshot.copy()
 
     monkeypatch.setattr(direct.YandexCampaigns, "moderation_snapshot", snapshot)
-    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_: ({765: 10001}, frozenset({765})))
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_, **_options: ({765: 10001}, frozenset({765})))
     state.update(State="OFF", Status="DRAFT")
     row = _approve(gateway.create_campaign_change(
         action="campaign_launch", campaign_id=765, actor=1, ad_id=27, previous_weekly_minor=50000, weekly_budget_minor=50000,
@@ -1656,7 +1657,7 @@ async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(te
         campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
     elif kind == "resume_monthly_forbidden":
         monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
-        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_: ({765: 99999}, frozenset({765})))
+        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_, **_options: ({765: 99999}, frozenset({765})))
     await admin_inline.admin_gate(cb, state)
     rows = gateway.apply_gateway_snapshot()["latest"]
     assert calls == ["get", "get", "get"] and campaign["State"] == "SUSPENDED"
@@ -1846,3 +1847,41 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
     else:
         assert not latest
         assert alert.await_count == (0 if kind == "cancel" else 1)
+
+
+@pytest.mark.parametrize("kind", ["within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory"])
+def test_monthly_guard_counts_full_account_before_any_write(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    campaign["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
+    existing = direct.requests.post
+    inspected = {"inventory": 0, "reports": 0}
+
+    def simulate(url, *, json, **kwargs):
+        params = json["params"]
+        if url.endswith("/campaigns") and "States" in params.get("SelectionCriteria", {}):
+            inspected["inventory"] += 1
+            assert set(params["SelectionCriteria"]["States"]) >= {"CONVERTED", "ARCHIVED", "ON"}
+            assert set(params["FieldNames"]) == {"Id", "Currency"}
+            result = {"Campaigns": [{"Id": 765, "Currency": "RUB"}, {"Id": 766, "Currency": "RUB"}]}
+            if kind == "partial_inventory":
+                result["LimitedBy"] = 2
+            return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+        if url.endswith("/reports"):
+            inspected["reports"] += 1
+            ids = params["SelectionCriteria"]["Filter"][0]["Values"]
+            assert ids in (["765"], ["765", "766"])
+            rows = "CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t350.00\n"
+            if "766" in ids and kind != "conversion_missing_cost":
+                rows += "766\t1\t1\t" + ("150.00" if kind == "within" else "150.01") + "\n"
+            return SimpleNamespace(status_code=200, content=rows.encode())
+        return existing(url, json=json, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", simulate)
+    request = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+    assert result["status"] == ("verified" if kind == "within" else "blocked")
+    assert inspected == {"inventory": 1, "reports": 0 if kind == "partial_inventory" else 1}
+    assert calls == (["get", "resume", "get"] if kind == "within" else ["get"])

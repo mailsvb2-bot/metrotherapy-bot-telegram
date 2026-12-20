@@ -763,7 +763,7 @@ def _check_monthly_spend_before_write(action: str, payload: dict[str, Any], adap
     checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     # Read through today, rather than only the finished days shown in the reporting screen.
     try:
-        recorded, expected = adapter.monthly_spend(checked_day.replace(day=1), checked_day)
+        recorded, expected = adapter.monthly_spend(checked_day.replace(day=1), checked_day, account_scope=True)
     except (CampaignBlocked, CampaignUnconfirmed) as exc:
         raise CampaignBlocked("Месячный расход Директа не подтверждён. Повышение расходов заблокировано.") from exc
     if not expected or set(recorded) != set(expected):
