@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit
 from handlers.admin_inline_states import AdminManageState
+from services.ai_copywriter import suggest_direct_ads
 from services.growth_apply_gateway import create_campaign_change, require_campaign_operator
 
 PREFIX = "admin:growth:autopilot:draft"
@@ -70,7 +71,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             return True
         token = token_hex(8)
         await state.set_state(AdminManageState.waiting_campaign_draft)
-        await safe_edit(cb, "Новый выключенный черновик Директа", reply_markup=_menu(token))
+        await safe_edit(cb, "Новый выключенный черновик Директа",
+                        reply_markup=_menu(token, [_button("ИИ: идеи кампаний", f"ideas:{token}")]))
         await _prompt(message, state, {"token": token, "expires": time() + 600}, "name",
                       "Ответьте на это сообщение названием кампании.")
         return True
@@ -81,6 +83,51 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
     if action == "cancel":
         await _close(state)
         await safe_edit(cb, "Форма закрыта. Заявка не создана.")
+        return True
+    if action == "ideas" and flow["step"] == "name":
+        if flow.get("ideas_loading") or flow.get("ideas"):
+            await safe_answer_callback(cb, "Идеи уже запрошены.")
+            return True
+        await state.update_data({_KEY: {**flow, "ideas_loading": True}})
+        await safe_answer_callback(cb, "Подбираю идеи. Можно продолжить вручную.")
+        ideas = await asyncio.to_thread(suggest_direct_ads)
+        active = await _active(state)
+        if active.get("token") != token or active.get("step") != "name":
+            return True
+        await state.update_data({_KEY: {**active, "ideas_loading": False}})
+        try:
+            await asyncio.to_thread(require_campaign_operator, ctx.uid, _ACTION)
+        except PermissionError as exc:
+            await safe_edit(cb, escape(str(exc)))
+            return True
+        active = await _active(state)
+        if active.get("token") != token or active.get("step") != "name":
+            return True
+        if not ideas:
+            await safe_edit(cb, "ИИ не вернул подходящих идей. Можно ввести название вручную.",
+                            reply_markup=_menu(token, [_button("Повторить запрос", f"ideas:{token}")]))
+            return True
+        await state.update_data({_KEY: {**active, "ideas": ideas}})
+        preview = "\n\n".join(
+            f"{i}. {escape(idea['name'])}\n{escape(idea['angle'])}\n"
+            f"Пример: {escape(idea['title'])} · {escape(idea['text'])}"
+            for i, idea in enumerate(ideas, 1)
+        )
+        await safe_edit(cb, "Идеи ИИ, не прогноз результатов. Выбор заполняет только название черновика.\n\n" + preview,
+                        reply_markup=_menu(token, [
+                            _button(f"Взять идею {i + 1}", f"idea{i}:{token}") for i in range(len(ideas))
+                        ]))
+        return True
+    if action in {"idea0", "idea1"} and flow["step"] == "name":
+        ideas = flow.get("ideas") or []
+        index = int(action[-1])
+        if index >= len(ideas):
+            await safe_answer_callback(cb, "Сначала получите идеи.", show_alert=True)
+            return True
+        await safe_edit(cb, f"Идея: {escape(ideas[index]['name'])}\nДальше укажите свой бюджет.",
+                        reply_markup=_menu(token))
+        await _prompt(message, state, {**flow, "name": ideas[index]["name"]}, "budget",
+                      "Ответьте недельным бюджетом в рублях, например 500,50.")
         return True
     if action in {"today", "tomorrow"} and flow["step"] == "date":
         today = datetime.now(ZoneInfo("Europe/Moscow")).date()

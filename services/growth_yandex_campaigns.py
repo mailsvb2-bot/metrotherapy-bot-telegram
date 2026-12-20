@@ -61,10 +61,7 @@ def normalized_video_id(value: Any) -> str:
     return value
 
 
-def validate_ad_draft(
-    *, region_id: Any, bid_minor: Any, keyword: Any, title: Any, text: Any,
-) -> dict[str, Any]:
-    region, bid = bounded_int(region_id), bounded_int(bid_minor)
+def validate_ad_copy(keyword: Any, title: Any, text: Any) -> tuple[str, str, str]:
     phrase, headline, description = (" ".join(str(value or "").split()) for value in (keyword, title, text))
     if not re.fullmatch(r"[А-Яа-яЁёA-Za-z0-9]{1,35}(?: [А-Яа-яЁёA-Za-z0-9]{1,35}){0,6}", phrase):
         raise CampaignBlocked("Ключевая фраза: 1–7 слов без операторов.")
@@ -73,6 +70,14 @@ def validate_ad_draft(
             raise CampaignBlocked("Заголовок — до 56, текст — до 81 символа; проверьте длину слов.")
     if any(char in headline + description for char in "<>#{}"):
         raise CampaignBlocked("В заголовке и тексте нельзя использовать HTML и шаблоны подстановки.")
+    return phrase, headline, description
+
+
+def validate_ad_draft(
+    *, region_id: Any, bid_minor: Any, keyword: Any, title: Any, text: Any,
+) -> dict[str, Any]:
+    region, bid = bounded_int(region_id), bounded_int(bid_minor)
+    phrase, headline, description = validate_ad_copy(keyword, title, text)
     return {"region_id": region, "bid_minor": bid, "keyword": phrase, "ad_title": headline, "ad_text": description}
 
 

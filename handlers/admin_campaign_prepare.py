@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit
 from handlers.admin_inline_states import AdminManageState
+from services.ai_copywriter import suggest_direct_ads
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable,
     create_campaign_change,
@@ -70,6 +71,13 @@ async def _prompt(message: Message, state: FSMContext, flow: dict[str, Any], ste
     await state.update_data({_KEY: {**flow, "step": step, "reply_to": prompt.message_id}})
 
 
+def _copy_choice(token: str) -> InlineKeyboardMarkup:
+    return _markup([
+        [_button("ИИ: варианты объявления", f"ideas:{token}")],
+        [_button("Ввести вручную", f"manual:{token}")],
+    ], token)
+
+
 def _rubles(minor: int) -> str:
     rubles, kopecks = divmod(minor, 100)
     return f"{rubles}.{kopecks:02d} ₽"
@@ -81,6 +89,23 @@ def _read_bid(text: str, cap: int) -> int:
     if not 0 < minor <= cap:
         raise ValueError(f"Ставка должна быть больше нуля и не выше {_rubles(cap)}.")
     return minor
+
+
+async def _show_review(message: Message, state: FSMContext, flow: dict[str, Any]) -> None:
+    candidate = flow["candidate"]
+    token = flow["token"]
+    revision = token_hex(4)
+    await state.update_data({_KEY: {**flow, "step": "review", "reply_to": None, "review_revision": revision}})
+    await message.answer("\n".join((
+        f"Кампания: {candidate['campaign_name'] or candidate['campaign_id']}",
+        f"Регион: {flow['region_label']}",
+        f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
+        f"Ключевая фраза: {flow['keyword']}", f"Заголовок: {flow['title']}", f"Текст: {flow['text']}",
+        f"Ссылка: {candidate['landing_url']}", "Заявка не отправляет объявление на модерацию.",
+    )), parse_mode=None, reply_markup=_markup([
+        [_button("Подать заявку", f"send:{revision}:{token}")],
+        *([[_button("Переписать вручную", f"manual:{token}")]] if flow.get("ideas") else []),
+    ], token))
 
 
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
@@ -132,7 +157,38 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             if not label:
                 raise ValueError("Регион не из последнего списка. Повторите поиск.")
             await _prompt(message, state, {**flow, "region_id": bounded_int(args[1]), "region_label": label}, "bid")
-        elif len(args) == 2 and action == "send" and flow["step"] == "review":
+        elif len(args) == 2 and action == "manual" and flow["step"] in {"copy", "ideas_loading", "ideas", "review"}:
+            await _prompt(message, state, {**flow, "ideas": None}, "keyword")
+        elif len(args) == 2 and action == "ideas" and flow["step"] == "copy":
+            token = flow["token"]
+            await state.update_data({_KEY: {**flow, "step": "ideas_loading"}})
+            await safe_answer_callback(cb, "Подбираю два варианта объявления.")
+            ideas = await asyncio.to_thread(suggest_direct_ads)
+            await asyncio.to_thread(require_campaign_operator, ctx.uid, _ACTION)
+            active = await _flow(state)
+            if active.get("token") != token or active.get("step") != "ideas_loading":
+                return True
+            if not ideas:
+                await state.update_data({_KEY: {**active, "step": "copy"}})
+                await safe_edit(cb, "ИИ не вернул подходящих вариантов. Можно заполнить объявление вручную.",
+                                reply_markup=_copy_choice(token))
+                return True
+            await state.update_data({_KEY: {**active, "step": "ideas", "ideas": ideas}})
+            preview = "\n\n".join(
+                f"{i}. {escape(item['title'])}\n{escape(item['text'])}\n"
+                f"Ключевая фраза: {escape(item['keyword'])}\nИдея: {escape(item['angle'])}"
+                for i, item in enumerate(ideas, 1)
+            )
+            await safe_edit(cb, "Выберите вариант ИИ и проверьте его перед согласованием.\n\n" + preview,
+                            reply_markup=_markup([
+                                [_button(f"Взять вариант {i+1}", f"idea{i}:{token}") for i in range(len(ideas))],
+                                [_button("Ввести вручную", f"manual:{token}")],
+                            ], token))
+        elif len(args) == 2 and action in {"idea0", "idea1"} and flow["step"] == "ideas":
+            idea = flow["ideas"][int(action[-1])]
+            await _show_review(message, state, {**flow, **{key: idea[key] for key in ("keyword", "title", "text")}})
+        elif (len(args) == 3 and action == "send" and flow["step"] == "review"
+              and args[1] == flow.get("review_revision")):
             candidate = flow["candidate"]
             row = await asyncio.to_thread(
                 create_campaign_change, action=_ACTION, campaign_id=candidate["campaign_id"], actor=ctx.uid,
@@ -177,7 +233,9 @@ async def handle_text(message: Message, state: FSMContext) -> None:
                 [*rows, [_button("Поиск заново", f"region:{token}")]], token,
             ))
         elif step == "bid":
-            await _prompt(message, state, {**flow, "bid_minor": _read_bid(text, candidate["weekly_budget_minor"])}, "keyword")
+            bid = _read_bid(text, candidate["weekly_budget_minor"])
+            await state.update_data({_KEY: {**flow, "step": "copy", "bid_minor": bid, "reply_to": None}})
+            await message.answer("Выберите, как заполнить объявление.", reply_markup=_copy_choice(token))
         elif step in {"keyword", "title", "text"}:
             values = {**flow, step: text}
             validate_ad_draft(
@@ -188,14 +246,7 @@ async def handle_text(message: Message, state: FSMContext) -> None:
             if step != "text":
                 await _prompt(message, state, values, "title" if step == "keyword" else "text")
                 return
-            await state.update_data({_KEY: {**values, "step": "review", "reply_to": None}})
-            await message.answer("\n".join((
-                f"Кампания: {candidate['campaign_name'] or candidate['campaign_id']}",
-                f"Регион: {flow['region_label']}",
-                f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
-                f"Ключевая фраза: {flow['keyword']}", f"Заголовок: {flow['title']}", f"Текст: {text}",
-                f"Ссылка: {candidate['landing_url']}", "Заявка не отправляет объявление на модерацию.",
-            )), parse_mode=None, reply_markup=_markup([[_button("Подать заявку", f"send:{token}")]], token))
+            await _show_review(message, state, values)
     except PermissionError as exc:
         await _end(state)
         await message.answer(str(exc))

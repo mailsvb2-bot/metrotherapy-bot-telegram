@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, Mock
 
 import pytest
 import requests
@@ -902,8 +902,64 @@ async def test_direct_provider_data_never_shown_in_admin_group(test_provider, mo
     edit.assert_not_awaited()
 
 
+def _find_button(mock, name):
+    return next(
+        button.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+        for button in row if button.text == name
+    )
+
+
+def _ad_ideas():
+    return [
+        {"name": "Пауза во время дня", "angle": "Предложить короткую паузу", "keyword": "аудио для перерыва",
+         "title": "Пауза в середине дня", "text": "Послушайте аудиопрактику в своём темпе"},
+        {"name": "Привычки в дороге", "angle": "Познакомить с практиками в поездке", "keyword": "аудио в дороге",
+         "title": "Пауза по дороге", "text": "Выберите аудио для спокойной поездки"},
+    ]
+
+
+@pytest.mark.parametrize("kind", [
+    "valid", "off", "no_reply", "wrong_type", "extra_key", "duplicate", "too_long",
+    "promises", "hidden_markup", "operators", "bad_json", "huge_output", "long_name",
+    "provider_error", "nested", "non_text",
+])
+def test_direct_ai_uses_canonical_client_and_rejects_unsuitable_output(monkeypatch, kind):
+    import json
+    from services import ai_copywriter as service
+
+    ideas = _ad_ideas()
+    if kind == "extra_key":
+        ideas[0]["weekly_budget_minor"] = 100000
+    elif kind == "duplicate":
+        ideas[1]["keyword"] = ideas[0]["keyword"].upper()
+    elif kind == "promises":
+        ideas[0]["text"] = "Гарантируем лечение"
+    elif kind == "hidden_markup":
+        ideas[0]["title"] += "\u202e"
+    elif kind == "too_long":
+        ideas[0]["text"] = "Очень длинное предложение. " * 4
+    elif kind == "long_name":
+        ideas[0]["name"] = "Длинное название " * 6
+    elif kind == "operators":
+        ideas[0]["keyword"] = "пауза -отдых"
+    elif kind == "wrong_type":
+        ideas[0]["keyword"] = None
+    raw = {
+        "no_reply": None, "bad_json": "не JSON", "huge_output": " " * 4001,
+        "nested": "[" * 1100 + "]" * 1100, "non_text": ideas,
+    }.get(kind, json.dumps(ideas))
+    client = SimpleNamespace(chat=Mock(return_value=raw, side_effect=AttributeError if kind == "provider_error" else None))
+    monkeypatch.setattr(service.OpenAIClient, "from_settings", lambda: None if kind == "off" else client)
+    assert service.suggest_direct_ads() == (ideas if kind == "valid" else [])
+    if kind == "valid":
+        prompt = client.chat.call_args.kwargs["messages"]
+        assert [item["role"] for item in prompt] == ["system", "user"]
+        assert "не применяются автоматически" in prompt[0]["content"]
+
+
 @pytest.mark.asyncio
-async def test_ad_draft_button_creates_review_request_without_direct_write(test_provider, monkeypatch):
+@pytest.mark.parametrize("kind", ["manual", "ai", "unavailable", "revoked"])
+async def test_ad_draft_button_creates_review_request_without_direct_write(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
@@ -940,7 +996,30 @@ async def test_ad_draft_button_creates_review_request_without_direct_write(test_
 
     await reply("Не ответ на форму", 99)
     assert sent.await_count == 1
-    await reply("Практики в декабре", 100)
+    if kind == "manual":
+        await reply("Практики в декабре", 100)
+        expected = "Практики в декабре"
+    else:
+        def suggest():
+            if kind == "revoked":
+                monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+            return [] if kind == "unavailable" else _ad_ideas()
+        monkeypatch.setattr(form, "suggest_direct_ads", suggest)
+        cb.data = _find_button(edit, "ИИ: идеи кампаний")
+        await admin_inline.admin_gate(cb, state)
+        assert not calls and not gateway.apply_gateway_snapshot()["latest"]
+        if kind == "revoked":
+            assert "Привычки в дороге" not in edit.await_args.args[1] and "права" in edit.await_args.args[1]
+            return
+        if kind == "unavailable":
+            assert "не вернул" in edit.await_args.args[1]
+            await reply("Практики в декабре", 100)
+            expected = "Практики в декабре"
+        else:
+            assert "короткую паузу" in edit.await_args.args[1]
+            cb.data = _find_button(edit, "Взять идею 2")
+            await admin_inline.admin_gate(cb, state)
+            expected = "Привычки в дороге"
     assert "в рублях" in sent.await_args.args[0]
     await reply("-10", 101)
     assert "положительная" in sent.await_args.args[0]
@@ -948,7 +1027,7 @@ async def test_ad_draft_button_creates_review_request_without_direct_write(test_
     dates = sent.await_args.kwargs["reply_markup"].inline_keyboard
     cb.data = dates[0][1].callback_data
     await admin_inline.admin_gate(cb, state)
-    assert "500.50 ₽" in edit.await_args.args[1] and "Практики в декабре" in edit.await_args.args[1]
+    assert "500.50 ₽" in edit.await_args.args[1] and expected in edit.await_args.args[1]
     assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == []
     cb.data = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
     assert len(cb.data.encode()) <= 64
@@ -991,7 +1070,7 @@ async def test_draft_requires_current_right_private_chat_and_uncancelled_form(te
     assert "другой ввод" in answer.await_args.args[1]
     await state.set_state(None)
     await form.run(cb, state, ctx)
-    cancel = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cancel = _find_button(edit, "Отмена")
     token = cancel.rsplit(":", 1)[-1]
     cb.data = f"{form.PREFIX}:submit:{token}"
     await form.run(cb, state, ctx)
@@ -1374,7 +1453,8 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
-                                  "revoked", "private_only", "cancel", "different_account"])
+                                  "revoked", "private_only", "cancel", "different_account",
+                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit"])
 async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
@@ -1467,8 +1547,57 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
     else:
         await reply("25,50", 102)
         counter = 103
-    for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Спокойный вечер")):
-        await reply(text, counter + i)
+    expected = "Спокойный вечер"
+    if kind.startswith("ai"):
+        import threading
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def suggest():
+            if kind == "ai_cancelled":
+                started.set()
+                assert cancelled.wait(5)
+            return [] if kind == "ai_unavailable" else _ad_ideas()
+
+        monkeypatch.setattr(form, "suggest_direct_ads", suggest)
+        cb.data = _find_button(sent, "ИИ: варианты объявления")
+        if kind == "ai_cancelled":
+            import asyncio
+            running = asyncio.create_task(admin_inline.admin_gate(cb, state))
+            assert await asyncio.to_thread(started.wait, 5)
+            cancel = SimpleNamespace(data=_find_button(sent, "Отмена"), from_user=cb.from_user, message=cb.message)
+            await admin_inline.admin_gate(cancel, state)
+            cancelled.set()
+            await running
+            assert "закрыта" in edit.await_args.args[1] and await state.get_state() is None
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            return
+        await admin_inline.admin_gate(cb, state)
+        if kind == "ai_unavailable":
+            assert "не вернул" in edit.await_args.args[1]
+        else:
+            assert "короткую паузу" in edit.await_args.args[1]
+            cb.data = _find_button(edit, "Взять вариант 2")
+            await admin_inline.admin_gate(cb, state)
+            assert "Пауза по дороге" in sent.await_args.args[0]
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            expected = _ad_ideas()[1]["text"]
+    if kind not in {"ai", "ai_edit"}:
+        cb.data = _find_button(edit if kind == "ai_unavailable" else sent, "Ввести вручную")
+        await admin_inline.admin_gate(cb, state)
+        for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Спокойный вечер")):
+            await reply(text, counter + i + 1)
+    if kind == "ai_edit":
+        stale = _find_button(sent, "Подать заявку")
+        cb.data = _find_button(sent, "Переписать вручную")
+        await admin_inline.admin_gate(cb, state)
+        for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Новый текст")):
+            await reply(text, counter + i + 2)
+        assert "Новый текст" in sent.await_args.args[0]
+        cb.data = stale
+        await admin_inline.admin_gate(cb, state)
+        assert not gateway.apply_gateway_snapshot()["latest"]
+        expected = "Новый текст"
     assert "25.50 ₽" in sent.await_args.args[0] and "Нижний Новгород" in sent.await_args.args[0]
     assert gateway.apply_gateway_snapshot()["latest"] == []
     cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard
@@ -1498,7 +1627,7 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         import json
         payload = json.loads(stored["payload_json"])
         assert (payload["region_id"], payload["bid_minor"], payload["weekly_budget_minor"]) == (47, 2550, 50000)
-        assert payload["ad_text"] == "Спокойный вечер"
+        assert payload["ad_text"] == expected
         await admin_inline.admin_gate(cb, state)
         assert "устарела" in answer.await_args.args[1]
 
