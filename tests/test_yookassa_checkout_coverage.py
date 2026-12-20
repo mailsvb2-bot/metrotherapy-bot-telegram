@@ -12,6 +12,18 @@ import pytest
 from services.payments import yookassa_checkout
 
 
+def _mock_package_confirmation(payload: dict[str, Any]) -> Response:
+    metadata = payload["metadata"]
+    return Response(json.dumps({
+        # Independent checkouts have independent provider IDs even with a
+        # shared test database. Replaying a checkout keeps its original ID.
+        "id": f"test-provider-payment-{metadata['intent_id']}",
+        "metadata": metadata,
+        "amount": payload["amount"],
+        "confirmation": {"confirmation_url": "https://pay.example/ok"},
+    }))
+
+
 def clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
         "APP_ENV", "ALLOW_STATIC_PAYMENT_IDEMPOTENCE_KEY_IN_PROD",
@@ -164,10 +176,7 @@ def test_checkout_credentials_success_and_metadata(monkeypatch: pytest.MonkeyPat
     def urlopen(request: Any, timeout: int) -> Response:
         captured.append((request, timeout))
         payload = json.loads(request.data)
-        return Response(json.dumps({
-            "id": "test-provider-payment", "metadata": payload["metadata"], "amount": payload["amount"],
-            "confirmation": {"confirmation_url": "https://pay.example/ok"},
-        }))
+        return _mock_package_confirmation(payload)
 
     monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
     assert yookassa_checkout.create_yookassa_confirmation_url(
@@ -283,12 +292,9 @@ def test_yookassa_keeps_the_accepted_price_for_payment_and_receipt(monkeypatch: 
     monkeypatch.setattr(yookassa_checkout, "package_by_id", lambda _: replace(original, price_rub=original.price_rub + 500))
     captured = []
     def urlopen(request: Any, timeout: int) -> Response:
-        captured.append(json.loads(request.data))
         payload = json.loads(request.data)
-        return Response(json.dumps({
-            "id": "test-provider-payment", "metadata": payload["metadata"], "amount": payload["amount"],
-            "confirmation": {"confirmation_url": "https://pay.example/ok"},
-        }))
+        captured.append(payload)
+        return _mock_package_confirmation(payload)
     monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
     assert yookassa_checkout.create_yookassa_confirmation_url(
         source="vk", external_user_id="123", kind="tokens", package_id=original.package_id, quoted_package=original,
