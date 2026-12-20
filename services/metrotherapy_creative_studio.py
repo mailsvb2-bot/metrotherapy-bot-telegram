@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 
 from services.metrotherapy_creative_experiments import stable_marketing_experiment_id
+from services.practice_price_copy import resolve_practice_price_refs
 from services.visual_creative_gateway import (
     VisualCreativeBrief,
     VisualCreativeJob,
@@ -104,6 +105,7 @@ class MetrotherapyStudioVariant:
     safety_score: int
     safety_issues: tuple[str, ...]
     country_code: str = ""
+    generation_id: str | None = None
 
 
 def build_metrotherapy_studio_variants(
@@ -119,6 +121,10 @@ def build_metrotherapy_studio_variants(
     clean_concept = " ".join(str(concept or "").split())[:1200]
     if not clean_concept:
         raise ValueError("concept is required")
+    body, visual_concept = resolve_practice_price_refs(clean_concept)
+    if body != clean_concept and len(body) > 500:
+        raise ValueError("creative_price_copy_too_long")
+    has_price = body != clean_concept
     visual_kind = str(kind or "image").strip().lower()
     if visual_kind not in {"image", "video"}:
         raise ValueError("kind must be image or video")
@@ -133,14 +139,17 @@ def build_metrotherapy_studio_variants(
         raise ValueError("invalid_creative_country_code")
 
     experiment_id = stable_marketing_experiment_id(
-        concept=clean_concept,
+        concept=body,
         kind=visual_kind,
         country_code=country,
     )
+    generation_experiment_id = stable_marketing_experiment_id(
+        concept=clean_concept, kind=visual_kind, country_code=country,
+    ) if has_price else experiment_id
     variants: list[MetrotherapyStudioVariant] = []
     for index, (angle_id, direction) in enumerate(_ANGLES, start=1):
         prompt = (
-            f"Create an atmospheric Metrotherapy marketing/content visual for concept: {clean_concept}. "
+            f"Create an atmospheric Metrotherapy marketing/content visual for concept: {visual_concept}. "
             f"Art direction: {direction}. {context} "
             "Do not depict a medical procedure, diagnosis, mind control, guaranteed cure, miracle, fear or coercion. "
             "Do not render readable promotional typography in the generated pixels; leave a clean safe area "
@@ -156,7 +165,7 @@ def build_metrotherapy_studio_variants(
         )
         composition: dict[str, object] = {
             "headline": title,
-            "body": clean_concept[:500],
+            "body": body[:500],
             "cta": action,
             "layout": "minimal_bottom" if index == 1 else "lower_card",
             "brand": active_brand.render_brand(),
@@ -168,11 +177,16 @@ def build_metrotherapy_studio_variants(
             formats=selected_formats,
             composition=composition,
         )
+        generation_id = _stable_variant_id(
+            experiment_id=generation_experiment_id, angle_id=angle_id, brief=brief,
+            formats=selected_formats, composition={**composition, "body": clean_concept},
+        ) if has_price else None
         score, issues = _safety_preflight(clean_concept, prompt)
         variants.append(
             MetrotherapyStudioVariant(
                 experiment_id=experiment_id,
                 variant_id=variant_id,
+                generation_id=generation_id,
                 angle_id=angle_id,
                 label=f"Вариант {index}",
                 concept=clean_concept,
@@ -200,7 +214,7 @@ def submit_metrotherapy_studio_variant(
     job = submit_visual(
         variant.brief,
         scope_id=scope_id,
-        idempotency_key=f"metrotherapy:{variant.variant_id}:generate",
+        idempotency_key=f"metrotherapy:{variant.generation_id or variant.variant_id}:generate",
         wait_seconds=wait_seconds,
     )
     return job, _render_when_ready(job, variant)

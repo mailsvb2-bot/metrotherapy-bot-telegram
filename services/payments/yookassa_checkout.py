@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from services.practice_token_contract import package_by_id
+from services.practice_token_contract import PracticePackage, package_by_id
 from services.payments.receipt_contract import validate_receipt_contract
 
 log = logging.getLogger(__name__)
@@ -202,6 +202,7 @@ def create_yookassa_confirmation_url(
     package_id: str | None = None,
     gift_token: str | None = None,
     checkout_intent: str | None = None,
+    quoted_package: PracticePackage | None = None,
 ) -> str:
     """Create a YooKassa payment and return the redirect confirmation URL."""
     shop_id = _env_value("YOOKASSA_SHOP_ID")
@@ -221,8 +222,12 @@ def create_yookassa_confirmation_url(
 
     if kind in {"tokens", "practices", "practice_package"}:
         kind = "tokens"
-        package = package_by_id(package_id)
-        amount_value = f"{float(package.price_rub):.2f}"
+        # Runtime passes the immutable package it read for amount validation.
+        # Never replace that quote with a second catalog read mid-request.
+        if quoted_package is not None and quoted_package.package_id != package_id:
+            raise YooKassaCheckoutError("Checkout quote package mismatch")
+        package = quoted_package if quoted_package is not None else package_by_id(package_id)
+        amount_value = f"{package.price_rub}.00"
         description = f"Metrotherapy - {package.title}"
     else:
         amount_value, description = _legacy_amount_description(kind)

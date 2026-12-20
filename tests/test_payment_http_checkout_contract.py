@@ -60,6 +60,7 @@ async def test_valid_source_bound_checkout_reaches_provider(monkeypatch: pytest.
     assert calls[0]["source"] == "vk"
     assert calls[0]["user_id"] == "123"
     assert calls[0]["package_id"] == "practice_start_7"
+    assert calls[0]["quoted_package"] == payment_http.package_by_id("practice_start_7")
 
 
 @pytest.mark.asyncio

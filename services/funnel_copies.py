@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 
+import logging
 from datetime import datetime, timezone
 
 from services.db import db
+from services.practice_price_copy import resolve_practice_price_refs
+
+log = logging.getLogger(__name__)
 
 
 def get_active_copy(key: str, variant: str) -> str | None:
@@ -23,7 +27,16 @@ def get_active_copy(key: str, variant: str) -> str | None:
             """,
             (key, variant),
         ).fetchone()
-    return str(row["text"]) if row else None
+    if not row:
+        return None
+    try:
+        text, _ = resolve_practice_price_refs(str(row["text"]))
+        return text
+    except ValueError:
+        # Existing callers fall back to their stock message, never sending
+        # an unknown or retired price to a customer.
+        log.warning("funnel_copy_price_reference_unavailable", extra={"key": key, "variant": variant})
+        return None
 
 
 def upsert_copy(key: str, variant: str, text: str, created_by: int | None = None) -> None:

@@ -20,7 +20,7 @@ from services.payments.verified_reconciliation import (
     yookassa_webhook_http_status,
 )
 from services.payments.yookassa_checkout import YooKassaCheckoutError, create_yookassa_confirmation_url
-from services.practice_token_contract import package_by_id
+from services.practice_token_contract import PracticePackage, package_by_id
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ def _create_yookassa_payment(
     package_id: str | None = None,
     gift_token: str | None = None,
     checkout_intent: str | None = None,
+    quoted_package: PracticePackage | None = None,
     **_: object,
 ) -> str:
     canonical_user_id = str(user_id or external_user_id or "").strip()
@@ -83,6 +84,7 @@ def _create_yookassa_payment(
         package_id=package_id,
         gift_token=gift_token,
         checkout_intent=checkout_intent,
+        quoted_package=quoted_package,
     )
 
 
@@ -258,6 +260,7 @@ async def pay_yookassa_web(request: web.Request) -> web.Response:
             package_id=package_id or None,
             gift_token=gift_token or None,
             checkout_intent=intent or None,
+            quoted_package=package,
         )
     except (YooKassaCheckoutError, ValueError, TypeError, OSError):
         log.exception("YooKassa web payment endpoint failed")

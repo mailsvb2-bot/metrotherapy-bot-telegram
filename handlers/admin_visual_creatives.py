@@ -108,6 +108,8 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
             lines.extend((
                 "/creative_concepts — подобрать варианты по идее",
                 "/creative_pack — создать материал из выбранного варианта",
+                "Актуальная цена на макете: [[price:practice_start_7:rub]] или [[price:practice_start_7:xtr]].",
+                "Коды пакетов: Панель → Тарифы. Готовые и опубликованные материалы не обновляются автоматически.",
             ))
     await safe_edit_admin(cb, state, "\n".join(lines))
     return True
