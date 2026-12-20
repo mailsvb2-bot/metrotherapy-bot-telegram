@@ -508,18 +508,22 @@ def preview_ad_preparation(*, actor: int, campaign_id: int) -> dict[str, Any]:
     return _campaign_adapter().preparation_candidate(bounded_int(campaign_id))
 
 
-def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int | None:
+def _verified_creative_attachments(account: str, campaign_id: int) -> list[Any]:
     with db() as conn:
         if not table_exists(conn, "growth_apply_executions"):
-            return None
-        rows = conn.execute(
-            """SELECT e.evidence_json FROM growth_apply_executions e
+            return []
+        return conn.execute(
+            """SELECT e.evidence_json, r.payload_json FROM growth_apply_executions e
                JOIN growth_apply_requests r ON r.id=e.request_id
                WHERE e.target_key=? AND e.status='verified' AND r.action_type='creative_attach'
                  AND r.target_platform='yandex_direct' AND r.status='approved'
                ORDER BY e.finished_at DESC, e.request_id DESC LIMIT 100""",
             (f"yandex_direct:{account}:{campaign_id}",),
         ).fetchall()
+
+
+def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int | None:
+    rows = _verified_creative_attachments(account, campaign_id)
     for row in rows:
         record = json.loads(row["evidence_json"])
         if (isinstance(record, dict) and record.get("video_attached") is True
@@ -530,16 +534,46 @@ def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int 
     return None
 
 
+def _require_current_render_price(reference: object) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+    from services.metrotherapy_visual_creatives import require_current_image_price
+
+    try:
+        require_current_image_price(reference)
+    except ValueError as exc:
+        raise CampaignBlocked(str(exc)) from exc
+
+
+def _check_attached_image_price(account: str, campaign_id: int, ad_id: int, image_hash: object) -> None:
+    if not isinstance(image_hash, str) or image_hash == "none":
+        return
+    rows = _verified_creative_attachments(account, campaign_id)
+    for row in rows:
+        record = _attachment_recovery_evidence(row["evidence_json"])
+        if (record.get("campaign_id") == campaign_id and record.get("ad_id") == ad_id
+                and record.get("image_hash") == image_hash):
+            try:
+                _require_current_render_price(json.loads(row["payload_json"]).get("rendered_image"))
+            except ValueError as exc:
+                from services.growth_yandex_campaigns import CampaignBlocked
+
+                raise CampaignBlocked(f"{exc} Отправьте на модерацию новый черновик с актуальным макетом.") from exc
+            return
+
+
 def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
     require_campaign_operator(actor, "campaign_launch")
     _require_moderation_policy()
     adapter = _campaign_adapter()
-    return adapter.moderation_candidate(
+    candidate = adapter.moderation_candidate(
         bounded_int(campaign_id),
         approved_video=lambda cid, ad_id: _approved_video_creative(adapter.account, cid, ad_id),
     )
+    _check_attached_image_price(adapter.account, candidate["campaign_id"], candidate["ad_id"],
+                                candidate["snapshot"].get("image_hash"))
+    return candidate
 
 
 def _require_creative_attachment(actor: int) -> None:
@@ -600,7 +634,7 @@ def create_campaign_change(
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
     reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None, reviewed_video: dict[str, Any] | None = None,
-    reviewed_image: dict[str, Any] | None = None,
+    reviewed_image: dict[str, Any] | None = None, rendered_image: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -642,7 +676,7 @@ def create_campaign_change(
         if video_id is not None:
             from services.growth_yandex_campaigns import normalized_video_id
 
-            if creative_job_id or reviewed_image is not None:
+            if creative_job_id or reviewed_image is not None or rendered_image is not None:
                 raise CampaignBlocked("Изображение и видео согласуются отдельными заявками.")
             payload["video_id"] = normalized_video_id(video_id)
             adapter.require_ready_video(payload["video_id"])
@@ -651,14 +685,17 @@ def create_campaign_change(
             ):
                 raise CampaignBlocked("Черновик или кабинет изменились. Откройте проверку заново.")
         else:
-            identity = sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest()
+            source = {"rendered_image": rendered_image} if rendered_image is not None else {}
+            identity = sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor, **source)).hexdigest()
+            if rendered_image is not None and (reviewed_image is None or identity != rendered_image.get("sha256")):
+                raise CampaignBlocked("Снимок изображения изменился. Откройте готовый вариант заново.")
             if reviewed_image is not None:
                 if reviewed_image.get("ad_id") != payload["ad_id"] or reviewed_image != {
                     **adapter.image_attachment_candidate(campaign_id), "creative_sha256": identity,
                 }:
                     raise CampaignBlocked("Черновик или изображение изменились. Откройте проверку заново.")
                 _require_creative_attachment(actor)
-            payload.update(creative_job_id=creative_job_id, creative_sha256=identity)
+            payload.update(creative_job_id=creative_job_id, creative_sha256=identity, **source)
     elif action != "campaign_pause":
         before = bounded_int(previous_weekly_minor)
         after = bounded_int(weekly_budget_minor)
@@ -688,6 +725,7 @@ def create_campaign_change(
         video_creative_id = _approved_video_creative(adapter.account, campaign_id, payload["ad_id"])
         snapshot = adapter.moderation_snapshot(campaign_id, payload["ad_id"], after,
                                                approved_video_creative_id=video_creative_id)
+        _check_attached_image_price(adapter.account, campaign_id, payload["ad_id"], snapshot.get("image_hash"))
         if reviewed_moderation is not None and reviewed_moderation.get("snapshot") != snapshot:
             raise CampaignBlocked("Черновик изменился после предпросмотра. Откройте проверку заново.")
         payload.update(snapshot)
@@ -743,6 +781,11 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     else:
         campaign_id = bounded_int(request["target_ref"])
         adapter.require_target(campaign_id)
+        if action == "creative_attach":
+            _require_current_render_price(payload.get("rendered_image"))
+        if action == "campaign_launch":
+            _check_attached_image_price(adapter.account, campaign_id, bounded_int(payload.get("ad_id")),
+                                        payload.get("image_hash"))
         if action == "ad_draft_prepare":
             from services.growth_yandex_campaigns import direct_landing_url
 
@@ -770,7 +813,7 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "weekly_budget_minor": payload.get("weekly_budget_minor"),
             "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
             "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id"),
-            "video_id": payload.get("video_id"),
+            "video_id": payload.get("video_id"), "rendered_image": payload.get("rendered_image"),
             "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
 
 
@@ -851,8 +894,9 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
             from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
 
             try:
+                source = {"rendered_image": payload["rendered_image"]} if payload.get("rendered_image") is not None else {}
                 image = read_metrotherapy_ad_image(job_id=str(payload.get("creative_job_id") or ""),
-                                                  staff_id=int(request["requested_by"]))
+                                                  staff_id=int(request["requested_by"]), **source)
             except ValueError as exc:
                 raise CampaignBlocked(str(exc)) from exc
             if sha256(image).hexdigest() != payload.get("creative_sha256"):

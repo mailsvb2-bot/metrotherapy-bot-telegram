@@ -4,6 +4,9 @@ import io
 import logging
 import os
 import re
+import tempfile
+from pathlib import Path
+from typing import Any
 
 from PIL import Image, UnidentifiedImageError
 
@@ -15,6 +18,9 @@ from services.visual_creative_gateway import (
     poll_visual,
     submit_visual,
 )
+
+
+from services.visual_creative_render_gateway import download_bound_image
 
 
 log = logging.getLogger(__name__)
@@ -78,17 +84,56 @@ def materialize_metrotherapy_visual(job: VisualCreativeJob):
     return download_visual(job)
 
 
-def read_metrotherapy_ad_image(*, job_id: str, staff_id: int) -> bytes:
-    """Load an already generated image from the existing per-staff creative owner."""
+def require_current_image_price(reference: object) -> None:
+    if reference is None:
+        return
+    if not isinstance(reference, dict):
+        raise ValueError("Снимок изображения не подтверждён.")
+    price = reference.get("price")
+    if price is None:
+        return
+    if not isinstance(price, dict) or not isinstance(price.get("concept"), str):
+        raise ValueError("Цена на изображении не подтверждена.")
+    from services.practice_price_copy import resolve_practice_price_refs
+
+    try:
+        current, _ = resolve_practice_price_refs(price["concept"])
+    except (KeyError, ValueError) as exc:
+        raise ValueError("Цена на изображении не подтверждена.") from exc
+    if current != price.get("body"):
+        raise ValueError("Тариф изменился после предпросмотра. Подготовьте новый вариант изображения.")
+
+
+def read_metrotherapy_ad_image(
+    *, job_id: str, staff_id: int, rendered_image: dict[str, Any] | None = None,
+) -> bytes:
+    """Read the chosen original or exact composed asset from the studio owner."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
         raise ValueError("Некорректный номер креатива.")
+    require_current_image_price(rendered_image)
+    scope_id = f"staff:{staff_id}"
     try:
-        job = poll_metrotherapy_visual(job_id=job_id, scope_id=f"staff:{staff_id}")
-        if job.kind != "image" or job.status != "succeeded" or not job.asset_ready:
-            raise ValueError("Нужно готовое изображение из вашей студии креативов.")
-        path = materialize_metrotherapy_visual(job)
+        if rendered_image is not None:
+            with tempfile.TemporaryDirectory(prefix="metro-ad-preview-") as directory:
+                path = download_bound_image(rendered_image, scope_id=scope_id, source_job_id=job_id, output_dir=directory)
+                return _validated_ad_image(path)
+        else:
+            job = poll_metrotherapy_visual(job_id=job_id, scope_id=scope_id)
+            if job.kind != "image" or job.status != "succeeded" or not job.asset_ready:
+                raise ValueError("Нужно готовое изображение из вашей студии креативов.")
+            path = materialize_metrotherapy_visual(job)
     except VisualCreativeGatewayError as exc:
         raise ValueError("Изображение недоступно в вашей студии креативов.") from exc
+    try:
+        return _validated_ad_image(path)
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("Unable to remove temporary ad image")
+
+
+def _validated_ad_image(path: Path) -> bytes:
     try:
         with path.open("rb") as stream:
             data = stream.read(6 * 1024 * 1024 + 1)
@@ -101,11 +146,6 @@ def read_metrotherapy_ad_image(*, job_id: str, staff_id: int) -> bytes:
         return data
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError("Нужно неповреждённое изображение JPEG или PNG.") from exc
-    finally:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            log.warning("Unable to remove temporary ad image")
 
 
 __all__ = [

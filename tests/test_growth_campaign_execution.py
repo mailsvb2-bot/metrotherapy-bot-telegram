@@ -2277,3 +2277,146 @@ async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_na
     assert await form.run(cb, None, None)
     ack.assert_awaited_once()
     ai.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price_change", ["none", "approval", "moderation"])
+async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
+    test_provider, monkeypatch, tmp_path, price_change,
+):
+    import base64
+    import io
+    from datetime import UTC, datetime
+    from hashlib import sha256
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import Chat, Message
+    from PIL import Image
+
+    from handlers import admin_inline, admin_visual_creatives as form
+    from services import visual_creative_gateway as visual
+    from services.practice_package_prices import change_price, current_price
+    from services.visual_creative_render_gateway import VisualRenderAsset, VisualRenderPack
+
+    campaign, _ = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Сказанное на изображении")
+    for flag in ("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH"):
+        monkeypatch.setenv(flag, "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICE_PRACTICE_START_7", "1500")
+    monkeypatch.setenv("VISUAL_GATEWAY_URL", "https://visual.example.test")
+    monkeypatch.setenv("VISUAL_CREATIVE_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(visual, "_headers", lambda **_: {})
+    monkeypatch.setattr(form, "_can_use_visual_creatives", lambda uid: uid == 1)
+    monkeypatch.setattr(form, "_can_use_creative_studio", lambda uid: uid == 1)
+
+    image = io.BytesIO()
+    Image.new("RGB", (1080, 1350), "blue").save(image, format="PNG")
+    preview = image.getvalue()
+    asset = VisualRenderAsset("feed", "image", 1080, 1350, "image/png", sha256(preview).hexdigest(), True, {})
+    pack = VisualRenderPack("price-pack", "staff:1", "source-job", "succeeded", "", (asset,))
+
+    class ImageResponse(io.BytesIO):
+        headers = {"Content-Type": "image/png"}
+
+    def fetch_preview(request, **_):
+        assert request.full_url.endswith("/v1/creative/render-packs/price-pack/content/feed?scope_id=staff%3A1")
+        return ImageResponse(preview)
+
+    monkeypatch.setattr(visual, "_open_gateway_response", fetch_preview)
+    package = "practice_start_7"
+    pricing = current_price(package)
+
+    def render(variant, *, staff_user_id, **_):
+        assert variant.composition["body"] == f"Абонемент {pricing.rub} ₽" and staff_user_id == 1
+        return SimpleNamespace(status="succeeded"), pack
+
+    monkeypatch.setattr(form, "submit_metrotherapy_studio_variant", render)
+    writes = []
+    original = direct.requests.post
+    responsive = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+                  "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+
+    def provider(url, *, json, **kwargs):
+        op = json["method"]
+        if op != "get":
+            writes.append(op)
+        if url.endswith("/campaigns"):
+            if json["params"]["FieldNames"] == ["Id", "Name"]:
+                data = {"Campaigns": [campaign]}
+            else:
+                return original(url, json=json, **kwargs)
+        elif url.endswith("/adimages"):
+            assert op == "add"
+            assert base64.b64decode(json["params"]["AdImages"][0]["ImageData"]) == preview
+            data = {"AddResults": [{"AdImageHash": "preview-copy"}]}
+        elif url.endswith("/adgroups"):
+            data = {"AdGroups": [{"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+                                  "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}]}
+        elif url.endswith("/keywords"):
+            data = {"Keywords": [{"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+                                  "Keyword": "аудио для отдыха", "Bid": 25_000_000}]}
+        elif op == "update":
+            assert json["params"]["Ads"][0]["ResponsiveAd"]["AdImageHashes"] == {"Items": ["preview-copy"]}
+            responsive["AdImages"] = {"Items": [{"ImageHash": "preview-copy"}]}
+            data = {"UpdateResults": [{"Id": 27}]}
+        else:
+            assert op == "get" and url.endswith("/ads")
+            data = {"Ads": [{"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+                              "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": responsive}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    edit, sent, alert = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={form.VISUAL_CREATIVE_PERMISSION, gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = Chat(id=1, type="private")
+    user = SimpleNamespace(id=1)
+    photo = SimpleNamespace(chat=chat, from_user=user, answer_photo=AsyncMock(), answer=sent,
+                            text=f"/creative_pack image 1 Абонемент [[price:{package}:rub]]", message_id=6)
+    cb = SimpleNamespace(from_user=user, message=Message(message_id=7, chat=chat, date=datetime.now(UTC)))
+
+    async def click(mock, label):
+        cb.data = next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in row if b.text.startswith(label))
+        await admin_inline.admin_gate(cb, state)
+
+    await form.creative_pack(photo, state)
+    assert photo.answer_photo.await_count == 1
+    await click(sent, "Выбрать черновик")
+    await click(edit, "Сказанное")
+    await click(edit, "Подать заявку")
+    row, = gateway.apply_gateway_snapshot()["latest"]
+    request = _approve(row)
+    assert writes == []
+
+    def edit_tariff():
+        assert change_price(package, expected=pricing, rub=pricing.rub + 100, xtr=1500, changed_by=1)
+
+    if price_change == "approval":
+        edit_tariff()
+        with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        assert not writes
+        return
+
+    result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+    assert result["status"] == "verified" and writes == ["add", "update"]
+    if price_change == "moderation":
+        candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        assert candidate["snapshot"]["image_hash"] == "preview-copy"
+        launch = _approve(gateway.create_campaign_change(
+            action="campaign_launch", campaign_id=765, actor=1, ad_id=27,
+            previous_weekly_minor=50000, weekly_budget_minor=50000, reviewed_moderation=candidate,
+        ))
+        edit_tariff()
+        with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
+            gateway.execute_campaign_change(request_id=launch["id"], actor=1)
+        assert writes == ["add", "update"]

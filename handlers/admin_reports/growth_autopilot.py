@@ -267,6 +267,7 @@ def _request_text(preview: dict[str, Any]) -> str:
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
         *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
+        *([_rendered_image_label(payload["rendered_image"])] if payload.get("rendered_image") else []),
         *([f"Готовое видео Директа: {payload['video_id']}"] if payload.get("video_id") else []),
         *([f"Видеорасширение Директа: #{payload['video_creative_id']}"] if payload.get("video_creative_id") else []),
         *([f"Кабинет: {payload.get('account')}",
@@ -274,6 +275,9 @@ def _request_text(preview: dict[str, Any]) -> str:
           if payload.get("intent") == "direct_campaign_weekly_v2" else []),
     ])
 
+
+def _rendered_image_label(image: dict[str, Any]) -> str:
+    return f"Готовый макет студии: {image['pack_id']} · {image['format_id']}"
 
 def _prepared_ad_summary(payload: dict[str, Any]) -> str:
     image = payload.get("image_hash")
@@ -413,6 +417,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 target += "\n" + _prepared_ad_summary(view["ad_draft"])
             if view["creative_job_id"]:
                 target += f", креатив {view['creative_job_id']}"
+            if view.get("rendered_image"):
+                target += "\n" + _rendered_image_label(view["rendered_image"])
             if view.get("video_id"):
                 target += f", видео {view['video_id']}"
             await safe_edit(

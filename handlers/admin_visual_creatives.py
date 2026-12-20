@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from secrets import token_hex
 from time import time
+from typing import Any
 from html import escape
 
 from aiogram import Router
@@ -29,6 +30,7 @@ from services.growth_apply_gateway import (
 )
 from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
+    MetrotherapyStudioVariant,
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
 )
@@ -169,7 +171,9 @@ def _image_digest(path: Path) -> str | None:
     return hashlib.sha256(image).hexdigest() if 0 < len(image) <= 6 * 1024 * 1024 else None
 
 
-async def _offer_direct_image(message: Message, state: FSMContext, job_id: str, path: Path) -> None:
+async def _offer_direct_image(
+    message: Message, state: FSMContext, job_id: str, path: Path, *, rendered_image: dict[str, Any] | None = None,
+) -> None:
     uid = _uid(message)
     if uid is None or message.chat.type != "private" or not _JOB_ID_RE.fullmatch(job_id):
         return
@@ -185,9 +189,11 @@ async def _offer_direct_image(message: Message, state: FSMContext, job_id: str, 
     token = token_hex(6)
     await state.update_data({_DIRECT_IMAGE_KEY: {
         "token": token, "actor": uid, "chat": _chat_id(message), "expires": time() + 300,
-        "job": job_id, "digest": digest,
+        "job": job_id, "digest": digest, "rendered_image": rendered_image,
     }})
-    await message.answer("Изображение можно добавить к выключенному черновику Директа.",
+    prompt = ("Этот готовый макет можно добавить к выключенному черновику Директа."
+              if rendered_image is not None else "Изображение можно добавить к выключенному черновику Директа.")
+    await message.answer(prompt,
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                              [_image_button("Выбрать черновик", f"{token}:list:0")],
                          ]))
@@ -246,6 +252,7 @@ async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: Admin
                 create_campaign_change, action="creative_attach", actor=ctx.uid, campaign_id=draft["campaign_id"],
                 ad_id=draft["ad_id"], creative_job_id=flow["job"],
                 reviewed_image={**draft, "creative_sha256": flow["digest"]}, submission_id=f"ui-image:{token}",
+                **({"rendered_image": flow["rendered_image"]} if flow.get("rendered_image") is not None else {}),
             )
             if (await state.get_data()).get(_DIRECT_IMAGE_KEY) == flow:
                 await state.update_data({_DIRECT_IMAGE_KEY: None})
@@ -299,7 +306,10 @@ async def _send_job(message: Message, job, state: FSMContext | None = None) -> N
     await message.answer(f"Не удалось создать креатив: {job.error_code or 'provider_failed'}")
 
 
-async def _send_render_pack(message: Message, pack, *, variant_id: str) -> None:
+async def _send_render_pack(
+    message: Message, pack, *, variant_id: str,
+    state: FSMContext | None = None, variant: MetrotherapyStudioVariant | None = None,
+) -> None:
     preferred = ("story", "feed", "square", "landscape")
     ready = {
         str(asset.format_id): asset
@@ -328,6 +338,12 @@ async def _send_render_pack(message: Message, pack, *, variant_id: str) -> None:
             await message.answer_video(FSInputFile(path), caption=caption)
         else:
             await message.answer_photo(FSInputFile(path), caption=caption)
+            if state is not None and variant is not None and _can_use_visual_creatives(_uid(message) or 0):
+                body = variant.composition.get("body")
+                await _offer_direct_image(message, state, pack.source_job_id, path, rendered_image={
+                    "pack_id": pack.id, "format_id": selected, "mime_type": asset.mime_type, "sha256": asset.sha256,
+                    **({"price": {"concept": variant.concept, "body": body}} if variant.generation_id is not None else {}),
+                })
     finally:
         await asyncio.to_thread(_remove_local_materialization, path)
 
@@ -489,7 +505,7 @@ async def creative_concepts(message: Message) -> None:
 
 
 @router.message(Command("creative_pack"))
-async def creative_pack(message: Message) -> None:
+async def creative_pack(message: Message, state: FSMContext | None = None) -> None:
     uid = _uid(message)
     if uid is None or not _can_use_creative_studio(uid):
         await message.answer("Недоступно.")
@@ -523,7 +539,10 @@ async def creative_pack(message: Message) -> None:
     if pack is not None:
         pack_status = str(getattr(pack, "status", ""))
         if pack_status == "succeeded":
-            await _send_render_pack(message, pack, variant_id=variant.variant_id)
+            if state is None:
+                await _send_render_pack(message, pack, variant_id=variant.variant_id)
+            else:
+                await _send_render_pack(message, pack, variant_id=variant.variant_id, state=state, variant=variant)
             return
         if pack_status == "running":
             await message.answer(
