@@ -20,6 +20,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from handlers.admin_inline_states import AdminManageState
 from handlers.admin_inline_common import safe_edit_admin
+from handlers.admin_tariffs import package_prices
 from handlers.admin_tariffs.common import TariffsCtx
 from handlers.admin_tariffs.ui import _kb_tariffs_nav, _prices_text, render_tariffs_menu, tariffs_history
 from services.db import get_connection
@@ -159,6 +160,13 @@ async def tariffs_dynamics(cb: CallbackQuery, state: FSMContext, ctx: TariffsCtx
 
 
 async def handle_tariffs_callback(cb: CallbackQuery, state: FSMContext, data: str, ctx: TariffsCtx) -> bool:
+    if data == package_prices.PREFIX or data.startswith(package_prices.PREFIX + ":"):
+        if ctx.can_manage_tariffs:
+            await package_prices.handle_callback(cb, state, data)
+        else:
+            await safe_answer_callback(cb, "Нет доступа к управлению тарифами.", show_alert=True)
+        return True
+
     if data == ADMIN_TARIFFS or data == "admin:tariffs:show":
         if not ctx.can_manage_tariffs:
             await safe_answer_callback(cb, "", show_alert=False)

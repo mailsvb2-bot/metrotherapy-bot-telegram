@@ -32,7 +32,8 @@ from services.payments.telegram_stars_refunds import (
 from services.payments.yookassa_quotes import (
     QUOTE_VERSION, CheckoutQuote, bind_checkout_payment, reserve_checkout_quote,
 )
-from services.practice_token_contract import package_by_id, telegram_stars_price
+from services.practice_package_prices import change_price, current_price
+from services.practice_token_contract import package_by_id, telegram_stars_price, telegram_stars_pricing_mode
 from services.practice_tokens import get_wallet, grant_tokens, grant_tokens_for_payment
 from services.schema import init_db
 
@@ -297,6 +298,27 @@ def _exercise_yookassa_checkout_quote() -> None:
     print("POSTGRES_CI_YOOKASSA_CHECKOUT_QUOTE_OK")
 
 
+def _exercise_concurrent_catalog_edit() -> None:
+    if telegram_stars_pricing_mode() != "explicit":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED explicit Stars required for catalog edit scenario")
+    sku = "practice_start_7"
+    before = current_price(sku)
+    gate = Barrier(2)
+
+    def save(offset: int) -> bool:
+        gate.wait(timeout=10)
+        return change_price(sku, expected=before, rub=before.rub + offset, xtr=before.xtr, changed_by=8_000_000_001)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, (17, 18)))
+    after = current_price(sku)
+    if sum(results) != 1 or after.revision != before.revision + 1 or after.rub not in {before.rub + 17, before.rub + 18}:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED concurrent catalog edit")
+    if not change_price(sku, expected=after, rub=before.rub, xtr=before.xtr, changed_by=8_000_000_001):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED catalog reset for second CI run")
+    print("POSTGRES_CI_CATALOG_COMPARE_AND_SET_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -306,6 +328,7 @@ def main() -> int:
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
     _exercise_yookassa_checkout_quote()
+    _exercise_concurrent_catalog_edit()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

@@ -17,11 +17,11 @@ from services.gift_claims import (
     mark_gift_paid,
     normalize_gift_token,
 )
+from services.practice_package_prices import telegram_stars_price
 from services.practice_token_contract import (
     PracticePackage,
     package_by_id,
     telegram_stars_enabled,
-    telegram_stars_price,
 )
 from services.practice_tokens import grant_tokens_for_payment
 from services.premium_entitlements import grant_premium_entitlements_for_payment

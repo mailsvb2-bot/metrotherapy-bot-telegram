@@ -150,17 +150,26 @@ def render_packages_text(
         "",
         "Выберите пакет:",
     ]
-    for package in get_active_packages():
+    from services.payments.checkout_intent import add_checkout_intent_to_url
+    from services.practice_package_prices import public_practice_packages
+
+    for package in public_practice_packages():
         lines.append("")
         lines.append(f"{package.title} — {_price_label(package.price_rub)}")
         lines.append(package.description)
         lines.append(
-            payment_url(
-                base_url,
-                user_id=int(user_id),
-                platform=platform,
-                external_user_id=external_user_id,
+            add_checkout_intent_to_url(
+                payment_url(
+                    base_url,
+                    user_id=int(user_id),
+                    platform=platform,
+                    external_user_id=external_user_id,
+                    package_id=package.package_id,
+                ),
+                user_id=(external_user_id or "").strip() or int(user_id),
+                source=platform,
                 package_id=package.package_id,
+                amount_minor=package.price_rub * 100,
             )
         )
     lines.extend([

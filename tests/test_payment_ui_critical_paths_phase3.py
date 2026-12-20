@@ -56,6 +56,7 @@ def test_practice_payment_url_binding(monkeypatch: pytest.MonkeyPatch) -> None:
         user_id=7,
         platform="vk",
         package_id="a",
+        price_rub=2499,
         gift_token="gift_1",
     ) == "https://pay/bound"
     assert calls[0][1] == {
@@ -67,10 +68,11 @@ def test_practice_payment_url_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     assert calls[1][1]["kind"] == "tokens"
     assert calls[1][1]["source"] == "vk"
+    assert calls[1][1]["amount_minor"] == 249900
 
     calls.clear()
     ui._practice_payment_url(
-        base_url="https://pay", user_id=None, platform="max", package_id="b"
+        base_url="https://pay", user_id=None, platform="max", package_id="b", price_rub=4199
     )
     assert calls[0][1]["user_id"] == 0
     assert calls[0][1]["external_user_id"] is None
@@ -78,6 +80,7 @@ def test_practice_payment_url_binding(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_telegram_package_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_packages(monkeypatch)
+    monkeypatch.setattr(ui, "current_price", lambda sku, *, prices: SimpleNamespace(xtr=package_by_id(sku).price_xtr))
     rows = ui._telegram_package_rows(gift=False)
     assert [row[0].callback_data for row in rows] == ["pay:methods:a", "pay:methods:b"]
     assert rows[0][0].text == "📦 Start — 1500 Stars"

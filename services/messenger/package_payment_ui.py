@@ -11,7 +11,8 @@ from services.gift_claims import create_gift_checkout_token
 from services.messenger.platforms import normalize_platform
 from services.payments.checkout_intent import add_checkout_intent_to_url
 from services.payments.public_url import payment_public_base_url
-from services.practice_token_contract import PracticePackage, public_practice_packages
+from services.practice_package_prices import public_practice_packages
+from services.practice_token_contract import PracticePackage
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,7 @@ def _package_link(
             kind="tokens",
             source=platform,
             gift_token=gift_token or None,
+            amount_minor=package.price_rub * 100,
         ),
     )
 

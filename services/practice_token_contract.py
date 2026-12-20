@@ -200,11 +200,11 @@ def telegram_stars_buyer_rub_per_xtr() -> Decimal:
     return value
 
 
-def telegram_stars_price(package_id: str | None) -> int:
+def telegram_stars_price(package_id: str | None, *, price_rub: int | None = None) -> int:
     package = package_by_id(package_id)
     if telegram_stars_pricing_mode() == "buyer_parity":
         amount = int(
-            (Decimal(package.price_rub) / telegram_stars_buyer_rub_per_xtr()).to_integral_value(rounding=ROUND_FLOOR)
+            (Decimal(package.price_rub if price_rub is None else price_rub) / telegram_stars_buyer_rub_per_xtr()).to_integral_value(rounding=ROUND_FLOOR)
         )
     else:
         raw = (os.getenv(_telegram_stars_env_key(package.package_id)) or "").strip()

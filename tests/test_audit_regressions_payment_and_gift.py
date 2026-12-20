@@ -150,7 +150,9 @@ async def test_yookassa_checkout_error_does_not_expose_exception_class(
 
     monkeypatch.setattr(payment_http, "_create_yookassa_payment", fail_checkout)
 
-    response = await payment_http.pay_yookassa_web(_FakePaymentRequest())
+    request = _FakePaymentRequest()
+    request.query["package_id"] = "practice_start_7"
+    response = await payment_http.pay_yookassa_web(request)
     body = response.text
 
     assert response.status == 500
