@@ -1,22 +1,29 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from services.accounts.audio_progress import mark_audio_completed, mark_audio_sent
-from services.accounts.identity import ensure_account
+from config.settings import settings
+from runtime.messenger_webhooks import _register_vk_routes
+from services.accounts.audio_progress import get_audio_state, mark_audio_completed, mark_audio_sent
+from services.accounts.identity import ensure_account, resolve_account_for_identity
 from services.db import db
 from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
-from services.messenger.text_ui_router import handle_incoming_text
+from services.messenger import delivery_outbox, reply_dispatcher
 from services.migrations.postgres_account_width_v1 import ACCOUNT_REFERENCES
 from services.payments.reconciliation import ReconciliationResult
 from services.payments.retry_queue import (
@@ -50,6 +57,63 @@ def _assert_ci_guardrails() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED active engine is not Postgres")
 
 
+async def _exercise_vk_callback(user_id: int) -> int:
+    external_id = str(user_id)
+    group_id = 123456
+    secret = "local-ci-fixture-only"
+    event = {
+        "type": "message_new",
+        "event_id": uuid.uuid4().hex,
+        "group_id": group_id,
+        "secret": secret,
+        "object": {"message": {"id": 1, "from_id": user_id, "peer_id": user_id, "text": "/start"}},
+    }
+    sent: list[tuple[str, str, bool]] = []
+
+    class LocalVk:
+        async def send_text(self, recipient: str, message: str, **kwargs: object) -> dict[str, bool]:
+            sent.append((recipient, message, bool(kwargs.get("keyboard_json"))))
+            return {"ok": True}
+
+    app = web.Application()
+    _register_vk_routes(app)
+    with (
+        patch.object(settings, "VK_GROUP_ID", str(group_id)),
+        patch.object(settings, "VK_SECRET", secret),
+        patch.object(settings, "VK_CONFIRMATION_TOKEN", "local-ci-confirmation"),
+        patch.object(reply_dispatcher, "VkBotSender", LocalVk),
+    ):
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/webhooks/vk", json={**event, "type": "confirmation"})
+            if response.status != 200 or await response.text() != "local-ci-confirmation":
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback confirmation")
+            account_ids = set()
+            for message_id in (1, 2):
+                event["event_id"] = uuid.uuid4().hex
+                event["object"]["message"]["id"] = message_id
+                sent.clear()
+                # Retries of one event must not skip the next real visit.
+                for _ in range(2):
+                    response = await client.post("/webhooks/vk", json=event)
+                    if response.status != 200 or await response.text() != "ok":
+                        raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK callback start HTTP {response.status}")
+
+                claimed = delivery_outbox.claim_due_deliveries(limit=2)
+                if len(claimed) != 1 or claimed[0].platform != "vk" or claimed[0].external_user_id != external_id:
+                    raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback did not queue exactly one delivery")
+                item = claimed[0]
+                await delivery_outbox._deliver_one(item)
+                account_ids.add(item.canonical_user_id)
+                menus = sum(to == external_id and "Главное меню" in message and keyboard for to, message, keyboard in sent)
+                if delivery_outbox.claim_due_deliveries(limit=2) or menus != 1:
+                    raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback did not deliver the menu exactly once")
+
+    account_id = resolve_account_for_identity("vk", external_id, allow_create=False)
+    if account_id is None or account_ids != {account_id}:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback stable identity")
+    return account_id
+
+
 def _exercise_wide_messenger_account() -> None:
     # Fresh and upgraded Postgres must both accept IDs beyond signed int32.
     with db() as conn:
@@ -65,12 +129,9 @@ def _exercise_wide_messenger_account() -> None:
 
     user_id = 700_000_000 + (uuid.uuid4().int % 100_000_000)
     vk_user = str(user_id)
-    account_id, replies = handle_incoming_text(user_id, platform="vk", external_user_id=vk_user, text="/start")
-    if account_id <= 2_147_483_647 or not any("Главное меню" in reply.text for reply in replies):
-        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK start for wide account")
-    replayed, _ = handle_incoming_text(user_id, platform="vk", external_user_id=vk_user, text="/start")
-    if replayed != account_id:
-        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK canonical account changed on second visit")
+    account_id = asyncio.run(_exercise_vk_callback(user_id))
+    if account_id <= 2_147_483_647:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK start did not exercise a wide account")
     mark_audio_sent(account_id, 1, platform="vk", external_user_id=vk_user)
     state = mark_audio_completed(account_id, 1, platform="vk")
     if state.last_completed_audio_no != 1:
@@ -81,6 +142,9 @@ def _exercise_wide_messenger_account() -> None:
     linked = consume_bridge_token_and_link(token, platform="max", external_user_id=max_user)
     if linked is None or linked.canonical_user_id != account_id:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge")
+    max_account = resolve_account_for_identity("max", max_user, allow_create=False)
+    if max_account != account_id or get_audio_state(max_account).last_completed_audio_no != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED MAX did not read the completed VK practice")
     if consume_bridge_token_and_link(token, platform="max", external_user_id=max_user) is not None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge consumed twice")
 
