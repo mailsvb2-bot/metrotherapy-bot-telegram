@@ -1937,3 +1937,100 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
     assert result["status"] == ("verified" if kind == "within" else "blocked")
     assert inspected == {"inventory": 1, "reports": 0 if kind == "partial_inventory" else 1}
     assert calls == (["get", "resume", "get"] if kind == "within" else ["get"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["happy", "changed_image", "changed_draft", "has_image", "revoked", "stale", "cancel"])
+async def test_photo_button_creates_only_a_request_pending_review(test_provider, monkeypatch, tmp_path, kind):
+    from datetime import UTC, datetime
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import Chat, Message
+    from handlers import admin_inline, admin_visual_creatives as form
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метро <фото>")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    original = direct.requests.post
+    ads = [{"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+            "ResponsiveAd": {"AdImages": None, "VideoExtensions": {"Items": [43]}}}]
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "the image form must not write to Direct"
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        assert url.endswith("/ads")
+        calls.append("ads")
+        return SimpleNamespace(status_code=200, json=lambda: {"result": {"Ads": ads}})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    rendered = b"shown in studio"
+    captured = bytearray(rendered)
+    path = tmp_path / "creative.png"
+    path.write_bytes(rendered)
+    job = SimpleNamespace(id="j" * 128, status="succeeded", kind="image", asset_ready=True,
+                          provider="fixture", model="image")
+    monkeypatch.setattr(form, "_can_use_visual_creatives", lambda uid: uid == 1)
+    monkeypatch.setattr(form, "materialize_metrotherapy_visual", lambda _: path)
+    monkeypatch.setattr(form, "create_metrotherapy_visual", lambda **_: job)
+
+    def image_data(*, job_id, staff_id):
+        assert job_id == job.id and staff_id == 1
+        return bytes(captured)
+
+    monkeypatch.setattr("services.metrotherapy_visual_creatives.read_metrotherapy_ad_image", image_data)
+    edit, sent, alert = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={form.VISUAL_CREATIVE_PERMISSION, gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = Chat(id=1, type="private")
+    user = SimpleNamespace(id=1)
+    photo = SimpleNamespace(chat=chat, from_user=user, answer_photo=AsyncMock(), answer=sent,
+                            text="/creative_image Metro", message_id=6)
+    cb = SimpleNamespace(from_user=user, message=Message(message_id=7, chat=chat, date=datetime.now(UTC)))
+
+    def control(mock, label):
+        button = next(b for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in row if b.text.startswith(label))
+        assert len(button.callback_data.encode()) <= 64
+        assert job.id not in button.callback_data
+        return button.callback_data
+
+    await form.creative_image(photo, state)
+    assert photo.answer_photo.await_count == 1 and not path.exists()
+    cb.data = control(sent, "Выбрать черновик")
+    first = cb.data
+    await admin_inline.admin_gate(cb, state)
+    cb.data = control(edit, "Метро")
+    await admin_inline.admin_gate(cb, state)
+    assert "Метро &lt;фото&gt;" in edit.await_args.args[1] and "#27" in edit.await_args.args[1]
+    assert not gateway.apply_gateway_snapshot()["latest"]
+    cb.data = control(edit, "Отмена" if kind == "cancel" else "Подать заявку")
+    if kind == "changed_image":
+        captured.extend(b"changed")
+    elif kind == "changed_draft":
+        ads[0]["Id"] = 28
+    elif kind == "has_image":
+        ads[0]["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "other"}]}
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "stale":
+        cb.data = first
+    await admin_inline.admin_gate(cb, state)
+    rows = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "happy":
+        row, = rows
+        assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
+        assert "Изображение не отправлено" in edit.await_args.args[1]
+        await admin_inline.admin_gate(cb, state)
+        assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+        assert alert.await_args.kwargs["show_alert"] is True
+    else:
+        assert not rows
+        if kind != "cancel":
+            assert alert.await_args.kwargs["show_alert"] is True

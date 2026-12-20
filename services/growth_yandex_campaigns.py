@@ -762,7 +762,9 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
                 "video_creative_id": creative_id, "video_attached": True, "observed_only": True}
 
-    def _read_image_draft(self, campaign_id: int, ad_id: int, expected: list[str]) -> None:
+    def _read_image_draft(
+        self, campaign_id: int, ad_id: int | None, expected: list[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         campaign = self.read(campaign_id)
         if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
             raise CampaignBlocked("Изображение можно добавить только в выключенный черновик.")
@@ -776,6 +778,14 @@ class YandexCampaigns:
         if (not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
                 or [item.get("ImageHash") for item in items] != expected):
             raise CampaignBlocked("Изображения в объявлении не соответствуют ожидаемым.")
+
+        return campaign, ad
+
+    def image_attachment_candidate(self, campaign_id: int) -> dict[str, Any]:
+        campaign, ad = self._read_image_draft(campaign_id, None, [])
+        name = campaign.get("Name")
+        return {"account": self.account, "campaign_id": campaign_id, "ad_id": bounded_int(ad["Id"]),
+                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
 
     def reconcile_draft_image(self, campaign_id: int, ad_id: int, image_hash: str) -> dict[str, Any]:
         try:

@@ -531,7 +531,7 @@ def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, A
     )
 
 
-def _require_video_attachment(actor: int) -> None:
+def _require_creative_attachment(actor: int) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked
 
     require_campaign_operator(actor, "creative_attach")
@@ -540,15 +540,22 @@ def _require_video_attachment(actor: int) -> None:
         raise CampaignBlocked("Прикрепление креативов отключено.")
 
 
-def list_video_attachment_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
-    _require_video_attachment(actor)
+def list_creative_attachment_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    _require_creative_attachment(actor)
     return _list_campaign_choices(offset)
+
+
+def preview_image_attachment(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    _require_creative_attachment(actor)
+    return _campaign_adapter().image_attachment_candidate(bounded_int(campaign_id))
 
 
 def preview_video_attachment(*, actor: int, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
-    _require_video_attachment(actor)
+    _require_creative_attachment(actor)
     return _campaign_adapter().video_attachment_candidate(bounded_int(campaign_id))
 
 
@@ -556,7 +563,7 @@ def video_catalog(*, actor: int) -> list[tuple[str, str]]:
     """Named, operator-configured aliases. AdVideos.get requires supplied IDs."""
     from services.growth_yandex_campaigns import CampaignBlocked, normalized_video_id
 
-    _require_video_attachment(actor)
+    _require_creative_attachment(actor)
     try:
         entries = json.loads(os.getenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "") or "[]")
         if not isinstance(entries, list) or len(entries) > 10:
@@ -582,6 +589,7 @@ def create_campaign_change(
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
     reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None, reviewed_video: dict[str, Any] | None = None,
+    reviewed_image: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable intent; never mutates the advertising provider."""
     from uuid import uuid4
@@ -623,7 +631,7 @@ def create_campaign_change(
         if video_id is not None:
             from services.growth_yandex_campaigns import normalized_video_id
 
-            if creative_job_id:
+            if creative_job_id or reviewed_image is not None:
                 raise CampaignBlocked("Изображение и видео согласуются отдельными заявками.")
             payload["video_id"] = normalized_video_id(video_id)
             adapter.require_ready_video(payload["video_id"])
@@ -632,8 +640,14 @@ def create_campaign_change(
             ):
                 raise CampaignBlocked("Черновик или кабинет изменились. Откройте проверку заново.")
         else:
-            payload.update(creative_job_id=creative_job_id,
-                           creative_sha256=sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest())
+            identity = sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest()
+            if reviewed_image is not None:
+                if reviewed_image.get("ad_id") != payload["ad_id"] or reviewed_image != {
+                    **adapter.image_attachment_candidate(campaign_id), "creative_sha256": identity,
+                }:
+                    raise CampaignBlocked("Черновик или изображение изменились. Откройте проверку заново.")
+                _require_creative_attachment(actor)
+            payload.update(creative_job_id=creative_job_id, creative_sha256=identity)
     elif action != "campaign_pause":
         before = bounded_int(previous_weekly_minor)
         after = bounded_int(weekly_budget_minor)

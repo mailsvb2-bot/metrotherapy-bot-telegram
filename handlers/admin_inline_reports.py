@@ -71,6 +71,8 @@ async def handle(cb: CallbackQuery, state: FSMContext, data: str, ctx: AdminCtx)
         return await money_clients.run(cb, state, ctx, log)
     if data.startswith("admin:adlinks:create:"):
         return await ad_links.run(cb, state, ctx, log)
+    if data.startswith(VISUAL_CREATIVE_PERMISSION + ":image:"):
+        return await admin_visual_creatives.direct_image_callback(cb, state, ctx)
     if data.startswith("admin:growth:autopilot:"):
         return await _run_growth_autopilot(cb, state, ctx, log)
     if data.startswith("admin:sales:"):

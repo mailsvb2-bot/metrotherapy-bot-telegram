@@ -16,7 +16,7 @@ from handlers.admin_inline_states import AdminManageState
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable,
     create_campaign_change,
-    list_video_attachment_campaigns,
+    list_creative_attachment_campaigns,
     preview_video_attachment,
     require_campaign_operator,
     video_catalog,
@@ -77,7 +77,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             raise ValueError("Сначала завершите другую открытую форму.")
         if action == "list" and value.isascii() and value.isdigit():
             offset = int(value)
-            choices, more = await asyncio.to_thread(list_video_attachment_campaigns, actor=ctx.uid, offset=offset)
+            choices, more = await asyncio.to_thread(list_creative_attachment_campaigns, actor=ctx.uid, offset=offset)
             await _end(state)
             rows = [[_button(f"{name or 'Без названия'} · #{cid}", f"pick:{cid}")] for cid, name in choices]
             nav = [_button("← Назад", f"list:{offset - 8}")] if offset else []
