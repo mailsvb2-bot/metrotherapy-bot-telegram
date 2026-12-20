@@ -182,6 +182,7 @@ _RETAINED: tuple[tuple[str, tuple[str, ...], str, bool], ...] = (
         True,
     ),
     ("yookassa_refunds", ("user_id",), "provider refund state and audit", True),
+    ("yookassa_checkout_quotes", ("user_id",), "agreed invoice terms for fulfilment and disputes", True),
     ("sales_lead_revenue", ("user_id",), "currency-specific revenue accounting fact", True),
     ("privacy_erasure_log", ("user_id",), "compliance evidence that erasure occurred", True),
 )

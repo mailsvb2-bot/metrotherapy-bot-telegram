@@ -138,3 +138,91 @@ async def test_unsigned_checkout_is_rejected_in_production(monkeypatch: pytest.M
     )
 
     _assert_sanitized_intent_error(response, hidden_reason="missing_checkout_intent")
+
+
+@pytest.mark.asyncio
+async def test_paid_invoices_keep_the_old_price_and_new_checkouts_use_the_new_price(monkeypatch):
+    import json
+    from dataclasses import replace
+    from io import BytesIO
+
+    from services.db import db
+    from services.payments import verified_reconciliation, yookassa_checkout
+
+    monkeypatch.setenv("YOOKASSA_SHOP_ID", "test-shop")
+    monkeypatch.setenv("YOOKASSA_SECRET_KEY", "not-a-real-credential")
+    package_id = "practice_start_7"
+    user_id = "81045"
+    package = payment_http.package_by_id(package_id)
+    payments = {}
+
+    def provider_create(request, timeout):
+        data = json.loads(request.data)
+        payment_id = f"mock-price-{len(payments) + 1}"
+        with db() as conn:
+            quote = conn.execute(
+                "SELECT amount_minor FROM yookassa_checkout_quotes WHERE intent_id=?",
+                (data["metadata"]["intent_id"],),
+            ).fetchone()
+        assert quote[0] == int(data["amount"]["value"].split(".")[0]) * 100
+        assert data["receipt"]["items"][0]["amount"] == data["amount"]
+        payments[payment_id] = {
+            "id": payment_id, "status": "succeeded", "amount": data["amount"], "metadata": data["metadata"],
+            "confirmation": {"confirmation_url": f"https://pay.example/{payment_id}"},
+        }
+        return BytesIO(json.dumps(payments[payment_id]).encode())
+
+    monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", provider_create)
+
+    async def open_invoice(price, expected_id):
+        intent = sign_checkout_intent(
+            user_id=user_id, package_id=package_id, source="vk", amount_minor=price * 100,
+        )
+        with pytest.raises(web.HTTPFound) as redirect:
+            await payment_http.pay_yookassa_web(
+                _request(source="vk", user_id=user_id, package_id=package_id, intent=intent),
+            )
+        assert redirect.value.location == f"https://pay.example/{expected_id}"
+        return intent
+
+    old_intent = await open_invoice(package.price_rub, "mock-price-1")
+    higher = replace(package, price_rub=package.price_rub + 500)
+    monkeypatch.setattr(payment_http, "package_by_id", lambda _: higher)
+    monkeypatch.setattr(yookassa_checkout, "package_by_id", lambda _: higher)
+    stale = await payment_http.pay_yookassa_web(
+        _request(source="vk", user_id=user_id, package_id=package_id, intent=old_intent),
+    )
+    _assert_sanitized_intent_error(stale, hidden_reason="amount_minor_mismatch")
+    await open_invoice(higher.price_rub, "mock-price-2")
+
+    provider_object = dict(payments["mock-price-1"])
+    monkeypatch.setattr(
+        verified_reconciliation, "verify_yookassa_webhook_with_provider", lambda _: provider_object,
+    )
+    notification = {"event": "payment.succeeded", "object": {"id": "mock-price-1"}}
+    original_amount = provider_object["amount"]
+    original_metadata = provider_object["metadata"]
+    for field, untrusted in (
+        ("amount", {**original_amount, "value": f"{higher.price_rub}.00"}),
+        ("amount", {**original_amount, "currency": "XTR"}),
+        ("metadata", {**original_metadata, "package_id": "practice_60"}),
+        ("metadata", {**original_metadata, "user_id": "81046"}),
+        ("metadata", {**original_metadata, "gift_token": "unrelated"}),
+        ("id", "unexpected-provider-id"),
+    ):
+        old = provider_object[field]
+        provider_object[field] = untrusted
+        rejected = verified_reconciliation.record_verified_yookassa_webhook(notification)
+        assert not rejected.side_effects_done and rejected.problem == "checkout_quote_mismatch"
+        provider_object[field] = old
+
+    for expected in payments.values():
+        provider_object = expected
+        notification["object"]["id"] = expected["id"]
+        assert verified_reconciliation.record_verified_yookassa_webhook(notification).side_effects_done
+        assert verified_reconciliation.record_verified_yookassa_webhook(notification).side_effects_done
+    with db() as conn:
+        balance = conn.execute("SELECT available_tokens FROM practice_wallets WHERE user_id=?", (user_id,)).fetchone()
+        assert balance[0] == 2 * package.tokens
+        rows = conn.execute("SELECT amount FROM payments WHERE user_id=? ORDER BY amount", (user_id,)).fetchall()
+        assert [row[0] for row in rows] == [package.price_rub * 100, higher.price_rub * 100]

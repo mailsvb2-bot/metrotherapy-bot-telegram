@@ -12,6 +12,9 @@ import uuid
 
 from services.practice_token_contract import PracticePackage, package_by_id
 from services.payments.receipt_contract import validate_receipt_contract
+from services.payments.yookassa_quotes import (
+    QUOTE_VERSION, CheckoutQuote, bind_checkout_payment, gift_token_digest, reserve_checkout_quote,
+)
 
 log = logging.getLogger(__name__)
 
@@ -238,6 +241,7 @@ def create_yookassa_confirmation_url(
         or "https://metrotherapy.ru"
     ).strip()
 
+    quote = None
     metadata = {
         "project": "metrotherapy",
         "source": str(source or "unknown"),
@@ -250,7 +254,13 @@ def create_yookassa_confirmation_url(
         "intent_id": intent_id,
     }
     if package is not None:
-        metadata.update({"package_id": package.package_id, "tokens": str(package.tokens)})
+        if not canonical_user_id.isdecimal() or int(canonical_user_id) <= 0 or str(int(canonical_user_id)) != canonical_user_id:
+            raise YooKassaCheckoutError("Invalid checkout user id")
+        quote = CheckoutQuote(
+            intent_id, int(canonical_user_id), package.package_id, package.price_rub * 100,
+            "RUB", metadata["source"], gift_token_digest(normalized_gift_token),
+        )
+        metadata.update({"package_id": package.package_id, "tokens": str(package.tokens), "quote_version": QUOTE_VERSION})
     if normalized_gift_token:
         metadata.update({"gift_token": normalized_gift_token, "gift": "1"})
 
@@ -281,6 +291,9 @@ def create_yookassa_confirmation_url(
         },
     )
 
+    if quote is not None and not reserve_checkout_quote(quote):
+        raise YooKassaCheckoutError("Checkout quote conflicts with reserved terms")
+
     try:
         with urllib.request.urlopen(request, timeout=25) as response:
             raw = response.read().decode("utf-8")
@@ -300,6 +313,9 @@ def create_yookassa_confirmation_url(
             _provider_error_body_for_log(raw),
         )
         raise YooKassaCheckoutError("YooKassa response without confirmation_url")
+
+    if quote is not None and not bind_checkout_payment(quote, data):
+        raise YooKassaCheckoutError("YooKassa response does not match the reserved checkout quote")
 
     log.info(
         "YooKassa payment created: source=%s user_id=%s messenger_external_user_id=%s kind=%s amount=%s package_id=%s gift=%s",

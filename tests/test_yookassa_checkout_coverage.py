@@ -163,7 +163,11 @@ def test_checkout_credentials_success_and_metadata(monkeypatch: pytest.MonkeyPat
 
     def urlopen(request: Any, timeout: int) -> Response:
         captured.append((request, timeout))
-        return Response('{"confirmation":{"confirmation_url":"https://pay.example/ok"}}')
+        payload = json.loads(request.data)
+        return Response(json.dumps({
+            "id": "test-provider-payment", "metadata": payload["metadata"], "amount": payload["amount"],
+            "confirmation": {"confirmation_url": "https://pay.example/ok"},
+        }))
 
     monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
     assert yookassa_checkout.create_yookassa_confirmation_url(
@@ -280,7 +284,11 @@ def test_yookassa_keeps_the_accepted_price_for_payment_and_receipt(monkeypatch: 
     captured = []
     def urlopen(request: Any, timeout: int) -> Response:
         captured.append(json.loads(request.data))
-        return Response('{"confirmation":{"confirmation_url":"https://pay.example/ok"}}')
+        payload = json.loads(request.data)
+        return Response(json.dumps({
+            "id": "test-provider-payment", "metadata": payload["metadata"], "amount": payload["amount"],
+            "confirmation": {"confirmation_url": "https://pay.example/ok"},
+        }))
     monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
     assert yookassa_checkout.create_yookassa_confirmation_url(
         source="vk", external_user_id="123", kind="tokens", package_id=original.package_id, quoted_package=original,
