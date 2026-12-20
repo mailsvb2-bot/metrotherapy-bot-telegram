@@ -11,9 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from services.accounts.audio_progress import mark_audio_completed, mark_audio_sent
 from services.accounts.identity import ensure_account
 from services.db import db
 from services.db.runtime import CONFIG
+from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
+from services.messenger.text_ui_router import handle_incoming_text
+from services.migrations.postgres_account_width_v1 import ACCOUNT_REFERENCES
 from services.payments.reconciliation import ReconciliationResult
 from services.payments.retry_queue import (
     claim_due_payment_retries,
@@ -44,6 +48,41 @@ def _assert_ci_guardrails() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refuses production environment")
     if not CONFIG.uses_postgres:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED active engine is not Postgres")
+
+
+def _exercise_wide_messenger_account() -> None:
+    # Fresh and upgraded Postgres must both accept IDs beyond signed int32.
+    with db() as conn:
+        for table, columns in ACCOUNT_REFERENCES.items():
+            rows = conn.execute(
+                """SELECT column_name, data_type FROM information_schema.columns
+                WHERE table_schema=current_schema() AND table_name=?""".strip(),
+                (table,),
+            ).fetchall()
+            types = {row["column_name"]: row["data_type"] for row in rows}
+            if any(types.get(column) != "bigint" for column in columns):
+                raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED narrow account reference in {table}")
+
+    user_id = 700_000_000 + (uuid.uuid4().int % 100_000_000)
+    vk_user = str(user_id)
+    account_id, replies = handle_incoming_text(user_id, platform="vk", external_user_id=vk_user, text="/start")
+    if account_id <= 2_147_483_647 or not any("Главное меню" in reply.text for reply in replies):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK start for wide account")
+    replayed, _ = handle_incoming_text(user_id, platform="vk", external_user_id=vk_user, text="/start")
+    if replayed != account_id:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK canonical account changed on second visit")
+    mark_audio_sent(account_id, 1, platform="vk", external_user_id=vk_user)
+    state = mark_audio_completed(account_id, 1, platform="vk")
+    if state.last_completed_audio_no != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account progress")
+
+    token = issue_bridge_token(account_id, target_platform="max", created_from_platform="vk")
+    max_user = str(user_id + 1_000_000_000)
+    linked = consume_bridge_token_and_link(token, platform="max", external_user_id=max_user)
+    if linked is None or linked.canonical_user_id != account_id:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge")
+    if consume_bridge_token_and_link(token, platform="max", external_user_id=max_user) is not None:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge consumed twice")
 
 
 def _exercise_payment_and_refund() -> tuple[int, str]:
@@ -256,6 +295,7 @@ def _assert_ledgers(charge_id: str) -> None:
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
+    _exercise_wide_messenger_account()
     _, charge_id = _exercise_payment_and_refund()
     _assert_ledgers(charge_id)
     _exercise_concurrent_payment_grant()
