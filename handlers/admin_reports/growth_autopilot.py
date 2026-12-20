@@ -580,6 +580,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
             if evidence.get("video_attached"):
                 subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
+            elif evidence.get("image_attached"):
+                subject = f"изображение прикреплено к черновику объявления #{evidence['ad_id']}."
             elif evidence.get("moderation"):
                 status = {"MODERATION": "на модерации", "ACCEPTED": "принято модерацией",
                           "REJECTED": "отклонено модерацией"}[evidence["moderation"]]
@@ -649,7 +651,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             right = campaign_action_permission(row["action_type"])
             if (
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
-                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS or row.get("video_reconciliation"))
+                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS or row.get("attachment_reconciliation"))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
                 keyboard.inline_keyboard.insert(0, [

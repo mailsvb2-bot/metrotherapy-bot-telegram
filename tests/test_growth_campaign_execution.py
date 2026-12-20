@@ -580,6 +580,24 @@ async def test_creative_studio_attaches_only_approved_image_to_draft(test_provid
         with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
             gateway.execute_campaign_change(request_id=latest["id"], actor=1)
         assert calls == attempts
+        ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "wrong-img"}]}
+        with pytest.raises(direct.CampaignUnconfirmed):
+            gateway.reconcile_campaign_change(request_id=latest["id"], actor=1)
+        ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "img-abc"}]}
+        edit = AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={gateway.campaign_action_permission("creative_attach")})
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", message=msg)
+        await growth_autopilot.run(cb, None, ctx, None)
+        button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in buttons if b.text == f"Сверить в Директе #{latest['id']}")
+        cb.data = button.callback_data
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "изображение прикреплено" in edit.await_args.args[1]
+        assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+        assert calls == [*attempts, "get", "get ad", "get", "get ad"]
     else:
         assert result["status"] == "verified" and result["image_attached"]
         assert calls == [*attempts, "get", "get ad"]
@@ -1293,7 +1311,7 @@ def test_ready_video_attachment_and_moderation_share_review_gateway(test_provide
         assert calls.count("update ads") == calls.count("add creatives") == 1
         with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
             gateway.execute_campaign_change(request_id=row["id"], actor=1)
-        assert gateway.apply_gateway_snapshot()["latest"][0]["video_reconciliation"] is True
+        assert gateway.apply_gateway_snapshot()["latest"][0]["attachment_reconciliation"] is True
         copy["VideoExtensions"] = None
         with pytest.raises(direct.CampaignBlocked, match="не соответствует"):
             gateway.reconcile_campaign_change(request_id=row["id"], actor=1)

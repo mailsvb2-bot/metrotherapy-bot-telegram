@@ -36,12 +36,12 @@ class CampaignUnconfirmed(RuntimeError):
     """The provider did not return verifiable evidence. Never retry the mutation blindly."""
 
 
-class CampaignVideoUnconfirmed(CampaignUnconfirmed):
-    """The creative ID is known even though the attach result is not."""
+class CampaignAttachmentUnconfirmed(CampaignUnconfirmed):
+    """The uploaded asset is known even though the attach result is not."""
 
-    def __init__(self, *, ad_id: int, video_id: str, creative_id: int):
-        super().__init__(f"Видеорасширение #{creative_id} создано, но прикрепление не подтверждено. Повтора не будет.")
-        self.observation = {"ad_id": ad_id, "video_id": video_id, "video_creative_id": creative_id}
+    def __init__(self, message: str, **observation: str | int):
+        super().__init__(message)
+        self.observation = observation
 
 
 class CampaignSelectionRequired(CampaignBlocked):
@@ -748,7 +748,10 @@ class YandexCampaigns:
                 raise CampaignUnconfirmed("Директ не подтвердил прикрепление.")
             self._read_video_draft(campaign_id, ad_id, [creative_id])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            raise CampaignVideoUnconfirmed(ad_id=ad_id, video_id=video_id, creative_id=creative_id) from exc
+            raise CampaignAttachmentUnconfirmed(
+                f"Видеорасширение #{creative_id} создано, но прикрепление не подтверждено. Повтора не будет.",
+                ad_id=ad_id, video_id=video_id, video_creative_id=creative_id,
+            ) from exc
         return {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id, "video_creative_id": creative_id,
                 "video_attached": True, "changed": True}
 
@@ -759,25 +762,33 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
                 "video_creative_id": creative_id, "video_attached": True, "observed_only": True}
 
+    def _read_image_draft(self, campaign_id: int, ad_id: int, expected: list[str]) -> None:
+        campaign = self.read(campaign_id)
+        if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
+            raise CampaignBlocked("Изображение можно добавить только в выключенный черновик.")
+        ad = self._single_ad(campaign_id, ad_id)
+        creative = ad.get("ResponsiveAd")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "DRAFT"
+                or ad.get("State") != "OFF" or not isinstance(creative, dict) or "AdImages" not in creative):
+            raise CampaignBlocked("Объявление должно быть комбинаторным черновиком.")
+        images = creative["AdImages"]
+        items = [] if images is None else images.get("Items") if isinstance(images, dict) else None
+        if (not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
+                or [item.get("ImageHash") for item in items] != expected):
+            raise CampaignBlocked("Изображения в объявлении не соответствуют ожидаемым.")
+
+    def reconcile_draft_image(self, campaign_id: int, ad_id: int, image_hash: str) -> dict[str, Any]:
+        try:
+            self._read_image_draft(campaign_id, ad_id, [image_hash])
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Изображение не подтверждено в том же черновике.") from exc
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "image_hash": image_hash,
+                "image_attached": True, "observed_only": True}
+
     def attach_draft_image(
         self, campaign_id: int, ad_id: int, image: bytes, *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
-        def read_draft(expected: list[str]) -> None:
-            campaign = self.read(campaign_id)
-            if campaign.get("State") != "OFF" or campaign.get("Status") != "DRAFT":
-                raise CampaignBlocked("Изображение можно добавить только в выключенный черновик.")
-            ad = self._single_ad(campaign_id, ad_id)
-            creative = ad.get("ResponsiveAd")
-            if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "DRAFT"
-                    or ad.get("State") != "OFF" or not isinstance(creative, dict) or "AdImages" not in creative):
-                raise CampaignBlocked("Объявление должно быть комбинаторным черновиком.")
-            images = creative["AdImages"]
-            items = [] if images is None else images.get("Items") if isinstance(images, dict) else None
-            if (not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
-                    or [item.get("ImageHash") for item in items] != expected):
-                raise CampaignBlocked("Изображения в объявлении не соответствуют ожидаемым.")
-
-        read_draft([])
+        self._read_image_draft(campaign_id, ad_id, [])
         authorize()
         reply = self._call("add", {"AdImages": [{
             "Name": f"Metro campaign {campaign_id}, ad {ad_id}",
@@ -795,7 +806,7 @@ class YandexCampaigns:
         # The first external write already happened: no second attempt if anything
         # after it fails, even when the ad update was explicitly rejected.
         try:
-            read_draft([])
+            self._read_image_draft(campaign_id, ad_id, [])
             authorize()
             result = self._call("update", {"Ads": [{
                 "Id": ad_id, "ResponsiveAd": {"AdImageHashes": {"Items": [image_hash]}},
@@ -805,9 +816,12 @@ class YandexCampaigns:
                     or attached[0].get("Errors") or type(attached[0].get("Id")) is not int
                     or attached[0]["Id"] != ad_id):
                 raise CampaignUnconfirmed("Прикрепление к черновику не подтверждено.")
-            read_draft([image_hash])
+            self._read_image_draft(campaign_id, ad_id, [image_hash])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            raise CampaignUnconfirmed("Изображение загружено, но прикрепление не подтверждено. Проверьте Директ.") from exc
+            raise CampaignAttachmentUnconfirmed(
+                "Изображение загружено, но прикрепление не подтверждено. Повтора не будет.",
+                ad_id=ad_id, image_hash=image_hash, creative_sha256=sha256(image).hexdigest(),
+            ) from exc
         return {"campaign_id": campaign_id, "ad_id": ad_id, "image_hash": image_hash,
                 "image_attached": True, "changed": True}
 
