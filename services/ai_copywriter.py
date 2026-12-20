@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import unicodedata
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from services.ai.client import OpenAIClient
 from services.ai.policy import admin_marketing_system_prompt
@@ -118,7 +118,8 @@ def suggest_direct_ads() -> list[DirectAdIdea]:
         if not isinstance(ideas, list) or len(ideas) != 2:
             return []
         first, second = (_direct_ad_idea(item) for item in ideas)
-        if any(first[key].casefold() == second[key].casefold() for key in ("name", "title", "text", "keyword")):
+        fields: tuple[Literal["name", "title", "text", "keyword"], ...] = ("name", "title", "text", "keyword")
+        if any(first[key].casefold() == second[key].casefold() for key in fields):
             return []
         return [first, second]
     except (ValueError, TypeError, RecursionError):

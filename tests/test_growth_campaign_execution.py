@@ -2251,3 +2251,24 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
         assert calls.count("add") == 1
         expected_gets = {"no_id": 0, "wrong_account": 1, "revoked": 1}
         assert calls.count("get") == expected_gets.get(kind, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form_name", ["draft", "prepare"])
+@pytest.mark.parametrize("missing", [True, False])
+async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_name, missing):
+    from aiogram.types import InaccessibleMessage
+    from handlers import admin_campaign_draft, admin_campaign_prepare
+
+    form = admin_campaign_draft if form_name == "draft" else admin_campaign_prepare
+    ack = AsyncMock()
+    ai = Mock(side_effect=AssertionError("inaccessible callback cannot contact AI"))
+    monkeypatch.setattr(form, "safe_answer_callback", ack)
+    monkeypatch.setattr(form, "suggest_direct_ads", ai)
+    origin = None if missing else InaccessibleMessage.model_validate(
+        {"date": 0, "chat": {"id": 1, "type": "private"}, "message_id": 1}
+    )
+    cb = SimpleNamespace(data=f"{form.PREFIX}:ideas:s", message=origin)
+    assert await form.run(cb, None, None)
+    ack.assert_awaited_once()
+    ai.assert_not_called()

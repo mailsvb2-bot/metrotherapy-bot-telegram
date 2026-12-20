@@ -10,7 +10,7 @@ from time import time
 from zoneinfo import ZoneInfo
 
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ForceReply, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit
@@ -55,7 +55,7 @@ async def _active(state: FSMContext) -> dict:
 
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
     message = cb.message
-    if not _private(message):
+    if message is None or isinstance(message, InaccessibleMessage) or not _private(message):
         await safe_answer_callback(cb, "Создать заявку можно только в личном чате с ботом.", show_alert=True)
         return True
     try:
