@@ -93,8 +93,13 @@ def test_real_messenger_workflows_have_no_silent_opt_out() -> None:
         assert "persist-credentials: false" in content
 
 
-@pytest.mark.parametrize("workflow", [WINDOWS, MOBILE])
-def test_messenger_release_queue_keeps_candidate_when_audit_push_has_no_files(workflow) -> None:
+@pytest.mark.parametrize(
+    ("workflow", "group"),
+    [(WINDOWS, "live-messenger-e2e"), (MOBILE, "mobile-device-live-e2e")],
+)
+def test_device_workflows_keep_waiting_release_runs_without_overlapping_devices(
+    workflow: Path, group: str,
+) -> None:
     import yaml
 
     config = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -104,7 +109,13 @@ def test_messenger_release_queue_keeps_candidate_when_audit_push_has_no_files(wo
     assert triggers["push"] == {"branches": ["main"], "paths": ["**"]}
     assert "workflow_dispatch" in triggers
     assert "schedule" in triggers
-    assert config["concurrency"]["cancel-in-progress"] == "false"
+    # All triggers share the same group (and authenticated test profiles).
+    # GitHub's default single pending slot silently replaces the prior run.
+    assert config["concurrency"] == {
+        "group": group,
+        "queue": "max",
+        "cancel-in-progress": "false",
+    }
 
 
 def test_audio_evidence_requires_attachment_not_text_only() -> None:

@@ -26,6 +26,7 @@ permissions:
 
 concurrency:
   group: mobile-device-live-e2e
+  queue: max
   cancel-in-progress: false
 
 jobs:

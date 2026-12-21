@@ -199,9 +199,13 @@ workflow without exposing the runner's output. Inspect or rerun the original
 push check after its required runners are available; a successful scheduled run
 or a run for a different commit cannot authorize this release.
 
-Both required device workflows use their own shared concurrency group.
-A push without any file changes (including the deploy worker's result-only
-commit) must not enter that queue: on GitHub it would otherwise replace a
-pending release run even with `cancel-in-progress: false`. Every changed path
-still triggers the push check. This does not substitute for an available runner,
-nor does it retroactively restart an already cancelled run.
+Both required device workflows use a separate shared concurrency group per
+workflow. Within each group, `queue: max` keeps waiting runs instead of replacing
+the only pending slot on a later push, dispatch or scheduled event. Only one
+run per group can use the authenticated device profiles at a time. GitHub caps
+each waiting queue at 100; if it grows, restore the required runner capacity
+rather than starting overlapping suites against the same profiles. A push
+without file changes (including the deploy worker's result-only commit) does
+not enter either queue. Every changed path still triggers the push check.
+Neither setting substitutes for an available runner, restarts an already
+cancelled run or relaxes the exact-SHA evidence requirements.
