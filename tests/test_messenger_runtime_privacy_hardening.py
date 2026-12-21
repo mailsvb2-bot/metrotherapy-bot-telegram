@@ -9,6 +9,7 @@ import pytest
 from runtime import messenger_ingress
 from services.messenger import observability
 from services.messenger.text_ui_router import MessengerReply
+from services.messenger.webhook_dedupe import InboundClaimResult
 
 
 def test_payload_observability_never_persists_or_logs_user_text(
@@ -84,7 +85,7 @@ def test_process_and_persist_keeps_raw_text_out_of_events_and_outbox_action(
     raw_text = "Мой диагноз и другие очень личные сведения"
 
     monkeypatch.setattr(
-        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: messenger_ingress.InboundClaim.ACQUIRED
+        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: InboundClaimResult(messenger_ingress.InboundClaim.ACQUIRED, 1)
     )
     monkeypatch.setattr(messenger_ingress, "log_payload_normalized", lambda **_kwargs: None)
     monkeypatch.setattr(messenger_ingress, "_claim_replies_if_needed", lambda **_kwargs: None)
@@ -151,7 +152,7 @@ def test_max_bot_started_user_id_flows_to_reply_outbox(
     routed: dict[str, Any] = {}
     outbox: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: messenger_ingress.InboundClaim.ACQUIRED
+        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: InboundClaimResult(messenger_ingress.InboundClaim.ACQUIRED, 1)
     )
     monkeypatch.setattr(messenger_ingress, "log_payload_normalized", lambda **_kwargs: None)
     monkeypatch.setattr(messenger_ingress, "_claim_replies_if_needed", lambda **_kwargs: None)

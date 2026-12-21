@@ -29,7 +29,7 @@ from services.messenger.delivery_outbox import persist_reply_bundle
 from services.messenger.entrypoints import register_user_entry
 from services.messenger.observability import classify_messenger_action, log_payload_normalized
 from services.messenger.text_ui_router import MessengerReply, handle_incoming_text
-from services.messenger.webhook_dedupe import InboundClaim, fail_inbound_event, try_claim_inbound_event
+from services.messenger.webhook_dedupe import InboundClaim, InboundClaimRetired, fail_inbound_event, try_claim_inbound_event
 
 log = logging.getLogger(__name__)
 
@@ -282,9 +282,9 @@ def _process_and_persist(
     """Own the synchronous DB/business boundary outside the aiohttp event loop."""
 
     claim = try_claim_inbound_event(platform, event_key, payload)
-    if claim == InboundClaim.IN_FLIGHT:
+    if claim.state == InboundClaim.IN_FLIGHT:
         raise _InboundInFlight
-    if claim == InboundClaim.FINAL:
+    if claim.state == InboundClaim.FINAL:
         return False, 0, 0
 
     try:
@@ -337,10 +337,13 @@ def _process_and_persist(
             event_key=event_key,
             replies=list(replies),
             action=action,
+            claim_attempt=claim.attempt,
         )
         return True, int(canonical_user_id), len(replies)
+    except InboundClaimRetired:
+        raise
     except Exception as exc:
-        fail_inbound_event(platform, event_key, payload, type(exc).__name__)
+        fail_inbound_event(platform, event_key, payload, type(exc).__name__, attempt=claim.attempt)
         raise
 
 
@@ -394,7 +397,7 @@ async def vk_webhook(request: web.Request) -> web.Response:
             normalized_text=normalized_text,
             event_type=event_type,
         )
-    except _InboundInFlight:
+    except (_InboundInFlight, InboundClaimRetired):
         return web.Response(status=503, text="retry")
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("VK webhook processing failed")
@@ -469,7 +472,7 @@ async def max_webhook(request: web.Request) -> web.Response:
             normalized_text=normalized_text,
             event_type=update_type,
         )
-    except _InboundInFlight:
+    except (_InboundInFlight, InboundClaimRetired):
         return web.json_response({"ok": False, "error": "retry"}, status=503)
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("MAX webhook processing failed")

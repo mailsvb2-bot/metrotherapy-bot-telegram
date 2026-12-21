@@ -17,6 +17,7 @@ from services.events import log_event
 from services.messenger.observability import log_action_completed
 from services.messenger.reply_dispatcher import send_reply_bundle
 from services.messenger.text_ui import MessengerReply
+from services.messenger.webhook_dedupe import InboundClaimRetired
 
 log = logging.getLogger(__name__)
 _ALLOWED_PLATFORMS = {"vk", "max"}
@@ -137,6 +138,7 @@ def persist_reply_bundle(
     event_key: str,
     replies: list[MessengerReply],
     action: str,
+    claim_attempt: int | None = None,
 ) -> bool:
     normalized_platform = str(platform or "").strip().lower()
     if normalized_platform not in _ALLOWED_PLATFORMS:
@@ -163,6 +165,16 @@ def persist_reply_bundle(
     )
     with db() as conn:
         with tx(conn):
+            guard = " AND status='processing' AND attempts=?" if claim_attempt is not None else ""
+            bindings = (now, now, normalized_platform, normalized_event_key)
+            marked = conn.execute(
+                "UPDATE messenger_webhook_events "
+                "SET status='completed',completed_at=?,updated_at=?,last_error='' "
+                "WHERE platform=? AND event_key=?" + guard,
+                (*bindings, claim_attempt) if claim_attempt is not None else bindings,
+            )
+            if claim_attempt is not None and marked.rowcount != 1:
+                raise InboundClaimRetired("messenger inbound claim retired")
             insert_sql = (
                 "INSERT INTO messenger_delivery_outbox("
                 "platform,external_user_id,canonical_user_id,event_key,action,replies_json,"
@@ -178,12 +190,6 @@ def persist_reply_bundle(
             )
             cursor = conn.execute(insert_sql, values)
             inserted = int(getattr(cursor, "rowcount", 0) or 0) == 1
-            conn.execute(
-                "UPDATE messenger_webhook_events "
-                "SET status='completed',completed_at=?,updated_at=?,last_error='' "
-                "WHERE platform=? AND event_key=?",
-                (now, now, normalized_platform, normalized_event_key),
-            )
     if inserted:
         # Notify only after the transaction committed. Delivery durability stays
         # authoritative in Postgres; the wake signal is latency optimization only.

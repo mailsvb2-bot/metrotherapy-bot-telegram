@@ -270,3 +270,68 @@ async def test_callback_retry_cannot_acknowledge_uncommitted_start(monkeypatch, 
     assert [(row["status"], row["attempts"]) for row in states] == [("completed", 2)]
     assert len(bundles) == 1 and bundles[0]["status"] == "pending"
     assert any(reply["text"] for reply in json.loads(bundles[0]["replies_json"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_result", ["failure", "reply"])
+async def test_vk_callback_retired_attempt_cannot_commit_or_reopen(monkeypatch, tmp_path, old_result):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from runtime import messenger_ingress as ingress
+    from runtime import messenger_webhooks as routes
+    from services.messenger.text_ui_router import MessengerReply
+
+    dedupe, _, db_core = _reload(monkeypatch, tmp_path)
+    monkeypatch.setattr(ingress.settings, "VK_GROUP_ID", "123")
+    monkeypatch.setattr(ingress.settings, "VK_SECRET", "fixture-secret")
+    now = datetime.now(UTC)
+    monkeypatch.setattr(dedupe, "utc_now", lambda: now)
+    real_handler = ingress.handle_incoming_text
+    claimed, release = Event(), Event()
+    calls = []
+
+    def interrupted_then_real(user_id, **kwargs):
+        calls.append(user_id)
+        if len(calls) != 1:
+            return real_handler(user_id, **kwargs)
+        claimed.set()
+        assert release.wait(5)
+        if old_result == "failure":
+            raise RuntimeError("retired worker failed")
+        return int(user_id), [MessengerReply(text="Ответ старой попытки")]
+
+    monkeypatch.setattr(ingress, "handle_incoming_text", interrupted_then_real)
+    app = web.Application()
+    routes._register_vk_routes(app)
+    vk = {
+        "type": "message_new", "group_id": 123, "secret": "fixture-secret", "event_id": "start-vk",
+        "object": {"message": {"from_id": 42, "peer_id": 42, "id": 10, "date": 1700000000, "text": "/start"}},
+    }
+    async with TestClient(TestServer(app)) as client:
+        async def submit():
+            return await client.post("/webhooks/vk", json=vk)
+
+        async def recovery():
+            nonlocal now
+            try:
+                assert await asyncio.to_thread(claimed.wait, 5)
+                now += timedelta(seconds=121)
+                return await submit()
+            finally:
+                release.set()
+
+        retired, current = await asyncio.gather(submit(), recovery())
+        assert current.status == 200
+        assert retired.status == 503
+        assert (await submit()).status == 200
+    assert len(calls) == 2
+    with db_core.db() as conn:
+        states = conn.execute("SELECT status, attempts FROM messenger_webhook_events").fetchall()
+        bundles = conn.execute("SELECT replies_json FROM messenger_delivery_outbox").fetchall()
+    assert [(row["status"], row["attempts"]) for row in states] == [("completed", 2)]
+    assert len(bundles) == 1 and "Ответ старой попытки" not in bundles[0]["replies_json"]
