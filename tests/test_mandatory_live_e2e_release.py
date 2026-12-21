@@ -101,3 +101,29 @@ def test_audio_evidence_requires_attachment_not_text_only() -> None:
     assert "toBeGreaterThan(previousAudioCount)" in browser
     assert "LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED" in mobile
     assert "before_audio_count" in mobile
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "reason"),
+    [
+        ("queued", None, "workflow_pending"),
+        ("completed", "cancelled", "workflow_cancelled"),
+        ("completed", "failure", "workflow_not_green"),
+        ("provider-secret-status", "provider-secret-conclusion", "workflow_not_green"),
+    ],
+)
+def test_live_gate_distinguishes_queue_from_cancellation_without_echoing_api(
+    status, conclusion, reason
+) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if "live-messenger-e2e.yml" in path:
+            result["workflow_runs"][0].update(status=status, conclusion=conclusion)
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked) as exc:
+        module.evaluate(SHA, fetch=fetch)
+    assert str(exc.value) == f"{reason}:live-messenger-e2e.yml"

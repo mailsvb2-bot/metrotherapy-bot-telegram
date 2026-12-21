@@ -189,3 +189,12 @@ limits, and live Telegram/VK/MAX delivery/replay/confirmation. A successful
 asset SHA-256 validation is **not** evidence that a 69-77 MB upload can be
 delivered by a particular provider. Do not activate a candidate when
 historical pending records lack a recoverable physical file identity.
+
+When the live-client proof blocks a release, the deployed build remains active.
+Look for `stage=live_e2e_gate_blocked` in the audit commit, or
+`deploy_last_stage=live_e2e_gate_blocked` in the deployed webhook's GET status.
+The status distinguishes a missing exact-SHA push run, an in-progress run,
+a cancelled run, and a completed non-green run. It identifies the blocking
+workflow without exposing the runner's output. Inspect or rerun the original
+push check after its required runners are available; a successful scheduled run
+or a run for a different commit cannot authorize this release.

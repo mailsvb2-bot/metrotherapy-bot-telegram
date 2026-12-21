@@ -39,6 +39,12 @@ _RESULT_LINE_RE = re.compile(
 _RESULT_SKIP_RE = re.compile(
     r"^=== deploy skipped after published provider result trigger=([0-9a-f]{40}):"
 )
+_LIVE_GATE_FAILURE_RE = re.compile(
+    r"^=== \[deploy-failure-result\] trigger=([0-9a-f]{12}) status=error "
+    r"stage=live_e2e_gate_blocked gate_substage=(live-messenger-e2e|mobile-device-live-e2e|unknown) "
+    r"gate_reason=(no_exact_sha_live_run|workflow_pending|workflow_cancelled|workflow_not_green|unknown) "
+    r"code=([0-9]{1,3}) worker_code=[0-9]{1,3} ===$"
+)
 _WORKER_COMPLETED_RE = re.compile(
     r"^=== deploy worker completed trigger=([0-9a-f]{40}):"
 )
@@ -217,6 +223,7 @@ def _safe_deploy_log_status(path: Path = DEPLOY_LOG) -> dict[str, str]:
     trigger = "unknown"
     stage = "unknown"
     code = "unknown"
+    live_gate: tuple[str, str] | None = None
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -256,6 +263,13 @@ def _safe_deploy_log_status(path: Path = DEPLOY_LOG) -> dict[str, str]:
             code = "0"
             continue
 
+        match = _LIVE_GATE_FAILURE_RE.fullmatch(line)
+        if match and trigger.startswith(match.group(1)):
+            stage = "live_e2e_gate_blocked"
+            live_gate = match.group(2), match.group(3)
+            code = match.group(4)
+            continue
+
         match = _WORKER_COMPLETED_RE.match(line)
         if match:
             completed_trigger = match.group(1)
@@ -288,12 +302,15 @@ def _safe_deploy_log_status(path: Path = DEPLOY_LOG) -> dict[str, str]:
 
     if not (_TRIGGER_SHA_RE.fullmatch(trigger) or _SHORT_TRIGGER_RE.fullmatch(trigger)):
         trigger = "unknown"
-    return {
+    status = {
         "trigger": trigger[:12] if trigger != "unknown" else trigger,
         "stage": stage,
         "code": code,
         "updated_at": updated_at,
     }
+    if stage == "live_e2e_gate_blocked" and live_gate is not None:
+        status["live_workflow"], status["live_reason"] = live_gate
+    return status
 
 
 def _deploy_observability() -> dict[str, str]:
@@ -342,6 +359,11 @@ class Handler(BaseHTTPRequestHandler):
                 f"deploy_last_code={deploy['code']} "
                 f"deploy_log_updated_at={deploy['updated_at']}"
             )
+            if deploy["stage"] == "live_e2e_gate_blocked":
+                body += (
+                    f" deploy_live_workflow={deploy['live_workflow']}"
+                    f" deploy_live_reason={deploy['live_reason']}"
+                )
             self._send(200, body.encode("utf-8"))
         else:
             self._send(404, b"not found")
