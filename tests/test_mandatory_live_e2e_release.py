@@ -27,26 +27,32 @@ def _module():
 def _fixture_fetch(module, *, changed_sha: bool = False, skipped: bool = False,
                    pending: bool = False, absent: bool = False):
     def fetch(path: str):
+        windows = "live-messenger" in path or "/runs/97/" in path
+        run_id = 97 if windows else 98
+        workflow = "live-messenger-e2e.yml" if windows else "mobile-device-live-e2e.yml"
+        labels = (("metrotherapy-win10-live", "metrotherapy-win11-live") if windows else
+                  ("metrotherapy-android-phone-live", "metrotherapy-android-tablet-live",
+                   "metrotherapy-ios-iphone-live", "metrotherapy-ipados-ipad-live"))
         if "/actions/workflows/" in path:
             return {"workflow_runs": [{
-                "id": 97 if "live-messenger" in path else 98,
+                "id": run_id,
                 "head_sha": "b" * 40 if changed_sha else SHA,
+                "head_branch": "main",
+                "head_repository": {"full_name": "mailsvb2-bot/metrotherapy-bot-telegram"},
+                "path": f".github/workflows/{workflow}",
                 "event": "push",
                 "created_at": "2026-11-20T07:00:00Z",
                 "run_attempt": 1,
                 "status": "in_progress" if pending else "completed",
                 "conclusion": None if pending else "success",
             }]}
-        names = (
-            module.REQUIRED["live-messenger-e2e.yml"]
-            if "/runs/97/" in path else module.REQUIRED["mobile-device-live-e2e.yml"]
-        )
-        if absent:
-            names = names[1:]
-        return {"jobs": [
-            {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success"}
-            for name in names
-        ]}
+        jobs = [
+            {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success",
+             "run_id": run_id, "head_sha": SHA, "runner_id": i + 21, "runner_name": f"test-device-{i}",
+             "labels": ["self-hosted", *(["Windows", "X64"] if windows else []), label]}
+            for i, (name, label) in enumerate(zip(module.REQUIRED[workflow], labels, strict=True))
+        ]
+        return {"jobs": jobs[1:] if absent else jobs}
     return fetch
 
 
@@ -62,6 +68,35 @@ def test_gate_fails_closed_without_exact_live_proof(change: str) -> None:
     module = _module()
     with pytest.raises(module.LiveReleaseBlocked):
         module.evaluate(SHA, fetch=_fixture_fetch(module, **{change: True}))
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("run", "head_branch", "same-commit-not-main"),
+        ("run", "head_repository", {"full_name": "elsewhere/same-repo"}),
+        ("run", "path", ".github/workflows/another-suite.yml"),
+        ("job", "run_id", 99),
+        ("job", "head_sha", "b" * 40),
+        ("job", "runner_id", 0),
+        ("job", "runner_name", ""),
+        ("job", "labels", ["self-hosted", "Windows", "X64", "different-runner"]),
+        ("job", "labels", ["self-hosted", "Linux", "X64", "metrotherapy-win10-live"]),
+    ],
+)
+def test_green_label_is_not_proof_without_main_and_device_binding(target, field, value) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        key = "workflow_runs" if target == "run" else "jobs"
+        if key in result:
+            result[key][0][field] = value
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked):
+        module.evaluate(SHA, fetch=fetch)
 
 
 @pytest.mark.parametrize("sha", ("", "x" * 40, "0" * 40, "a" * 39))
@@ -117,6 +152,24 @@ def test_device_workflows_keep_waiting_release_runs_without_overlapping_devices(
         "queue": "max",
         "cancel-in-progress": "false",
     }
+
+
+def test_runner_proof_matches_the_device_matrix_configuration() -> None:
+    import yaml
+
+    module = _module()
+    for path, job_key in ((WINDOWS, "real-client-journeys"), (MOBILE, "required-mobile")):
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"][job_key]
+        matrix = data["strategy"]["matrix"]["include"]
+        expected = {}
+        for case in matrix:
+            name = data["name"].replace("${{ matrix.os_caption }}", case.get("os_caption", ""))
+            name = name.replace("${{ matrix.display_name }}", case.get("display_name", ""))
+            expected[name] = frozenset(
+                label.replace("${{ matrix.runner_label }}", case["runner_label"]).casefold()
+                for label in data["runs-on"]
+            )
+        assert module.REQUIRED[path.name] == expected
 
 
 def test_audio_evidence_requires_attachment_not_text_only() -> None:
@@ -190,6 +243,9 @@ def test_audit_tail_does_not_change_sha_used_for_exact_device_proof(tmp_path: Pa
         if "workflow_runs" in result:
             assert f"head_sha={release}" in path
             result["workflow_runs"][0]["head_sha"] = release
+        if "jobs" in result:
+            for job in result["jobs"]:
+                job["head_sha"] = release
         return result
 
     assert len(module.evaluate(selected, fetch=fetch)) == 6

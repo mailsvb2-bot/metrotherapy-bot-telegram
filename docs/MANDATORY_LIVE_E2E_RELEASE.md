@@ -14,8 +14,11 @@ menu -> free practice -> score BEFORE -> **new audio attachment in the client**
   Telegram, VK and MAX;
 - successful non-skipped *physical* Android phone, Android tablet, iPhone and
   iPad jobs, each testing Telegram, VK and MAX;
-- workflow `push` runs for that exact SHA (not an older successful run);
-- each required job completed successfully, not merely its parent workflow.
+- a `main` push run from this repository and the canonical workflow file
+  for that exact SHA (not an older successful run);
+- each required job is successful and is bound to the same run and SHA,
+  with the required device labels and an actual assigned runner. A green
+  workflow or a matching job name alone is not proof.
 
 `queued`, `skipped`, missing profiles, missing devices, missing permission,
 invalid evidence, API failures and timeouts **block new deployments**.

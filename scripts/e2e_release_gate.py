@@ -20,17 +20,21 @@ from pathlib import Path
 from typing import Any
 
 REPO = "mailsvb2-bot/metrotherapy-bot-telegram"
-REQUIRED: dict[str, tuple[str, ...]] = {
-    "live-messenger-e2e.yml": (
-        "live / Windows 10 x64 / Telegram VK MAX",
-        "live / Windows 11 x64 / Telegram VK MAX",
-    ),
-    "mobile-device-live-e2e.yml": (
-        "required live / Android Phone / Telegram VK MAX",
-        "required live / Android Tablet / Telegram VK MAX",
-        "required live / iPhone / iOS / Telegram VK MAX",
-        "required live / iPad / iPadOS / Telegram VK MAX",
-    ),
+REQUIRED: dict[str, dict[str, frozenset[str]]] = {
+    "live-messenger-e2e.yml": {
+        "live / Windows 10 x64 / Telegram VK MAX": frozenset(
+            {"self-hosted", "windows", "x64", "metrotherapy-win10-live"},
+        ),
+        "live / Windows 11 x64 / Telegram VK MAX": frozenset(
+            {"self-hosted", "windows", "x64", "metrotherapy-win11-live"},
+        ),
+    },
+    "mobile-device-live-e2e.yml": {
+        "required live / Android Phone / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-phone-live"}),
+        "required live / Android Tablet / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-tablet-live"}),
+        "required live / iPhone / iOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ios-iphone-live"}),
+        "required live / iPad / iPadOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ipados-ipad-live"}),
+    },
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -129,7 +133,7 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
         raise LiveReleaseBlocked("invalid_release_sha")
     verified: list[str] = []
     for workflow, required_jobs in REQUIRED.items():
-        query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "per_page": 30})
+        query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "branch": "main", "per_page": 30})
         runs = fetch(f"/repos/{REPO}/actions/workflows/{workflow}/runs?{query}").get("workflow_runs")
         if not isinstance(runs, list):
             raise LiveReleaseBlocked(f"invalid_runs:{workflow}")
@@ -138,6 +142,10 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
             if isinstance(run, dict)
             and run.get("head_sha") == sha
             and run.get("event") == "push"
+            and run.get("head_branch") == "main"
+            and run.get("path") == f".github/workflows/{workflow}"
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == REPO
         ]
         if not exact:
             raise LiveReleaseBlocked(f"no_exact_sha_live_run:{workflow}")
@@ -155,17 +163,32 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
             reason = "workflow_cancelled" if conclusion == "cancelled" else "workflow_not_green"
             raise LiveReleaseBlocked(f"{reason}:{workflow}")
         run_id = latest.get("id")
-        if not isinstance(run_id, int) or run_id <= 0:
+        if type(run_id) is not int or run_id <= 0:
             raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
         jobs = fetch(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100").get("jobs")
         if not isinstance(jobs, list):
             raise LiveReleaseBlocked(f"invalid_jobs:{workflow}")
-        for required in required_jobs:
+        for required, expected_labels in required_jobs.items():
             matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == required]
             if len(matching) != 1:
                 raise LiveReleaseBlocked(f"missing_or_duplicate_real_job:{workflow}:{required}")
-            if matching[0].get("status") != "completed" or matching[0].get("conclusion") != "success":
+            job = matching[0]
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
                 raise LiveReleaseBlocked(f"real_job_not_green:{workflow}:{required}")
+            labels = job.get("labels")
+            runner = job.get("runner_name")
+            runner_id = job.get("runner_id")
+            if (
+                job.get("head_sha") != sha
+                or job.get("run_id") != run_id
+                or type(runner_id) is not int
+                or runner_id <= 0
+                or not isinstance(runner, str)
+                or not runner.strip()
+                or not isinstance(labels, list)
+                or not expected_labels <= {label.casefold() for label in labels if isinstance(label, str)}
+            ):
+                raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
             verified.append(required)
     return verified
 
