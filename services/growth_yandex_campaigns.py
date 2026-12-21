@@ -681,6 +681,7 @@ class YandexCampaigns:
             "Name": group_name, "CampaignId": campaign_id, "RegionIds": [region],
             "UnifiedAdGroup": {"OfferRetargeting": "NO"},
         }]}, endpoint=_GROUPS_ENDPOINT))
+        pending_ad: dict[str, int] = {}
         try:
             group = self._one_provider_row(self._call("get", group_query, endpoint=_GROUPS_ENDPOINT), "AdGroups")
             if not group_is_exact(group, group_id):
@@ -701,11 +702,13 @@ class YandexCampaigns:
                 raise CampaignUnconfirmed("Ключевая фраза не подтверждена.")
             check_campaign()
             authorize()
+            pending_ad.update(prepared_group_id=group_id, prepared_keyword_id=keyword_id)
             ad_id = self._added_id(self._call("add", {"Ads": [{
                 "AdGroupId": group_id, "ResponsiveAd": {
                     "Titles": [prepared["ad_title"]], "Texts": [prepared["ad_text"]], "Href": landing,
                 },
             }]}, endpoint=_ADS_ENDPOINT))
+            pending_ad["prepared_ad_id"] = ad_id
             ad = self._single_ad(campaign_id, ad_id, with_copy=True)
             creative = ad.get("ResponsiveAd")
             if (ad.get("AdGroupId") != group_id or ad.get("Type") != "RESPONSIVE_AD"
@@ -716,11 +719,32 @@ class YandexCampaigns:
                 raise CampaignUnconfirmed("Директ не подтвердил нужный выключенный черновик объявления.")
             check_campaign()
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
-            raise CampaignUnconfirmed(
-                f"Группа #{group_id} создана, но черновик подготовлен не полностью или не подтверждён. Повтора не будет."
-            ) from exc
+            message = f"Группа #{group_id} создана, но черновик подготовлен не полностью или не подтверждён. Повтора не будет."
+            if pending_ad:
+                raise CampaignReadbackUnconfirmed(message, **pending_ad) from exc
+            raise CampaignUnconfirmed(message) from exc
         return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
                 "ad_draft_ready": True, "changed": True}
+
+    def reconcile_prepared_ad(
+        self, campaign_id: int, payload: dict[str, Any], *,
+        group_id: int, keyword_id: int, ad_id: int | None,
+    ) -> dict[str, Any]:
+        cap = bounded_int(payload.get("weekly_budget_minor"))
+        campaign = self.read(campaign_id)
+        if self._preparation_budget(campaign) != cap or payload.get("landing_url") != direct_landing_url():
+            raise CampaignBlocked("Кампания, бюджет или страница изменились после подготовки.")
+        # The group and keyword were already verified before Ads.add. Only
+        # observe the single ad in that exact approved draft; never re-add it.
+        if ad_id is None:
+            ad_id = bounded_int(self._single_ad(campaign_id, None)["Id"])
+        observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign)
+        expected = {key: payload.get(key) for key in ("region_id", "bid_minor", "keyword", "ad_title", "ad_text", "landing_url")}
+        expected.update(group_id=group_id, keyword_id=keyword_id, image_hash="none")
+        if observed != expected or self._preparation_budget(self.read(campaign_id)) != cap:
+            raise CampaignUnconfirmed("Выключенный черновик не совпадает с согласованной заявкой. Повтора не будет.")
+        return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
+                "ad_draft_ready": True, "observed_only": True}
 
     @staticmethod
     def _matches_copy(rows: Any, key: str, expected: str) -> bool:

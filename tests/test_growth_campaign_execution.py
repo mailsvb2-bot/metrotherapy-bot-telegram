@@ -621,15 +621,17 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "price_before_prepare", "price_before_moderation"])
+@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price"])
 async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
+    from handlers import admin_inline
+
     from services.practice_package_prices import change_price, current_price
 
-    lose_ad_reply = case == "lost_reply"
+    lose_ad_reply = case != "ordinary" and not case.startswith("price_")
     before = current_price("practice_start_7")
     text = "Аудио для спокойного вечера"
     source = text
-    if case.startswith("price_"):
+    if case.startswith("price_") or case == "lost_reply_price":
         source = "Доступ: [[price:practice_start_7:rub]]"
         text = f"Доступ: {before.rub} ₽"
     state, calls = test_provider
@@ -647,6 +649,9 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[url.rsplit("/", 1)[-1]]
         calls.append((resource, method))
         if method == "get":
+            if (resource == "Ads" and case in {"lost_readback", "wrong_ad_id"}
+                    and calls.count(("Ads", "get")) == 1):
+                raise direct.requests.Timeout("accepted but first readback lost")
             response = {resource: stages[resource]}
         else:
             assert method == "add"
@@ -669,7 +674,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
                            "Texts": [{"Text": text}],
                        }}
             stages[resource].append(row)
-            if resource == "Ads" and lose_ad_reply:
+            if resource == "Ads" and lose_ad_reply and case not in {"lost_readback", "wrong_ad_id"}:
                 raise direct.requests.Timeout("accepted but response lost")
             response = {"AddResults": [{"Id": row["Id"]}]}
         return SimpleNamespace(status_code=200, json=lambda: {"result": response})
@@ -701,12 +706,66 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         )
         with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
             gateway.execute_campaign_change(request_id=_approve(dupe)["id"], actor=1)
+
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("ad_draft_prepare")})
+        monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+        edit, answer = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                             message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        await admin_inline.admin_gate(cb, AsyncMock())
+        recheck = f"admin:growth:autopilot:apply:recheck:{latest['id']}"
+        assert recheck in [b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        ad = stages["Ads"][0]
+        if case == "missing_ad":
+            stages["Ads"].clear()
+        elif case == "duplicate_ad":
+            stages["Ads"].append({**ad, "Id": 99})
+        elif case == "wrong_account":
+            monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "unrelated-cabinet")
+        elif case == "wrong_ad_id":
+            ad["Id"] = 21
+        elif case == "edited_copy":
+            ad["ResponsiveAd"]["Texts"] = [{"Text": "Другой текст"}]
+        elif case == "foreign_keyword":
+            stages["Keywords"][0]["Id"] = 98
+        elif case == "edited_budget":
+            state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] += 10000
+        elif case == "revoked":
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        if case == "lost_reply_price":
+            assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+        start = len(calls)
+        cb.data = recheck
+        await admin_inline.admin_gate(cb, AsyncMock())
+        with gateway.db() as conn:
+            saved = conn.execute("SELECT status FROM growth_apply_executions WHERE request_id=?", (latest["id"],)).fetchone()
+        if case in {"lost_reply", "lost_readback", "lost_reply_price"}:
+            assert saved["status"] == "verified"
+            assert "выключенный черновик объявления #20" in edit.await_args.args[1]
+            assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+            if case == "lost_reply_price":
+                assert "Подтвердить актуальную цену не удалось" in edit.await_args.args[1]
+                monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+                with pytest.raises(direct.CampaignBlocked, match="Тариф в тексте изменился"):
+                    gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+            with pytest.raises(direct.CampaignBlocked):
+                gateway.reconcile_campaign_change(request_id=latest["id"], actor=1)
+        else:
+            assert saved["status"] == "unknown"
+            assert answer.await_args.kwargs["show_alert"] is True
+        assert all(method == "get" or method[1] == "get" for method in calls[start:])
+        if case in {"revoked", "wrong_account"}:
+            assert len(calls) == start
     else:
         assert outcome == {"status": "verified", "campaign_id": 765, "group_id": 18, "ad_id": 20,
                            "ad_draft_ready": True, "changed": True}
     assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
         ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
-    assert state["State"] == "OFF" and stages["Ads"][0]["Status"] == "DRAFT"
+    assert state["State"] == "OFF" and all(ad["Status"] == "DRAFT" for ad in stages["Ads"])
+
 
     if case == "price_before_moderation":
         monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")

@@ -586,6 +586,11 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
             if evidence.get("draft"):
                 subject = f"выключенный черновик кампании #{evidence['campaign_id']} найден.{detail}"
+            elif evidence.get("ad_draft_ready"):
+                subject = (f"выключенный черновик объявления #{evidence['ad_id']} в группе #{evidence['group_id']} найден. "
+                           "Сверка не отправляет черновик на модерацию.")
+                if evidence.get("price_recheck_required"):
+                    subject += " Подтвердить актуальную цену не удалось. Подготовьте новый черновик перед модерацией."
             elif evidence.get("video_attached"):
                 subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
             elif evidence.get("image_attached"):
@@ -661,6 +666,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
                 and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
                      or row.get("attachment_reconciliation") or row.get("draft_reconciliation")
+                     or row.get("prepared_ad_reconciliation")
                      or (ctx.is_superadmin and row.get("owner_draft_lookup")))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
