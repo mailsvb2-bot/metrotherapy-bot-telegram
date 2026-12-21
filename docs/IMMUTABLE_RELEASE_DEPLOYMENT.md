@@ -51,10 +51,13 @@ The complete tree digest covers relative paths, file types, permission bits, sym
 `scripts/immutable_deploy.sh` performs this sequence:
 
 1. Verify canonical `origin/main` exists and resolves to one valid 40-character SHA without mutating GitHub; temporary reviewed PR branches may coexist.
-2. Fast-forward the source checkout.
+2. Fast-forward the source checkout. Resolve the release SHA from this tip,
+   skipping only a consecutive tail of known one-parent audit records whose
+   Git trees are identical to their parents. Keep the checkout on main.
 3. On the first rollout, build the previously deployed SHA and point `current` to it.
 4. Install the systemd override that executes `/var/lib/metrotherapy/runtime/current/.venv/bin/python`.
-5. Build and seal the candidate SHA.
+5. Require the real Windows and mobile jobs for the resolved SHA, then build
+   and seal that exact SHA. Never substitute a different commit's checks.
 6. Run strict candidate validation. This applies expand-compatible migrations.
 7. Run the previous release against the expanded schema and require schema readiness.
 8. Atomically set `previous` to the old `current`, then set `current` to the candidate.
@@ -208,4 +211,9 @@ rather than starting overlapping suites against the same profiles. A push
 without file changes (including the deploy worker's result-only commit) does
 not enter either queue. Every changed path still triggers the push check.
 Neither setting substitutes for an available runner, restarts an already
-cancelled run or relaxes the exact-SHA evidence requirements.
+cancelled run or relaxes the exact-SHA evidence requirements. Rerunning the
+deploy after all device checks finish uses one release SHA for candidate
+preparation, proof, archive, and deployed marker, even when main advances
+solely through audit records. A non-audit commit or a changed tree stops
+audit resolution and needs its own original push checks. Missing Git history
+fails closed. This does not schedule a new deployment when checks finish.

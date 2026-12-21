@@ -396,8 +396,7 @@ OLD_SOURCE_SHA="$(git rev-parse HEAD)"
 run_bounded "$GIT_NETWORK_TIMEOUT_SECONDS" "fetch origin" git fetch --prune origin
 git merge --ff-only origin/main
 require_single_local_main_branch
-NEW_SHA="$(git rev-parse HEAD)"
-echo "=== immutable deploy source old=$OLD_SOURCE_SHA new=$NEW_SHA ==="
+SOURCE_TIP="$(git rev-parse HEAD)"
 
 if [ -n "$TRIGGER_SHA" ]; then
   is_valid_sha "$TRIGGER_SHA" || { echo "IMMUTABLE_DEPLOY_FAILED invalid trigger SHA" >&2; exit 24; }
@@ -409,6 +408,12 @@ if [ -n "$TRIGGER_SHA" ]; then
     fi
   fi
 fi
+
+# Audit-only commits never become release identities. The same selected SHA
+# drives the exact live checks, archived build, switch and deployed marker.
+NEW_SHA="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
+  --sha "$SOURCE_TIP" --resolve-source-dir "$SOURCE_DIR")"
+echo "=== immutable deploy source old=$OLD_SOURCE_SHA tip=$SOURCE_TIP new=$NEW_SHA ==="
 
 migrate_privacy_export_environment
 mkdir -p "$RUNTIME_ROOT" "$RELEASES_DIR" "$DEPLOY_STATE_DIR"

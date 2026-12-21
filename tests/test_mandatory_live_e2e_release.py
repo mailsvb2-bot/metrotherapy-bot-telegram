@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -152,3 +153,98 @@ def test_messenger_gate_distinguishes_queue_from_cancellation_without_echoing_ap
     with pytest.raises(module.LiveReleaseBlocked) as exc:
         module.evaluate(SHA, fetch=fetch)
     assert str(exc.value) == f"{reason}:live-messenger-e2e.yml"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["/usr/bin/git", "-C", str(repo), *args], text=True, timeout=10,
+    ).strip()
+
+
+def _commit(repo: Path, message: str, *, data: str | None = None) -> str:
+    if data is not None:
+        (repo / "app.txt").write_text(data, encoding="utf-8")
+        _git(repo, "add", "app.txt")
+    _git(repo, "-c", "user.name=Release Test", "-c", "user.email=release@example.test",
+         "commit", "--allow-empty", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_audit_tail_does_not_change_sha_used_for_exact_device_proof(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    release = _commit(tmp_path, "VK fixed", data="vk")
+    _commit(tmp_path, "[deploy-failure-result] first")
+    audit = _commit(tmp_path, "[ops-live-proof-result] second")
+
+    module = _module()
+    selected = module.resolve_release_sha(audit, tmp_path)
+    assert selected == release
+    assert _git(tmp_path, "rev-parse", "HEAD") == audit
+    assert _git(tmp_path, "rev-parse", selected + "^{tree}") == _git(
+        tmp_path, "rev-parse", audit + "^{tree}",
+    )
+    fixture = _fixture_fetch(module)
+
+    def fetch(path: str):
+        result = fixture(path)
+        if "workflow_runs" in result:
+            assert f"head_sha={release}" in path
+            result["workflow_runs"][0]["head_sha"] = release
+        return result
+
+    assert len(module.evaluate(selected, fetch=fetch)) == 6
+    with pytest.raises(module.LiveReleaseBlocked, match="no_exact_sha_live_run"):
+        module.evaluate(audit, fetch=lambda _path: {"workflow_runs": []})
+
+
+@pytest.mark.parametrize(
+    ("subject", "changed"),
+    [("ordinary empty commit", False), ("[deploy-failure-result] changes files", True)],
+)
+def test_audit_resolution_never_substitutes_another_commit_for_new_source(
+    tmp_path: Path, subject: str, changed: bool,
+) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    _commit(tmp_path, "prior release", data="old")
+    new = _commit(tmp_path, subject, data="new" if changed else None)
+    audit = _commit(tmp_path, "[deploy-success-result] later")
+    assert _module().resolve_release_sha(audit, tmp_path) == new
+
+
+def test_audit_resolution_fails_closed_when_parent_is_not_available(tmp_path: Path) -> None:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _commit(repo, "fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] pending")
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--quiet", "--depth=1", repo.as_uri(), str(shallow))
+    module = _module()
+    with pytest.raises(module.LiveReleaseBlocked, match="audit_history_unavailable"):
+        module.resolve_release_sha(audit, shallow)
+
+
+def test_candidate_preparation_uses_checked_identity_without_moving_main(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import sys
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    release = _commit(repo, "VK fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] missing device proof")
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
+    shutil.copyfile(ROOT / "scripts" / "immutable_release.py", scripts / "immutable_release.py")
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    env = os.environ | {"METRO_RUNTIME_ROOT": str(tmp_path), "SYSTEM_PYTHON": sys.executable}
+    output = subprocess.check_output(
+        ["/usr/bin/bash", str(ROOT / "scripts" / "prepare_immutable_candidate.sh"), str(repo)],
+        text=True, timeout=10, env=env,
+    )
+    assert f"IMMUTABLE_CANDIDATE_SLOT_EMPTY sha={release} path={releases / release}" in output
+    assert _git(repo, "rev-parse", "HEAD") == audit
+    assert not list(releases.iterdir())

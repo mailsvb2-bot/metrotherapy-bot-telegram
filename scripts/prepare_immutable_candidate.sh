@@ -22,7 +22,9 @@ if [ ! -x "$SYSTEM_PYTHON" ] || [ ! -f "$RELEASE_MANAGER" ]; then
   exit 2
 fi
 
-SHA="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+SOURCE_TIP="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
+SHA="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
+  --sha "$SOURCE_TIP" --resolve-source-dir "$SOURCE_DIR")"
 if ! is_valid_sha "$SHA" || ! git -C "$SOURCE_DIR" cat-file -e "$SHA^{commit}" 2>/dev/null; then
   echo "IMMUTABLE_DEPLOY_FAILED candidate preparation SHA is invalid: $SHA" >&2
   exit 3

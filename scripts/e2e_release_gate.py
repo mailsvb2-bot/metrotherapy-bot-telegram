@@ -11,10 +11,12 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 REPO = "mailsvb2-bot/metrotherapy-bot-telegram"
@@ -35,6 +37,55 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 class LiveReleaseBlocked(RuntimeError):
     """Missing, skipped or failed real-device evidence."""
+
+
+_RESULT_PREFIXES = (
+    "[deploy-failure-result] ",
+    "[deploy-success-result] ",
+    "[ops-live-proof-result] ",
+    "_ops-live-proof-result_ ",
+    "[max-trust-install-result] ",
+    "[stars-provider-audit-result] ",
+    "[max-provider-audit-result] ",
+    "[vk-provider-audit-result] ",
+)
+
+
+def _git_output(source_dir: Path, *args: str) -> str:
+    try:
+        return subprocess.check_output(  # nosec B603
+            ["/usr/bin/git", "--no-replace-objects", "-C", str(source_dir), *args],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+            encoding="utf-8", errors="replace",
+        ).strip("\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LiveReleaseBlocked("audit_history_unavailable") from exc
+
+
+def resolve_release_sha(tip: str, source_dir: Path) -> str:
+    """Keep the exact commit to build and test, excluding only the audit tail."""
+    if SHA_RE.fullmatch(tip) is None or tip == "0" * 40:
+        raise LiveReleaseBlocked("invalid_release_sha")
+    candidate = tip
+    for _ in range(129):
+        fields = _git_output(source_dir, "show", "-s", "--format=%T%x00%P%x00%s", candidate).split("\0", 2)
+        if len(fields) != 3 or not SHA_RE.fullmatch(fields[0]):
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        tree, parent_list, subject = fields
+        if not subject.startswith(_RESULT_PREFIXES):
+            return candidate
+        parents = parent_list.split()
+        if not parents:
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        if len(parents) != 1:
+            return candidate
+        parent = parents[0]
+        if SHA_RE.fullmatch(parent) is None:
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        if _git_output(source_dir, "rev-parse", parent + "^{tree}") != tree:
+            return candidate
+        candidate = parent
+    raise LiveReleaseBlocked("audit_history_limit")
 
 
 def _github_json(path: str) -> dict[str, Any]:
@@ -122,7 +173,15 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
+    parser.add_argument("--resolve-source-dir", type=Path)
     args = parser.parse_args()
+    if args.resolve_source_dir is not None:
+        try:
+            print(resolve_release_sha(args.sha, args.resolve_source_dir))
+        except LiveReleaseBlocked as exc:
+            print(f"IMMUTABLE_DEPLOY_FAILED release identity reason={exc}", file=sys.stderr)
+            return 1
+        return 0
     try:
         verified = evaluate(args.sha)
     except LiveReleaseBlocked as exc:
