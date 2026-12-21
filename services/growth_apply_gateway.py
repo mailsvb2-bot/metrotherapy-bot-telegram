@@ -534,6 +534,72 @@ def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int 
     return None
 
 
+def preview_ad_draft_copy(
+    *, region_id: object, bid_minor: object, keyword: object, title: str, text: str,
+) -> dict[str, Any]:
+    """Bind the shown copy and its optional tariff templates to one catalog read."""
+    from services.growth_yandex_campaigns import CampaignBlocked, validate_ad_draft
+    from services.practice_price_copy import resolve_practice_price_refs
+
+    sources = [" ".join(value.split()) for value in (title, text)]
+    if any(len(value) > 320 for value in sources):
+        raise CampaignBlocked("Слишком длинный шаблон объявления.")
+    try:
+        # The existing price resolver uses one catalog snapshot for both fields.
+        materialized, _ = resolve_practice_price_refs("\n".join(sources))
+    except (ValueError, KeyError) as exc:
+        raise CampaignBlocked("Проверьте ссылку на цену публичного пакета.") from exc
+    headline, body = materialized.split("\n", 1)
+    result = validate_ad_draft(region_id=region_id, bid_minor=bid_minor, keyword=keyword, title=headline, text=body)
+    for field, source in zip(("ad_title", "ad_text"), sources, strict=True):
+        if "[[price:" in source:
+            result[f"{field}_template"] = source
+    return result
+
+
+def _check_prepared_copy_price(payload: dict[str, Any]) -> None:
+    if "ad_title_template" not in payload and "ad_text_template" not in payload:
+        return
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    try:
+        current = preview_ad_draft_copy(
+            region_id=payload["region_id"], bid_minor=payload["bid_minor"], keyword=payload["keyword"],
+            title=payload.get("ad_title_template", payload["ad_title"]),
+            text=payload.get("ad_text_template", payload["ad_text"]),
+        )
+    except (KeyError, ValueError) as exc:
+        raise CampaignBlocked("Не удалось подтвердить цену в тексте объявления.") from exc
+    if any(current[key] != payload[key] for key in ("ad_title", "ad_text")):
+        raise CampaignBlocked("Тариф в тексте изменился. Подготовьте новый черновик с актуальной ценой.")
+
+
+def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapshot: dict[str, Any]) -> None:
+    _check_attached_image_price(account, campaign_id, ad_id, snapshot.get("image_hash"))
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return
+        rows = conn.execute(
+            """SELECT e.evidence_json, r.payload_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.target_key=? AND e.status='verified' AND r.action_type='ad_draft_prepare'
+                 AND r.target_platform='yandex_direct' AND r.status='approved'""",
+            (f"yandex_direct:{account}:{campaign_id}",),
+        ).fetchall()
+    for row in rows:
+        evidence = json.loads(row["evidence_json"])
+        if evidence.get("ad_draft_ready") is not True or evidence.get("ad_id") != ad_id:
+            continue
+        prepared = json.loads(row["payload_json"])
+        if not any(key in prepared for key in ("ad_title_template", "ad_text_template")):
+            continue
+        _check_prepared_copy_price(prepared)
+        if any(prepared.get(key) != snapshot.get(key) for key in ("ad_title", "ad_text")):
+            from services.growth_yandex_campaigns import CampaignBlocked
+
+            raise CampaignBlocked("Текст с ценой изменён вне заявки. Подготовьте новый черновик.")
+
+
 def _require_current_render_price(reference: object) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked
     from services.metrotherapy_visual_creatives import require_current_image_price
@@ -571,8 +637,7 @@ def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, A
         bounded_int(campaign_id),
         approved_video=lambda cid, ad_id: _approved_video_creative(adapter.account, cid, ad_id),
     )
-    _check_attached_image_price(adapter.account, candidate["campaign_id"], candidate["ad_id"],
-                                candidate["snapshot"].get("image_hash"))
+    _check_moderation_prices(adapter.account, candidate["campaign_id"], candidate["ad_id"], candidate["snapshot"])
     return candidate
 
 
@@ -630,7 +695,7 @@ def video_catalog(*, actor: int) -> list[tuple[str, str]]:
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
     previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
-    ad_draft: dict[str, Any] | None = None,
+    ad_draft: dict[str, Any] | None = None, reviewed_copy: dict[str, Any] | None = None,
     draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
     reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
     reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None, reviewed_video: dict[str, Any] | None = None,
@@ -654,10 +719,12 @@ def create_campaign_change(
         payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
         campaign_id = 0
     elif action == "ad_draft_prepare":
-        from services.growth_yandex_campaigns import direct_landing_url, validate_ad_draft
+        from services.growth_yandex_campaigns import direct_landing_url
 
         cap = bounded_int(weekly_budget_minor)
-        details = validate_ad_draft(**(ad_draft or {})) if ad_draft else None
+        details = preview_ad_draft_copy(**ad_draft) if ad_draft else None
+        if reviewed_copy is not None and details != reviewed_copy:
+            raise CampaignBlocked("Тариф в тексте изменился. Проверьте обновлённый предпросмотр.")
         if details is None or not details["bid_minor"] <= cap <= min(adapter.max_weekly_minor, 10**12):
             raise CampaignBlocked("Ставка или недельный лимит вне разрешённого диапазона.")
         if reviewed_preparation is not None and (
@@ -725,7 +792,7 @@ def create_campaign_change(
         video_creative_id = _approved_video_creative(adapter.account, campaign_id, payload["ad_id"])
         snapshot = adapter.moderation_snapshot(campaign_id, payload["ad_id"], after,
                                                approved_video_creative_id=video_creative_id)
-        _check_attached_image_price(adapter.account, campaign_id, payload["ad_id"], snapshot.get("image_hash"))
+        _check_moderation_prices(adapter.account, campaign_id, payload["ad_id"], snapshot)
         if reviewed_moderation is not None and reviewed_moderation.get("snapshot") != snapshot:
             raise CampaignBlocked("Черновик изменился после предпросмотра. Откройте проверку заново.")
         payload.update(snapshot)
@@ -784,9 +851,9 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
         if action == "creative_attach":
             _require_current_render_price(payload.get("rendered_image"))
         if action == "campaign_launch":
-            _check_attached_image_price(adapter.account, campaign_id, bounded_int(payload.get("ad_id")),
-                                        payload.get("image_hash"))
+            _check_moderation_prices(adapter.account, campaign_id, bounded_int(payload.get("ad_id")), payload)
         if action == "ad_draft_prepare":
+            _check_prepared_copy_price(payload)
             from services.growth_yandex_campaigns import direct_landing_url
 
             if payload.get("landing_url") != direct_landing_url():

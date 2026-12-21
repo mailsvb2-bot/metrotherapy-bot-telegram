@@ -19,11 +19,12 @@ from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable,
     create_campaign_change,
     list_preparation_campaigns,
+    preview_ad_draft_copy,
     preview_ad_preparation,
     require_campaign_operator,
     search_preparation_regions,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int, validate_ad_draft
+from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
 
 PREFIX = "admin:growth:autopilot:prep"
 _KEY = "admin_campaign_preparation"
@@ -34,7 +35,7 @@ _PROMPTS = {
     "bid": "Ответьте ставкой в рублях, например 25 или 25,50.",
     "keyword": "Ответьте одной ключевой фразой (до семи слов, без операторов).",
     "title": "Ответьте заголовком объявления, до 56 символов.",
-    "text": "Ответьте текстом объявления, до 81 символа.",
+    "text": "Ответьте текстом объявления, до 81 символа. Для актуального тарифа можно вставить [[price:practice_start_7:rub]].",
 }
 
 
@@ -91,20 +92,29 @@ def _read_bid(text: str, cap: int) -> int:
     return minor
 
 
-async def _show_review(message: Message, state: FSMContext, flow: dict[str, Any]) -> None:
+def _draft_fields(flow: dict[str, Any]) -> dict[str, Any]:
+    return {key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text")}
+
+
+async def _show_review(
+    message: Message, state: FSMContext, flow: dict[str, Any], *, refreshed: bool = False,
+) -> None:
     candidate = flow["candidate"]
     token = flow["token"]
     revision = token_hex(4)
-    await state.update_data({_KEY: {**flow, "step": "review", "reply_to": None, "review_revision": revision}})
+    shown = await asyncio.to_thread(preview_ad_draft_copy, **_draft_fields(flow))
+    await state.update_data({_KEY: {**flow, "step": "review", "reply_to": None,
+                                    "review_revision": revision, "reviewed_copy": shown}})
     await message.answer("\n".join((
+        *(["Цена изменилась. Проверьте новый текст и подтвердите ещё раз."] if refreshed else []),
         f"Кампания: {candidate['campaign_name'] or candidate['campaign_id']}",
         f"Регион: {flow['region_label']}",
         f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
-        f"Ключевая фраза: {flow['keyword']}", f"Заголовок: {flow['title']}", f"Текст: {flow['text']}",
+        f"Ключевая фраза: {shown['keyword']}", f"Заголовок: {shown['ad_title']}", f"Текст: {shown['ad_text']}",
         f"Ссылка: {candidate['landing_url']}", "Заявка не отправляет объявление на модерацию.",
     )), parse_mode=None, reply_markup=_markup([
         [_button("Подать заявку", f"send:{revision}:{token}")],
-        *([[_button("Переписать вручную", f"manual:{token}")]] if flow.get("ideas") else []),
+        [_button("Переписать вручную", f"manual:{token}")],
     ], token))
 
 
@@ -190,10 +200,15 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         elif (len(args) == 3 and action == "send" and flow["step"] == "review"
               and args[1] == flow.get("review_revision")):
             candidate = flow["candidate"]
+            draft = _draft_fields(flow)
+            if await asyncio.to_thread(preview_ad_draft_copy, **draft) != flow.get("reviewed_copy"):
+                await safe_answer_callback(cb)
+                await _show_review(message, state, flow, refreshed=True)
+                return True
             row = await asyncio.to_thread(
                 create_campaign_change, action=_ACTION, campaign_id=candidate["campaign_id"], actor=ctx.uid,
                 weekly_budget_minor=candidate["weekly_budget_minor"], reviewed_preparation=candidate,
-                ad_draft={key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text")},
+                ad_draft=draft, reviewed_copy=flow["reviewed_copy"],
                 submission_id=f"ui-prepare:{flow['token']}",
             )
             if (await _flow(state)).get("token") == flow["token"]:
@@ -238,7 +253,8 @@ async def handle_text(message: Message, state: FSMContext) -> None:
             await message.answer("Выберите, как заполнить объявление.", reply_markup=_copy_choice(token))
         elif step in {"keyword", "title", "text"}:
             values = {**flow, step: text}
-            validate_ad_draft(
+            await asyncio.to_thread(
+                preview_ad_draft_copy,
                 region_id=flow["region_id"], bid_minor=flow["bid_minor"],
                 keyword=values.get("keyword", "пример"), title=values.get("title", "Заголовок"),
                 text=values.get("text", "Описание"),

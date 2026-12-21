@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import requests
@@ -621,8 +621,17 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lose_ad_reply", [False, True])
-async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, lose_ad_reply):
+@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "price_before_prepare", "price_before_moderation"])
+async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
+    from services.practice_package_prices import change_price, current_price
+
+    lose_ad_reply = case == "lost_reply"
+    before = current_price("practice_start_7")
+    text = "Аудио для спокойного вечера"
+    source = text
+    if case.startswith("price_"):
+        source = "Доступ: [[price:practice_start_7:rub]]"
+        text = f"Доступ: {before.rub} ₽"
     state, calls = test_provider
     state.update(State="OFF", Status="DRAFT")
     monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
@@ -651,13 +660,13 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
                 row = {**item, "Id": 19, "Status": "DRAFT", "CampaignId": 765}
             else:
                 assert item == {"AdGroupId": 18, "ResponsiveAd": {
-                    "Titles": ["Метротерапия"], "Texts": ["Аудио для спокойного вечера"],
+                    "Titles": ["Метротерапия"], "Texts": [text],
                     "Href": "https://metrotherapy.ru/listen",
                 }}
                 row = {"Id": 20, "CampaignId": 765, "AdGroupId": 18, "Type": "RESPONSIVE_AD",
                        "State": "OFF", "Status": "DRAFT", "ResponsiveAd": {
-                           "Href": item["ResponsiveAd"]["Href"], "Titles": [{"Title": "Метротерапия"}],
-                           "Texts": [{"Text": "Аудио для спокойного вечера"}],
+                           "Href": item["ResponsiveAd"]["Href"], "AdImages": None, "VideoExtensions": None, "Titles": [{"Title": "Метротерапия"}],
+                           "Texts": [{"Text": text}],
                        }}
             stages[resource].append(row)
             if resource == "Ads" and lose_ad_reply:
@@ -667,7 +676,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
 
     monkeypatch.setattr(direct.requests, "post", provider)
     msg = SimpleNamespace(
-        text="/ad_request prepare 765 47 50000 2500 аудио для отдыха | Метротерапия | Аудио для спокойного вечера",
+        text=f"/ad_request prepare 765 47 50000 2500 аудио для отдыха | Метротерапия | {source}",
         from_user=SimpleNamespace(id=1), chat=SimpleNamespace(type="private"), message_id=70, answer=AsyncMock(),
     )
     await admin.ad_request_cmd(msg)
@@ -675,6 +684,13 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     assert latest["action_type"] == "ad_draft_prepare" and calls == []
     view = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
     assert view["ad_draft"]["ad_title"] == "Метротерапия" and view["ad_draft"]["region_id"] == 47
+    assert view["ad_draft"]["ad_text"] == text
+    if case == "price_before_prepare":
+        assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+        with pytest.raises(direct.CampaignBlocked, match="Тариф в тексте изменился"):
+            gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+        assert calls == []
+        return
     outcome = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
     if lose_ad_reply:
         assert outcome["status"] == "unknown" and "группа #18" in outcome["reason"].lower()
@@ -691,6 +707,27 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
         ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
     assert state["State"] == "OFF" and stages["Ads"][0]["Status"] == "DRAFT"
+
+    if case == "price_before_moderation":
+        monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+        snapshot = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        assert snapshot["snapshot"]["ad_text"] == text
+        launch = _approve(gateway.create_campaign_change(
+            action="campaign_launch", campaign_id=765, actor=1, ad_id=20,
+            previous_weekly_minor=50000, weekly_budget_minor=50000, reviewed_moderation=snapshot,
+        ))
+        creative = stages["Ads"][0]["ResponsiveAd"]
+        creative["Texts"] = [{"Text": "Исправлено вручную"}]
+        with pytest.raises(direct.CampaignBlocked, match="Текст с ценой изменён вне заявки"):
+            gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        creative["Texts"] = [{"Text": text}]
+        assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+        with pytest.raises(direct.CampaignBlocked, match="Тариф в тексте изменился"):
+            gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        with pytest.raises(direct.CampaignBlocked, match="Тариф в тексте изменился"):
+            gateway.execute_campaign_change(request_id=launch["id"], actor=1)
+        assert state["State"] == "OFF" and stages["Ads"][0]["Status"] == "DRAFT"
+        assert ("Ads", "moderate") not in calls
 
 
 def test_ad_draft_declines_worldwide_targeting_and_landing_switch(test_provider, monkeypatch):
@@ -1454,7 +1491,7 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
                                   "revoked", "private_only", "cancel", "different_account",
-                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit"])
+                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit", "repriced_copy"])
 async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
@@ -1590,7 +1627,8 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
     if kind not in {"ai", "ai_edit"}:
         cb.data = _find_button(edit if kind == "ai_unavailable" else sent, "Ввести вручную")
         await admin_inline.admin_gate(cb, state)
-        for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Спокойный вечер")):
+        body = "Доступ: [[price:practice_start_7:rub]]" if kind == "repriced_copy" else "Спокойный вечер"
+        for i, text in enumerate(("аудио для отдыха", "Метротерапия", body)):
             await reply(text, counter + i + 1)
     if kind == "ai_edit":
         stale = _find_button(sent, "Подать заявку")
@@ -1607,6 +1645,18 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
     assert gateway.apply_gateway_snapshot()["latest"] == []
     cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard
                    for b in row if b.text == ("Отмена" if kind == "cancel" else "Подать заявку"))
+    if kind == "repriced_copy":
+        from services.practice_package_prices import change_price, current_price
+
+        monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+        before = current_price("practice_start_7")
+        assert f"Доступ: {before.rub} ₽" in sent.await_args.args[0]
+        assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+        await admin_inline.admin_gate(cb, state)
+        assert not gateway.apply_gateway_snapshot()["latest"]
+        assert f"Доступ: {before.rub + 1} ₽" in sent.await_args.args[0]
+        cb.data = _find_button(sent, "Подать заявку")
+        expected = f"Доступ: {before.rub + 1} ₽"
     if kind == "budget_drift":
         campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 550_000_000
     elif kind == "another_group":
