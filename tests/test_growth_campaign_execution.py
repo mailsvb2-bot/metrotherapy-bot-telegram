@@ -1491,7 +1491,7 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
                                   "revoked", "private_only", "cancel", "different_account",
-                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit", "repriced_copy"])
+                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit", "repriced_copy", "price_picker"])
 async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
@@ -1641,6 +1641,26 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         await admin_inline.admin_gate(cb, state)
         assert not gateway.apply_gateway_snapshot()["latest"]
         expected = "Новый текст"
+    if kind == "price_picker":
+        from services.practice_package_prices import current_price
+        from services.practice_token_contract import public_practice_packages
+
+        stale_submit = _find_button(sent, "Подать заявку")
+        cb.data = _find_button(sent, "Добавить цену пакета")
+        await admin_inline.admin_gate(cb, state)
+        def label(package):
+            return f"{package.title} · {current_price(package.package_id).rub} ₽"
+        for package in public_practice_packages():
+            assert _find_button(edit, label(package))
+        selection = _find_button(edit, label(public_practice_packages()[0]))
+        assert len(selection.encode("utf-8")) <= 64
+        cb.data = selection
+        await admin_inline.admin_gate(cb, state)
+        expected += f" · {current_price(public_practice_packages()[0].package_id).rub} ₽"
+        assert expected in sent.await_args.args[0] and "[[price:" not in sent.await_args.args[0]
+        cb.data = stale_submit
+        await admin_inline.admin_gate(cb, state)
+        assert not gateway.apply_gateway_snapshot()["latest"]
     assert "25.50 ₽" in sent.await_args.args[0] and "Нижний Новгород" in sent.await_args.args[0]
     assert gateway.apply_gateway_snapshot()["latest"] == []
     cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard

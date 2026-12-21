@@ -25,6 +25,7 @@ from services.growth_apply_gateway import (
     search_preparation_regions,
 )
 from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+from services.practice_package_prices import public_practice_packages
 
 PREFIX = "admin:growth:autopilot:prep"
 _KEY = "admin_campaign_preparation"
@@ -35,7 +36,7 @@ _PROMPTS = {
     "bid": "Ответьте ставкой в рублях, например 25 или 25,50.",
     "keyword": "Ответьте одной ключевой фразой (до семи слов, без операторов).",
     "title": "Ответьте заголовком объявления, до 56 символов.",
-    "text": "Ответьте текстом объявления, до 81 символа. Для актуального тарифа можно вставить [[price:practice_start_7:rub]].",
+    "text": "Ответьте текстом объявления, до 81 символа. Цену пакета можно добавить на предпросмотре.",
 }
 
 
@@ -114,6 +115,8 @@ async def _show_review(
         f"Ссылка: {candidate['landing_url']}", "Заявка не отправляет объявление на модерацию.",
     )), parse_mode=None, reply_markup=_markup([
         [_button("Подать заявку", f"send:{revision}:{token}")],
+        *([[_button("Добавить цену пакета", f"price:{revision}:{token}")]]
+          if not any(k in shown for k in ("ad_title_template", "ad_text_template")) else []),
         [_button("Переписать вручную", f"manual:{token}")],
     ], token))
 
@@ -157,6 +160,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         flow = await _flow(state)
         if not flow or len(args) not in {2, 3} or args[-1] != flow["token"]:
             raise ValueError("Форма устарела. Снова выберите кампанию.")
+        token = flow["token"]
         if len(args) == 2 and action == "cancel":
             await _end(state)
             await safe_edit(cb, "Форма закрыта. Заявка не создана.", reply_markup=_markup([]))
@@ -170,7 +174,6 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         elif len(args) == 2 and action == "manual" and flow["step"] in {"copy", "ideas_loading", "ideas", "review"}:
             await _prompt(message, state, {**flow, "ideas": None}, "keyword")
         elif len(args) == 2 and action == "ideas" and flow["step"] == "copy":
-            token = flow["token"]
             await state.update_data({_KEY: {**flow, "step": "ideas_loading"}})
             await safe_answer_callback(cb, "Подбираю два варианта объявления.")
             ideas = await asyncio.to_thread(suggest_direct_ads)
@@ -197,6 +200,31 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         elif len(args) == 2 and action in {"idea0", "idea1"} and flow["step"] == "ideas":
             idea = flow["ideas"][int(action[-1])]
             await _show_review(message, state, {**flow, **{key: idea[key] for key in ("keyword", "title", "text")}})
+        elif (len(args) == 3 and action == "price" and flow["step"] == "review"
+              and args[1] == flow.get("review_revision")):
+            if any(k in flow["reviewed_copy"] for k in ("ad_title_template", "ad_text_template")):
+                raise ValueError("Цена уже связана с пакетом. Измените текст вручную.")
+            packages = await asyncio.to_thread(public_practice_packages)
+            revision = token_hex(4)
+            await state.update_data({_KEY: {**flow, "step": "price_pick", "review_revision": revision,
+                                            "price_packages": [p.package_id for p in packages]}})
+            await safe_edit(cb, "Выберите публичный пакет. В текст подставится его актуальная цена в рублях.",
+                            reply_markup=_markup([
+                                *[[_button(f"{p.title} · {p.price_rub} ₽", f"p{i}:{revision}:{token}")]
+                                  for i, p in enumerate(packages)],
+                                [_button("Назад к объявлению", f"pback:{revision}:{token}")],
+                            ], token))
+        elif (len(args) == 3 and flow["step"] == "price_pick" and args[1] == flow.get("review_revision")):
+            if action == "pback":
+                await safe_answer_callback(cb)
+                await _show_review(message, state, flow)
+            elif re.fullmatch(r"p[0-9]{1,2}", action) and int(action[1:]) < len(flow["price_packages"]):
+                package_id = flow["price_packages"][int(action[1:])]
+                updated = {**flow, "text": f"{flow['text']} · [[price:{package_id}:rub]]"}
+                await _show_review(message, state, updated)
+                await safe_answer_callback(cb)
+            else:
+                raise ValueError("Выберите пакет из текущего списка.")
         elif (len(args) == 3 and action == "send" and flow["step"] == "review"
               and args[1] == flow.get("review_revision")):
             candidate = flow["candidate"]
