@@ -195,6 +195,18 @@ def _checkout_intent_error_response(
             package_id,
             exc,
         )
+        if str(exc) == "checkout_intent_amount_minor_mismatch":
+            # Never refresh or redirect to a new invoice from the old URL.
+            # The buyer must pick the package again at the displayed new price.
+            origin = "Вернитесь в раздел «Тарифы» в боте" if source in {"vk", "max", "vkontakte"} else (
+                "Вернитесь на страницу выбора пакета"
+            )
+            return web.Response(
+                status=409,
+                text=f"Цена пакета изменилась. Платёж не создан. {origin} и выберите пакет заново.",
+                content_type="text/plain",
+                headers={"Cache-Control": "no-store"},
+            )
         return web.Response(
             status=403,
             text="Invalid or expired checkout intent. Error code: CHECKOUT_INTENT_INVALID",

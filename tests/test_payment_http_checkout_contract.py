@@ -192,7 +192,8 @@ async def test_paid_invoices_keep_the_old_price_and_new_checkouts_use_the_new_pr
     stale = await payment_http.pay_yookassa_web(
         _request(source="vk", user_id=user_id, package_id=package_id, intent=old_intent),
     )
-    _assert_sanitized_intent_error(stale, hidden_reason="amount_minor_mismatch")
+    assert stale.status == 409 and "Цена пакета изменилась" in stale.text
+    assert len(payments) == 1
     await open_invoice(higher.price_rub, "mock-price-2")
 
     provider_object = dict(payments["mock-price-1"])
@@ -226,3 +227,56 @@ async def test_paid_invoices_keep_the_old_price_and_new_checkouts_use_the_new_pr
         assert balance[0] == 2 * package.tokens
         rows = conn.execute("SELECT amount FROM payments WHERE user_id=? ORDER BY amount", (user_id,)).fetchall()
         assert [row[0] for row in rows] == [package.price_rub * 100, higher.price_rub * 100]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["vk", "max"])
+async def test_messenger_reopens_catalog_when_checkout_price_changes(source, monkeypatch):
+    from urllib.parse import urlsplit
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from services.messenger.package_payment_ui import package_payment_links
+    from services.practice_package_prices import change_price, current_price
+
+    user_id = 81046
+    package_id = "practice_start_7"
+    calls = []
+
+    def provider(**checkout):
+        calls.append(checkout)
+        return "https://provider.example/confirmation"
+
+    monkeypatch.setattr(payment_http, "_create_yookassa_payment", provider)
+
+    def shown_link():
+        return next(x for x in package_payment_links(user_id=user_id, platform=source)
+                    if x.package_id == package_id)
+
+    app = web.Application()
+    app.router.add_get("/pay/yookassa", payment_http.pay_yookassa_web)
+
+    async def open_link(client, link):
+        url = urlsplit(link.url)
+        return await client.get(f"{url.path}?{url.query}", allow_redirects=False)
+
+    async with TestClient(TestServer(app)) as client:
+        before = shown_link()
+        previous = current_price(package_id)
+        assert before.price_rub == previous.rub
+        assert change_price(package_id, expected=previous, rub=previous.rub + 500,
+                            xtr=1500, changed_by=user_id)
+        async with await open_link(client, before) as outdated:
+            assert outdated.status == 409
+            assert outdated.headers["Cache-Control"] == "no-store"
+            body = await outdated.text()
+            assert "Тарифы" in body and "Платёж не создан" in body
+            assert "amount_minor_mismatch" not in body
+        assert calls == []
+        after = shown_link()
+        assert after.price_rub == previous.rub + 500
+        async with await open_link(client, after) as fresh:
+            assert fresh.status == 302
+            assert fresh.headers["Location"] == "https://provider.example/confirmation"
+        assert len(calls) == 1
+        assert calls[0]["quoted_package"].price_rub == after.price_rub
