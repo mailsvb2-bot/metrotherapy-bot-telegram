@@ -10,6 +10,9 @@ on:
         type: boolean
   push:
     branches: [main]
+    # Empty deploy-audit commits must not replace the queued release SHA
+    # in this workflow's concurrency group. All changed paths qualify.
+    paths: ['**']
   schedule:
     - cron: '17 2 * * *'
 

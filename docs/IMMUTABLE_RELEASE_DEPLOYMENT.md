@@ -198,3 +198,10 @@ a cancelled run, and a completed non-green run. It identifies the blocking
 workflow without exposing the runner's output. Inspect or rerun the original
 push check after its required runners are available; a successful scheduled run
 or a run for a different commit cannot authorize this release.
+
+Both required device workflows use their own shared concurrency group.
+A push without any file changes (including the deploy worker's result-only
+commit) must not enter that queue: on GitHub it would otherwise replace a
+pending release run even with `cancel-in-progress: false`. Every changed path
+still triggers the push check. This does not substitute for an available runner,
+nor does it retroactively restart an already cancelled run.

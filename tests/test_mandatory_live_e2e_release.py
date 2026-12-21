@@ -93,6 +93,20 @@ def test_real_messenger_workflows_have_no_silent_opt_out() -> None:
         assert "persist-credentials: false" in content
 
 
+@pytest.mark.parametrize("workflow", [WINDOWS, MOBILE])
+def test_messenger_release_queue_keeps_candidate_when_audit_push_has_no_files(workflow) -> None:
+    import yaml
+
+    config = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    triggers = config["on"]
+    # Per GitHub's push diff filtering, ** includes every changed path but
+    # has no match against a tree-identical deployment audit commit.
+    assert triggers["push"] == {"branches": ["main"], "paths": ["**"]}
+    assert "workflow_dispatch" in triggers
+    assert "schedule" in triggers
+    assert config["concurrency"]["cancel-in-progress"] == "false"
+
+
 def test_audio_evidence_requires_attachment_not_text_only() -> None:
     browser = BROWSER.read_text(encoding="utf-8")
     mobile = MOBILE_JOURNEY.read_text(encoding="utf-8")
