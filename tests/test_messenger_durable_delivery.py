@@ -202,3 +202,70 @@ def test_stale_sending_lease_is_reclaimed_after_worker_crash(monkeypatch, tmp_pa
     assert len(recovered) == 1
     assert recovered[0].id == first[0].id
     assert recovered[0].lock_token != first[0].lock_token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["vk", "max"])
+async def test_callback_retry_cannot_acknowledge_uncommitted_start(monkeypatch, tmp_path, platform):
+    import asyncio
+    from threading import Event
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from runtime import messenger_ingress as ingress
+    from runtime import messenger_webhooks as routes
+
+    _, _, db_core = _reload(monkeypatch, tmp_path)
+    monkeypatch.setattr(ingress.settings, "VK_GROUP_ID", "123")
+    monkeypatch.setattr(ingress.settings, "VK_SECRET", "fixture-secret")
+    monkeypatch.setattr(ingress.settings, "MAX_WEBHOOK_SECRET", "fixture-secret")
+    real_handler = ingress.handle_incoming_text
+    claimed, release = Event(), Event()
+    calls = []
+
+    def interrupted_then_real(user_id, **kwargs):
+        calls.append(user_id)
+        if len(calls) == 1:
+            claimed.set()
+            assert release.wait(5)
+            raise RuntimeError("local fixture: interrupted before business processing")
+        return real_handler(user_id, **kwargs)
+
+    monkeypatch.setattr(ingress, "handle_incoming_text", interrupted_then_real)
+    app = web.Application()
+    routes._register_vk_routes(app)
+    routes._register_max_routes(app)
+    vk = {
+        "type": "message_new", "group_id": 123, "secret": "fixture-secret", "event_id": "start-vk",
+        "object": {"message": {"from_id": 42, "peer_id": 42, "id": 10, "date": 1700000000, "text": "/start"}},
+    }
+    max_update = {
+        "update_type": "message_created", "timestamp": 1700000000000,
+        "message": {"sender": {"user_id": 42}, "recipient": {"chat_id": 7},
+                    "body": {"mid": "start-max", "text": "/start"}},
+    }
+    async with TestClient(TestServer(app)) as client:
+        async def submit():
+            return await client.post(f"/webhooks/{platform}", json=vk if platform == "vk" else max_update,
+                                     headers={"X-Max-Bot-Api-Secret": "fixture-secret"})
+
+        first = asyncio.create_task(submit())
+        try:
+            assert await asyncio.to_thread(claimed.wait, 5)
+            duplicate = await submit()
+            assert duplicate.status == 503
+        finally:
+            release.set()
+            response = await first
+        assert response.status == 503
+        assert (await submit()).status == 200
+        assert (await submit()).status == 200
+
+    assert len(calls) == 2
+    with db_core.db() as conn:
+        states = conn.execute("SELECT status, attempts FROM messenger_webhook_events").fetchall()
+        bundles = conn.execute("SELECT replies_json, status FROM messenger_delivery_outbox").fetchall()
+    assert [(row["status"], row["attempts"]) for row in states] == [("completed", 2)]
+    assert len(bundles) == 1 and bundles[0]["status"] == "pending"
+    assert any(reply["text"] for reply in json.loads(bundles[0]["replies_json"]))

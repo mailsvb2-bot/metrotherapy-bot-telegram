@@ -83,7 +83,9 @@ def test_process_and_persist_keeps_raw_text_out_of_events_and_outbox_action(
     outbox: list[dict[str, Any]] = []
     raw_text = "Мой диагноз и другие очень личные сведения"
 
-    monkeypatch.setattr(messenger_ingress, "claim_inbound_event", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: messenger_ingress.InboundClaim.ACQUIRED
+    )
     monkeypatch.setattr(messenger_ingress, "log_payload_normalized", lambda **_kwargs: None)
     monkeypatch.setattr(messenger_ingress, "_claim_replies_if_needed", lambda **_kwargs: None)
     monkeypatch.setattr(
@@ -148,7 +150,9 @@ def test_max_bot_started_user_id_flows_to_reply_outbox(
 
     routed: dict[str, Any] = {}
     outbox: list[dict[str, Any]] = []
-    monkeypatch.setattr(messenger_ingress, "claim_inbound_event", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        messenger_ingress, "try_claim_inbound_event", lambda *_args, **_kwargs: messenger_ingress.InboundClaim.ACQUIRED
+    )
     monkeypatch.setattr(messenger_ingress, "log_payload_normalized", lambda **_kwargs: None)
     monkeypatch.setattr(messenger_ingress, "_claim_replies_if_needed", lambda **_kwargs: None)
 

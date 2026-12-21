@@ -29,7 +29,7 @@ from services.messenger.delivery_outbox import persist_reply_bundle
 from services.messenger.entrypoints import register_user_entry
 from services.messenger.observability import classify_messenger_action, log_payload_normalized
 from services.messenger.text_ui_router import MessengerReply, handle_incoming_text
-from services.messenger.webhook_dedupe import claim_inbound_event, fail_inbound_event
+from services.messenger.webhook_dedupe import InboundClaim, fail_inbound_event, try_claim_inbound_event
 
 log = logging.getLogger(__name__)
 
@@ -266,6 +266,10 @@ async def _ack_vk_message_event(payload: dict[str, Any]) -> None:
         log.exception("VK message_event acknowledgement failed")
 
 
+class _InboundInFlight(Exception):
+    """Another request is still responsible; no reply has been committed."""
+
+
 def _process_and_persist(
     *,
     platform: str,
@@ -277,7 +281,10 @@ def _process_and_persist(
 ) -> tuple[bool, int, int]:
     """Own the synchronous DB/business boundary outside the aiohttp event loop."""
 
-    if not claim_inbound_event(platform, event_key, payload):
+    claim = try_claim_inbound_event(platform, event_key, payload)
+    if claim == InboundClaim.IN_FLIGHT:
+        raise _InboundInFlight
+    if claim == InboundClaim.FINAL:
         return False, 0, 0
 
     try:
@@ -387,6 +394,8 @@ async def vk_webhook(request: web.Request) -> web.Response:
             normalized_text=normalized_text,
             event_type=event_type,
         )
+    except _InboundInFlight:
+        return web.Response(status=503, text="retry")
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("VK webhook processing failed")
         return web.Response(status=503, text="retry")
@@ -460,6 +469,8 @@ async def max_webhook(request: web.Request) -> web.Response:
             normalized_text=normalized_text,
             event_type=update_type,
         )
+    except _InboundInFlight:
+        return web.json_response({"ok": False, "error": "retry"}, status=503)
     except (RuntimeError, OSError, ValueError, TypeError, KeyError):
         log.exception("MAX webhook processing failed")
         return web.json_response({"ok": False, "error": "retry"}, status=503)

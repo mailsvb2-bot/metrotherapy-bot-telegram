@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
 from typing import Any
 
 from core.time_utils import utc_now
@@ -44,13 +45,19 @@ def _lock_event(conn: Any, *, platform: str, event_key: str) -> None:
         )
 
 
-def claim_inbound_event(
+class InboundClaim(StrEnum):
+    ACQUIRED = "acquired"
+    IN_FLIGHT = "in_flight"
+    FINAL = "final"
+
+
+def try_claim_inbound_event(
     platform: str,
     event_key: str | None,
     payload: dict[str, Any],
     *,
     stale_after_sec: int = 120,
-) -> bool:
+) -> InboundClaim:
     """Claim one provider event for processing.
 
     Completed and dead-lettered events are permanent duplicates. Failed events
@@ -88,15 +95,15 @@ def claim_inbound_event(
                     """.strip(),
                     (norm, key, now_iso, payload_hash, now_iso),
                 )
-                return True
+                return InboundClaim.ACQUIRED
 
             status = str(_row_value(row, "status", 0) or "completed").strip().lower()
             updated_at = str(_row_value(row, "updated_at", 1) or "")
             attempts = int(_row_value(row, "attempts", 2) or 0)
             if status in {"completed", "dead_letter"}:
-                return False
+                return InboundClaim.FINAL
             if status == "processing" and updated_at and updated_at > stale_before:
-                return False
+                return InboundClaim.IN_FLIGHT
 
             conn.execute(
                 """
@@ -106,7 +113,18 @@ def claim_inbound_event(
                 """.strip(),
                 (attempts + 1, now_iso, payload_hash, norm, key),
             )
-            return True
+            return InboundClaim.ACQUIRED
+
+
+def claim_inbound_event(
+    platform: str,
+    event_key: str | None,
+    payload: dict[str, Any],
+    *,
+    stale_after_sec: int = 120,
+) -> bool:
+    """Compatibility for callers needing only the acquisition result."""
+    return try_claim_inbound_event(platform, event_key, payload, stale_after_sec=stale_after_sec) == InboundClaim.ACQUIRED
 
 
 def record_inbound_failure(
