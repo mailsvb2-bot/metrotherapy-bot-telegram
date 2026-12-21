@@ -286,10 +286,14 @@ class VkBotSender:
         }
         return await self._vk_method("messages.sendMessageEventAnswer", params)
 
+    @staticmethod
+    def _allocate_random_id() -> int:
+        return int(time.time_ns() % 2147483647) or 1
+
     async def send_text(self, external_user_id: str, text: str, **kwargs: Any):
         random_id = kwargs.get("random_id")
         if random_id is None:
-            random_id = int(time.time_ns() % 2147483647)
+            random_id = self._allocate_random_id()
 
         message_text = str(text or "")
         params = {
@@ -501,6 +505,10 @@ class VkBotSender:
         **kwargs: Any,
     ):
         attachment = await attachment_factory()
+        # A refreshed attachment is still the same outgoing message. Consume
+        # only one delivery ordinal so both retries and later replies stay stable.
+        if kwargs.get("random_id") is None:
+            kwargs["random_id"] = self._allocate_random_id()
         try:
             return await self.send_text(external_user_id, caption, attachment=attachment, **kwargs)
         except MessengerMediaTokenRejectedError:

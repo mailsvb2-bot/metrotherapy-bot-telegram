@@ -60,7 +60,7 @@ def _assert_ci_guardrails() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED active engine is not Postgres")
 
 
-async def _exercise_vk_callback(user_id: int) -> int:
+async def _exercise_vk_callback(user_id: int, *, rejected_attachment: str | None = None) -> int:
     external_id = str(user_id)
     group_id = 123456
     secret = "local-ci-fixture-only"
@@ -74,21 +74,28 @@ async def _exercise_vk_callback(user_id: int) -> int:
     sent: list[tuple[str, str, str | None]] = []
     attached: list[tuple[str, str]] = []
     uploaded: list[str] = []
+    rejected: list[tuple[str, int]] = []
+    audio_random_ids: list[int] = []
     upload_url = "https://vk-smoke.invalid/upload"
-    provider_attachment = "doc-123456_42"
+    doc_id = 43 if rejected_attachment else 42
+    provider_attachment = f"doc{-group_id}_{doc_id}"
 
     def vk_form_request(url: str, params: dict[str, Any]) -> dict[str, Any]:
         method = url.rsplit("/", 1)[-1]
         if method == "messages.send":
+            if rejected_attachment and params.get("attachment") == rejected_attachment:
+                rejected.append((params["user_id"], params["random_id"]))
+                return {"error": {"error_code": 100, "error_msg": "invalid attachment"}}
             sent.append((params["user_id"], params["message"], params.get("keyboard")))
             if "attachment" in params:
                 attached.append((params["user_id"], params["attachment"]))
+                audio_random_ids.append(params["random_id"])
         elif method == "docs.getMessagesUploadServer":
             assert params["peer_id"] == external_id and params["type"] == "audio_message"
             return {"response": {"upload_url": upload_url}}
         elif method == "docs.save":
             assert params["file"] == "local-vk-upload"
-            return {"response": {"audio_message": {"owner_id": -group_id, "id": 42}}}
+            return {"response": {"audio_message": {"owner_id": -group_id, "id": doc_id}}}
         elif method != "messages.sendMessageEventAnswer":
             raise AssertionError(f"Unexpected VK method: {method}")
         return {"response": 1}
@@ -171,6 +178,10 @@ async def _exercise_vk_callback(user_id: int) -> int:
             account_ids.add(await visit(5, pressed=button("mood:pre:", suffix=":-4")))
             if set(uploaded) != {"work.ogg"} or attached != [(external_id, provider_attachment)]:
                 raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK free practice did not send exactly one audio attachment")
+            if rejected_attachment and (
+                len(audio_random_ids) != 1 or rejected != [(external_id, audio_random_ids[0])]
+            ):
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK did not recover rejected cached audio in the same delivery")
             account_ids.add(await visit(6, pressed=button("done")))
             account_ids.add(await visit(7, pressed=button("mood:post:", suffix=":3")))
             if len(attached) != 1 or not any("-4 → +3" in msg for _, msg, _ in sent):
@@ -206,8 +217,13 @@ def _exercise_wide_messenger_account() -> None:
                 raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED narrow account reference in {table}")
 
     user_id = 700_000_000 + (uuid.uuid4().int % 100_000_000)
-    vk_user = str(user_id)
-    account_id = asyncio.run(_exercise_vk_callback(user_id))
+    first_listener = asyncio.run(_exercise_vk_callback(user_id))
+    # A second listener must still get the practice when VK rejects the cached
+    # attachment. It is re-uploaded in the same logical delivery, not queued twice.
+    account_id = asyncio.run(_exercise_vk_callback(user_id + 100_000_000, rejected_attachment="doc-123456_42"))
+    if account_id == first_listener:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK listeners share an account")
+    vk_user = str(user_id + 100_000_000)
     if account_id <= 2_147_483_647:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK start did not exercise a wide account")
     mark_audio_sent(account_id, 1, platform="vk", external_user_id=vk_user)
