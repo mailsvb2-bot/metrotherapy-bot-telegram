@@ -16,6 +16,7 @@ from handlers.admin_tariffs import package_prices
 from handlers.admin_tariffs.ui import _tariffs_menu_kb
 from services.db import get_db_ro
 from services.messenger.package_payment_ui import package_payment_links
+from services.metrotherapy_creative_studio import build_metrotherapy_studio_variants
 from services.payments.checkout_intent import CheckoutIntentError, sign_checkout_intent, verify_checkout_intent
 from services.payments.telegram_stars import (
     build_stars_payload,
@@ -51,6 +52,9 @@ async def test_admin_click_edit_confirm_and_revocation(monkeypatch):
     async def click(data):
         await admin_inline.admin_gate(SimpleNamespace(data=data, from_user=actor), state)
 
+    concept = f"Тихий вечер. Пакет за [[price:{PACKAGE}:rub]] или [[price:{PACKAGE}:xtr]]"
+    old_render = build_metrotherapy_studio_variants(concept)[0]
+
     menu = _tariffs_menu_kb().inline_keyboard[0][0]
     await click(menu.callback_data)
     pick = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
@@ -69,6 +73,15 @@ async def test_admin_click_edit_confirm_and_revocation(monkeypatch):
     await click(confirm)
     assert current_price(PACKAGE).revision == 1
     assert f"ID {USER}" in recent_price_changes()[0]
+
+    link = package_payment_links(user_id=USER, platform="vk")[0]
+    query = parse_qs(urlsplit(link.url).query)
+    assert link.price_rub == 3199 and query["amount_minor"] == ["319900"]
+    new_render = build_metrotherapy_studio_variants(concept)[0]
+    assert "2499 ₽ или 1500 XTR" in old_render.composition["body"]
+    assert "3199 ₽ или 1900 XTR" in new_render.composition["body"]
+    assert old_render.generation_id == new_render.generation_id
+    assert old_render.variant_id != new_render.variant_id
 
 
 def test_two_writers_from_same_preview_log_one_change():

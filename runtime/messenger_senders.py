@@ -94,10 +94,14 @@ class VkBotSender(_VkBotSender):
     def _prepare_vk_keyboard_json(keyboard_json: str, *, external_user_id: str, text: str) -> str:
         return prepare_vk_keyboard_json(keyboard_json, external_user_id=external_user_id, text=text)
 
+    @staticmethod
+    def _allocate_random_id() -> int:
+        return _next_vk_random_id()
+
     async def send_text(self, external_user_id: str, text: str, **kwargs: Any):
         random_id = kwargs.get("random_id")
         if random_id is None:
-            random_id = _next_vk_random_id()
+            random_id = self._allocate_random_id()
 
         message_text = _clean_vk_outgoing_text(str(text or ""))
         params = {"user_id": str(external_user_id), "random_id": int(random_id), "message": message_text}

@@ -143,11 +143,11 @@ async def test_unsigned_checkout_is_rejected_in_production(monkeypatch: pytest.M
 @pytest.mark.asyncio
 async def test_paid_invoices_keep_the_old_price_and_new_checkouts_use_the_new_price(monkeypatch):
     import json
-    from dataclasses import replace
     from io import BytesIO
 
     from services.db import db
     from services.payments import verified_reconciliation, yookassa_checkout
+    from services.practice_package_prices import change_price, current_price
 
     monkeypatch.setenv("YOOKASSA_SHOP_ID", "test-shop")
     monkeypatch.setenv("YOOKASSA_SECRET_KEY", "not-a-real-credential")
@@ -186,9 +186,13 @@ async def test_paid_invoices_keep_the_old_price_and_new_checkouts_use_the_new_pr
         return intent
 
     old_intent = await open_invoice(package.price_rub, "mock-price-1")
-    higher = replace(package, price_rub=package.price_rub + 500)
-    monkeypatch.setattr(payment_http, "package_by_id", lambda _: higher)
-    monkeypatch.setattr(yookassa_checkout, "package_by_id", lambda _: higher)
+    previous_price = current_price(package_id)
+    assert change_price(
+        package_id, expected=previous_price, rub=previous_price.rub + 500,
+        xtr=previous_price.xtr, changed_by=81045,
+    )
+    higher = payment_http.package_by_id(package_id)
+    assert higher.price_rub == package.price_rub + 500
     stale = await payment_http.pay_yookassa_web(
         _request(source="vk", user_id=user_id, package_id=package_id, intent=old_intent),
     )
