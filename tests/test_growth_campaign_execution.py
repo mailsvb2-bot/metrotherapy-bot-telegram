@@ -1683,20 +1683,34 @@ def test_ready_video_attachment_and_moderation_share_review_gateway(test_provide
         return
     assert evidence["status"] == "verified" and evidence["video_creative_id"] == 311
     assert "moderate ads" not in calls
-    candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
-    assert candidate["snapshot"]["video_creative_id"] == 311
-    submission = _approve(gateway.create_campaign_change(
-        action="campaign_launch", campaign_id=765, actor=1, ad_id=27, weekly_budget_minor=50000,
-        previous_weekly_minor=50000, reviewed_moderation=candidate,
-    ))
+    with pytest.raises(direct.CampaignBlocked, match="Поиск Директа не показывает"):
+        gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+    launch = dict(action="campaign_launch", campaign_id=765, actor=1, ad_id=27, weekly_budget_minor=50000,
+                  previous_weekly_minor=50000)
+    with pytest.raises(direct.CampaignBlocked, match="Поиск Директа не показывает"):
+        gateway.create_campaign_change(**launch)
+    assert all(r["action_type"] != "campaign_launch" for r in gateway.apply_gateway_snapshot()["latest"])
+
+    # Simulate a launch approval saved by the old UI. The execution owner
+    # must enforce the same restriction without trusting the old approval.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(direct, "require_direct_moderation_placement", lambda _: None)
+        submission = _approve(gateway.create_campaign_change(**launch))
     if kind == "changed_before_moderation":
         copy["VideoExtensions"] = {"Items": [{"CreativeId": 999}]}
     outcome = gateway.execute_campaign_change(request_id=submission["id"], actor=1)
+    assert outcome["status"] == "blocked" and "moderate ads" not in calls and "resume" not in calls
+    assert ad["Status"] == "DRAFT" and campaign["State"] == "OFF"
     if kind == "changed_before_moderation":
-        assert outcome["status"] == "blocked" and "moderate ads" not in calls
+        assert "не совпадает" in outcome["reason"]
     else:
-        assert outcome["moderation"] == "MODERATION"
-        assert calls.count("moderate ads") == 1
+        assert "Поиск Директа не показывает" in outcome["reason"]
+        # Historical moderation remains observable; a receipt is not a view.
+        import json
+        campaign["Status"] = ad["Status"] = "MODERATION"
+        readback = direct.YandexCampaigns.from_env().reconcile_moderation(765, json.loads(submission["payload_json"]))
+        assert readback["moderation"] == "MODERATION" and readback["observed_only"] is True
+        assert "moderate ads" not in calls
 
 
 @pytest.mark.asyncio
@@ -1724,6 +1738,7 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
     latest = gateway.apply_gateway_snapshot()["latest"]
     if kind == "requested":
         assert "Объявление не менялось" in message.answer.await_args.args[0]
+        assert "Поиск Директа не показывает" in message.answer.await_args.args[0]
         assert len(latest) == 1 and latest[0]["status"] == "pending_review"
     elif kind == "group":
         message.answer.assert_not_awaited()
@@ -2323,6 +2338,7 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
             assert not gateway.apply_gateway_snapshot()["latest"]
             return
         assert "черновик объявления #27" in sent.await_args.args[0].lower()
+        assert "Поиск Директа не показывает" in sent.await_args.args[0]
         cb.data = control(sent, "Подать заявку")
     else:
         cb.data = control(edit, "Обложка")
