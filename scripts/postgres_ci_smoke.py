@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 from unittest.mock import patch
 
 from aiohttp import web
@@ -17,13 +19,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config.settings import settings
+from runtime import messenger_vk_sender
 from runtime.messenger_webhooks import _register_vk_routes
 from services.accounts.audio_progress import get_audio_state, mark_audio_completed, mark_audio_sent
 from services.accounts.identity import ensure_account, resolve_account_for_identity
 from services.db import db
 from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
-from services.messenger import delivery_outbox, reply_dispatcher
+from services.messenger import delivery_outbox
 from services.migrations.postgres_account_width_v1 import ACCOUNT_REFERENCES
 from services.payments.reconciliation import ReconciliationResult
 from services.payments.retry_queue import (
@@ -68,12 +71,49 @@ async def _exercise_vk_callback(user_id: int) -> int:
         "secret": secret,
         "object": {"message": {"id": 1, "from_id": user_id, "peer_id": user_id, "text": "/start"}},
     }
-    sent: list[tuple[str, str, bool]] = []
+    sent: list[tuple[str, str, str | None]] = []
+    attached: list[tuple[str, str]] = []
+    uploaded: list[str] = []
+    upload_url = "https://vk-smoke.invalid/upload"
+    provider_attachment = "doc-123456_42"
 
-    class LocalVk:
-        async def send_text(self, recipient: str, message: str, **kwargs: object) -> dict[str, bool]:
-            sent.append((recipient, message, bool(kwargs.get("keyboard_json"))))
-            return {"ok": True}
+    def vk_form_request(url: str, params: dict[str, Any]) -> dict[str, Any]:
+        method = url.rsplit("/", 1)[-1]
+        if method == "messages.send":
+            sent.append((params["user_id"], params["message"], params.get("keyboard")))
+            if "attachment" in params:
+                attached.append((params["user_id"], params["attachment"]))
+        elif method == "docs.getMessagesUploadServer":
+            assert params["peer_id"] == external_id and params["type"] == "audio_message"
+            return {"response": {"upload_url": upload_url}}
+        elif method == "docs.save":
+            assert params["file"] == "local-vk-upload"
+            return {"response": {"audio_message": {"owner_id": -group_id, "id": 42}}}
+        elif method != "messages.sendMessageEventAnswer":
+            raise AssertionError(f"Unexpected VK method: {method}")
+        return {"response": 1}
+
+    def vk_multipart_upload(url: str, *, field_name: str, path: Path) -> dict[str, str]:
+        assert url == upload_url and field_name == "file"
+        with path.open("rb") as stream:
+            assert stream.read(4) == b"OggS"
+        uploaded.append(path.name)
+        return {"file": "local-vk-upload"}
+
+    def button(action: str, *, suffix: str = "") -> tuple[str, str]:
+        for recipient, _message, keyboard in reversed(sent):
+            if recipient != external_id or not keyboard:
+                continue
+            for row in json.loads(keyboard)["buttons"]:
+                for item in row:
+                    raw = item["action"].get("payload")
+                    if not raw:
+                        continue
+                    command = json.loads(raw).get("command", "")
+                    matches = command.startswith(action) and command.endswith(suffix) if suffix else command == action
+                    if matches:
+                        return item["action"]["type"], raw
+        raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK missing button for {action}")
 
     app = web.Application()
     _register_vk_routes(app)
@@ -81,36 +121,74 @@ async def _exercise_vk_callback(user_id: int) -> int:
         patch.object(settings, "VK_GROUP_ID", str(group_id)),
         patch.object(settings, "VK_SECRET", secret),
         patch.object(settings, "VK_CONFIRMATION_TOKEN", "local-ci-confirmation"),
-        patch.object(reply_dispatcher, "VkBotSender", LocalVk),
+        patch.object(settings, "VK_GROUP_TOKEN", "local-ci-token"),
+        patch.object(messenger_vk_sender, "form_request", vk_form_request),
+        patch.object(messenger_vk_sender, "multipart_upload", vk_multipart_upload),
     ):
         async with TestClient(TestServer(app)) as client:
             response = await client.post("/webhooks/vk", json={**event, "type": "confirmation"})
             if response.status != 200 or await response.text() != "local-ci-confirmation":
                 raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback confirmation")
-            account_ids = set()
-            for message_id in (1, 2):
-                event["event_id"] = uuid.uuid4().hex
-                event["object"]["message"]["id"] = message_id
+
+            async def visit(message_id: int, *, text: str = "", pressed: tuple[str, str] | None = None) -> int:
                 sent.clear()
+                event_id = uuid.uuid4().hex
+                delivery = {**event, "event_id": event_id}
+                if pressed is not None and pressed[0] == "callback":
+                    delivery.update(
+                        type="message_event",
+                        object={"event_id": event_id, "user_id": user_id, "peer_id": user_id, "payload": json.loads(pressed[1])},
+                    )
+                else:
+                    message: dict[str, Any] = {"id": message_id, "from_id": user_id, "peer_id": user_id, "text": text}
+                    if pressed is not None:
+                        message["payload"] = pressed[1]
+                    delivery["object"] = {"message": message}
                 # Retries of one event must not skip the next real visit.
                 for _ in range(2):
-                    response = await client.post("/webhooks/vk", json=event)
+                    response = await client.post("/webhooks/vk", json=delivery)
                     if response.status != 200 or await response.text() != "ok":
-                        raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK callback start HTTP {response.status}")
+                        raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK callback {message_id} HTTP {response.status}")
 
                 claimed = delivery_outbox.claim_due_deliveries(limit=2)
                 if len(claimed) != 1 or claimed[0].platform != "vk" or claimed[0].external_user_id != external_id:
-                    raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback did not queue exactly one delivery")
-                item = claimed[0]
-                await delivery_outbox._deliver_one(item)
-                account_ids.add(item.canonical_user_id)
-                menus = sum(to == external_id and "Главное меню" in message and keyboard for to, message, keyboard in sent)
-                if delivery_outbox.claim_due_deliveries(limit=2) or menus != 1:
+                    raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK callback {message_id} did not queue exactly one delivery")
+                await delivery_outbox._deliver_one(claimed[0])
+                if delivery_outbox.claim_due_deliveries(limit=2):
+                    raise SystemExit(f"POSTGRES_CI_SMOKE_FAILED VK callback {message_id} left a duplicate delivery")
+                return claimed[0].canonical_user_id
+
+            account_ids = set()
+            for message_id in (1, 2):
+                account_ids.add(await visit(message_id, text="/start"))
+                menus = sum(bool(to == external_id and "Главное меню" in message and keyboard) for to, message, keyboard in sent)
+                if menus != 1:
                     raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback did not deliver the menu exactly once")
+
+            # Click the actual VK keyboard payloads instead of invoking mood services.
+            account_ids.add(await visit(3, pressed=button("demo")))
+            account_ids.add(await visit(4, pressed=button("demo_work")))
+            account_ids.add(await visit(5, pressed=button("mood:pre:", suffix=":-4")))
+            if set(uploaded) != {"work.ogg"} or attached != [(external_id, provider_attachment)]:
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK free practice did not send exactly one audio attachment")
+            account_ids.add(await visit(6, pressed=button("done")))
+            account_ids.add(await visit(7, pressed=button("mood:post:", suffix=":3")))
+            if len(attached) != 1 or not any("-4 → +3" in msg for _, msg, _ in sent):
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK post-score did not complete the same demo")
 
     account_id = resolve_account_for_identity("vk", external_id, allow_create=False)
     if account_id is None or account_ids != {account_id}:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK callback stable identity")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT pre_score, post_score, audio_sent FROM mood_sessions WHERE user_id=? AND source='demo'",
+            (account_id,),
+        ).fetchall()
+    if [tuple(row[key] for key in ("pre_score", "post_score", "audio_sent")) for row in rows] != [(-4, 3, 1)]:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK demo scores were not saved once")
+    wallet = get_wallet(account_id)
+    if wallet.available_tokens or wallet.used_tokens:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED VK free practice touched the wallet")
     return account_id
 
 
