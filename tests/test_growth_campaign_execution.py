@@ -2404,14 +2404,21 @@ async def test_photo_button_creates_only_a_request_pending_review(test_provider,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["match", "no_id", "wrong_id", "wrong_date", "wrong_budget", "wrong_account", "active", "revoked"])
-async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_provider, monkeypatch, kind):
+@pytest.mark.parametrize("kind", [
+    "match", "no_id", "lookup_match", "lookup_duplicate", "lookup_partial", "lookup_none", "lookup_wrong_name",
+    "lookup_revoked", "lookup_active", "wrong_id", "wrong_date", "wrong_budget", "wrong_account", "active", "revoked",
+])
+async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypatch, kind):
     from datetime import date, timedelta
     from types import SimpleNamespace
     from handlers import admin_inline
 
     state, calls = test_provider
     monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    lookup = kind.startswith("lookup_")
+    missing_id = kind == "no_id" or lookup
+    owner_allowed = True
+    monkeypatch.setattr("services.admin.is_superadmin", lambda uid: uid == 3 and owner_allowed)
     selected = _ad_ideas()[0]
     row = _approve(gateway.create_campaign_change(
         action="campaign_create", campaign_id=0, actor=1, weekly_budget_minor=50000,
@@ -2419,6 +2426,7 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
     ))
 
     def fixture(url, *, json, **_kwargs):
+        nonlocal owner_allowed
         assert url.endswith("/campaigns")
         method = json["method"]
         calls.append(method)
@@ -2428,13 +2436,29 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
             state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
                          Status="DRAFT", StartDate=item["StartDate"], TimeZone=item["TimeZone"],
                          UnifiedCampaign={**item["UnifiedCampaign"], "WeeklyBudgetRollover": None})
-            if kind == "no_id":
+            if missing_id:
                 raise requests.Timeout("add response lost")
             return SimpleNamespace(status_code=200, json=lambda: {"result": {"AddResults": [{"Id": 999}]}})
         assert method == "get"
-        assert json["params"]["SelectionCriteria"]["Ids"] == [999]
+        criteria = json["params"]["SelectionCriteria"]
+        if "Ids" not in criteria:
+            assert lookup
+            assert criteria == {"Types": ["UNIFIED_CAMPAIGN"], "Statuses": ["DRAFT"], "States": ["OFF"]}
+            assert json["params"]["FieldNames"] == ["Id", "Name"]
+            partial = {"LimitedBy": 100} if kind == "lookup_partial" else {}
+            matches = [{"Id": 999, "Name": state["Name"]}]
+            if kind == "lookup_duplicate":
+                matches.append({"Id": 1000, "Name": state["Name"]})
+            elif kind == "lookup_none":
+                matches = [{"Id": 998, "Name": state["Name"] + " copied"}]
+            if kind == "lookup_revoked":
+                owner_allowed = False
+                monkeypatch.setattr("services.admin.staff_roles", lambda uid: {"marketing"})
+                monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: True)
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": matches, **partial}})
+        assert criteria["Ids"] == [999]
         assert {"StartDate", "TimeZone"} <= set(json["params"]["FieldNames"])
-        if calls.count("get") == 1:
+        if not missing_id and calls.count("get") == 1:
             raise requests.Timeout("first read after add lost")
         return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [state]}})
 
@@ -2442,20 +2466,21 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert result["status"] == "unknown"
     assert gateway._verified_draft_idea("test-agency", 999) is None
-    if kind == "no_id":
+    if missing_id:
         assert "created_campaign_id" not in result
     else:
         assert result["created_campaign_id"] == 999
     with pytest.raises(ValueError):
         gateway.execute_campaign_change(request_id=row["id"], actor=1)
 
-    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+    uid = 3 if lookup else 1
+    ctx = AdminCtx(uid=uid, roles={"admin"} if lookup else {"marketing"}, staff_kb=None, is_superadmin=lookup,
                    allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_create")})
     monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
     edit, answer = AsyncMock(), AsyncMock()
     monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
     monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
-    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=uid),
                          message=SimpleNamespace(chat=SimpleNamespace(type="private")))
     await admin_inline.admin_gate(cb, AsyncMock())
     buttons = [b.callback_data for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons]
@@ -2470,14 +2495,25 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
         state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] += 10000
     elif kind == "wrong_account":
         monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "some-other-account")
-    elif kind == "active":
+    elif kind in {"active", "lookup_active"}:
         state["State"] = "ON"
+    elif kind == "lookup_wrong_name":
+        original = state["Name"]
+        # The list can race a rename before the detailed, ID-bound read.
+        original_fixture = fixture
+
+        def renamed(url, *, json, **kwargs):
+            if "Ids" in json["params"]["SelectionCriteria"]:
+                state["Name"] = original + " renamed"
+            return original_fixture(url, json=json, **kwargs)
+
+        monkeypatch.setattr(direct.requests, "post", renamed)
     elif kind == "revoked":
         monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
     cb.data = recheck
     await admin_inline.admin_gate(cb, AsyncMock())
     latest = gateway.apply_gateway_snapshot()["latest"][0]
-    if kind == "match":
+    if kind in {"match", "lookup_match"}:
         assert latest["execution_status"] == "verified"
         assert gateway._verified_draft_idea("test-agency", 999) == selected
         assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
@@ -2489,7 +2525,8 @@ async def test_created_draft_recovery_reads_only_the_id_direct_returned(test_pro
         assert latest["execution_status"] == "unknown"
         assert answer.await_count == 1
         assert calls.count("add") == 1
-        expected_gets = {"no_id": 0, "wrong_account": 1, "revoked": 1}
+        expected_gets = {kind: 1 for kind in ("lookup_duplicate", "lookup_partial", "lookup_none", "lookup_revoked", "wrong_account", "revoked")}
+        expected_gets["no_id"] = 0
         assert calls.count("get") == expected_gets.get(kind, 2)
 
 
