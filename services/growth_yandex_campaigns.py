@@ -248,18 +248,23 @@ class YandexCampaigns:
         draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"))
         name = f"{draft['draft_name']} [Metro #{request_id}]"
         authorize()
-        reply = self._call("add", {"Campaigns": [{
-            "Name": name, "StartDate": draft["start_date"], "TimeZone": "Europe/Moscow",
-            "UnifiedCampaign": self._bidding_strategy(draft["weekly_budget_minor"]),
-        }]})
+        try:
+            reply = self._call("add", {"Campaigns": [{
+                "Name": name, "StartDate": draft["start_date"], "TimeZone": "Europe/Moscow",
+                "UnifiedCampaign": self._bidding_strategy(draft["weekly_budget_minor"]),
+            }]})
+        except CampaignUnconfirmed as exc:
+            raise CampaignReadbackUnconfirmed(
+                "Ответ на создание черновика не подтверждён.", draft_lookup=1,
+            ) from exc
         rows = reply.get("AddResults")
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-            raise CampaignUnconfirmed("Нет подтверждения создания черновика.")
+            raise CampaignReadbackUnconfirmed("Нет подтверждения создания черновика.", draft_lookup=1)
         if rows[0].get("Errors"):
             raise CampaignBlocked("Директ отклонил создание черновика.")
         campaign_id = rows[0].get("Id")
         if type(campaign_id) is not int or not 0 < campaign_id < 10**18:
-            raise CampaignUnconfirmed("Не получен номер черновика Директа.")
+            raise CampaignReadbackUnconfirmed("Не получен номер черновика Директа.", draft_lookup=1)
         try:
             proof = self._created_draft_state(request_id, campaign_id, draft)
         except (CampaignBlocked, CampaignUnconfirmed) as exc:
@@ -288,6 +293,37 @@ class YandexCampaigns:
     def reconcile_created_draft(self, request_id: int, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         # A past start date does not prevent verifying an already created draft.
         return {**self._created_draft_state(request_id, campaign_id, payload), "observed_only": True}
+
+    def find_created_draft(
+        self, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
+    ) -> dict[str, Any]:
+        # Only the owner can initiate this account-wide lookup. Never publish,
+        # re-create, disclose other drafts, or accept a partial selection.
+        page_size = 100
+        authorize()
+        result = self._call("get", {
+            "SelectionCriteria": {"Types": ["UNIFIED_CAMPAIGN"], "Statuses": ["DRAFT"], "States": ["OFF"]},
+            "FieldNames": ["Id", "Name"], "Page": {"Limit": page_size},
+        })
+        rows = result.get("Campaigns")
+        if not isinstance(rows, list) or len(rows) > page_size or "LimitedBy" in result:
+            raise CampaignUnconfirmed("Не удалось проверить полный список выключенных черновиков.")
+        wanted = f"{payload['draft_name']} [Metro #{request_id}]"
+        seen: set[int] = set()
+        candidates: list[int] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise CampaignUnconfirmed("Директ вернул непроверяемый список черновиков.")
+            campaign_id, name = row.get("Id"), row.get("Name")
+            if type(campaign_id) is not int or not 0 < campaign_id < 10**18 or campaign_id in seen or not isinstance(name, str):
+                raise CampaignUnconfirmed("Директ вернул непроверяемый список черновиков.")
+            seen.add(campaign_id)
+            if name == wanted:
+                candidates.append(campaign_id)
+        if len(candidates) != 1:
+            raise CampaignUnconfirmed("Однозначный черновик не найден. Повторного создания не будет.")
+        authorize()
+        return {**self.reconcile_created_draft(request_id, candidates[0], payload), "found_by": "draft_marker"}
 
     def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)

@@ -314,6 +314,12 @@ def _created_draft_recovery_id(raw: str) -> int | None:
     return target if type(target) is int and 0 < target < 10**18 else None
 
 
+def _draft_lookup_available(raw: str) -> bool:
+    observation = json.loads(raw)
+    flag = observation.get("draft_lookup") if isinstance(observation, dict) else None
+    return type(flag) is int and flag == 1
+
+
 def _attachment_recovery_evidence(raw: str) -> dict[str, Any]:
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -358,6 +364,7 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
                     row["attachment_reconciliation"] = bool(_attachment_recovery_evidence(attempt["evidence_json"]))
                 if row["execution_status"] == "unknown" and row["action_type"] == "campaign_create":
                     row["draft_reconciliation"] = _created_draft_recovery_id(attempt["evidence_json"]) is not None
+                    row["owner_draft_lookup"] = _draft_lookup_available(attempt["evidence_json"])
     return {
         "ok": True,
         "mode": GATEWAY_MODE,
@@ -952,6 +959,7 @@ CAMPAIGN_STATE_RECONCILIATION_ACTIONS = frozenset({"campaign_pause", "campaign_r
 
 def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     """Record a fresh, matching provider state without repeating an uncertain write."""
+    from services.admin import is_superadmin
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
 
     with db() as conn:
@@ -981,10 +989,13 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         and payload["creative_sha256"] == attachment.get("creative_sha256")
     )
     created_id = _created_draft_recovery_id(row["evidence_json"]) if action == "campaign_create" else None
-    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id):
+    lookup = action == "campaign_create" and created_id is None and _draft_lookup_available(row["evidence_json"])
+    if lookup and not is_superadmin(actor):
+        raise PermissionError("Поиск черновика по заявке доступен только владельцу.")
+    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id or lookup):
         raise CampaignBlocked("Для этой операции нужна ручная сверка в Директе.")
     adapter = _campaign_adapter()
-    if created_id is not None:
+    if action == "campaign_create":
         if row["target_ref"] != "0":
             raise CampaignBlocked("Заявка на создание не относится к существующей кампании.")
         campaign_id = 0
@@ -997,6 +1008,15 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         raise CampaignBlocked("Кабинет или кампания не совпадают с заявкой.")
     if created_id is not None:
         evidence = adapter.reconcile_created_draft(request_id, created_id, payload)
+    elif lookup:
+        def authorize_lookup() -> None:
+            if not is_superadmin(actor):
+                raise PermissionError("Поиск черновика по заявке доступен только владельцу.")
+            if _campaign_adapter() != adapter:
+                raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
+
+        evidence = adapter.find_created_draft(request_id, payload, authorize=authorize_lookup)
+        created_id = bounded_int(evidence["campaign_id"])
     elif video_proof:
         evidence = adapter.reconcile_draft_video(
             campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(attachment["video_creative_id"]),
@@ -1016,6 +1036,8 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
             expected_weekly_minor=bounded_int(payload.get("weekly_budget_minor")) if action != "campaign_pause" else None,
         )
     require_campaign_operator(actor, action)
+    if lookup and not is_superadmin(actor):
+        raise PermissionError("Доступ владельца изменился во время сверки.")
     if _campaign_adapter() != adapter:
         raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
     evidence["observed_at"] = _utc_now().isoformat()

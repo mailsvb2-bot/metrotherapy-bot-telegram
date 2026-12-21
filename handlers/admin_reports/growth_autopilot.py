@@ -654,7 +654,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             if (
                 row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
                 and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
-                     or row.get("attachment_reconciliation") or row.get("draft_reconciliation"))
+                     or row.get("attachment_reconciliation") or row.get("draft_reconciliation")
+                     or (ctx.is_superadmin and row.get("owner_draft_lookup")))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):
                 keyboard.inline_keyboard.insert(0, [
