@@ -320,6 +320,18 @@ def _draft_lookup_available(raw: str) -> bool:
     return type(flag) is int and flag == 1
 
 
+def _prepared_ad_recovery_evidence(raw: str) -> dict[str, int]:
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        return {}
+    keys = ["prepared_group_id", "prepared_keyword_id"]
+    if "prepared_ad_id" in value:
+        keys.append("prepared_ad_id")
+    if any(type(value.get(key)) is not int or not 0 < value[key] < 10**18 for key in keys):
+        return {}
+    return {key: value[key] for key in keys}
+
+
 def _attachment_recovery_evidence(raw: str) -> dict[str, Any]:
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -365,6 +377,8 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
                 if row["execution_status"] == "unknown" and row["action_type"] == "campaign_create":
                     row["draft_reconciliation"] = _created_draft_recovery_id(attempt["evidence_json"]) is not None
                     row["owner_draft_lookup"] = _draft_lookup_available(attempt["evidence_json"])
+                if row["execution_status"] == "unknown" and row["action_type"] == "ad_draft_prepare":
+                    row["prepared_ad_reconciliation"] = bool(_prepared_ad_recovery_evidence(attempt["evidence_json"]))
     return {
         "ok": True,
         "mode": GATEWAY_MODE,
@@ -988,11 +1002,12 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         and bool(payload.get("creative_job_id")) and bool(payload.get("creative_sha256"))
         and payload["creative_sha256"] == attachment.get("creative_sha256")
     )
+    prepared = _prepared_ad_recovery_evidence(row["evidence_json"]) if action == "ad_draft_prepare" else {}
     created_id = _created_draft_recovery_id(row["evidence_json"]) if action == "campaign_create" else None
     lookup = action == "campaign_create" and created_id is None and _draft_lookup_available(row["evidence_json"])
     if lookup and not is_superadmin(actor):
         raise PermissionError("Поиск черновика по заявке доступен только владельцу.")
-    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id or lookup):
+    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id or lookup or prepared):
         raise CampaignBlocked("Для этой операции нужна ручная сверка в Директе.")
     adapter = _campaign_adapter()
     if action == "campaign_create":
@@ -1017,6 +1032,11 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
 
         evidence = adapter.find_created_draft(request_id, payload, authorize=authorize_lookup)
         created_id = bounded_int(evidence["campaign_id"])
+    elif prepared:
+        evidence = adapter.reconcile_prepared_ad(
+            campaign_id, payload, group_id=prepared["prepared_group_id"], keyword_id=prepared["prepared_keyword_id"],
+            ad_id=prepared.get("prepared_ad_id"),
+        )
     elif video_proof:
         evidence = adapter.reconcile_draft_video(
             campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(attachment["video_creative_id"]),
