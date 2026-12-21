@@ -333,9 +333,9 @@ class YandexCampaigns:
         return {**(totals or {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0}),
                 "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
 
-    def monthly_spend(
-        self, since: date, until: date, *, account_scope: bool = False,
-    ) -> tuple[dict[int, int], frozenset[int]]:
+    def _monthly_campaign_inventory(
+        self, *, account_scope: bool, with_limits: bool = False,
+    ) -> dict[int, dict[str, Any]]:
         if not 1 <= len(self.allowed_ids) <= 50:
             raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
         # Direct omits CONVERTED campaigns unless their state or IDs are
@@ -348,22 +348,59 @@ class YandexCampaigns:
         params: dict[str, Any] = {"SelectionCriteria": selection, "FieldNames": ["Id", "Currency"]}
         if account_scope:
             params["Page"] = {"Limit": 51}
+        if with_limits:
+            params["FieldNames"] += ["State", "Status", "Type"]
+            params["UnifiedCampaignFieldNames"] = ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"]
         result = self._call("get", params)
         rows = result.get("Campaigns")
         if not isinstance(rows, list) or not 1 <= len(rows) <= 50 or result.get("LimitedBy") is not None:
             raise CampaignUnconfirmed("Не удалось подтвердить полный список кампаний.")
-        verified: set[int] = set()
+        verified: dict[int, dict[str, Any]] = {}
         for row in rows:
             if (
                 not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] <= 0
                 or row["Id"] in verified or row.get("Currency") != "RUB"
             ):
                 raise CampaignUnconfirmed("Не удалось подтвердить валюту всех кампаний.")
-            verified.add(row["Id"])
-        if not self.allowed_ids <= verified or (not account_scope and verified != self.allowed_ids):
+            verified[row["Id"]] = row
+        if not self.allowed_ids <= verified.keys() or (not account_scope and verified.keys() != self.allowed_ids):
             raise CampaignUnconfirmed("Не подтверждён полный список кампаний для отчёта.")
-        aggregates = self._report_totals(tuple(sorted(verified)), since, until)
-        return {cid: totals["spend_minor"] for cid, totals in aggregates.items()}, frozenset(verified)
+        return verified
+
+    def _monthly_costs(self, ids: frozenset[int], since: date, until: date) -> dict[int, int]:
+        aggregates = self._report_totals(tuple(sorted(ids)), since, until)
+        return {cid: totals["spend_minor"] for cid, totals in aggregates.items()}
+
+    def monthly_spend(
+        self, since: date, until: date, *, account_scope: bool = False,
+    ) -> tuple[dict[int, int], frozenset[int]]:
+        ids = frozenset(self._monthly_campaign_inventory(account_scope=account_scope))
+        return self._monthly_costs(ids, since, until), ids
+
+    def monthly_spend_admission(
+        self, campaign_id: int, since: date, until: date,
+    ) -> tuple[dict[int, int], frozenset[int], int]:
+        self.require_target(campaign_id)
+        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
+        other_limits = 0
+        for cid, row in inventory.items():
+            state, status = row.get("State"), row.get("Status")
+            if state not in ("ARCHIVED", "CONVERTED", "ENDED", "OFF", "ON", "SUSPENDED"):
+                raise CampaignUnconfirmed("Не подтверждено состояние кампаний для месячной проверки.")
+            if cid == campaign_id or state in {"ARCHIVED", "CONVERTED", "ENDED", "SUSPENDED"}:
+                continue
+            if state == "OFF" and status in ("DRAFT", "REJECTED"):
+                continue
+            if state == "OFF" and status not in ("ACCEPTED", "MODERATION"):
+                raise CampaignUnconfirmed("Не подтверждён статус выключенной кампании.")
+            # Full weekly limit is deliberately conservative, even when part
+            # was already spent. This does not claim a provider-side hard cap.
+            limit = self._budget_minor(row) if row.get("Type") == "UNIFIED_CAMPAIGN" else 0
+            if limit <= 0:
+                raise CampaignUnconfirmed("Недельный лимит другой кампании не подтверждён.")
+            other_limits += limit
+        ids = frozenset(inventory)
+        return self._monthly_costs(ids, since, until), ids, other_limits
 
     def _report_totals(
         self, ids: tuple[int, ...], since: date, until: date,

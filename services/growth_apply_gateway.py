@@ -952,7 +952,34 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
 
 
-def _check_monthly_spend_before_write(action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str) -> None:
+def _require_no_other_budget_execution(*, request_id: int, account: str) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    prefix = f"yandex_direct:{account}:"
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT r.action_type, r.payload_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.request_id<>? AND substr(e.target_key, 1, ?)=?
+                 AND e.status IN ('claimed', 'unknown')
+                 AND r.action_type IN ('campaign_launch', 'campaign_resume', 'budget_change')""",
+            (request_id, len(prefix), prefix),
+        ).fetchall()
+    for row in rows:
+        if row["action_type"] == "budget_change":
+            try:
+                payload = json.loads(row["payload_json"])
+                if (isinstance(payload, dict)
+                        and bounded_int(payload.get("weekly_budget_minor")) <= bounded_int(payload.get("previous_weekly_minor"))):
+                    continue
+            except (TypeError, ValueError):
+                pass  # An unreadable claim is not proof of a reduction.
+        raise CampaignBlocked("В кабинете уже есть неподтверждённое повышение расходов. Сначала завершите сверку.")
+
+
+def _check_monthly_spend_before_write(
+    action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str, *, request_id: int, campaign_id: int,
+) -> None:
     """Optional account spend guard. It never replaces a provider-side hard limit."""
     from zoneinfo import ZoneInfo
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
@@ -968,16 +995,21 @@ def _check_monthly_spend_before_write(action: str, payload: dict[str, Any], adap
         threshold = bounded_int(raw_threshold)
     except CampaignBlocked as exc:
         raise CampaignBlocked("Некорректный месячный порог. Повышение расходов заблокировано.") from exc
+    # All operations already hold their existing durable campaign claim.
+    # Check before reading the provider: two different campaigns may not
+    # both spend the same headroom while their results are still uncertain.
+    _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
     checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     # Read through today, rather than only the finished days shown in the reporting screen.
     try:
-        recorded, expected = adapter.monthly_spend(checked_day.replace(day=1), checked_day, account_scope=True)
+        recorded, expected, other_limits = adapter.monthly_spend_admission(campaign_id, checked_day.replace(day=1), checked_day)
     except (CampaignBlocked, CampaignUnconfirmed) as exc:
-        raise CampaignBlocked("Месячный расход Директа не подтверждён. Повышение расходов заблокировано.") from exc
+        raise CampaignBlocked("Месячный расход или лимиты кампаний Директа не подтверждены. Повышение расходов заблокировано.") from exc
     if not expected or set(recorded) != set(expected):
         raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
-    if sum(recorded.values()) + budget > threshold:
-        raise CampaignBlocked("Месячного порога не хватает на согласованный недельный лимит.")
+    if sum(recorded.values()) + other_limits + budget > threshold:
+        raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний.")
+    _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
     if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
         raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
 
@@ -1044,7 +1076,9 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
             def authorize_provider_write() -> None:
                 authorize()
                 month_threshold = os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
-                _check_monthly_spend_before_write(request["action_type"], payload, adapter, month_threshold)
+                _check_monthly_spend_before_write(
+                    request["action_type"], payload, adapter, month_threshold, request_id=request_id, campaign_id=campaign_id,
+                )
                 authorize()
                 if os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold:
                     raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")
