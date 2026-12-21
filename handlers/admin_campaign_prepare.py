@@ -73,8 +73,9 @@ async def _prompt(message: Message, state: FSMContext, flow: dict[str, Any], ste
     await state.update_data({_KEY: {**flow, "step": step, "reply_to": prompt.message_id}})
 
 
-def _copy_choice(token: str) -> InlineKeyboardMarkup:
+def _copy_choice(token: str, *, has_draft_idea: bool = False) -> InlineKeyboardMarkup:
     return _markup([
+        *([[_button("Взять идею черновика", f"brief:{token}")]] if has_draft_idea else []),
         [_button("ИИ: варианты объявления", f"ideas:{token}")],
         [_button("Ввести вручную", f"manual:{token}")],
     ], token)
@@ -151,10 +152,16 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         if len(args) == 2 and action == "pick":
             await _end(state)
             candidate = await asyncio.to_thread(preview_ad_preparation, actor=ctx.uid, campaign_id=bounded_int(args[1]))
+            draft_idea = candidate.pop("draft_idea", None)
             token = token_hex(5)
             await state.set_state(_STATE)
-            await safe_edit(cb, f"Подготовка объявления · {escape(candidate['campaign_name']) or 'Без названия'}", reply_markup=_markup([], token))
-            await _prompt(message, state, {"token": token, "expires": time() + 600, "candidate": candidate}, "region_query")
+            title = f"Подготовка объявления · {escape(candidate['campaign_name']) or 'Без названия'}"
+            if draft_idea:
+                title += f"\nИдея черновика: {escape(draft_idea['angle'])}"
+            await safe_edit(cb, title, reply_markup=_markup([], token))
+            await _prompt(message, state, {
+                "token": token, "expires": time() + 600, "candidate": candidate, "draft_idea": draft_idea,
+            }, "region_query")
             return True
 
         flow = await _flow(state)
@@ -172,7 +179,12 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
                 raise ValueError("Регион не из последнего списка. Повторите поиск.")
             await _prompt(message, state, {**flow, "region_id": bounded_int(args[1]), "region_label": label}, "bid")
         elif len(args) == 2 and action == "manual" and flow["step"] in {"copy", "ideas_loading", "ideas", "review"}:
-            await _prompt(message, state, {**flow, "ideas": None}, "keyword")
+            await _prompt(message, state, {**flow, "ideas": None, "using_draft_idea": False}, "keyword")
+        elif len(args) == 2 and action == "brief" and flow["step"] == "copy" and flow.get("draft_idea"):
+            idea = flow["draft_idea"]
+            await _show_review(message, state, {
+                **flow, "using_draft_idea": True, **{key: idea[key] for key in ("keyword", "title", "text")},
+            })
         elif len(args) == 2 and action == "ideas" and flow["step"] == "copy":
             await state.update_data({_KEY: {**flow, "step": "ideas_loading"}})
             await safe_answer_callback(cb, "Подбираю два варианта объявления.")
@@ -184,7 +196,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             if not ideas:
                 await state.update_data({_KEY: {**active, "step": "copy"}})
                 await safe_edit(cb, "ИИ не вернул подходящих вариантов. Можно заполнить объявление вручную.",
-                                reply_markup=_copy_choice(token))
+                                reply_markup=_copy_choice(token, has_draft_idea=bool(active.get("draft_idea"))))
                 return True
             await state.update_data({_KEY: {**active, "step": "ideas", "ideas": ideas}})
             preview = "\n\n".join(
@@ -278,7 +290,8 @@ async def handle_text(message: Message, state: FSMContext) -> None:
         elif step == "bid":
             bid = _read_bid(text, candidate["weekly_budget_minor"])
             await state.update_data({_KEY: {**flow, "step": "copy", "bid_minor": bid, "reply_to": None}})
-            await message.answer("Выберите, как заполнить объявление.", reply_markup=_copy_choice(token))
+            await message.answer("Выберите, как заполнить объявление.",
+                                 reply_markup=_copy_choice(token, has_draft_idea=bool(flow.get("draft_idea"))))
         elif step in {"keyword", "title", "text"}:
             values = {**flow, step: text}
             await asyncio.to_thread(

@@ -117,7 +117,7 @@ def suggest_direct_ads() -> list[DirectAdIdea]:
         ideas = json.loads(raw)
         if not isinstance(ideas, list) or len(ideas) != 2:
             return []
-        first, second = (_direct_ad_idea(item) for item in ideas)
+        first, second = (validate_direct_ad_idea(item) for item in ideas)
         fields: tuple[Literal["name", "title", "text", "keyword"], ...] = ("name", "title", "text", "keyword")
         if any(first[key].casefold() == second[key].casefold() for key in fields):
             return []
@@ -135,7 +135,7 @@ class DirectAdIdea(TypedDict):
     text: str
 
 
-def _direct_ad_idea(value: object) -> DirectAdIdea:
+def validate_direct_ad_idea(value: object) -> DirectAdIdea:
     fields = ("name", "angle", "keyword", "title", "text")
     if not isinstance(value, dict) or set(value) != set(fields):
         raise ValueError("Unexpected idea shape")
