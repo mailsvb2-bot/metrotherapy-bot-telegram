@@ -1842,8 +1842,8 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
     monkeypatch.setattr(review, "_utc_now", lambda: clock[0])
     observations = []
 
-    def spend(self, since, until, *, account_scope=False):
-        assert account_scope
+    def spend(self, campaign_id, since, until):
+        assert campaign_id == 765
         observations.append((since, until))
         assert self.allowed_ids == frozenset({765})
         if kind == "unavailable":
@@ -1853,10 +1853,10 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
         if kind == "midnight":
             clock[0] = datetime(2026, 12, 20, 21, tzinfo=timezone.utc)
         if kind in {"empty", "incomplete"}:
-            return {}, frozenset({765})
-        return {765: 50001 if kind == "near" else 45000 if kind == "increase" else 50000}, frozenset({765})
+            return {}, frozenset({765}), 0
+        return {765: 50001 if kind == "near" else 45000 if kind == "increase" else 50000}, frozenset({765}), 0
 
-    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", spend)
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", spend)
     budget = {"reduce": 45000, "increase": 55000}.get(kind, 50000)
     row = _approve(gateway.create_campaign_change(
         action=action, campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=budget,
@@ -1885,7 +1885,7 @@ def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeyp
         return fake_snapshot.copy()
 
     monkeypatch.setattr(direct.YandexCampaigns, "moderation_snapshot", snapshot)
-    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_, **_options: ({765: 10001}, frozenset({765})))
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 10001}, frozenset({765}), 0))
     state.update(State="OFF", Status="DRAFT")
     row = _approve(gateway.create_campaign_change(
         action="campaign_launch", campaign_id=765, actor=1, ad_id=27, previous_weekly_minor=50000, weekly_budget_minor=50000,
@@ -2034,7 +2034,7 @@ async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(te
         campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
     elif kind == "resume_monthly_forbidden":
         monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
-        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend", lambda *_, **_options: ({765: 99999}, frozenset({765})))
+        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 99999}, frozenset({765}), 0))
     await admin_inline.admin_gate(cb, state)
     rows = gateway.apply_gateway_snapshot()["latest"]
     assert calls == ["get", "get", "get"] and campaign["State"] == "SUSPENDED"
@@ -2226,31 +2226,64 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
         assert alert.await_count == (0 if kind == "cancel" else 1)
 
 
-@pytest.mark.parametrize("kind", ["within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory"])
+@pytest.mark.parametrize("kind", [
+    "within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory",
+    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget", "unknown_claim",
+    "claim_during_report", "foreign_claim",
+])
 def test_monthly_guard_counts_full_account_before_any_write(test_provider, monkeypatch, kind):
     campaign, calls = test_provider
     campaign["State"] = "SUSPENDED"
-    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
+    monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "150000" if kind == "active_other_fits" else "100000")
     existing = direct.requests.post
     inspected = {"inventory": 0, "reports": 0}
+    another = None
+    if kind in {"unknown_claim", "claim_during_report", "foreign_claim"}:
+        another = _approve(gateway.create_campaign_change(
+            action="campaign_resume", campaign_id=766, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+        ))
+
+    def insert_other_claim(status):
+        account = "other-agency" if kind == "foreign_claim" else "test-agency"
+        with gateway.db() as conn:
+            conn.execute(
+                """INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
+                   VALUES (?, 1, ?, ?, ?)""",
+                (another["id"], f"yandex_direct:{account}:766", status, gateway._utc_now().isoformat()),
+            )
+
+    if kind in {"unknown_claim", "foreign_claim"}:
+        insert_other_claim("unknown")
 
     def simulate(url, *, json, **kwargs):
         params = json["params"]
         if url.endswith("/campaigns") and "States" in params.get("SelectionCriteria", {}):
             inspected["inventory"] += 1
             assert set(params["SelectionCriteria"]["States"]) >= {"CONVERTED", "ARCHIVED", "ON"}
-            assert set(params["FieldNames"]) == {"Id", "Currency"}
-            result = {"Campaigns": [{"Id": 765, "Currency": "RUB"}, {"Id": 766, "Currency": "RUB"}]}
+            assert set(params["FieldNames"]) >= {"Id", "Currency"}
+            other = {**campaign, "Id": 766, "State": "CONVERTED"}
+            if kind in {"active_other", "active_other_fits", "unsupported_budget"}:
+                other["State"] = "ON"
+            elif kind == "moderating_other":
+                other.update(State="OFF", Status="MODERATION")
+            elif kind == "stopped_other":
+                other["State"] = "SUSPENDED"
+            if kind == "unsupported_budget":
+                other["Type"] = "TEXT_CAMPAIGN"
+            result = {"Campaigns": [campaign.copy(), other]}
             if kind == "partial_inventory":
                 result["LimitedBy"] = 2
             return SimpleNamespace(status_code=200, json=lambda: {"result": result})
         if url.endswith("/reports"):
             inspected["reports"] += 1
+            if kind == "claim_during_report":
+                insert_other_claim("claimed")
             ids = params["SelectionCriteria"]["Filter"][0]["Values"]
             assert ids in (["765"], ["765", "766"])
             rows = "CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t350.00\n"
             if "766" in ids and kind != "conversion_missing_cost":
-                rows += "766\t1\t1\t" + ("150.00" if kind == "within" else "150.01") + "\n"
+                rows += "766\t1\t1\t" + ("150.01" if kind == "extra_campaign_exceeds_threshold" else "150.00") + "\n"
             return SimpleNamespace(status_code=200, content=rows.encode())
         return existing(url, json=json, **kwargs)
 
@@ -2259,9 +2292,13 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
         action="campaign_resume", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
     ))
     result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
-    assert result["status"] == ("verified" if kind == "within" else "blocked")
-    assert inspected == {"inventory": 1, "reports": 0 if kind == "partial_inventory" else 1}
-    assert calls == (["get", "resume", "get"] if kind == "within" else ["get"])
+    permitted = kind in {"within", "active_other_fits", "stopped_other", "foreign_claim"}
+    assert result["status"] == ("verified" if permitted else "blocked")
+    if kind in {"active_other", "moderating_other"}:
+        assert "с учётом других кампаний" in result["reason"]
+    assert inspected == {"inventory": 0 if kind == "unknown_claim" else 1,
+                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "unknown_claim"} else 1}
+    assert calls == (["get", "resume", "get"] if permitted else ["get"])
 
 
 @pytest.mark.asyncio
