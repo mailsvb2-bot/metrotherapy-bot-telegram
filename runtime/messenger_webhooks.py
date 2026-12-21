@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
+from sqlite3 import DatabaseError
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from aiogram.exceptions import TelegramAPIError
 from aiohttp import web
+from psycopg import Error as PostgresError
 
 from config.settings import settings
 from runtime.health_server import growth_choice_landing, growth_click_redirect, growth_platform_redirect
@@ -82,6 +85,23 @@ def _deployed_env() -> bool:
     }
 
 
+async def _dispatch_external_messenger_webhook(
+    request: web.Request,
+    handler: Callable[[web.Request], Awaitable[web.Response]],
+    *,
+    platform: str,
+) -> web.Response:
+    try:
+        return await handler(request)
+    except (DatabaseError, PostgresError) as error:
+        # The provider must retry: no success receipt can be issued before
+        # storage confirms it. Driver messages may contain private details.
+        log.warning("%s webhook storage failed (%s); retry required", platform.upper(), type(error).__name__)
+        if platform == "vk":
+            return web.Response(status=503, text="retry")
+        return web.json_response({"ok": False, "error": "retry"}, status=503)
+
+
 async def _max_webhook_with_official_secret(request: web.Request) -> web.Response:
     """Map MAX's official secret header onto the stable ingress contract."""
 
@@ -98,7 +118,7 @@ async def _max_webhook_with_official_secret(request: web.Request) -> web.Respons
         headers = request.headers.copy()
         headers["X-Max-Webhook-Secret"] = official
         request = request.clone(headers=headers)
-    return await max_webhook(request)
+    return await _dispatch_external_messenger_webhook(request, max_webhook, platform="max")
 
 
 def _vk_group_ok(payload: dict[str, Any]) -> bool:
@@ -122,11 +142,11 @@ async def _vk_webhook_with_group_guard(request: web.Request) -> web.Response:
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
-        return await vk_webhook(request)
+        return await _dispatch_external_messenger_webhook(request, vk_webhook, platform="vk")
     if isinstance(payload, dict) and not _vk_group_ok(payload):
         log.warning("VK webhook rejected: unexpected or missing group_id")
         return web.Response(status=403, text="forbidden")
-    return await vk_webhook(request)
+    return await _dispatch_external_messenger_webhook(request, vk_webhook, platform="vk")
 
 
 def _register_health_routes(app: web.Application) -> None:

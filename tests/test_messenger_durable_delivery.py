@@ -335,3 +335,65 @@ async def test_vk_callback_retired_attempt_cannot_commit_or_reopen(monkeypatch, 
         bundles = conn.execute("SELECT replies_json FROM messenger_delivery_outbox").fetchall()
     assert [(row["status"], row["attempts"]) for row in states] == [("completed", 2)]
     assert len(bundles) == 1 and "Ответ старой попытки" not in bundles[0]["replies_json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["vk", "max"])
+async def test_messenger_storage_outage_preserves_provider_retry(monkeypatch, tmp_path, caplog, platform):
+    import sqlite3
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from psycopg import OperationalError
+
+    from runtime import messenger_ingress as ingress
+    from runtime import messenger_webhooks as routes
+
+    _, _, db_core = _reload(monkeypatch, tmp_path)
+    monkeypatch.setattr(ingress.settings, "VK_GROUP_ID", "123")
+    monkeypatch.setattr(ingress.settings, "VK_SECRET", "fixture-secret")
+    monkeypatch.setattr(ingress.settings, "MAX_WEBHOOK_SECRET", "fixture-secret")
+    claim = ingress.try_claim_inbound_event
+    unavailable = True
+
+    def claim_after_restart(*args):
+        if unavailable:
+            error = sqlite3.DatabaseError if platform == "vk" else OperationalError
+            raise error("do-not-log-storage-connection-details")
+        return claim(*args)
+
+    monkeypatch.setattr(ingress, "try_claim_inbound_event", claim_after_restart)
+    app = web.Application()
+    routes._register_vk_routes(app)
+    routes._register_max_routes(app)
+    vk = {
+        "type": "message_new", "group_id": 123, "secret": "fixture-secret", "event_id": "start-vk",
+        "object": {"message": {"from_id": 42, "peer_id": 42, "id": 10, "date": 1700000000, "text": "/start"}},
+    }
+    max_update = {
+        "update_type": "message_created", "timestamp": 1700000000000,
+        "message": {"sender": {"user_id": 42}, "recipient": {"chat_id": 7},
+                    "body": {"mid": "start-max", "text": "/start"}},
+    }
+    payload = vk if platform == "vk" else max_update
+    async with TestClient(TestServer(app)) as client:
+        async def submit():
+            return await client.post(f"/webhooks/{platform}", json=payload,
+                                     headers={"X-Max-Bot-Api-Secret": "fixture-secret"})
+
+        response = await submit()
+        assert response.status == 503
+        if platform == "vk":
+            assert await response.text() == "retry"
+        else:
+            assert await response.json() == {"ok": False, "error": "retry"}
+        assert "do-not-log-storage-connection-details" not in caplog.text
+        unavailable = False
+        assert (await submit()).status == 200
+        assert (await submit()).status == 200
+
+    with db_core.db() as conn:
+        states = conn.execute("SELECT status, attempts FROM messenger_webhook_events").fetchall()
+        bundles = conn.execute("SELECT replies_json FROM messenger_delivery_outbox").fetchall()
+    assert [(row["status"], row["attempts"]) for row in states] == [("completed", 1)]
+    assert len(bundles) == 1
