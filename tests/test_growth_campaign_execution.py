@@ -1256,6 +1256,52 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
         assert ": 0.00 ₽" not in text
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor, scopes, reached", [(3, [765, 766], True), (1, [765], False)])
+async def test_monthly_threshold_shows_full_account_only_to_owner(test_provider, monkeypatch, actor, scopes, reached):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("services.growth_autopilot._utc_now",
+                        lambda: datetime(2026, 12, 19, 21, tzinfo=timezone.utc))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "1000")
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    requests_seen = []
+
+    def provider(url, *, json, **_):
+        requests_seen.append(url.rsplit("/", 1)[-1])
+        selection = json["params"]["SelectionCriteria"]
+        if url.endswith("/campaigns"):
+            if actor == 3:
+                assert "ARCHIVED" in selection["States"] and "Ids" not in selection
+            else:
+                assert selection == {"Ids": [765]}
+            return SimpleNamespace(status_code=200,
+                                   json=lambda: {"result": {"Campaigns": [
+                                       {"Id": campaign, "Currency": "RUB"} for campaign in scopes]}})
+        assert url.endswith("/reports")
+        assert selection["DateTo"] == ("2026-12-20" if actor == 3 else "2026-12-19")
+        assert selection["Filter"][0]["Values"] == [str(campaign) for campaign in scopes]
+        report = b"CampaignId\tImpressions\tClicks\tCost\n765\t15\t1\t3.00\n"
+        if actor == 3:
+            report += b"766\t12\t3\t8.00\n"
+        return SimpleNamespace(status_code=200, content=report)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=actor, roles={"marketing"}, staff_kb=None, is_superadmin=actor == 3,
+                   allowed_perms={gateway.campaign_action_permission("campaign_pause")})
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT + ":month",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    report = edit.await_args.args[1]
+    assert ("11.00 ₽" in report and "Кабинет целиком" in report) == reached
+    assert ("3.00 ₽" in report and "Это не весь кабинет" in report) != reached
+    keyboard = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any("Заявка на остановку" == button.text for row in keyboard for button in row) == reached
+    assert requests_seen == ["campaigns", "reports"]
+    assert not gateway.apply_gateway_snapshot()["latest"]
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "changed_copy", "changed_budget", "stale", "group", "revoked",
                                   "different_account", "policy_off", "multiple_ads", "cancel", "unknown_callback",
