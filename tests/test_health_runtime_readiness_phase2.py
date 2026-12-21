@@ -324,7 +324,7 @@ async def test_http_handlers_and_growth_redirect(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         health_server.web,
         "json_response",
-        lambda payload, status: SimpleNamespace(payload=payload, status=status),
+        lambda payload, status, headers=None: SimpleNamespace(payload=payload, status=status, headers=headers),
     )
     assert (await health_server._health(SimpleNamespace())).status == 201
     assert (await health_server._ready(SimpleNamespace())).status == 503

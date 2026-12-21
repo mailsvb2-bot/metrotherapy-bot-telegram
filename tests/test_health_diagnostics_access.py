@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -12,8 +14,10 @@ async def direct_to_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) 
     return func(*args, **kwargs)
 
 
-def response_factory(payload: dict[str, Any], status: int) -> SimpleNamespace:
-    return SimpleNamespace(payload=payload, status=status)
+def response_factory(
+    payload: dict[str, Any], status: int, headers: dict[str, str] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(payload=payload, status=status, headers=headers)
 
 
 def request(headers: dict[str, str] | None = None) -> SimpleNamespace:
@@ -132,3 +136,63 @@ def test_diagnostics_authorization_fails_closed_without_server_token(
         request({"Authorization": "Bearer anything"})
     ) is False
     assert health_server._provided_diagnostics_token(request({"Authorization": "Basic abc"})) == ""
+
+
+def test_runtime_release_identity_is_from_its_own_sealed_directory(tmp_path: Path) -> None:
+    sha = "a" * 40
+    root = tmp_path / sha
+    root.mkdir()
+    marker = root / ".release.json"
+    assert health_server._read_release_identity(root) is None
+    marker.write_text(json.dumps({"sha": "b" * 40}), encoding="utf-8")
+    assert health_server._read_release_identity(root) is None
+    marker.write_bytes(b" " * 4097)
+    assert health_server._read_release_identity(root) is None
+    marker.write_text(json.dumps({"sha": sha, "ignore": "private build information"}), encoding="utf-8")
+    current = tmp_path / "current"
+    current.symlink_to(root)
+    assert health_server._read_release_identity(current.resolve()) == sha
+    marker.unlink()
+    marker.symlink_to(tmp_path / "untrusted.json")
+    (tmp_path / "untrusted.json").write_text(json.dumps({"sha": sha}), encoding="utf-8")
+    assert health_server._read_release_identity(root) is None
+
+
+@pytest.mark.asyncio
+async def test_probe_keeps_old_process_identity_after_symlink_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+
+    old, candidate = "a" * 40, "b" * 40
+    for sha in (old, candidate):
+        release = tmp_path / sha
+        release.mkdir()
+        (release / ".release.json").write_text(json.dumps({"sha": sha}), encoding="utf-8")
+    current = tmp_path / "current"
+    current.symlink_to(tmp_path / old)
+    booted = health_server._read_release_identity(current.resolve())
+    monkeypatch.setattr(health_server, "_BOOTED_RELEASE_SHA", booted)
+    monkeypatch.setenv("HEALTHCHECK_DIAGNOSTICS_TOKEN", "operator-private")
+    for builder, probe in (("build_health_payload", "health"), ("build_readiness_payload", "readiness")):
+        monkeypatch.setattr(health_server, builder, lambda probe=probe: (
+            {"ok": True, "service": "metrotherapy", "probe": probe}, 200,
+        ))
+
+    app = health_server.web.Application()
+    app.router.add_get("/healthz", health_server._health)
+    app.router.add_get("/readyz", health_server._ready)
+    async with TestClient(TestServer(app)) as client:
+        current.unlink()
+        current.symlink_to(tmp_path / candidate)
+        for path in ("/healthz", "/readyz"):
+            for headers in ({}, {"X-Metrotherapy-Diagnostics-Token": "incorrect"}):
+                async with client.get(path, headers=headers) as response:
+                    assert response.status == 200
+                    assert "release_sha" not in await response.json()
+            async with client.get(path, headers={
+                "X-Metrotherapy-Diagnostics-Token": "operator-private",
+            }) as response:
+                assert response.status == 200
+                assert (await response.json())["release_sha"] == old
+                assert response.headers["Cache-Control"] == "no-store"

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,30 @@ log = logging.getLogger(__name__)
 
 _DIAGNOSTICS_HEADER = 'X-Metrotherapy-Diagnostics-Token'
 _DIAGNOSTICS_ENV = 'HEALTHCHECK_DIAGNOSTICS_TOKEN'
+
+
+def _read_release_identity(root: Path) -> str | None:
+    marker = root / '.release.json'
+    if not re.fullmatch(r'[0-9a-f]{40}', root.name) or root.name == '0' * 40:
+        return None
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return None
+        # The release manager creates a small, sealed marker. Never expose
+        # its paths, digests or any other metadata in the HTTP response.
+        with marker.open('rb') as handle:
+            raw = handle.read(4097)
+        if len(raw) > 4096:
+            return None
+        info = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return root.name if isinstance(info, dict) and info.get('sha') == root.name else None
+
+
+# core.paths.ROOT was resolved when the process loaded this release. Do not
+# follow /current on each request: an old process must still report old code.
+_BOOTED_RELEASE_SHA = _read_release_identity(ROOT)
 
 
 def _diagnostics_token() -> str:
@@ -402,16 +428,25 @@ def build_readiness_payload() -> tuple[dict[str, Any], int]:
     return details, 200
 
 
+def _probe_response(request: web.Request, payload: dict[str, Any], status: int) -> web.Response:
+    if _diagnostics_authorized(request):
+        detailed = dict(payload)
+        if _BOOTED_RELEASE_SHA is not None:
+            detailed['release_sha'] = _BOOTED_RELEASE_SHA
+        result = detailed
+    else:
+        result = _public_probe_payload(payload)
+    return web.json_response(result, status=status, headers={'Cache-Control': 'no-store'})
+
+
 async def _health(request: web.Request) -> web.Response:
     payload, status = await asyncio.to_thread(build_health_payload)
-    response_payload = payload if _diagnostics_authorized(request) else _public_probe_payload(payload)
-    return web.json_response(response_payload, status=status)
+    return _probe_response(request, payload, status)
 
 
 async def _ready(request: web.Request) -> web.Response:
     payload, status = await asyncio.to_thread(build_readiness_payload)
-    response_payload = payload if _diagnostics_authorized(request) else _public_probe_payload(payload)
-    return web.json_response(response_payload, status=status)
+    return _probe_response(request, payload, status)
 
 
 def _growth_request_meta(request: web.Request) -> dict[str, str]:

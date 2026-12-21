@@ -217,3 +217,15 @@ preparation, proof, archive, and deployed marker, even when main advances
 solely through audit records. A non-audit commit or a changed tree stops
 audit resolution and needs its own original push checks. Missing Git history
 fails closed. This does not schedule a new deployment when checks finish.
+
+### Confirming the running candidate
+
+Authenticated diagnostics on the existing `/healthz` and `/readyz` probes
+include `release_sha` for an immutable build. The process reads its own
+validated marker identity at startup; moving the `current` symlink does
+not change what an old process reports. Compare that field to the expected
+candidate on the isolated staging or production target. Use the existing
+protected diagnostics credentials; public health JSON is unchanged.
+Missing `release_sha` is unverified, not evidence that the SHA matches.
+This is runtime identity only; it does not replace the required authenticated
+messenger journeys or the checked deployment proof.
