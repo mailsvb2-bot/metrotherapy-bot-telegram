@@ -72,3 +72,20 @@ Images use the VK message-photo upload flow. Audio uses
 Opus files are uploaded directly. Other audio is converted to a deterministic Opus
 file with an explicit Opus muxer. If VK still rejects the attachment, the user gets
 a signed expiring listening link and can complete the same progress flow in VK.
+
+## If VK says “Incorrect response text”
+
+First verify the running local listener without sending a message or calling VK.
+Use the same environment and Python as the bot service:
+
+```bash
+python -m scripts.check_vk_webhook_runtime
+```
+
+`VK_LOCAL_CONFIRMATION result=OK` means the app returned the configured code
+exactly as plain text. It does **not** prove the public proxy routes to that
+listener or that VK expects the same code. Check the proxy upstream and run the
+read-only provider audit above before retrying in VK. If the check reports
+`CONFIRMATION_MISMATCH`, compare the deployed service environment to the expected
+configuration and check for a stale process or a different upstream. Neither
+check prints the confirmation code or secret.

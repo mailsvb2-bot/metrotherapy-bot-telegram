@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from aiogram import Bot, Dispatcher
 
 log = logging.getLogger(__name__)
+VK_WEBHOOK_PATH = "/webhooks/vk"
 
 
 @dataclass
@@ -180,7 +181,7 @@ def _register_max_routes(app: web.Application) -> None:
 
 
 def _register_vk_routes(app: web.Application) -> None:
-    app.router.add_post("/webhooks/vk", _vk_webhook_with_group_guard)
+    app.router.add_post(VK_WEBHOOK_PATH, _vk_webhook_with_group_guard)
 
 
 def _register_audio_routes(app: web.Application) -> None:
