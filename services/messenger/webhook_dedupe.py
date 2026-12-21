@@ -241,14 +241,13 @@ def fail_inbound_event(
     key = _event_key(event_key, payload)
     norm = normalize_platform(platform)
     now = utc_now().replace(microsecond=0).isoformat()
-    guard = " AND attempts=?" if attempt is not None else ""
-    bindings = (now, str(error or "")[:500], norm, key)
     with db() as conn:
         with tx(conn):
             conn.execute(
                 "UPDATE messenger_webhook_events SET status='failed', updated_at=?, last_error=? "
-                "WHERE platform=? AND event_key=? AND status='processing'" + guard,
-                (*bindings, attempt) if attempt is not None else bindings,
+                "WHERE platform=? AND event_key=? AND status='processing' "
+                "AND (CAST(? AS INTEGER) IS NULL OR attempts=?)",
+                (now, str(error or "")[:500], norm, key, attempt, attempt),
             )
 
 

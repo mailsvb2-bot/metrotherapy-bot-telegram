@@ -165,13 +165,12 @@ def persist_reply_bundle(
     )
     with db() as conn:
         with tx(conn):
-            guard = " AND status='processing' AND attempts=?" if claim_attempt is not None else ""
-            bindings = (now, now, normalized_platform, normalized_event_key)
             marked = conn.execute(
                 "UPDATE messenger_webhook_events "
                 "SET status='completed',completed_at=?,updated_at=?,last_error='' "
-                "WHERE platform=? AND event_key=?" + guard,
-                (*bindings, claim_attempt) if claim_attempt is not None else bindings,
+                "WHERE platform=? AND event_key=? "
+                "AND (CAST(? AS INTEGER) IS NULL OR (status='processing' AND attempts=?))",
+                (now, now, normalized_platform, normalized_event_key, claim_attempt, claim_attempt),
             )
             if claim_attempt is not None and marked.rowcount != 1:
                 raise InboundClaimRetired("messenger inbound claim retired")
