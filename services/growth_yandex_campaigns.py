@@ -27,6 +27,8 @@ _CREATIVES_ENDPOINT = "https://api.direct.yandex.com/json/v501/creatives"
 _ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
 _DIRECT_MINOR_RATIO = 10_000  # ruble millionths per kopeck
 
+DIRECT_VIDEO_SEARCH_NOTE = "Поиск Директа не показывает видеодополнения. Для видео нужна реклама в сетях."
+
 
 class CampaignBlocked(ValueError):
     """No mutation was attempted, or a provider returned an explicit item rejection."""
@@ -46,6 +48,14 @@ class CampaignReadbackUnconfirmed(CampaignUnconfirmed):
 
 class CampaignSelectionRequired(CampaignBlocked):
     """The operator must pick one of the configured campaigns."""
+
+
+def require_direct_moderation_placement(video_creative_id: int | None) -> None:
+    # Current budget/strategy validation only permits Search with Network OFF.
+    # An attached video is not eligible delivery on that execution path.
+    if video_creative_id is not None:
+        raise CampaignBlocked(f"{DIRECT_VIDEO_SEARCH_NOTE} Модерация через бот заблокирована. "
+                              "Для Поиска подготовьте отдельный черновик без видео.")
 
 
 def bounded_int(value: Any) -> int:
@@ -612,6 +622,8 @@ class YandexCampaigns:
         expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
         if self._video_extensions(creative) != expected_videos:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
+        if not observe_submitted:
+            require_direct_moderation_placement(approved_video_creative_id)
         title = self._single_copy(creative.get("Titles"), "Title")
         text = self._single_copy(creative.get("Texts"), "Text")
         images = creative["AdImages"]

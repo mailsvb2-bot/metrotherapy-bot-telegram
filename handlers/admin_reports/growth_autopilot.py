@@ -391,6 +391,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
         preview_campaign_execution,
     )
 
+    from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE
+
     message = cb.message
     if not isinstance(message, Message) or message.chat.type != "private":
         await safe_answer_callback(cb, "Доступно только в личном чате.", show_alert=True)
@@ -448,7 +450,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 detail = (f"Группа #{result['group_id']}, фраза и объявление #{result['ad_id']} сохранены. "
                           "Модерация и показы не запускались.")
             if result.get("video_attached"):
-                detail = f"Видео прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
+                detail = (f"Видео прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены. "
+                          f"{DIRECT_VIDEO_SEARCH_NOTE}")
             if result.get("image_attached"):
                 detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("draft"):
@@ -564,7 +567,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             await safe_answer_callback(cb, "Сверка доступна только в личном чате с ботом.", show_alert=True)
             return True
         from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, reconcile_campaign_change
-        from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+        from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 
         try:
             request_id = bounded_int(data.rsplit(":", 1)[-1])
@@ -584,7 +587,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 subject = (f"выключенный черновик объявления #{evidence['ad_id']} в группе #{evidence['group_id']} найден. "
                            "Сверка не отправляет черновик на модерацию.")
             elif evidence.get("video_attached"):
-                subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}."
+                subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}. {DIRECT_VIDEO_SEARCH_NOTE}"
             elif evidence.get("image_attached"):
                 subject = f"изображение прикреплено к черновику объявления #{evidence['ad_id']}."
             elif evidence.get("moderation"):

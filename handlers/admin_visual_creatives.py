@@ -27,7 +27,7 @@ from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable, create_campaign_change, list_creative_attachment_campaigns,
     preview_image_attachment, require_campaign_operator,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
@@ -446,7 +446,7 @@ async def creative_attach_video(message: Message) -> None:
     except (PermissionError, ValueError, CampaignUnconfirmed) as exc:
         await message.answer(str(exc))
         return
-    await message.answer(f"Заявка #{row['id']} на прикрепление видео. Объявление не менялось.")
+    await message.answer(f"Заявка #{row['id']} на прикрепление видео. Объявление не менялось.\n{DIRECT_VIDEO_SEARCH_NOTE}")
 
 
 @router.message(Command("creative_concepts"))

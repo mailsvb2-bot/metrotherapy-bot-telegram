@@ -21,7 +21,7 @@ from services.growth_apply_gateway import (
     require_campaign_operator,
     video_catalog,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int, normalized_video_id
+from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int, normalized_video_id
 
 _PREFIX = "admin:growth:autopilot:video:"
 _BACK = "admin:growth:autopilot:campaigns"
@@ -61,7 +61,7 @@ def _preview(flow: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     draft = flow["draft"]
     text = (f"Видео: {escape(flow['label'])}\n"
             f"Кампания: {escape(draft['campaign_name'] or 'Без названия')} · #{draft['campaign_id']}\n"
-            f"Черновик объявления #{draft['ad_id']}.\n"
+            f"Черновик объявления #{draft['ad_id']}.\n{DIRECT_VIDEO_SEARCH_NOTE}\n"
             "Кнопка только создаёт заявку. Прикрепление потребует согласования и отдельного исполнения.")
     return text, _markup([[_button("Подать заявку", f"send:{flow['token']}")]], flow["token"])
 
