@@ -612,8 +612,20 @@ class YandexCampaigns:
         expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
         if self._video_extensions(creative) != expected_videos:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
-        title = self._single_copy(creative.get("Titles"), "Title")
-        text = self._single_copy(creative.get("Texts"), "Text")
+        copy = self._campaign_ad_copy(creative)
+        title, text = copy["ad_title"], copy["ad_text"]
+        snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
+                                     keyword=phrase.get("Keyword"), title=title, text=text)
+        if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
+            raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
+        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
+                "landing_url": creative["Href"], "image_hash": copy["image_hash"],
+                **({"moderation": ad["Status"]} if observe_submitted else {}),
+                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+
+    def _campaign_ad_copy(self, creative: dict[str, Any]) -> dict[str, str]:
+        if "AdImages" not in creative:
+            raise CampaignBlocked("Изображение объявления не подтверждено.")
         images = creative["AdImages"]
         image_hash = ""
         if images is not None:
@@ -624,14 +636,17 @@ class YandexCampaigns:
                 image_hash = rows[0].get("ImageHash")
                 if not isinstance(image_hash, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", image_hash):
                     raise CampaignBlocked("Идентификатор изображения не подтверждён.")
-        snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
-                                     keyword=phrase.get("Keyword"), title=title, text=text)
-        if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
-            raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
-        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
-                "landing_url": creative["Href"], "image_hash": image_hash or "none",
-                **({"moderation": ad["Status"]} if observe_submitted else {}),
-                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+        return {"ad_title": self._single_copy(creative.get("Titles"), "Title"),
+                "ad_text": self._single_copy(creative.get("Texts"), "Text"), "image_hash": image_hash or "none"}
+
+    def resumable_advertised_copy(self, campaign_id: int, ad_id: int) -> dict[str, str]:
+        self.require_target(campaign_id)
+        ad = self._single_ad(campaign_id, ad_id, with_copy=True)
+        creative = ad.get("ResponsiveAd")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "ACCEPTED"
+                or not isinstance(creative, dict) or creative.get("Href") != direct_landing_url()):
+            raise CampaignBlocked("Согласованное объявление не подтверждено перед возобновлением.")
+        return self._campaign_ad_copy(creative)
 
     def reconcile_moderation(self, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         ad_id, cap = bounded_int(payload.get("ad_id")), bounded_int(payload.get("weekly_budget_minor"))

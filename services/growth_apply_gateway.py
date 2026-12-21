@@ -514,7 +514,12 @@ def preview_campaign_control(*, actor: int, action: str, campaign_id: int) -> di
     from services.growth_yandex_campaigns import bounded_int
 
     _require_campaign_control(actor, action)
-    return _campaign_adapter().campaign_control_candidate(bounded_int(campaign_id), action)
+    adapter = _campaign_adapter()
+    target = bounded_int(campaign_id)
+    candidate = adapter.campaign_control_candidate(target, action)
+    if action == "campaign_resume":
+        _check_resume_tariffs(adapter, target)
+    return candidate
 
 
 def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str]]:
@@ -632,11 +637,10 @@ def _check_prepared_copy_price(payload: dict[str, Any]) -> None:
         raise CampaignBlocked("Тариф в тексте изменился. Подготовьте новый черновик с актуальной ценой.")
 
 
-def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapshot: dict[str, Any]) -> None:
-    _check_attached_image_price(account, campaign_id, ad_id, snapshot.get("image_hash"))
+def _verified_price_copy(account: str, campaign_id: int) -> list[tuple[int, dict[str, Any]]]:
     with db() as conn:
         if not table_exists(conn, "growth_apply_executions"):
-            return
+            return []
         rows = conn.execute(
             """SELECT e.evidence_json, r.payload_json FROM growth_apply_executions e
                JOIN growth_apply_requests r ON r.id=e.request_id
@@ -644,18 +648,63 @@ def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapsho
                  AND r.target_platform='yandex_direct' AND r.status='approved'""",
             (f"yandex_direct:{account}:{campaign_id}",),
         ).fetchall()
+    result = []
     for row in rows:
-        evidence = json.loads(row["evidence_json"])
-        if evidence.get("ad_draft_ready") is not True or evidence.get("ad_id") != ad_id:
-            continue
-        prepared = json.loads(row["payload_json"])
-        if not any(key in prepared for key in ("ad_title_template", "ad_text_template")):
-            continue
-        _check_prepared_copy_price(prepared)
-        if any(prepared.get(key) != snapshot.get(key) for key in ("ad_title", "ad_text")):
-            from services.growth_yandex_campaigns import CampaignBlocked
+        evidence, prepared = json.loads(row["evidence_json"]), json.loads(row["payload_json"])
+        expected_ad = evidence.get("ad_id")
+        if (evidence.get("ad_draft_ready") is True and type(expected_ad) is int and expected_ad > 0
+                and any(key in prepared for key in ("ad_title_template", "ad_text_template"))):
+            result.append((expected_ad, prepared))
+    return result
 
-            raise CampaignBlocked("Текст с ценой изменён вне заявки. Подготовьте новый черновик.")
+
+def _check_ad_price_copy(prepared: dict[str, Any], snapshot: dict[str, Any]) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    _check_prepared_copy_price(prepared)
+    if any(prepared.get(key) != snapshot.get(key) for key in ("ad_title", "ad_text")):
+        raise CampaignBlocked("Текст с ценой изменён вне заявки. Подготовьте новый черновик.")
+
+
+def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapshot: dict[str, Any]) -> None:
+    _check_attached_image_price(account, campaign_id, ad_id, snapshot.get("image_hash"))
+    for expected_ad, prepared in _verified_price_copy(account, campaign_id):
+        if expected_ad == ad_id:
+            _check_ad_price_copy(prepared, snapshot)
+
+
+def _check_resume_tariffs(adapter: Any, campaign_id: int) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    copy = _verified_price_copy(adapter.account, campaign_id)
+    images = []
+    for row in _verified_creative_attachments(adapter.account, campaign_id):
+        evidence = _attachment_recovery_evidence(row["evidence_json"])
+        ad_id, image_hash = evidence.get("ad_id"), evidence.get("image_hash")
+        if evidence.get("campaign_id") == campaign_id and type(ad_id) is int and ad_id > 0 and isinstance(image_hash, str):
+            reference = json.loads(row["payload_json"]).get("rendered_image")
+            images.append((ad_id, image_hash, reference))
+    priced_images = {ad_id for ad_id, _, reference in images
+                     if reference is not None and (not isinstance(reference, dict) or reference.get("price") is not None)}
+    priced_ads = {ad_id for ad_id, _ in copy} | priced_images
+    if not priced_ads:
+        return  # The bot does not claim to verify manually authored prices.
+    if len(priced_ads) != 1:
+        raise CampaignBlocked("В кампании несколько объявлений с тарифом. Нужна ручная сверка.")
+    ad_id = next(iter(priced_ads))
+    try:
+        snapshot = adapter.resumable_advertised_copy(campaign_id, ad_id)
+    except CampaignUnconfirmed as exc:
+        raise CampaignBlocked("Не удалось проверить цену объявления. Возобновления не было.") from exc
+    for _, prepared in copy:
+        _check_ad_price_copy(prepared, snapshot)
+    if ad_id in priced_images:
+        for image_ad, image_hash, reference in images:
+            if image_ad == ad_id and image_hash == snapshot["image_hash"]:
+                _require_current_render_price(reference)
+                break
+        else:
+            raise CampaignBlocked("Макет изменён вне согласованной заявки. Подготовьте новый черновик.")
 
 
 def _require_current_render_price(reference: object) -> None:
@@ -1079,6 +1128,8 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
                 _check_monthly_spend_before_write(
                     request["action_type"], payload, adapter, month_threshold, request_id=request_id, campaign_id=campaign_id,
                 )
+                if request["action_type"] == "campaign_resume":
+                    _check_resume_tariffs(adapter, campaign_id)
                 authorize()
                 if os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold:
                     raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")

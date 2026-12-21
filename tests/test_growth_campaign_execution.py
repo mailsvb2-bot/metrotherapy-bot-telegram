@@ -621,7 +621,7 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price"])
+@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price", "price_resume_current", "price_resume_changed", "price_resume_edited"])
 async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
     from handlers import admin_inline
 
@@ -644,7 +644,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     def provider(url, *, json, **args):
         method, params = json["method"], json["params"]
         if url.endswith("/campaigns"):
-            assert method == "get"
+            assert method == "get" or (method == "resume" and case.startswith("price_resume_"))
             return http(url, json=json, **args)
         resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[url.rsplit("/", 1)[-1]]
         calls.append((resource, method))
@@ -787,6 +787,29 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
             gateway.execute_campaign_change(request_id=launch["id"], actor=1)
         assert state["State"] == "OFF" and stages["Ads"][0]["Status"] == "DRAFT"
         assert ("Ads", "moderate") not in calls
+
+
+    if case.startswith("price_resume_"):
+        state.update(State="SUSPENDED", Status="ACCEPTED", StatusPayment="ALLOWED")
+        ad = stages["Ads"][0]
+        ad["Status"] = "ACCEPTED"
+        candidate = gateway.preview_campaign_control(actor=1, action="campaign_resume", campaign_id=765)
+        resume = _approve(gateway.create_campaign_change(
+            action="campaign_resume", campaign_id=765, actor=1,
+            previous_weekly_minor=50000, weekly_budget_minor=50000, reviewed_control=candidate,
+        ))
+        if case == "price_resume_changed":
+            assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+            with pytest.raises(direct.CampaignBlocked, match="Тариф в тексте изменился"):
+                gateway.preview_campaign_control(actor=1, action="campaign_resume", campaign_id=765)
+        elif case == "price_resume_edited":
+            ad["ResponsiveAd"]["Texts"] = [{"Text": "Старая цена вручную"}]
+        result = gateway.execute_campaign_change(request_id=resume["id"], actor=1)
+        if case == "price_resume_current":
+            assert result["status"] == "verified" and calls.count("resume") == 1
+        else:
+            assert result["status"] == "blocked" and "resume" not in calls
+            assert state["State"] == "SUSPENDED"
 
 
 def test_ad_draft_declines_worldwide_targeting_and_landing_switch(test_provider, monkeypatch):
@@ -2648,7 +2671,7 @@ async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_na
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("price_change", ["none", "approval", "moderation"])
+@pytest.mark.parametrize("price_change", ["none", "approval", "moderation", "resume_current", "resume_changed", "resume_replaced"])
 async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
     test_provider, monkeypatch, tmp_path, price_change,
 ):
@@ -2713,7 +2736,7 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
         if op != "get":
             writes.append(op)
         if url.endswith("/campaigns"):
-            if json["params"]["FieldNames"] == ["Id", "Name"]:
+            if json["params"].get("FieldNames") == ["Id", "Name"]:
                 data = {"Campaigns": [campaign]}
             else:
                 return original(url, json=json, **kwargs)
@@ -2733,7 +2756,7 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
             data = {"UpdateResults": [{"Id": 27}]}
         else:
             assert op == "get" and url.endswith("/ads")
-            data = {"Ads": [{"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+            data = {"Ads": [{"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": campaign["Status"],
                               "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": responsive}]}
         return SimpleNamespace(status_code=200, json=lambda: {"result": data})
 
@@ -2788,3 +2811,21 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
         with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
             gateway.execute_campaign_change(request_id=launch["id"], actor=1)
         assert writes == ["add", "update"]
+
+
+    if price_change.startswith("resume_"):
+        campaign.update(State="SUSPENDED", Status="ACCEPTED", StatusPayment="ALLOWED")
+        candidate = gateway.preview_campaign_control(actor=1, action="campaign_resume", campaign_id=765)
+        resume = _approve(gateway.create_campaign_change(
+            action="campaign_resume", campaign_id=765, actor=1,
+            previous_weekly_minor=50000, weekly_budget_minor=50000, reviewed_control=candidate,
+        ))
+        if price_change == "resume_changed":
+            edit_tariff()
+        elif price_change == "resume_replaced":
+            responsive["AdImages"] = {"Items": [{"ImageHash": "unverified-price-pack"}]}
+        outcome = gateway.execute_campaign_change(request_id=resume["id"], actor=1)
+        if price_change == "resume_current":
+            assert outcome["status"] == "verified" and writes == ["add", "update", "resume"]
+        else:
+            assert outcome["status"] == "blocked" and writes == ["add", "update"] and campaign["State"] == "SUSPENDED"
