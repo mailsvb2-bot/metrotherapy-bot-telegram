@@ -250,14 +250,15 @@ async def test_callback_retry_cannot_acknowledge_uncommitted_start(monkeypatch, 
             return await client.post(f"/webhooks/{platform}", json=vk if platform == "vk" else max_update,
                                      headers={"X-Max-Bot-Api-Secret": "fixture-secret"})
 
-        first = asyncio.create_task(submit())
-        try:
-            assert await asyncio.to_thread(claimed.wait, 5)
-            duplicate = await submit()
-            assert duplicate.status == 503
-        finally:
-            release.set()
-            response = await first
+        async def submit_overlap():
+            try:
+                assert await asyncio.to_thread(claimed.wait, 5)
+                return await submit()
+            finally:
+                release.set()
+
+        response, duplicate = await asyncio.gather(submit(), submit_overlap())
+        assert duplicate.status == 503
         assert response.status == 503
         assert (await submit()).status == 200
         assert (await submit()).status == 200
