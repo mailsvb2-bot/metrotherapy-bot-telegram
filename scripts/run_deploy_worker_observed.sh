@@ -140,7 +140,7 @@ publish_deploy_failure_result() {
 
   matched="$(printf '%s\n' "$segment" | grep -E '^IMMUTABLE_DEPLOY_FAILED command=mandatory live messenger and device evidence for [0-9a-f]{40} code=[0-9]+$' | tail -1 || true)"
   if [ -n "$matched" ]; then
-    stage="live_e2e_gate_blocked"
+    stage="messenger_gate_blocked"
     gate_substage="unknown"
     gate_reason="unknown"
     local live_marker=""
@@ -216,14 +216,14 @@ publish_deploy_failure_result() {
   case "$bounded_code" in ''|*[!0-9]*) bounded_code="$inner_code" ;; esac
   case "$inner_code" in ''|*[!0-9]*) inner_code="1" ;; esac
 
-  if [ "$stage" = "production_gate_failed" ] || [ "$stage" = "live_e2e_gate_blocked" ]; then
+  if [ "$stage" = "production_gate_failed" ] || [ "$stage" = "messenger_gate_blocked" ]; then
     message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage gate_substage=$gate_substage gate_reason=$gate_reason code=$bounded_code worker_code=$inner_code"
   else
     message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage code=$bounded_code worker_code=$inner_code"
   fi
 
   # Preserve the local status even if the GitHub audit push cannot be published.
-  if [ "$stage" = "live_e2e_gate_blocked" ]; then
+  if [ "$stage" = "messenger_gate_blocked" ]; then
     printf '=== %s ===\n' "$message" >> "$LOG_FILE"
   fi
 
@@ -234,7 +234,7 @@ publish_deploy_failure_result() {
     if [ -z "$parent_sha" ] || [ -z "$tree_sha" ]; then sleep "$attempt"; continue; fi
     result_sha="$(printf '%s\n' "$message" | git -C "$APP_DIR" -c user.name="Metrotherapy Deploy Failure Audit" -c user.email="deploy-failure-audit@metrotherapy.local" commit-tree "$tree_sha" -p "$parent_sha" -F - 2>/dev/null || true)"
     if [ -n "$result_sha" ] && git -C "$APP_DIR" push origin "$result_sha:refs/heads/main" >/dev/null 2>&1; then
-      if [ "$stage" != "live_e2e_gate_blocked" ]; then
+      if [ "$stage" != "messenger_gate_blocked" ]; then
         printf '=== %s ===\n' "$message" >> "$LOG_FILE"
       fi
       return 0

@@ -112,7 +112,7 @@ def test_audio_evidence_requires_attachment_not_text_only() -> None:
         ("provider-secret-status", "provider-secret-conclusion", "workflow_not_green"),
     ],
 )
-def test_live_gate_distinguishes_queue_from_cancellation_without_echoing_api(
+def test_messenger_gate_distinguishes_queue_from_cancellation_without_echoing_api(
     status, conclusion, reason
 ) -> None:
     module = _module()

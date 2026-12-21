@@ -396,7 +396,7 @@ def test_webhook_exposes_only_secret_safe_deploy_observability() -> None:
         (None, False, None),
     ],
 )
-def test_live_gate_result_reaches_webhook_without_raw_logs(
+def test_messenger_gate_result_reaches_webhook_without_raw_logs(
     tmp_path, monkeypatch, latest_marker, should_classify, expected_reason
 ) -> None:
     remote, app = tmp_path / "remote.git", tmp_path / "app"
@@ -448,9 +448,9 @@ def test_live_gate_result_reaches_webhook_without_raw_logs(
     (code, body), = responses
     assert code == 200
     if should_classify:
-        assert "stage=live_e2e_gate_blocked" in audit
+        assert "stage=messenger_gate_blocked" in audit
         assert f"gate_reason={expected_reason}" in audit
-        assert status["stage"] == "live_e2e_gate_blocked"
+        assert status["stage"] == "messenger_gate_blocked"
         assert status["live_reason"] == expected_reason
         assert status["code"] == "1"
         assert f"deploy_live_reason={expected_reason}".encode() in body
