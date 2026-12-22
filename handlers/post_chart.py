@@ -47,12 +47,11 @@ async def post_score_chart(cb: CallbackQuery) -> None:
     except (TypeError, ValueError, IndexError):
         return
 
-    session = await asyncio.to_thread(get_session, session_id)
-    if session is None:
-        await message.answer("⚠️ Не нашёл сессию для построения графика.", reply_markup=kb_menu_only())
-        return
-
     user_id = int(cb.from_user.id)
+    session = await asyncio.to_thread(get_session, session_id)
+    if session is None or int(session.user_id) != user_id:
+        await message.answer("⚠️ Не нашёл вашу сессию для построения графика.", reply_markup=kb_menu_only())
+        return
     chart_path = await asyncio.to_thread(build_vk_mood_progress_chart_path, user_id)
     if chart_path is None:
         await message.answer(

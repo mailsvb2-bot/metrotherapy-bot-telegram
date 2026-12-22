@@ -184,6 +184,17 @@ def _chart_cache_fingerprint(records: list[dict[str, Any]]) -> str:
 def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> Path | None:
     """Build VK/MAX mood chart with data-aware cache and selected period."""
     period = _progress_period(period)
+    first_day, end_day = "", ""
+    if period != "all":
+        try:
+            today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date()
+        except (ValueError, KeyError):
+            today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        target_day = today if period == "today" else today - timedelta(days=1)
+        # Filter before the bounded history window, using the user/day index.
+        # A busy day must not hide yesterday's actual ratings.
+        first_day, end_day = target_day.isoformat(), (target_day + timedelta(days=1)).isoformat()
+
     with get_db_ro() as conn:
         rows = conn.execute(
             """
@@ -191,22 +202,15 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
             FROM mood_sessions
             WHERE user_id=?
               AND (pre_score IS NOT NULL OR post_score IS NOT NULL)
+              AND (? = 1 OR (day >= ? AND day < ?))
             ORDER BY id DESC
             LIMIT 80
             """,
-            (int(user_id),),
+            (int(user_id), int(period == "all"), first_day, end_day),
         ).fetchall()
 
-    # Select the newest bounded window in SQL, then restore chronological order
-    # for labels and plots. This keeps cache keys moving after the 80th session.
+    # Bound the selected period, then restore chronological order.
     records = [dict(row) for row in reversed(rows)]
-    if period != "all":
-        try:
-            today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date()
-        except (ValueError, KeyError):
-            today = datetime.now(ZoneInfo("Europe/Moscow")).date()
-        target_day = today if period == "today" else today - timedelta(days=1)
-        records = [row for row in records if str(row.get("day") or "")[:10] == target_day.isoformat()]
     if not records:
         return None
 
