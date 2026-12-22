@@ -50,6 +50,11 @@ def _vk_link(payload: str) -> str:
     group_id = _strip(settings.VK_GROUP_ID)
     if not group_id:
         return ''
+    if payload.startswith("acq_") and group_id.isdecimal():
+        # VK callback messages expose ref/ref_source, not Telegram's start.
+        return f'https://vk.me/club{group_id}?' + urllib.parse.urlencode({
+            'ref': payload, 'ref_source': 'metrotherapy',
+        })
     return f'https://vk.com/im?sel=-{group_id}&start={urllib.parse.quote(payload)}'
 
 

@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from services import growth_conversion_hub
+from services.migrations.growth_measurement_ticket_v1 import apply as apply_measurement_ticket
 
 
 class _DbCtx:
@@ -42,6 +43,7 @@ def test_conversion_report_reads_only_local_aggregates(tmp_path, monkeypatch):
     path = tmp_path / "aggregate_conversions.db"
     with _DbCtx(path) as conn:
         apply(conn)
+        apply_measurement_ticket(conn)
         conn.executemany(
             """INSERT INTO growth_conversion_outbox(
                 conversion_type, user_id, amount_minor, external_event_id, idempotency_key,
@@ -81,6 +83,7 @@ def test_today_report_accepts_legacy_space_and_iso_utc_timestamps(tmp_path, monk
     today = datetime.now(timezone.utc).date().isoformat()
     with _DbCtx(path) as conn:
         apply(conn)
+        apply_measurement_ticket(conn)
         for key, stamp in (("space", today+" 00:01:00"), ("iso", today+"T00:02:00+00:00"), ("old","2000-01-01 09:00:00")):
             conn.execute("INSERT INTO growth_conversion_outbox(conversion_type,source_platform,idempotency_key,created_at) VALUES('payment_success','yookassa',?,?)", (key,stamp))
     monkeypatch.setattr(growth_conversion_hub, "db", lambda: _DbCtx(path))

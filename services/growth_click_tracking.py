@@ -49,6 +49,10 @@ def build_choice_path(payload: Any, platform: str) -> str:
 def entry_payload_without_measurement(payload: Any) -> str:
     """Keep functional referrals, gifts and device hand-offs, but not campaign data."""
     token = clean_click_payload(payload)
+    if re.fullmatch(r"ad_[1-9][0-9]{0,17}", token):
+        # Carry only an explicit untracked entry marker. It resets prior
+        # campaign consent without revealing which advertisement was opened.
+        return "acq_none"
     return token if re.fullmatch(r"(?:ref|gift|bridge)_[A-Za-z0-9_-]{1,57}", token) else ""
 
 
@@ -83,7 +87,8 @@ def render_messenger_choice_html(payload: Any, *, allow_measurement: bool = Fals
     notice = (
         "<p>Если выберете кнопку с учётом перехода, Метротерапия запишет источник "
         "и выбранный мессенджер, а бот сможет связать вход с этой ссылкой. "
-        "Мы не отправляем эти сведения рекламной площадке. Без учёта доступны те же практики.</p>"
+        "Мы не отправляем эти сведения рекламной площадке. Ссылка для учёта действует 20 минут; "
+        "без учёта доступны те же практики.</p>"
         if allow_measurement else ""
     )
     return (
@@ -145,3 +150,113 @@ def record_messenger_choice(
         meta["measurement_scope"] = "first_party_link_v1"
     log_runtime_event(0, event_type="messenger_choice", payload=meta, source="growth_redirect")
     return meta
+
+# A user may enter via any messenger or forward a link. A public campaign ID
+# is not proof of consent. Only the single-use token issued after a validated
+# first-party measurement POST can authorize a verified campaign attribution.
+_TICKET_PREFIX = "acq_"
+_TICKET_PATTERN = re.compile(r"acq_[A-Za-z0-9_-]{32}")
+_TICKET_TTL_SECONDS = 20 * 60
+
+
+def is_measurement_ticket(payload: Any) -> bool:
+    return _TICKET_PATTERN.fullmatch(str(payload or "").strip()) is not None
+
+
+def _ticket_hash(token: str) -> str:
+    from hashlib import sha256
+
+    return sha256(token.encode("ascii")).hexdigest()
+
+
+def prune_measurement_tickets(*, conn=None, now_epoch: int | None = None) -> int:
+    from time import time
+    from services.db import db
+    from services.migrations._helpers import table_exists
+
+    if conn is None:
+        with db() as managed:
+            return prune_measurement_tickets(conn=managed, now_epoch=now_epoch)
+    if not table_exists(conn, "growth_measurement_tickets"):
+        return 0
+    now = int(time()) if now_epoch is None else int(now_epoch)
+    return max(0, conn.execute("""DELETE FROM growth_measurement_tickets WHERE token_hash IN
+        (SELECT token_hash FROM growth_measurement_tickets WHERE expires_at<=? ORDER BY expires_at LIMIT 5000)""",
+        (now,)).rowcount)
+
+
+def issue_measurement_ticket(payload: str, *, platform: str, now_epoch: int | None = None) -> str:
+    import json
+    from secrets import token_urlsafe
+    from time import time
+    from services.db import db, tx
+
+    if not re.fullmatch(r"ad_[1-9][0-9]{0,17}", payload) or platform not in _PLATFORM_ORDER:
+        return ""
+    now = int(time()) if now_epoch is None else int(now_epoch)
+    token = _TICKET_PREFIX + token_urlsafe(24)
+    with db() as conn, tx(conn):
+        attribution = resolve_ad_link_payload(payload, conn=conn)
+        if not attribution:
+            return ""
+        meta = {**attribution, "payload": payload, "measurement_scope": "first_party_link_v2"}
+        prune_measurement_tickets(conn=conn, now_epoch=now)
+        conn.execute(
+            "INSERT INTO growth_measurement_tickets(token_hash,platform,attribution_json,expires_at) VALUES(?,?,?,?)",
+            (_ticket_hash(token), platform, json.dumps(meta, ensure_ascii=False), now + _TICKET_TTL_SECONDS),
+        )
+        log_runtime_event(0, event_type="ad_click_redirect",
+                          payload={**meta, "click_event": "ad_click_redirect", "redirect_target": "messenger_choice"},
+                          source="growth_redirect", conn=conn, strict=True)
+        log_runtime_event(0, event_type="messenger_choice",
+                          payload={**meta, "messenger": platform, "choice_event": "messenger_choice"},
+                          source="growth_redirect", conn=conn, strict=True)
+    return token
+
+
+def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_epoch: int | None = None) -> bool:
+    """Consume once and attach the canonical user's entry event atomically."""
+    import json
+    from time import time
+    from services.db import db, tx
+
+    if not is_measurement_ticket(token) or int(user_id) <= 0 or platform not in _PLATFORM_ORDER:
+        return False
+    now = int(time()) if now_epoch is None else int(now_epoch)
+    receipt = "growth-measurement:" + _ticket_hash(token)
+    with db() as conn, tx(conn):
+        row = conn.execute(
+            """DELETE FROM growth_measurement_tickets
+               WHERE token_hash=? AND platform=? AND expires_at>?
+               RETURNING attribution_json""",
+            (_ticket_hash(token), platform, now),
+        ).fetchone()
+        if row is None:
+            # A duplicate from the same canonical account is not a second
+            # start and must not overwrite the original attribution. A
+            # different account cannot inherit the already-spent capability.
+            return conn.execute(
+                "SELECT 1 FROM events WHERE user_id=? AND name='funnel_start_command' AND source=? AND correlation_id=? LIMIT 1",
+                (int(user_id), platform, receipt),
+            ).fetchone() is not None
+        metadata = json.loads(row[0])
+        if not isinstance(metadata, dict) or metadata.get("measurement_scope") != "first_party_link_v2":
+            raise ValueError("invalid_measurement_ticket")
+        log_runtime_event(int(user_id), event_type="funnel_start_command", source=platform,
+                          payload={**metadata, "platform": platform}, correlation_id=receipt, conn=conn, strict=True)
+    return True
+
+
+def record_measured_start_safe(user_id: int | None, *, platform: str, payload: str) -> bool:
+    """A ticket is never logged verbatim, even when expired, forged or consumed."""
+    if not str(payload or "").casefold().startswith(_TICKET_PREFIX):
+        return False
+    try:
+        if user_id and redeem_measurement_ticket(int(user_id), platform=platform, token=payload):
+            return True
+    except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
+        # Attribution is optional; failed measurement never blocks the menu.
+        pass
+    if user_id:
+        log_runtime_event(int(user_id), event_type="funnel_start_command", payload={"platform": platform}, source=platform)
+    return True

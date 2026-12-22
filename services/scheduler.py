@@ -357,8 +357,10 @@ async def _run_growth_conversion_bridge_tick() -> None:
 
 async def _run_event_retention_tick() -> None:
     from services.event_retention import prune_technical_events
+    from services.growth_click_tracking import prune_measurement_tickets
 
     result = await asyncio.to_thread(prune_technical_events)
+    await asyncio.to_thread(prune_measurement_tickets)
     if result.total_deleted:
         log.info(
             "Event retention tick deleted=%s expired=%s capped=%s",

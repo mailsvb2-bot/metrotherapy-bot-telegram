@@ -22,6 +22,7 @@ from runtime.messenger_payloads import (
 from runtime.messenger_demo_prewarm import prewarm_selected_demo_media
 from runtime.messenger_senders import MessengerTransportError, VkBotSender
 from services.acquisition_attribution import start_attribution_meta
+from services.growth_click_tracking import record_measured_start_safe
 from services.bg import tm
 from services.events import log_event, log_runtime_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
@@ -95,7 +96,7 @@ def _vk_secret_ok(payload: dict) -> bool:
 
 def _is_acquisition_start_payload(raw: str) -> bool:
     lowered = str(raw or "").strip().casefold()
-    if lowered == "site":
+    if lowered == "site" or lowered.startswith("acq_"):
         return True
     if lowered.startswith("ad_") and lowered[3:].isdigit():
         return True
@@ -123,6 +124,8 @@ def _log_acquisition_start_if_needed(user_id: int, *, platform: str, normalized_
         return
     payload = raw.split(maxsplit=1)[1].strip()
     if not _is_acquisition_start_payload(payload):
+        return
+    if record_measured_start_safe(user_id, platform=platform, payload=payload):
         return
     meta = start_attribution_meta(payload)
     meta["platform"] = platform
@@ -313,9 +316,13 @@ def _process_and_persist(
                 first_name=extracted["first_name"],
             )
             action = classify_messenger_action(normalized_text)
-            _log_acquisition_start_if_needed(
-                int(canonical_user_id), platform=platform, normalized_text=normalized_text
-            )
+            measurement_ref = str(extracted.get("measurement_ref") or "")
+            if not (measurement_ref and record_measured_start_safe(
+                int(canonical_user_id), platform=platform, payload=measurement_ref
+            )):
+                _log_acquisition_start_if_needed(
+                    int(canonical_user_id), platform=platform, normalized_text=normalized_text
+                )
 
         log.info(
             "%s %s processed: canonical_user_id=%s action=%s replies=%s",

@@ -67,10 +67,8 @@ async def test_growth_choice_http_handlers_do_not_track_reads_and_require_explic
     calls: list[tuple[str, str]] = []
     monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
     monkeypatch.setattr(health_server, "has_registered_ad_payload", lambda payload: payload == "ad_47")
-    monkeypatch.setattr(health_server, "record_choice_landing", lambda payload, **_kwargs: calls.append(("landing", payload)))
-    monkeypatch.setattr(
-        health_server, "record_messenger_choice", lambda payload, platform, **_kwargs: calls.append((platform, payload)),
-    )
+    receipt = "acq_" + "a" * 32
+    monkeypatch.setattr(health_server, "issue_measurement_ticket", lambda payload, platform: calls.append((platform, payload)) or receipt)
     app = web.Application()
     messenger_webhooks._register_growth_routes(app)
     form = b"measurement=allow"
@@ -109,9 +107,9 @@ async def test_growth_choice_http_handlers_do_not_track_reads_and_require_explic
         assert calls == []
         allowed = await client.post("/pay/r/ad_47/max?yclid=provider-click-sample", headers=headers(),
                                     data=form, allow_redirects=False)
-        assert allowed.status == 303 and allowed.headers["Location"] == "https://max.ru/metrotherapy?start=ad_47"
+        assert allowed.status == 303 and allowed.headers["Location"] == f"https://max.ru/metrotherapy?start={receipt}"
         assert allowed.headers["Referrer-Policy"] == "no-referrer"
-        assert calls == [("landing", "ad_47"), ("max", "ad_47")]
+        assert calls == [("max", "ad_47")]
 
     # Consent is one-shot: no cookie or durable IP/user-agent identity.
     assert "Set-Cookie" not in allowed.headers
@@ -144,13 +142,16 @@ async def test_registered_consent_records_only_first_party_events(monkeypatch, m
         response = await client.post(f"/pay/r/{token}/telegram?yclid=example",
                                      headers={"Origin": "https://metrotherapy.ru", "Referer": "https://referer.invalid"},
                                      data={"measurement": "allow"}, allow_redirects=False)
-        assert response.status == 303 and token in response.headers["Location"]
+        assert response.status == 303 and token not in response.headers["Location"]
+        receipt = response.headers["Location"].split("start=", 1)[1]
+        assert growth_click_tracking.is_measurement_ticket(receipt)
     rows = saved_events()
     assert [(row["user_id"], row["name"]) for row in rows] == [(0, "ad_click_redirect"), (0, "messenger_choice")]
     for item in rows:
         meta = json.loads(item["meta"])
         assert meta["campaign"] == "privacy_consent_e2e"
-        assert meta["measurement_scope"] == "first_party_link_v1"
+        assert meta["measurement_scope"] == "first_party_link_v2"
+        assert receipt not in item["meta"]
         assert not ({"yclid", "referer", "user_agent", "click_id"} & meta.keys())
 
 
@@ -164,14 +165,14 @@ async def test_opt_in_analytics_outage_does_not_block_messenger(monkeypatch, mes
     def offline(*_args, **_kwargs):
         raise OSError("analytics unavailable")
 
-    monkeypatch.setattr(health_server, "record_choice_landing", offline)
-    monkeypatch.setattr(health_server, "record_messenger_choice", offline)
+    monkeypatch.setattr(health_server, "issue_measurement_ticket", offline)
     app = web.Application()
     messenger_webhooks._register_growth_routes(app)
     async with TestClient(TestServer(app)) as client:
         response = await client.post("/pay/r/ad_47/vk", headers={"Origin": "https://metrotherapy.ru"},
                                      data={"measurement": "allow"}, allow_redirects=False)
-        assert response.status == 303 and response.headers["Location"].startswith("https://vk.com/")
+        assert response.status == 303 and response.headers["Location"].startswith("https://vk.me/")
+        assert "ad_47" not in response.headers["Location"] and "ref=acq_none" in response.headers["Location"]
 
 
 def test_registered_campaign_and_canonical_https_origin(monkeypatch: pytest.MonkeyPatch) -> None:

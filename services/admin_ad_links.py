@@ -135,26 +135,21 @@ def _short_start_payload(link_id: int) -> str:
     return f"ad_{int(link_id)}"
 
 
-def resolve_ad_link_payload(payload: str) -> dict[str, str] | None:
-    """Resolve a compact Telegram start payload back to stored attribution metadata."""
-
+def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[str, str] | None:
+    """Resolve a compact ad payload; an existing transaction can bind measurement evidence."""
     match = _SHORT_PAYLOAD_RE.fullmatch(str(payload or "").strip())
-    if match is None:
+    if match is None or len(match.group(1)) > 18:
         return None
-    link_id = int(match.group(1))
-    with db() as conn:
+    if conn is None:
         try:
-            row = conn.execute(
-                """
-                SELECT source, campaign, creative, ad_spend
-                FROM admin_ad_links
-                WHERE id=?
-                LIMIT 1
-                """.strip(),
-                (link_id,),
-            ).fetchone()
+            with db() as managed:
+                return resolve_ad_link_payload(payload, conn=managed)
         except sqlite3.Error:
             return None
+    row = conn.execute(
+        "SELECT source,campaign,creative,ad_spend FROM admin_ad_links WHERE id=? LIMIT 1",
+        (int(match.group(1)),),
+    ).fetchone()
     item = _rowdict(row)
     if not item:
         return None
