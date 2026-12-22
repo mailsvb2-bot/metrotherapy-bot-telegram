@@ -204,3 +204,78 @@ def test_unavailable_start_attribution_does_not_block_local_count_or_enable_deli
         ).fetchone()
     assert json.loads(row["attribution_json"]) == {}
     assert row["target_provider"] == "none" and row["dispatch_allowed"] == 0
+
+
+
+def test_v2_bridge_backfills_native_demo_and_tariffs_once_without_paid_audio(tmp_path, monkeypatch):
+    path = tmp_path / "native_bridge.db"
+    _prepare(path)
+    monkeypatch.setattr(bridge, "db", lambda: _fake_db(path))
+    monkeypatch.setattr(growth_conversion_hub, "db", lambda: _fake_db(path))
+    with _fake_db(path) as conn:
+        conn.execute("ALTER TABLE events ADD COLUMN source TEXT")
+        _insert_event(conn, user_id=42, name="funnel_start_command", meta={"source":"vk_post","campaign":"spring", "creative":"short", "payload":"private"})
+        legacy_id = _insert_event(conn, user_id=42, name="demo_ack")
+        growth_conversion_hub.enqueue_conversion_dry_run_tx(conn, conversion_type="demo_ack", source_platform="telegram",
+            source_event="demo_ack", external_event_id=f"events:{legacy_id}", user_id=42)
+        valid_id = _insert_event(conn, user_id=42, name="audio_listened", meta={"sequence_key":"demo","source":"manual_confirmed","title":"private"})
+        invalid_id = _insert_event(conn, user_id=42, name="audio_listened", meta={"sequence_key":"full","source":"manual_confirmed"})
+        tariff_id = _insert_event(conn, user_id=42, name="sub_menu_open", meta={"surface":"package_checkout"})
+        conn.execute("UPDATE events SET source='vk' WHERE id IN (?,?)",(valid_id,invalid_id))
+        conn.execute("UPDATE events SET source='max' WHERE id=?",(tariff_id,))
+        conn.execute("INSERT INTO growth_conversion_bridge_state(bridge_name,last_event_id) VALUES('events_to_growth_conversions_v1',?)",(tariff_id,))
+    result = bridge.run_event_conversion_bridge_once()
+    assert result.inserted == 2 and result.duplicates == 1 and result.last_event_id == tariff_id
+    later = bridge.run_event_conversion_bridge_once()
+    assert later.processed == 0
+    with _fake_db(path) as conn:
+        rows = [dict(row) for row in conn.execute("SELECT source_platform, conversion_type, external_event_id, attribution_json, payload_json, created_at, dispatch_allowed FROM growth_conversion_outbox ORDER BY id")]
+    assert [(r["source_platform"],r["conversion_type"]) for r in rows] == [("telegram","demo_ack"),("vk","demo_ack"),("max","tariff_open")]
+    assert rows[1]["created_at"] == "2026-07-10T10:00:00+00:00"
+    assert all(r["dispatch_allowed"] == 0 for r in rows)
+    assert json.loads(rows[1]["attribution_json"]) == {"source":"vk_post","campaign":"spring","creative":"short"}
+    assert "private" not in rows[1]["payload_json"] and "private" not in rows[1]["attribution_json"]
+    report = growth_conversion_hub.build_conversion_hub_report("all")
+    assert "VK: 1 / 0" in report and "MAX: 0 / 1" in report
+    assert growth_conversion_hub.conversion_hub_snapshot("today")["counts"].get("tariff_open",0) == 0
+
+
+
+def test_bridge_does_not_invent_platform_date_or_demo_receipt(tmp_path, monkeypatch):
+    path = tmp_path / "unknown_native_events.db"
+    _prepare(path)
+    monkeypatch.setattr(bridge,"db",lambda: _fake_db(path))
+    monkeypatch.setattr(growth_conversion_hub,"db",lambda: _fake_db(path))
+    assert map_event_to_conversion({"id":0,"name":"audio_listened"}) is None
+    with _fake_db(path) as conn:
+        conn.execute("ALTER TABLE events ADD COLUMN source TEXT")
+        event_id = _insert_event(conn,user_id=42,name="audio_listened",meta={"sequence_key":"demo","source":"manual_confirmed"})
+        _insert_event(conn,user_id=42,name="audio_listened",meta={"sequence_key":"demo","source":"sent"})
+        bad_date = _insert_event(conn,user_id=42,name="sub_menu_open")
+        conn.execute("UPDATE events SET source='runtime',created_at='not-a-date' WHERE id=?",(bad_date,))
+        conn.execute("UPDATE events SET created_at='2026-07-10 10:00:00' WHERE id=?",(event_id,))
+    result = bridge.run_event_conversion_bridge_once()
+    assert result.processed == 3 and result.inserted == 2 and result.last_event_id == bad_date
+    with _fake_db(path) as conn:
+        rows=[dict(r) for r in conn.execute("SELECT source_platform,created_at,conversion_type FROM growth_conversion_outbox ORDER BY id")]
+    assert rows == [
+        {"source_platform":"unknown","created_at":"2026-07-10T10:00:00+00:00","conversion_type":"demo_ack"},
+        {"source_platform":"unknown","created_at":"","conversion_type":"tariff_open"},
+    ]
+    assert growth_conversion_hub.conversion_hub_snapshot("today")["counts"] == {}
+    assert growth_conversion_hub.conversion_hub_snapshot("all")["messenger_counts"] == {"unknown":{"demo_ack":1,"tariff_open":1}}
+    assert bridge.run_event_conversion_bridge_once().processed == 0
+
+
+
+def test_bridge_partial_migrations_report_precise_optional_blocker(tmp_path, monkeypatch):
+    path = tmp_path / "partial_native_bridge.db"
+    monkeypatch.setattr(bridge,"db",lambda: _fake_db(path))
+    with _fake_db(path) as conn:
+        conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY)")
+    assert "growth_conversion_outbox_schema_not_migrated" in bridge.run_event_conversion_bridge_safe().error
+    with _fake_db(path) as conn:
+        apply_outbox_v1(conn)
+    assert "growth_conversion_bridge_state_schema_not_migrated" in bridge.run_event_conversion_bridge_safe().error
+    with _fake_db(path) as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM growth_conversion_outbox").fetchone()["n"] == 0

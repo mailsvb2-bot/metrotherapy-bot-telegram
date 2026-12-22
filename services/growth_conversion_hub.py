@@ -58,6 +58,22 @@ def ensure_schema(conn: Any) -> None:
         raise RuntimeError("growth_conversion_outbox_schema_not_migrated")
 
 
+def _conversion_time(item: dict[str, Any]) -> str:
+    # First-party bridge backfill keeps the original event day. Provider
+    # purchase evidence is recorded at fulfillment, never at an untrusted
+    # payload date. Old rows are not rewritten.
+    if item["source_event"] in {"audio_listened", "demo_ack", "sub_menu_open"} and item["external_event_id"].startswith("events:"):
+        raw = str(item["payload"].get("event_created_at") or "")
+        try:
+            timestamp = datetime.fromisoformat(raw)
+            return timestamp.replace(tzinfo=timezone.utc).isoformat() if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc).isoformat()
+        except ValueError:
+            # Unknown historical timestamps belong only in the all-time
+            # aggregate, not today's or another invented reporting period.
+            return ""
+    return _utc_now().isoformat()
+
+
 def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueResult:
     ensure_schema(conn)
     cursor = conn.execute(
@@ -65,8 +81,8 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
         INSERT OR IGNORE INTO growth_conversion_outbox(
             conversion_type, source_platform, source_event, external_event_id,
             user_id, amount_minor, currency, attribution_json, payload_json,
-            target_provider, mode, status, dispatch_allowed, idempotency_key
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            target_provider, mode, status, dispatch_allowed, idempotency_key, created_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """.strip(),
         (
             item["conversion_type"],
@@ -83,6 +99,7 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
             item["status"],
             1 if item["dispatch_allowed"] else 0,
             item["idempotency_key"],
+            _conversion_time(item),
         ),
     )
     inserted = int(getattr(cursor, "rowcount", 0) or 0) > 0
@@ -243,8 +260,10 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         where = "WHERE mode='dry_run' AND status='planned' AND dispatch_allowed=0"
         params: list[Any] = []
         if start:
-            where += " AND COALESCE(created_at, '') >= ?"
-            params.append(start)
+            # Legacy SQLite/PostgreSQL defaults used a space separator.
+            # Normalize both forms so today's purchases are never excluded.
+            where += " AND REPLACE(SUBSTR(COALESCE(created_at, ''),1,19),' ','T') >= ?"
+            params.append(start[:19])
         count_rows = conn.execute(
             f"""
             SELECT conversion_type, source_platform, COUNT(*) AS n
@@ -257,6 +276,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
 
     counts: dict[str, int] = {}
     payment_counts: dict[str, dict[str, int]] = {}
+    messenger_counts: dict[str, dict[str, int]] = {}
     for row in count_rows:
         kind = str(row["conversion_type"] if hasattr(row, "keys") else row[0])
         platform = str(row["source_platform"] if hasattr(row, "keys") else row[1])
@@ -264,6 +284,10 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         counts[kind] = counts.get(kind, 0) + count
         if kind in {"payment_success", "gift_paid"}:
             payment_counts.setdefault(platform, {})[kind] = count
+        if kind in {"demo_ack", "tariff_open"}:
+            messenger = platform if platform in {"telegram", "vk", "max"} else "unknown"
+            bucket = messenger_counts.setdefault(messenger, {})
+            bucket[kind] = bucket.get(kind, 0) + count
     return {
         "ok": True,
         "period": normalized_period,
@@ -272,6 +296,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         "total": sum(counts.values()),
         "counts": counts,
         "payment_counts_by_provider": payment_counts,
+        "messenger_counts": messenger_counts,
     }
 
 

@@ -71,3 +71,17 @@ def test_conversion_report_reads_only_local_aggregates(tmp_path, monkeypatch):
     assert "не отправляются в рекламные кабинеты" in text
     assert "dispatch_allowed=False" in text
     assert all(value not in text for value in ("123456789", "98765432", "private-provider-ref"))
+
+
+
+def test_today_report_accepts_legacy_space_and_iso_utc_timestamps(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from services.migrations.growth_conversion_outbox_v1 import apply
+    path = tmp_path / "today_conversions.db"
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _DbCtx(path) as conn:
+        apply(conn)
+        for key, stamp in (("space", today+" 00:01:00"), ("iso", today+"T00:02:00+00:00"), ("old","2000-01-01 09:00:00")):
+            conn.execute("INSERT INTO growth_conversion_outbox(conversion_type,source_platform,idempotency_key,created_at) VALUES('payment_success','yookassa',?,?)", (key,stamp))
+    monkeypatch.setattr(growth_conversion_hub, "db", lambda: _DbCtx(path))
+    assert growth_conversion_hub.conversion_hub_snapshot("today")["counts"] == {"payment_success":2}
