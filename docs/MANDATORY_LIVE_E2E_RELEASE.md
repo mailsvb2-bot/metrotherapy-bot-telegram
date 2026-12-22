@@ -41,7 +41,7 @@ permission to disable the gate or to mark the release healthy.
    xctrace proof, and per-messenger `audio_attachment_locator` using the
    existing locator shape `{"using":"xpath","value":"..."}`. Required mobile
    jobs may **not** substitute command-only proof.
-3. The repository is **private**. Supply a fine-grained GitHub credential
+3. For a **private** repository, supply a fine-grained GitHub credential
    with only **Metadata:read** and **Actions:read** for this repository as
    `METRO_GITHUB_READ_TOKEN` in the protected production environment file
    `/etc/metrotherapy/metrotherapy.env`. Do not commit it, echo it, or add
@@ -65,6 +65,33 @@ device runs just to retry the same source. A changed main release, invalid
 SHA, or missing/failed live evidence blocks the retry. A queued webhook is
 not proof of a successful deployment; confirm the running process SHA and
 live messenger behavior afterwards.
+
+## Recover an obsolete audit queue lease
+
+A workflow can remain pending without any jobs when an older run holds the
+shared concurrency lease. `Production deploy recovery` now contains an
+independent queue-maintenance job on the existing Linux CI runner. It uses
+GitHub's concurrency-group API to identify only workflows ahead of the exact
+material main push. It may request cancellation only for a prior canonical
+same-tree audit commit on main, with no attributed runner or started steps;
+all identities and runner state are rechecked immediately before the request.
+A current material release, a real older material commit, a fork, an active
+client job or incomplete API data is never selected. GitHub cancellation is
+asynchronous; the next check must confirm the new run actually obtained the
+lease. A new runner assignment can race with a cancellation request, so do not
+use this tool to interrupt known running client tests.
+
+For an operator's read-only diagnosis (in an exact main checkout):
+
+```sh
+python3 -m scripts.recover_live_release_queue --main-tip "$(git rev-parse HEAD)"
+```
+
+Only the CI maintenance job has the short-lived `actions: write` token. No
+write credential is added to the production host. No statuses are synthesized,
+no required runner labels are changed, and the canonical release gate still
+requires all six real jobs. An empty queue or successful cancellation does not
+establish device availability or release readiness.
 
 ## Important limitations
 

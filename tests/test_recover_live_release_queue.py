@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import copy
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from scripts import e2e_release_gate as gate
+from scripts import recover_live_release_queue as queue
+
+
+class LiveQueueRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.git('init', '-b', 'main')
+        self.git('config', 'user.email', 'test@example.test')
+        self.git('config', 'user.name', 'test')
+        self.material_old = self.commit('old material', 'old')
+        self.audit = self.commit('[deploy-failure-result] old', None)
+        self.false_audit = self.commit('[deploy-failure-result] changes code', 'new')
+        self.candidate = self.commit('new material', 'newer')
+        self.tip = self.commit('[deploy-failure-result] current', None)
+        self.workflow = 'live-messenger-e2e.yml'
+        self.group = 'live-messenger-e2e'
+        self.current_id = 100
+        self.old_ids = [10, 11, 12, 13, 14, 15, 16]
+        self.runs = {10: self.make_run(10, self.audit, 'queued'), 11: self.make_run(11, self.audit, 'pending', 'schedule'),
+                     12: self.make_run(12, self.audit, 'in_progress'), 13: self.make_run(13, self.material_old, 'pending'),
+                     14: self.make_run(14, self.false_audit, 'pending'), 15: self.make_run(15, self.audit, 'queued'),
+                     16: self.make_run(16, self.audit, 'queued'), 100: self.make_run(100, self.candidate, 'pending')}
+        self.jobs = {10: [self.job(10, self.audit)], 11: [], 12: [self.job(12, self.audit)], 13: [], 14: [],
+                     15: [self.job(15, self.audit, runner=42)], 16: [self.job(16, self.audit, steps=[{'name':'Checkout'}])], 100: []}
+        self.cancelled = []
+        self.calls = []
+        self.main_ref = self.tip
+        self.fail_group = False
+        self.assigned_on_recheck = False
+        self.old_checks = 0
+
+    def git(self, *args):
+        return subprocess.check_output(['git', '-C', str(self.root), *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+    def commit(self, message, data):
+        if data is not None:
+            (self.root / 'file').write_text(data)
+            self.git('add', 'file')
+        self.git('commit', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def make_run(self, run_id, sha, status, event='push'):
+        return dict(id=run_id, head_sha=sha, status=status, event=event, head_branch='main',
+                    path='.github/workflows/'+self.workflow, head_repository={'full_name': gate.REPO})
+
+    def job(self, run_id, sha, runner=0, steps=None):
+        return dict(run_id=run_id, head_sha=sha, status='queued', conclusion=None, runner_id=runner,
+                    runner_name='active' if runner else '', steps=steps or [])
+
+    def fetch(self, path):
+        self.calls.append(path)
+        route = urlsplit(path).path
+        if route.endswith('/git/ref/heads/main'):
+            return {'ref':'refs/heads/main','object':{'type':'commit','sha':self.main_ref}}
+        if 'workflows/mobile-device-live-e2e.yml/runs' in route:
+            return {'total_count':0,'workflow_runs':[]}
+        if 'workflows/' in route:
+            return {'total_count':1,'workflow_runs':[copy.deepcopy(self.runs[self.current_id])]}
+        if '/concurrency_groups/' in route:
+            ids = [i for i in self.old_ids if i not in self.cancelled] + [self.current_id]
+            return {'group_name':self.group,'total_count':len(ids)+int(self.fail_group),
+                    'group_members':[{'run_id':i} for i in ids]}
+        if route.endswith('/jobs'):
+            rid = int(route.split('/')[-2]); jobs=copy.deepcopy(self.jobs[rid])
+            if rid == 10:
+                self.old_checks += 1
+                if self.assigned_on_recheck and self.old_checks > 1:
+                    jobs[0]['runner_id']=42
+            return {'total_count': len(jobs), 'jobs':jobs}
+        if '/runs/' in route:
+            return copy.deepcopy(self.runs[int(route.split('/')[-1])])
+        raise AssertionError(path)
+
+    def test_only_old_never_started_audit_jobs_are_cancelled(self):
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),
+                         [(self.workflow,10),(self.workflow,11)])
+        self.assertEqual(self.cancelled,[10,11])
+
+    def test_dry_run_never_cancels(self):
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch), [(self.workflow,10),(self.workflow,11)])
+        self.assertEqual(self.cancelled,[])
+
+    def test_no_current_material_push_means_no_queue_access(self):
+        self.runs[self.current_id]['head_sha']=self.tip
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),[])
+        self.assertFalse(any('concurrency_groups' in p for p in self.calls))
+
+    def test_never_cancels_a_runner_assigned_after_initial_read(self):
+        self.assigned_on_recheck=True
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),[(self.workflow,11)])
+
+    def test_fail_closed_if_main_advanced_or_group_incomplete(self):
+        self.main_ref='0'*40
+        with self.assertRaisesRegex(gate.LiveReleaseBlocked,'recovery_main_advanced'):
+            queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append)
+        self.main_ref=self.tip; self.fail_group=True
+        with self.assertRaisesRegex(gate.LiveReleaseBlocked,'queue_members_incomplete'):
+            queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append)
+        self.assertEqual(self.cancelled,[])
+
+    def test_preserves_current_run_when_mislabeled_as_old(self):
+        self.old_ids.append(100)
+        with self.assertRaisesRegex(gate.LiveReleaseBlocked,'queue_current_member_missing'):
+            queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append)
+        self.assertEqual(self.cancelled,[])
+
+    def test_cancel_requires_dedicated_token_before_any_post(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"METRO_GITHUB_QUEUE_TOKEN": ""}, clear=False), \
+                patch.object(queue.urllib.request, "build_opener") as transport:
+            with self.assertRaisesRegex(gate.LiveReleaseBlocked, "queue_actions_token_required"):
+                queue._cancel(10)
+            transport.assert_not_called()
+
+    def test_fork_and_wrong_workflow_cannot_be_cancelled(self):
+        self.runs[10]["head_repository"]["full_name"] = "fork/metrotherapy"
+        self.runs[11]["path"] = ".github/workflows/CI.yml"
+        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [])
+
+    def test_keeps_a_newer_material_even_if_same_tree_audit_subject(self):
+        self.runs[10]["head_sha"] = self.tip
+        self.jobs[10] = [self.job(10, self.tip)]
+        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [(self.workflow, 11)])
+
+    def test_gate_workflow_keeps_exact_release_proof(self):
+        workflow = (Path(__file__).resolve().parents[1]/'.github/workflows/production-deploy-recovery.yml').read_text()
+        self.assertIn('actions: write',workflow)
+        self.assertIn('python3 -m scripts.recover_live_release_queue',workflow)
+        self.assertIn('python scripts/e2e_release_gate.py --sha "$candidate" --expected-main-tip "$MAIN_TIP"',workflow)
+        self.assertIn('persist-credentials: false',workflow)
+
+
+if __name__ == '__main__':
+    unittest.main()
