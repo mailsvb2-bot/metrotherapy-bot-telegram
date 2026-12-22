@@ -55,6 +55,7 @@ def test_provider(monkeypatch, tmp_path):
         "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
         "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
         "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
+        "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000",
         "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
     }.items():
         monkeypatch.setenv(k, v)
@@ -64,6 +65,13 @@ def test_provider(monkeypatch, tmp_path):
     monkeypatch.setattr(review, "is_superadmin", lambda uid: uid == 2)
 
     def simulate(url, *, json, **kwargs):
+        # Campaign-specific calls are recorded in ``methods``. The admission
+        # inventory/report uses real adapter parsing against a separate fixture.
+        if url.endswith("/reports"):
+            assert json["params"]["IncludeVAT"] == "YES"
+            return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n765\t0\t0\t0.00\n")
+        if url.endswith("/campaigns") and "States" in json["params"].get("SelectionCriteria", {}):
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [dict(state)]}})
         assert url == "https://api.direct.yandex.com/json/v501/campaigns"
         assert not kwargs["allow_redirects"]
         assert kwargs["headers"]["Client-Login"] == "test-agency"
@@ -355,7 +363,7 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
               "Keyword": "аудио для отдыха", "Bid": 25_000_000}
 
     def fixture(url, *, json, **kwargs):
-        if url.endswith("/campaigns"):
+        if url.endswith(("/campaigns", "/reports")):
             return campaign_call(url, json=json, **kwargs)
         if url.endswith("/keywords"):
             assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"AdGroupIds": [25]}
@@ -675,6 +683,8 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     http = direct.requests.post
 
     def provider(url, *, json, **args):
+        if url.endswith("/reports"):
+            return http(url, json=json, **args)
         method, params = json["method"], json["params"]
         if url.endswith("/campaigns"):
             assert method == "get" or (method == "resume" and case.startswith("price_resume_"))
@@ -1094,7 +1104,7 @@ def test_reconcile_budget_requires_exact_amount_and_account_binding(test_provide
 
     def lost_receipt(url, **kwargs):
         reply = original(url, **kwargs)
-        if kwargs["json"]["method"] == "update":
+        if kwargs["json"].get("method") == "update":
             raise requests.Timeout("mock: response lost after budget update")
         return reply
 
@@ -1585,6 +1595,8 @@ async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_pro
               "Keyword": "аудио для отдыха", "Bid": 25_000_000}
 
     def fixture(url, *, json, **kwargs):
+        if url.endswith("/reports"):
+            return original(url, json=json, **kwargs)
         method = json["method"]
         if url.endswith("/campaigns"):
             if json["params"]["FieldNames"] == ["Id", "Name"]:
@@ -2090,7 +2102,7 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
     action = {"pause": "campaign_pause", "reduce": "budget_change", "increase": "budget_change"}.get(kind, "campaign_resume")
     campaign["State"] = "ON" if kind == "pause" else "SUSPENDED"
     monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {
-        "invalid": "invalid", "increase": "402600", "single_week_only": "100000",
+        "increase": "402600", "single_week_only": "100000",
         "tax_shortfall": "200000",
     }.get(kind, "366000"))
     now = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)
@@ -2119,6 +2131,8 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
         action=action, campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=budget,
     ))
     assert observations == [] and calls == []
+    if kind == "invalid":
+        monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "invalid")
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     if kind in {"pause", "reduce", "invalid"}:
         assert observations == []
@@ -2321,7 +2335,7 @@ async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(te
 
     def fake(url, **kwargs):
         reply = original(url, **kwargs)
-        if kwargs["json"]["method"] == "resume":
+        if kwargs["json"].get("method") == "resume":
             raise requests.Timeout("fixture: acknowledgement lost")
         return reply
 
@@ -2878,6 +2892,8 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
                   "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
 
     def provider(url, *, json, **kwargs):
+        if url.endswith("/reports"):
+            return original(url, json=json, **kwargs)
         op = json["method"]
         if op != "get":
             writes.append(op)
@@ -3636,3 +3652,47 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
     assert "551002" not in text and "growth-measurement:" not in text
     assert not gateway.apply_gateway_snapshot()["latest"]
     assert set(calls) <= {"get", "reports", "ads_get"}
+
+
+@pytest.mark.parametrize("threshold", ["", "-1", "bad"])
+@pytest.mark.parametrize("action,after,expected", [
+    ("campaign_resume", 50000, "blocked"),
+    ("budget_change", 60000, "blocked"),
+    ("budget_change", 45000, "verified"),
+    ("campaign_pause", 0, "verified"),
+])
+def test_spend_increase_requires_explicit_monthly_cap_but_pause_and_reduction_remain_available(test_provider, monkeypatch, threshold, action, after, expected):
+    campaign, calls = test_provider
+    campaign["State"] = "ON" if action == "campaign_pause" else "SUSPENDED"
+    admission = Mock(side_effect=AssertionError("missing/invalid cap or safe decrease must not fetch spend"))
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", admission)
+    row = _approve(gateway.create_campaign_change(action=action, campaign_id=765, actor=1,
+                                                   previous_weekly_minor=50000, weekly_budget_minor=after))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", threshold)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == expected
+    admission.assert_not_called()
+    if expected == "blocked":
+        assert calls == ["get"]
+        assert campaign["State"] == "SUSPENDED"
+        assert "порог" in str(result).lower()
+    elif action == "campaign_pause":
+        assert calls == ["get", "suspend", "get"]
+    else:
+        assert calls == ["get", "update", "get"]
+        assert campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] == 450_000_000
+
+
+@pytest.mark.parametrize("threshold", [None, "invalid"])
+@pytest.mark.parametrize("action,after", [("campaign_resume", 50000), ("budget_change", 60000), ("campaign_launch", 50000)])
+def test_spend_request_rejects_missing_cap_before_ad_review_or_any_provider_call(test_provider, monkeypatch, action, after, threshold):
+    _, calls = test_provider
+    if threshold is None:
+        monkeypatch.delenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", raising=False)
+    else:
+        monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", threshold)
+    with pytest.raises(direct.CampaignBlocked, match="порог"):
+        gateway.create_campaign_change(action=action, campaign_id=765, actor=1,
+                                       previous_weekly_minor=50000, weekly_budget_minor=after, ad_id=27)
+    assert calls == []
+    assert not gateway.apply_gateway_snapshot()["latest"]

@@ -990,6 +990,21 @@ def video_catalog(*, actor: int, campaign_id: int | None = None) -> list[tuple[s
     return result[:10]
 
 
+def _required_monthly_threshold(action: str, payload: dict[str, Any], raw_threshold: str) -> int | None:
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    if action not in {"campaign_launch", "campaign_resume", "budget_change"}:
+        return None
+    if action == "budget_change" and bounded_int(payload.get("weekly_budget_minor")) <= bounded_int(payload.get("previous_weekly_minor")):
+        return None
+    if not raw_threshold:
+        raise CampaignBlocked("Месячный порог расходов не настроен. Запуск, возобновление и повышение бюджета заблокированы; остановка и снижение доступны.")
+    try:
+        return bounded_int(raw_threshold)
+    except CampaignBlocked as exc:
+        raise CampaignBlocked("Некорректный месячный порог. Повышение расходов заблокировано.") from exc
+
+
 def create_campaign_change(
     *, action: str, campaign_id: int, actor: int,
     previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
@@ -1103,6 +1118,7 @@ def create_campaign_change(
             raise CampaignBlocked("Суммы не соответствуют выбранному действию.")
         payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
                        delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
+    _required_monthly_threshold(action, payload, os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip())
     if reviewed_control is not None:
         _require_campaign_control(actor, action)
         actual = adapter.campaign_control_candidate(campaign_id, action)
@@ -1259,21 +1275,14 @@ def _require_no_other_budget_execution(*, request_id: int, account: str) -> None
 def _check_monthly_spend_before_write(
     action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str, *, request_id: int, campaign_id: int,
 ) -> None:
-    """Optional account spend guard. It never replaces a provider-side hard limit."""
+    """Mandatory admission for increased exposure; not a provider-side hard limit."""
     from zoneinfo import ZoneInfo
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, monthly_spend_envelope
 
-    if action not in {"campaign_launch", "campaign_resume", "budget_change"}:
+    threshold = _required_monthly_threshold(action, payload, raw_threshold)
+    if threshold is None:
         return
     budget = bounded_int(payload.get("weekly_budget_minor"))
-    if action == "budget_change" and budget <= bounded_int(payload.get("previous_weekly_minor")):
-        return
-    if not raw_threshold:
-        return
-    try:
-        threshold = bounded_int(raw_threshold)
-    except CampaignBlocked as exc:
-        raise CampaignBlocked("Некорректный месячный порог. Повышение расходов заблокировано.") from exc
     # All operations already hold their existing durable campaign claim.
     # Check before reading the provider: two different campaigns may not
     # both spend the same headroom while their results are still uncertain.
