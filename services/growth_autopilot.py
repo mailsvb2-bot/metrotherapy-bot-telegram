@@ -524,10 +524,17 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     if not match:
         return ["Для сопоставления переходов нужна собственная зарегистрированная ссылка /pay/r/ad_…."]
     payload = match[1]
-    try:
-        attribution = resolve_ad_link_payload(payload)
-    except (OSError, RuntimeError, sqlite3.Error):
-        attribution = None
+    def read_attribution() -> dict[str, str] | None:
+        # A storage I/O failure means the link cannot be established; a
+        # runtime configuration failure must stop the review entirely.
+        try:
+            return resolve_ad_link_payload(payload)
+        except (OSError, sqlite3.Error):
+            return None
+        except RuntimeError as exc:
+            raise CampaignBlocked("Реестр рекламных ссылок недоступен. Откройте отчёт заново.") from exc
+
+    attribution = read_attribution()
     _check_report_scope(staff_id, owner, cabinet)
     if not attribution or build_click_tracking_url(payload) != configured:
         return ["Посадочная ссылка не подтверждена в реестре Метротерапии. Переходы не сопоставлены."]
@@ -548,7 +555,7 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     _check_report_scope(staff_id, owner, cabinet)
     if (getenv("GROWTH_YANDEX_LANDING_URL", "").strip() != configured
             or build_click_tracking_url(payload) != configured
-            or resolve_ad_link_payload(payload) != attribution
+            or read_attribution() != attribution
             or cabinet.report_landing_url(campaign_id) != configured):
         raise CampaignBlocked("Посадочная ссылка изменилась во время проверки. Откройте отчёт заново.")
     _check_report_scope(staff_id, owner, cabinet)

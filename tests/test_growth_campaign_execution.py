@@ -3523,7 +3523,7 @@ def test_original_video_upload_source_checks_staff_scope_and_cleans_temp_file(ca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start"])
+@pytest.mark.parametrize("kind", ["exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start", "registry_initial_error", "registry_repeat_error"])
 async def test_direct_review_joins_current_registered_link_to_exact_consent_cohorts(test_provider, monkeypatch, kind):
     import json
     from datetime import UTC, datetime
@@ -3597,6 +3597,23 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
                 "Id": 7651, "CampaignId": 765, "AdGroupId": 7652, "Type": "RESPONSIVE_AD",
                 "State": "ON", "Status": "ACCEPTED", "ResponsiveAd": {"Href": href}}]}})
         return source_post(url, **kwargs)
+
+    if kind in {"registry_initial_error", "registry_repeat_error"}:
+        from services import admin_ad_links
+        real_resolve = admin_ad_links.resolve_ad_link_payload
+        reads = 0
+
+        def fail_registry(payload, *, conn=None):
+            nonlocal reads
+            # The recursive read inside the canonical resolver is the same
+            # transaction, not another operator review boundary.
+            if conn is None:
+                reads += 1
+                if kind == "registry_initial_error" or reads > 1:
+                    raise RuntimeError("synthetic unavailable registry")
+            return real_resolve(payload, conn=conn)
+
+        monkeypatch.setattr(admin_ad_links, "resolve_ad_link_payload", fail_registry)
 
     monkeypatch.setattr(direct.requests, "post", provider)
     edit = AsyncMock()
