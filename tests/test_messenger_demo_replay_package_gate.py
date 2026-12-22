@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from services.db import db
 from services.demo_analytics import record_demo_sent
-from services.messenger import text_ui_router
+from services.messenger import text_ui, text_ui_router
 from services.messenger.entrypoints import register_user_entry
 
 
@@ -31,7 +31,7 @@ def _session_count(user_id: int) -> int:
 
 def test_used_demo_is_not_reissued_and_packages_are_shown_for_vk_and_max(monkeypatch):
     monkeypatch.setattr(
-        text_ui_router,
+        text_ui,
         "package_payment_text",
         lambda **_kwargs: "💳 Тарифы Метротерапии\nПакет 1\nПакет 2\nПакет 3\nПакет 4",
     )

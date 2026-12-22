@@ -188,6 +188,7 @@ def payment_conversion_type(*, gift: bool = False) -> str:
 
 def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
+    by_messenger = dict(snapshot.get("messenger_counts") or {})
     lines = [
         "🧪 Conversion Hub",
         "Локальный подсчёт. События не отправляются в рекламные кабинеты.",
@@ -198,6 +199,9 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         f"Gift paid: {safe_int(counts.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
+        "Прослушивания демо / открытие тарифов, по мессенджеру (события, не уникальные пользователи):",
+        *[f"— {label}: {safe_int((by_messenger.get(key) or {}).get('demo_ack'))} / {safe_int((by_messenger.get(key) or {}).get('tariff_open'))}"
+          for key, label in (("telegram", "Telegram"), ("vk", "VK"), ("max", "MAX"), ("unknown", "Источник не подтверждён"))],
         "",
         "Safety lock:",
         f"— mode={DRY_RUN_MODE}",

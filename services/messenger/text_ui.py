@@ -130,6 +130,13 @@ def _payment_text(user_id: int, *, platform: str, external_user_id: str | None) 
     )
 
 
+def package_tariff_reply(user_id: int, *, platform: str, external_user_id: str | None) -> MessengerReply:
+    return MessengerReply(
+        text=_payment_text(user_id, platform=platform, external_user_id=external_user_id),
+        meta={"commercial_surface": "package_checkout"},
+    )
+
+
 def _gift_text(user_id: int, *, platform: str, external_user_id: str | None, recipient_hint: str = "") -> str:
     """Canonical public gift/payment surface for Telegram/VK/MAX text UI."""
     return gift_package_text(
@@ -783,13 +790,7 @@ def handle_incoming_text(
 
     if raw_lower in {"pay", "/pay", "оплата", "оплатить", "тарифы", "💳 тарифы"}:
         return canonical_user_id, [
-            MessengerReply(
-                text=_payment_text(
-                    canonical_user_id,
-                    platform=norm_platform,
-                    external_user_id=external_user_id,
-                )
-            )
+            package_tariff_reply(canonical_user_id, platform=norm_platform, external_user_id=external_user_id)
         ]
 
     if action == "continue" and norm_platform == "telegram":
@@ -888,13 +889,7 @@ def handle_incoming_text(
 
     if command_norm in payment_aliases:
         return canonical_user_id, [
-            MessengerReply(
-                text=_payment_text(
-                    canonical_user_id,
-                    platform=platform,
-                    external_user_id=external_user_id,
-                )
-            )
+            package_tariff_reply(canonical_user_id, platform=platform, external_user_id=external_user_id)
         ]
 
     if command_norm in gift_aliases:
@@ -904,13 +899,7 @@ def handle_incoming_text(
 
     if action == "pay":
         return canonical_user_id, [
-            MessengerReply(
-                text=_payment_text(
-                    canonical_user_id,
-                    platform=norm_platform,
-                    external_user_id=external_user_id,
-                )
-            )
+            package_tariff_reply(canonical_user_id, platform=norm_platform, external_user_id=external_user_id)
         ]
 
     if action == "gift":

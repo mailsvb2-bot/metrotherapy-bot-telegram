@@ -17,7 +17,9 @@ from services.migrations._helpers import table_exists
 
 log = logging.getLogger(__name__)
 
-BRIDGE_NAME = "events_to_growth_conversions_v1"
+# Replay pre-existing rows through stable event IDs; old acknowledgements
+# remain idempotent while previously omitted canonical listen events enter.
+BRIDGE_NAME = "events_to_growth_conversions_v2"
 
 
 class GrowthBridgeUnavailable(RuntimeError):
@@ -71,9 +73,11 @@ def _last_event_id(conn: Any) -> int:
 def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, Any]]:
     names = supported_event_names()
     placeholders = ",".join("?" for _ in names)
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    source_column = "source" if "source" in columns else "NULL AS source"
     rows = conn.execute(
         f"""
-        SELECT id, user_id, name, event, created_at, ts
+        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}
         FROM events
         WHERE id > ?
           AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
@@ -159,6 +163,7 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     event_id=event_id,
                 )
                 mapped = map_event_to_conversion(row, attribution=attribution)
+                last_event_id = max(last_event_id, event_id)
                 if mapped is None:
                     continue
                 result = enqueue_conversion_dry_run_tx(conn, **mapped)
@@ -166,7 +171,6 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     inserted += 1
                 else:
                     duplicates += 1
-                last_event_id = max(last_event_id, event_id)
 
             _save_state(
                 conn,

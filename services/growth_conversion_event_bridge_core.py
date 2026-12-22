@@ -5,6 +5,7 @@ from typing import Any
 
 _EVENT_TO_CONVERSION = {
     "demo_ack": "demo_ack",
+    "audio_listened": "demo_ack",
     "sub_menu_open": "tariff_open",
 }
 
@@ -50,10 +51,20 @@ def map_event_to_conversion(
     conversion_type = _EVENT_TO_CONVERSION.get(name)
     if event_id <= 0 or conversion_type is None:
         return None
+    source = str(event_row.get("source") or "").strip().lower()
+    if name == "audio_listened":
+        meta = parse_event_meta(event_row.get("meta"))
+        if meta.get("sequence_key") != "demo" or meta.get("source") != "manual_confirmed":
+            return None
+        platform = source if source in {"telegram", "vk", "max"} else "unknown"
+    elif name == "sub_menu_open":
+        platform = source if source in {"telegram", "vk", "max"} else "unknown" if source else "telegram"
+    else:
+        platform = "telegram"  # historical Telegram-only demo acknowledgement
 
     return {
         "conversion_type": conversion_type,
-        "source_platform": "telegram",
+        "source_platform": platform,
         "source_event": name,
         "external_event_id": f"events:{event_id}",
         "user_id": safe_int(event_row.get("user_id")),
