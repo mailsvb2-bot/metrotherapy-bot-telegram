@@ -8,7 +8,7 @@
   "scripts": {
     "test": "playwright test --config=playwright.config.mjs",
     "seed": "node seed-profiles.mjs",
-    "pretest": "node --test playback-evidence.test.mjs",
+    "pretest": "node --test playback-evidence.test.mjs candidate-evidence.test.mjs",
     "test:playback": "node --test playback-evidence.test.mjs"
   }
 }

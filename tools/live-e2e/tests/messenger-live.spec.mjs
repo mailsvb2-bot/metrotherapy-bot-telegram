@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, expect, test } from '@playwright/test';
+import { candidateChallenge, expectedCandidateSha } from '../candidate-evidence.mjs';
 import { playbackConfig, newAudioAttachment, proveAudioPlayback } from '../playback-evidence.mjs';
 
 const LIVE_HOME = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
@@ -116,6 +117,13 @@ async function action(page, labels, fallbackCommand, expected) {
   const clicked = await clickVisibleLabel(page, labels);
   if (!clicked) await sendText(page, fallbackCommand);
   return await waitForNewFragment(page, before, expected);
+}
+
+async function proveCandidateChat(page, expected) {
+  const challenge = candidateChallenge(expected);
+  const before = await bodyText(page);
+  await sendText(page, challenge.request);
+  await waitForNewFragment(page, before, [challenge.reply], 45_000);
 }
 
 async function resetToMenu(page) {
@@ -248,6 +256,7 @@ async function runAudioJourney(page, platform, target) {
 for (const platform of ['telegram', 'vk', 'max']) {
   test('live ' + platform + ': real client public journey', async () => {
     const targets = readTargets();
+    const candidate = expectedCandidateSha(targets);
     const profileDir = path.join(PROFILE_ROOT, platform);
     fs.mkdirSync(profileDir, { recursive: true });
 
@@ -262,8 +271,13 @@ for (const platform of ['telegram', 'vk', 'max']) {
       const page = pages[0] || await context.newPage();
       await page.goto(targets[platform].url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
       await composer(page);
+      if (candidate) await proveCandidateChat(page, candidate);
       await runSafePublicJourney(page);
       if (EXERCISE_AUDIO) await runAudioJourney(page, platform, targets[platform]);
+      if (candidate) {
+        await proveCandidateChat(page, candidate);
+        console.log('LIVE_CANDIDATE_CHAT_PROOF platform=' + platform + ' sha=' + candidate);
+      }
       await expect(page.locator('body')).toBeVisible();
       console.log('LIVE_MESSENGER_OK platform=' + platform + ' audio=' + Number(EXERCISE_AUDIO));
     } finally {

@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -506,7 +507,29 @@ def _run_device_checks(driver: Appium | None, config: dict[str, Any]) -> None:
         _run_check(driver, str(name), spec)
 
 
+def expected_candidate_sha(config: dict[str, Any], exercise_audio: bool) -> str | None:
+    expected = os.getenv("METRO_LIVE_EXPECTED_SHA", "")
+    if not expected:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", expected) or expected == "0" * 40:
+        raise RuntimeError("INVALID_CANDIDATE_SHA")
+    if (config.get("environment") != "isolated-candidate" or config.get("release_sha") != expected
+            or not os.getenv("METRO_MOBILE_LIVE_CONFIG") or not exercise_audio
+            or str(config.get("driver", "appium")).casefold() != "appium"
+            or (os.getenv("GITHUB_SHA") and os.getenv("GITHUB_SHA") != expected)):
+        raise RuntimeError("CANDIDATE_CONFIG_MISMATCH: use separate stage chats and full Appium audio")
+    return expected
+
+
+def _prove_candidate_chat(driver: Appium, messenger: dict[str, Any], platform_name: str, expected: str) -> None:
+    nonce = secrets.token_hex(12)
+    before = driver.source()
+    _send_text(driver, messenger, platform_name, "/start release_probe_" + nonce)
+    _wait_new_fragment(driver, before, (f"METRO_CANDIDATE_PROOF {nonce} {expected}",), 45)
+
+
 def _run_appium(config: dict[str, Any], exercise_audio: bool) -> None:
+    candidate = expected_candidate_sha(config, exercise_audio)
     appium_url = str(config["appium_url"])
     platform_name = str(config.get("platform_name", "Android"))
     driver = Appium(appium_url)
@@ -523,10 +546,15 @@ def _run_appium(config: dict[str, Any], exercise_audio: bool) -> None:
         driver.start(capabilities)
         try:
             _composer(driver, messenger, platform_name)
+            if candidate:
+                _prove_candidate_chat(driver, messenger, platform_name, candidate)
             _safe_public_journey(driver, messenger, platform_name)
             if exercise_audio:
                 _audio_journey(driver, messenger, platform_name, messenger_name)
             _run_device_checks(driver, config)
+            if candidate:
+                _prove_candidate_chat(driver, messenger, platform_name, candidate)
+                print(f"MOBILE_CANDIDATE_CHAT_PROOF messenger={messenger_name} sha={candidate}")
             print(
                 f"MOBILE_MESSENGER_OK target={config['target']} "
                 f"messenger={messenger_name} audio={int(exercise_audio)}"
@@ -569,6 +597,7 @@ def main() -> int:
     config = _load_config(args.target)
     exercise_audio = os.getenv("METRO_MOBILE_EXERCISE_AUDIO", "0") == "1"
     driver = str(config.get("driver", "appium")).casefold()
+    expected_candidate_sha(config, exercise_audio)
     if args.target in ("android-phone", "android-tablet", "ios-iphone", "ipados-ipad") and driver != "appium":
         raise RuntimeError("required mobile live evidence must use Appium UI automation")
 

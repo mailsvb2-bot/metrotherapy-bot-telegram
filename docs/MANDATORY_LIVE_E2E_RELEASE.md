@@ -102,7 +102,7 @@ prove that the already-deployed bot ran that SHA. To validate *candidate*
 code before publication, a staging deployment pinned to that candidate
 SHA (or a version-bound staged rollout with rollback) is still required.
 Do not describe the above as a candidate-build E2E proof until deployment
-identity is attested independently.
+identity is attested independently. See [specific candidate acceptance on available equipment](LIVE_CANDIDATE_ACCEPTANCE.md) for a separate, opt-in stage mode that checks the actual bot reply before and after each journey without weakening this gate.
 
 No payment or refund transactions are automated. Browser screenshots,
 videos and traces are disabled to protect test-account privacy.
