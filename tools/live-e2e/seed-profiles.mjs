@@ -62,14 +62,21 @@ fs.mkdirSync(liveHome, { recursive: true });
 fs.mkdirSync(profileRoot, { recursive: true });
 const rl = readline.createInterface({ input, output });
 const targets = {};
+const previous = fs.existsSync(targetsFile) ? JSON.parse(fs.readFileSync(targetsFile, 'utf8')) : {};
+const playbackKeys = ['audio_selector', 'audio_play_selector', 'audio_pause_selector', 'audio_elapsed_selector', 'audio_elapsed_attribute'];
 try {
   for (const platform of ['telegram', 'vk', 'max']) {
-    targets[platform] = {
-      url: await seedOne(platform, rl),
-      // Override per messenger if its native audio bubble uses another selector.
-      // The live gate checks for a *new attachment*, not text claiming audio sent.
-      audio_selector: 'audio, [data-testid*="audio"], [class*="audio-message"]',
-    };
+    const url = await seedOne(platform, rl);
+    targets[platform] = { url };
+    // Preserve only previously configured selectors for the very same chat.
+    // Never invent a working selector or seed a generic attachment as proof.
+    for (const key of playbackKeys) {
+      targets[platform][key] = previous[platform]?.url === url && typeof previous[platform]?.[key] === 'string'
+        ? previous[platform][key] : '';
+    }
+    if (playbackKeys.some(key => !targets[platform][key])) {
+      output.write('[' + platform + '] настройте локальные селекторы нового аудиосообщения, Play/Pause и elapsed по инструкции.\n');
+    }
     output.write('[' + platform + '] session saved.\n');
   }
 } finally {

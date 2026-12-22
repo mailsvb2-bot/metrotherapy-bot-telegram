@@ -85,6 +85,23 @@ The seed process opens the real clients one at a time. Sign into dedicated test 
 
 The persistent sessions and resolved chat URLs remain local to each machine and are never committed or uploaded as artifacts.
 
+Configure each test chat's `audio_selector` as one complete audio-message
+container. Provide `audio_play_selector`, `audio_pause_selector` and
+`audio_elapsed_selector` as CSS selectors relative to that container, and
+`audio_elapsed_attribute` (`textContent`, `aria-label`, `aria-valuetext`,
+`title` or `value`). For example, an elapsed element should expose `0:03`, not
+an entire duration or countdown. A seed with unset selectors is not accepted;
+re-seeding the same URL preserves previously verified selectors only.
+
+A live run must find a newly delivered attachment by element identity, click
+play within it, observe the same attachment's pause control and advancing
+elapsed clock for at least three seconds over multiple samples, and pause it
+before the after-listening rating. It must not pass based on an attachment
+alone. This is UI playback progression, not proof of audible speaker output or
+of the candidate's running server SHA; check those separately. The offline
+Node playback tests run before the real Playwright tests and never open a
+messenger account.
+
 Production identities currently used by the live harness:
 
 - Telegram: `@metrotherapybot`;

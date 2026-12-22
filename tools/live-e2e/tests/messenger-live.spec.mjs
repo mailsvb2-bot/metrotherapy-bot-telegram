@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, expect, test } from '@playwright/test';
+import { playbackConfig, newAudioAttachment, proveAudioPlayback } from '../playback-evidence.mjs';
 
 const LIVE_HOME = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
 const TARGETS_FILE = process.env.METRO_LIVE_TARGETS || path.join(LIVE_HOME, 'live-targets.json');
@@ -17,6 +18,7 @@ function readTargets() {
     if (!parsed?.[platform]?.url) {
       throw new Error('LIVE_E2E_NOT_BOOTSTRAPPED: missing target URL for ' + platform);
     }
+    if (EXERCISE_AUDIO) playbackConfig(parsed[platform]);
   }
   return parsed;
 }
@@ -226,15 +228,13 @@ async function runAudioJourney(page, platform, target) {
   }
 
   const audioLocator = page.locator(audioSelector);
-  const previousAudioCount = await audioLocator.count();
+  const previousAudio = await audioLocator.elementHandles();
   let before = await bodyText(page);
   await chooseScore(page, platform, 0);
   await waitForNewFragment(page, before, ['аудио', 'аудиотранс', 'Прослушал'], 90_000);
-  await expect.poll(async () => await audioLocator.count(), {
-    message: 'LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED: ' + platform,
-    timeout: 90_000,
-    intervals: [500, 1000, 2000],
-  }).toBeGreaterThan(previousAudioCount);
+  const timing = { sleep: ms => page.waitForTimeout(ms) };
+  const attachment = await newAudioAttachment(audioLocator, previousAudio, timing);
+  await proveAudioPlayback(attachment, target, timing);
 
   before = await bodyText(page);
   await confirmDone(page, platform);
