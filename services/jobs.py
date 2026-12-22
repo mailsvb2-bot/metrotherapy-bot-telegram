@@ -160,6 +160,23 @@ def _release_job_delivery_marker(conn: Any, job_id: int) -> None:
         )
 
 
+def _insert_job_row(conn: Any, *, user_id: int, job_type: str, run_at_utc: str, encoded_payload: str, job_key: str, postgres: bool) -> bool:
+    # One insertion owner for ordinary enqueue and atomic schedule replacement.
+    params = (int(user_id), str(job_type), run_at_utc, encoded_payload, str(job_key))
+    if postgres:
+        cur = conn.execute(
+            """INSERT INTO jobs(user_id, job_type, run_at_utc, payload, job_key,
+                   retries, locked_at, lock_token, done_at, last_error)
+               VALUES(?,?,?,?,?, 0, NULL, NULL, NULL, NULL)
+               ON CONFLICT (job_key) WHERE job_key IS NOT NULL DO NOTHING""", params)
+    else:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO jobs(user_id, job_type, run_at_utc, payload, job_key,
+                   retries, locked_at, lock_token, done_at, last_error)
+               VALUES(?,?,?,?,?, 0, NULL, NULL, NULL, NULL)""", params)
+    return int(getattr(cur, "rowcount", 0) or 0) == 1
+
+
 def _add_job_postgres(
     *,
     user_id: int,
@@ -178,17 +195,8 @@ def _add_job_postgres(
     with db() as conn:
         with tx(conn):
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)", (str(job_key),))
-            cur = conn.execute(
-                """
-                INSERT INTO jobs(
-                    user_id, job_type, run_at_utc, payload,
-                    job_key, retries, locked_at, lock_token, done_at, last_error
-                ) VALUES(?,?,?,?,?, 0, NULL, NULL, NULL, NULL)
-                ON CONFLICT (job_key) WHERE job_key IS NOT NULL DO NOTHING
-                """.strip(),
-                (int(user_id), str(job_type), run_at_utc, encoded_payload, str(job_key)),
-            )
-            return int(getattr(cur, "rowcount", 0) or 0) == 1
+            return _insert_job_row(conn, user_id=user_id, job_type=job_type,
+                                   run_at_utc=run_at_utc, encoded_payload=encoded_payload, job_key=job_key, postgres=True)
 
 
 def add_job(
@@ -221,16 +229,54 @@ def add_job(
 
     with db() as conn:
         with tx(conn):
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO jobs(
-                    user_id, job_type, run_at_utc, payload,
-                    job_key, retries, locked_at, lock_token, done_at, last_error
-                ) VALUES(?,?,?,?,?, 0, NULL, NULL, NULL, NULL)
-                """.strip(),
-                (int(user_id), str(job_type), run_at_utc, encoded_payload, str(job_key)),
-            )
-            return int(getattr(cur, "rowcount", 0) or 0) == 1
+            return _insert_job_row(conn, user_id=user_id, job_type=job_type,
+                                   run_at_utc=run_at_utc, encoded_payload=encoded_payload, job_key=str(job_key), postgres=False)
+
+
+class _DemoScheduleConflict(Exception):
+    """An existing delivery is active or the requested replacement cannot be committed."""
+
+
+def replace_demo_schedule(user_id: int, run_at_utc: str, payload: dict, *, reminder_at_utc: str | None = None) -> bool:
+    """Atomically replace the user's pending demo and optional reminder.
+
+    Never remove an already-claimed delivery; the engine may be transmitting it.
+    A conflicting insertion rolls back the cancellation, including the old reminder.
+    Concurrent rescheduling shares one per-user transaction fence on both engines.
+    """
+    uid = int(user_id)
+    if payload.get("kind") not in {"work", "home"}:
+        raise ValueError("unsupported demo kind")
+    delivery = normalize_utc_iso(run_at_utc)
+    planned = [("demo_send", delivery)]
+    if reminder_at_utc is not None:
+        reminder = normalize_utc_iso(reminder_at_utc)
+        if reminder >= delivery:
+            raise ValueError("demo reminder must precede delivery")
+        planned.append(("demo_reminder", reminder))
+    try:
+        with db() as conn:
+            with tx(conn):
+                select = "SELECT id, locked_at FROM jobs WHERE user_id=? AND done_at IS NULL AND job_type IN ('demo_send','demo_reminder')"
+                if CONFIG.uses_postgres:
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)", (f"demo_schedule:{uid}",))
+                    # Wait for an in-progress claim transaction before inspecting its lease.
+                    pending = conn.execute(select + " FOR UPDATE", (uid,)).fetchall()
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                    pending = conn.execute(select, (uid,)).fetchall()
+                if any(_row_get(row, "locked_at", 1) is not None for row in pending):
+                    raise _DemoScheduleConflict
+                conn.execute("DELETE FROM jobs WHERE user_id=? AND done_at IS NULL AND job_type IN ('demo_send','demo_reminder')", (uid,))
+                for job_type, when in planned:
+                    job_payload = dict(payload) if job_type == "demo_send" else {"kind": payload["kind"]}
+                    if not _insert_job_row(conn, user_id=uid, job_type=job_type, run_at_utc=when,
+                                           encoded_payload=json.dumps(job_payload, ensure_ascii=False),
+                                           job_key=default_job_key(uid, job_type, when, job_payload), postgres=CONFIG.uses_postgres):
+                        raise _DemoScheduleConflict
+    except _DemoScheduleConflict:
+        return False
+    return True
 
 
 def cancel_jobs(user_id: int, job_types: list[str] | None = None, prefix: str | None = None) -> None:

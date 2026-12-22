@@ -134,9 +134,99 @@ async def test_scheduled_demo_goes_from_time_input_through_real_due_queue_to_pre
 @pytest.mark.asyncio
 async def test_failed_enqueue_never_confirms_or_clears_user_selection(monkeypatch):
     monkeypatch.setattr(demo, "exclusive_candidate_enabled", lambda: False)
-    monkeypatch.setattr(demo, "add_job", lambda *args: False)
+    monkeypatch.setattr(demo, "replace_demo_schedule", lambda *args, **kwargs: False)
     msg, state = Message(812343, "23:56"), State()
     await demo.msg_demo_time(msg, state)
     assert not state.cleared
     assert "Не удалось подтвердить" in msg.answers[-1]
     assert "Отлично" not in msg.answers[-1]
+
+
+def test_schedule_replacement_rolls_back_both_rows_on_reminder_conflict():
+    from services.jobs import add_job, replace_demo_schedule
+
+    uid = 812344
+    old_send = "2026-12-23T09:00:00+00:00"
+    old_reminder = "2026-12-23T08:55:00+00:00"
+    new_send = "2026-12-23T10:00:00+00:00"
+    new_reminder = "2026-12-23T09:55:00+00:00"
+    assert replace_demo_schedule(uid, old_send, {"kind": "work"}, reminder_at_utc=old_reminder)
+    assert add_job(uid, "demo_reminder", new_reminder, {"kind": "home"})
+    with db() as conn:
+        conn.execute("UPDATE jobs SET done_at=? WHERE user_id=? AND run_at_utc=?", (new_reminder, uid, new_reminder))
+    assert not replace_demo_schedule(uid, new_send, {"kind": "home"}, reminder_at_utc=new_reminder)
+    with db() as conn:
+        rows = conn.execute("SELECT job_type, run_at_utc FROM jobs WHERE user_id=? AND done_at IS NULL ORDER BY job_type", (uid,)).fetchall()
+    assert [(row["job_type"], row["run_at_utc"]) for row in rows] == [("demo_reminder", old_reminder), ("demo_send", old_send)]
+    # The previously scheduled reminder must also be retired on immediate cross-demo.
+    assert replace_demo_schedule(uid, new_send, {"kind": "home", "src": "cross"})
+    with db() as conn:
+        rows = conn.execute("SELECT job_type, run_at_utc FROM jobs WHERE user_id=? AND done_at IS NULL", (uid,)).fetchall()
+    assert [(row["job_type"], row["run_at_utc"]) for row in rows] == [("demo_send", new_send)]
+
+
+def test_schedule_replacement_never_cancels_claimed_delivery():
+    from services.jobs import claim_due_jobs, replace_demo_schedule
+
+    uid = 812345
+    old = "2026-12-23T08:00:00+00:00"
+    assert replace_demo_schedule(uid, old, {"kind": "work"})
+    claimed = next(job for job in claim_due_jobs(old) if job.user_id == uid)
+    assert not replace_demo_schedule(uid, "2026-12-23T09:00:00+00:00", {"kind": "home"})
+    with db() as conn:
+        row = conn.execute("SELECT run_at_utc, lock_token FROM jobs WHERE user_id=? AND done_at IS NULL", (uid,)).fetchone()
+    assert row["run_at_utc"] == old and row["lock_token"] == claimed.lock_token
+
+
+def test_concurrent_schedule_changes_leave_one_matching_delivery_and_reminder():
+    from concurrent.futures import ThreadPoolExecutor
+    from services.jobs import replace_demo_schedule
+
+    uid = 812346
+    choices = [("2026-12-23T08:00:00+00:00", "2026-12-23T07:55:00+00:00", "work"),
+               ("2026-12-23T09:00:00+00:00", "2026-12-23T08:55:00+00:00", "home")]
+    def move(choice):
+        send, reminder, kind = choice
+        return replace_demo_schedule(uid, send, {"kind": kind}, reminder_at_utc=reminder)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert all(pool.map(move, choices))
+    import json
+    with db() as conn:
+        rows = conn.execute("SELECT job_type, run_at_utc, payload FROM jobs WHERE user_id=? AND done_at IS NULL", (uid,)).fetchall()
+    assert len(rows) == 2
+    by_type = {row["job_type"]: row for row in rows}
+    send, reminder = by_type["demo_send"], by_type["demo_reminder"]
+    assert (send["run_at_utc"], reminder["run_at_utc"], json.loads(send["payload"])["kind"]) in choices
+    assert json.loads(send["payload"])["kind"] == json.loads(reminder["payload"])["kind"]
+
+
+@pytest.mark.asyncio
+async def test_user_new_time_with_conflicting_reminder_preserves_previous_schedule(monkeypatch):
+    from services.jobs import add_job
+
+    uid = 812347
+    zone = ZoneInfo("Europe/Moscow")
+    now = datetime(2026, 12, 23, 8, 0, tzinfo=zone)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(demo, "datetime", Clock)
+    monkeypatch.setattr(demo, "get_user_timezone", lambda user_id: "Europe/Moscow")
+    monkeypatch.setattr(demo, "exclusive_candidate_enabled", lambda: False)
+    initial = Message(uid, "10:00")
+    await demo.msg_demo_time(initial, State())
+    assert "Отлично" in initial.answers[-1]
+    conflict = "2026-12-23T07:55:00+00:00"
+    assert add_job(uid, "demo_reminder", conflict, {"kind": "work"})
+    with db() as conn:
+        conn.execute("UPDATE jobs SET done_at=? WHERE user_id=? AND run_at_utc=?", (conflict, uid, conflict))
+    changed, state = Message(uid, "11:00"), State()
+    await demo.msg_demo_time(changed, state)
+    assert not state.cleared
+    assert "Прежнее расписание не изменено" in changed.answers[-1]
+    with db() as conn:
+        rows = conn.execute("SELECT run_at_utc FROM jobs WHERE user_id=? AND done_at IS NULL ORDER BY run_at_utc", (uid,)).fetchall()
+    assert [row["run_at_utc"] for row in rows] == ["2026-12-23T06:55:00+00:00", "2026-12-23T07:00:00+00:00"]

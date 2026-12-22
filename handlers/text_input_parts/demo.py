@@ -10,12 +10,12 @@ from aiogram.types import CallbackQuery, Message
 from config.settings import settings
 from core.callback_utils import safe_answer_callback
 from core.candidate_access import exclusive_candidate_enabled
-from handlers.text_input_parts.common import add_job, parse_hhmm
+from handlers.text_input_parts.common import parse_hhmm
 from handlers.text_input_parts.states import InputState
 from keyboards.inline import kb_back_main
 from services.delivery_preferences import get_user_timezone
 from services.events import log_event
-from services.jobs import cancel_jobs
+from services.jobs import replace_demo_schedule
 
 router = Router()
 UTC = ZoneInfo("UTC")
@@ -113,30 +113,20 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
     send_utc = send_local.astimezone(UTC)
     now_utc = datetime.now(UTC)
 
-    cancel_jobs(user_id, job_types=["demo_send", "demo_reminder"])
-    if not add_job(user_id, "demo_send", send_utc.isoformat(), {"kind": kind}):
+    reminder_scheduled = (send_utc - now_utc).total_seconds() > 5 * 60
+    remind_utc = send_utc - timedelta(minutes=5) if reminder_scheduled else None
+    if not replace_demo_schedule(
+        user_id, send_utc.isoformat(), {"kind": kind},
+        reminder_at_utc=remind_utc.isoformat() if remind_utc else None,
+    ):
         await message.answer(
-            "Не удалось подтвердить новую отправку. Выберите другое время.",
+            "Не удалось подтвердить новую отправку. Прежнее расписание не изменено. Выберите другое время.",
             reply_markup=kb_back_main(),
         )
         return
-    log_event(
-        user_id,
-        "demo_scheduled",
-        {"kind": kind, "send_utc": send_utc.isoformat(), "timezone": timezone_name},
-    )
-
-    delta_sec = (send_utc - now_utc).total_seconds()
-    reminder_scheduled = False
-    if delta_sec > 5 * 60:
-        remind_utc = send_utc - timedelta(minutes=5)
-        reminder_scheduled = add_job(user_id, "demo_reminder", remind_utc.isoformat(), {"kind": kind})
-        if reminder_scheduled:
-            log_event(
-                user_id,
-                "demo_reminder_scheduled",
-                {"kind": kind, "remind_utc": remind_utc.isoformat(), "timezone": timezone_name},
-            )
+    log_event(user_id, "demo_scheduled", {"kind": kind, "send_utc": send_utc.isoformat(), "timezone": timezone_name})
+    if remind_utc is not None:
+        log_event(user_id, "demo_reminder_scheduled", {"kind": kind, "remind_utc": remind_utc.isoformat(), "timezone": timezone_name})
 
     await state.clear()
     day_label = "сегодня" if send_local.date() == now_local.date() else "завтра"

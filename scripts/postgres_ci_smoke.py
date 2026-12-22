@@ -450,6 +450,45 @@ def _assert_ledgers(charge_id: str) -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund ledger contract")
 
 
+def _exercise_atomic_demo_schedule() -> None:
+    from services.jobs import add_job, replace_demo_schedule
+
+    # CI-only synthetic subject, far-future timestamps, no messenger effects.
+    uid = -9_100_000_000 - (uuid.uuid4().int % 1_000_000_000)
+    choices = [("2099-12-23T08:00:00+00:00", "2099-12-23T07:55:00+00:00", "work"),
+               ("2099-12-23T09:00:00+00:00", "2099-12-23T08:55:00+00:00", "home")]
+    barrier = Barrier(2)
+
+    def move(choice):
+        send_at, reminder_at, kind = choice
+        barrier.wait(timeout=10)
+        return replace_demo_schedule(uid, send_at, {"kind": kind}, reminder_at_utc=reminder_at)
+
+    def read_schedule():
+        with db() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT job_type, run_at_utc, payload FROM jobs WHERE user_id=? AND done_at IS NULL ORDER BY job_type", (uid,)
+            ).fetchall()]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert all(pool.map(move, choices)), "both serialized demo selections must commit"
+        prior = read_schedule()
+        assert len(prior) == 2
+        reminder, send = prior
+        assert (send["run_at_utc"], reminder["run_at_utc"], json.loads(send["payload"])["kind"]) in choices
+        assert json.loads(send["payload"])["kind"] == json.loads(reminder["payload"])["kind"]
+        conflict = "2099-12-23T09:55:00+00:00"
+        assert add_job(uid, "demo_reminder", conflict, {"kind": "work"})
+        with db() as conn:
+            conn.execute("UPDATE jobs SET done_at=? WHERE user_id=? AND run_at_utc=?", (conflict, uid, conflict))
+        assert not replace_demo_schedule(uid, "2099-12-23T10:00:00+00:00", {"kind": "work"}, reminder_at_utc=conflict)
+        assert read_schedule() == prior, "failed reminder must roll back both rows"
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type IN ('demo_send','demo_reminder')", (uid,))
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -459,6 +498,7 @@ def main() -> int:
     _exercise_concurrent_payment_grant()
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
+    _exercise_atomic_demo_schedule()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 
