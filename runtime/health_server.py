@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import logging
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +12,7 @@ from aiohttp import web
 
 from config.settings import settings
 from core.paths import DB_PATH, ROOT
+from core.release_identity import BOOTED_RELEASE_SHA as _BOOTED_RELEASE_SHA
 from runtime.ingress_flags import (
     http_ingress_enabled,
     max_webhook_enabled,
@@ -43,30 +42,6 @@ log = logging.getLogger(__name__)
 
 _DIAGNOSTICS_HEADER = 'X-Metrotherapy-Diagnostics-Token'
 _DIAGNOSTICS_ENV = 'HEALTHCHECK_DIAGNOSTICS_TOKEN'
-
-
-def _read_release_identity(root: Path) -> str | None:
-    marker = root / '.release.json'
-    if not re.fullmatch(r'[0-9a-f]{40}', root.name) or root.name == '0' * 40:
-        return None
-    try:
-        if marker.is_symlink() or not marker.is_file():
-            return None
-        # The release manager creates a small, sealed marker. Never expose
-        # its paths, digests or any other metadata in the HTTP response.
-        with marker.open('rb') as handle:
-            raw = handle.read(4097)
-        if len(raw) > 4096:
-            return None
-        info = json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    return root.name if isinstance(info, dict) and info.get('sha') == root.name else None
-
-
-# core.paths.ROOT was resolved when the process loaded this release. Do not
-# follow /current on each request: an old process must still report old code.
-_BOOTED_RELEASE_SHA = _read_release_identity(ROOT)
 
 
 def _diagnostics_token() -> str:

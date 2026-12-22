@@ -1,14 +1,57 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import time
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import AsyncIterator, Iterator
+from weakref import WeakValueDictionary
 
 from core.time_utils import utc_now
 from services.db import db, tx
 
 _DEFAULT_TOKEN_MAX_AGE_SEC = 30 * 24 * 60 * 60
+_log = logging.getLogger(__name__)
+# Both the prewarm and durable send use this cache owner. A lock exists only
+# while a coroutine holds or awaits it; different assets can upload in parallel.
+_upload_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, str, str], asyncio.Lock] = WeakValueDictionary()
+
+
+@contextmanager
+def media_delivery_phase(platform: str, media_type: str, phase: str) -> Iterator[None]:
+    """Record wall time with bounded operation labels, never IDs/URLs/tokens."""
+    started = time.perf_counter()
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        _log.info(
+            "messenger_media_phase platform=%s media_type=%s phase=%s status=%s elapsed_ms=%d",
+            platform, media_type, phase, "ok" if completed else "failed",
+            int((time.perf_counter() - started) * 1000),
+        )
+
+
+@asynccontextmanager
+async def media_upload_lock(platform: str, path: Path, *, media_type: str) -> AsyncIterator[None]:
+    key = (asyncio.get_running_loop(), platform, build_asset_key(path), media_type)
+    lock = _upload_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _upload_locks[key] = lock
+    # Acquire explicitly so the wait measurement excludes the upload itself.
+    with media_delivery_phase(platform, media_type, "cache_wait"):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
 
 
 @dataclass(frozen=True)
@@ -61,14 +104,16 @@ def _token_expired(updated_at: object, *, max_age_sec: int) -> bool:
     return age < 0 or age > max_age_sec
 
 
-def invalidate_media_token(platform: str, path: Path, *, media_type: str = "audio") -> bool:
+def invalidate_media_token(platform: str, path: Path, *, media_type: str = "audio", expected_remote_token: str | None = None) -> bool:
+    """Invalidate only the token actually rejected by the provider, if supplied."""
     asset_key = build_asset_key(path)
     with db() as conn:
         with tx(conn):
-            cursor = conn.execute(
-                "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?",
-                (str(platform), asset_key, str(media_type)),
-            )
+            params = (str(platform), asset_key, str(media_type))
+            if expected_remote_token is None:
+                cursor = conn.execute("DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?", params)
+            else:
+                cursor = conn.execute("DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=?", (*params, expected_remote_token))
     return int(getattr(cursor, "rowcount", 0) or 0) > 0
 
 
@@ -97,15 +142,15 @@ def get_cached_media_token(platform: str, path: Path, *, media_type: str = "audi
         if stale_file or expired or not str(row["remote_token"] or "").strip():
             with tx(conn):
                 conn.execute(
-                    "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?",
-                    (str(platform), asset_key, str(media_type)),
+                    "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=? AND updated_at=?",
+                    (str(platform), asset_key, str(media_type), row["remote_token"], row["updated_at"]),
                 )
             return None
         now = utc_now().replace(microsecond=0).isoformat()
         with tx(conn):
             conn.execute(
-                "UPDATE messenger_media_assets SET last_used_at=? WHERE platform=? AND asset_key=? AND media_type=?",
-                (now, str(platform), asset_key, str(media_type)),
+                "UPDATE messenger_media_assets SET last_used_at=? WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=? AND updated_at=?",
+                (now, str(platform), asset_key, str(media_type), row["remote_token"], row["updated_at"]),
             )
     return MediaAssetToken(
         platform=str(row["platform"]),

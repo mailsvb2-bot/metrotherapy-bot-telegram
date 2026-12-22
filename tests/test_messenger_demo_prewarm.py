@@ -33,8 +33,8 @@ async def test_selected_demo_prewarm_uses_provider_cache_without_send(
             return "vk-token"
 
     class FakeMax:
-        async def prewarm_audio_file(self, file_path: Path) -> str:
-            calls.append(("max", (file_path,)))
+        async def prewarm_audio_file(self, file_path: Path, *, external_user_id: str | None = None) -> str:
+            calls.append(("max", (external_user_id, file_path)))
             return "max-token"
 
     monkeypatch.setattr(prewarm, "VkBotSender", FakeVk)

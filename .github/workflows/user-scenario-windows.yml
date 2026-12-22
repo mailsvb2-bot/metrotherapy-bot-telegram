@@ -54,6 +54,7 @@ jobs:
           node --version
           node --check tools/live-e2e/seed-profiles.mjs
           node --check tools/live-e2e/tests/messenger-live.spec.mjs
+          node --test tools/live-e2e/playback-evidence.test.mjs tools/live-e2e/candidate-evidence.test.mjs
           $tokens = $null
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile(
@@ -124,6 +125,7 @@ jobs:
         run: |
           node --check tools/live-e2e/seed-profiles.mjs
           node --check tools/live-e2e/tests/messenger-live.spec.mjs
+          node --test tools/live-e2e/playback-evidence.test.mjs tools/live-e2e/candidate-evidence.test.mjs
           $tokens = $null
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile(

@@ -31,6 +31,7 @@ from services.subscription import is_active as is_sub_active
 from services.demo_analytics import demo_sent_kinds
 from services.demo_policy import can_repeat_demo_for_user
 from services.jobs import claim_due_jobs, lock_job, mark_done, reschedule
+from core.candidate_access import CandidateAccessBlocked, candidate_demo_scope, exclusive_candidate_enabled
 from services.funnel_texts import funnel_text, funnel_text_ab
 from services.events import has_event_since
 from services.state_log import recent_hour_local, first_hour_today_local
@@ -240,6 +241,12 @@ class Engine:
         Unknown job types are logged and treated as no-op effects, so old bad rows
         do not poison the scheduler forever.
         """
+        if exclusive_candidate_enabled():
+            scope = candidate_demo_scope()
+            scheduled = _parse_dt(job.run_at_utc)
+            if (scope is None or scheduled.tzinfo is None or not scope.accepts(job.user_id, scheduled.timestamp()) or
+                    job.job_type not in {"demo_send", "demo_reminder"}):
+                raise CandidateAccessBlocked("scheduled demo proof does not authorize this job")
         handler = self._job_handlers().get(job.job_type)
         if handler is None:
             await asyncio.to_thread(log_event, job.user_id, "job_unknown", {"job_type": job.job_type})
@@ -277,6 +284,9 @@ class Engine:
             set_current_token(None)
 
     async def tick(self, bot: Bot):
+        proof_scope = candidate_demo_scope() if exclusive_candidate_enabled() else None
+        if exclusive_candidate_enabled() and proof_scope is None:
+            return
         # Throttle: avoids DB lock contention that causes "SLOW update" spikes.
         min_interval = float(os.getenv("ENGINE_TICK_MIN_INTERVAL", "1.0") or "1.0")
         now_m = time.monotonic()
@@ -305,7 +315,10 @@ class Engine:
                 # Берём due-jobs с lock_token, чтобы другой воркер физически не мог выполнить те же строки.
                 # SQLite драйвер синхронный — DB-операции планировщика выносим в thread,
                 # чтобы tick() не блокировал event loop и не замедлял обработку апдейтов.
-                claimed = await asyncio.to_thread(claim_due_jobs, now_iso, limit=25)
+                if proof_scope is None:
+                    claimed = await asyncio.to_thread(claim_due_jobs, now_iso, limit=25)
+                else:
+                    claimed = await asyncio.to_thread(claim_due_jobs, now_iso, limit=25, demo_user_id=proof_scope.actor_id, demo_window=proof_scope.job_window())
                 jobs = [
                     Job(
                         id=int(j.id),

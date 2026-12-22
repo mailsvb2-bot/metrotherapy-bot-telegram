@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+"""Read-only, opt-in proof from isolated candidate test accounts.
+
+A health check alone cannot show whether a particular bot chat reaches the
+same release. A fresh client nonce must traverse the actual messenger ingress
+and reply pipeline. This diagnostic is deliberately unavailable in production.
+"""
+
+import os
+import re
+
+from core.candidate_access import candidate_actor_allowed
+from core.environment import normalize_app_env
+from core.release_identity import BOOTED_RELEASE_SHA
+
+
+_PROBE = re.compile(r"release_probe_([0-9a-f]{24})")
+_PLATFORMS = frozenset({"telegram", "vk", "max"})
+
+
+def candidate_probe_payload(text: str | None) -> str:
+    raw = str(text or "").strip().split(maxsplit=1)
+    if len(raw) == 2 and raw[0].casefold() in {"/start", "start"}:
+        return raw[1]
+    return ""
+
+
+def candidate_probe_response(payload: str, *, platform: str, external_user_id: str | int | None) -> str | None:
+    match = _PROBE.fullmatch(payload)
+    if match is None or normalize_app_env() != "stage" or os.getenv("METRO_CANDIDATE_PROOF_ENABLED") != "1":
+        return None
+    if platform not in _PLATFORMS or not BOOTED_RELEASE_SHA or external_user_id is None:
+        return None
+    if not candidate_actor_allowed(platform, external_user_id):
+        return None
+    return f"METRO_CANDIDATE_PROOF {match.group(1)} {BOOTED_RELEASE_SHA}"

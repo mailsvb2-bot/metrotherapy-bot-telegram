@@ -104,8 +104,7 @@ async def test_demo_ack_records_listen_and_requests_post_outcome_without_sales_j
     def forbidden_sales_schedule(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("demo_ack must not schedule commercial jobs before POST outcome")
 
-    monkeypatch.setattr(demo, "add_job", forbidden_sales_schedule)
-    monkeypatch.setattr(demo, "cancel_jobs", forbidden_sales_schedule)
+    monkeypatch.setattr(demo, "replace_demo_schedule", forbidden_sales_schedule)
 
     callback = FakeCallback("demo:ack:work:10")
     await demo.demo_ack(callback)

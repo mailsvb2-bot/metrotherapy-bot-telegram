@@ -8,6 +8,8 @@ from typing import Any
 
 from aiohttp import web
 
+from core.candidate_access import CandidateAccessBlocked, exclusive_candidate_enabled, require_candidate_actor, require_candidate_lease
+
 from runtime import messenger_ingress as legacy
 from runtime.messenger_payloads import extract_max_message, extract_vk_message, max_event_key
 from services.messenger.webhook_dedupe import InboundFailureResult, record_inbound_failure
@@ -63,6 +65,44 @@ def _payload_from_body(body: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+
+def _exclusive_vk_actor(payload: dict[str, Any], extracted: dict[str, Any] | None) -> None:
+    if not exclusive_candidate_enabled():
+        return
+    require_candidate_lease()
+    if payload.get("type") == "confirmation":
+        return
+    obj = payload.get("object")
+    obj = obj if isinstance(obj, dict) else {}
+    message = obj.get("message", obj)
+    message = message if isinstance(message, dict) else {}
+    actor = message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id")
+    if not extracted or str(actor) != extracted.get("external_user_id"):
+        raise CandidateAccessBlocked("exclusive candidate requires explicit VK actor")
+    peer = message.get("peer_id") or obj.get("peer_id")
+    if peer is not None and str(peer) != str(actor):
+        raise CandidateAccessBlocked("exclusive candidate requires private VK dialog")
+    require_candidate_actor("vk", actor)
+
+
+def _exclusive_max_actor(payload: dict[str, Any], extracted: dict[str, Any] | None) -> None:
+    if not exclusive_candidate_enabled():
+        return
+    require_candidate_lease()
+    message = payload.get("message")
+    message = message if isinstance(message, dict) else {}
+    callback = payload.get("callback") or payload.get("button") or payload.get("payload")
+    callback = callback if isinstance(callback, dict) else {}
+    sender = message.get("sender") or payload.get("sender") or callback.get("sender") or callback.get("user") or payload.get("user")
+    sender = sender if isinstance(sender, dict) else {}
+    actor = sender.get("user_id") or sender.get("id")
+    if not extracted or str(actor) != extracted.get("external_user_id"):
+        raise CandidateAccessBlocked("exclusive candidate requires explicit MAX actor")
+    recipient = message.get("recipient") or payload.get("recipient") or {}
+    if isinstance(recipient, dict) and recipient.get("chat_type") not in (None, "dialog"):
+        raise CandidateAccessBlocked("exclusive candidate requires private MAX dialog")
+    require_candidate_actor("max", actor)
+
 async def vk_webhook(request: web.Request) -> web.Response:
     """Add finite extraction retries before delegating valid VK events."""
 
@@ -71,6 +111,11 @@ async def vk_webhook(request: web.Request) -> web.Response:
         return await legacy.vk_webhook(request)
 
     event_type = str(payload.get("type") or "").strip()
+    if exclusive_candidate_enabled():
+        try:
+            _exclusive_vk_actor(payload, extract_vk_message(payload) if event_type in legacy.VK_PROCESSABLE_EVENT_TYPES else None)
+        except CandidateAccessBlocked:
+            return web.Response(status=503, text="retry")
     if event_type not in legacy.VK_PROCESSABLE_EVENT_TYPES:
         return await legacy.vk_webhook(request)
 
@@ -106,6 +151,11 @@ async def max_webhook(request: web.Request) -> web.Response:
         or payload.get("event")
         or ""
     ).strip()
+    if exclusive_candidate_enabled():
+        try:
+            _exclusive_max_actor(payload, extract_max_message(payload) if update_type in legacy._MAX_PROCESSABLE_UPDATE_TYPES else None)
+        except CandidateAccessBlocked:
+            return web.json_response({"ok": False, "error": "retry"}, status=503)
     if update_type not in legacy._MAX_PROCESSABLE_UPDATE_TYPES:
         return await legacy.max_webhook(request)
 
