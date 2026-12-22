@@ -3097,3 +3097,96 @@ async def test_owner_monthly_report_warns_and_offers_existing_pause_request_befo
     assert any("Заявка на остановку" == b.text for row in buttons for b in row) == (kind in {"over_current_month", "over_next_month"})
     assert seen == ["inventory", "report"]
     assert not gateway.apply_gateway_snapshot()["latest"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["deterioration", "stable", "empty", "low_sample", "status_changed", "role_revoked", "cabinet_changed"])
+async def test_direct_review_uses_two_closed_periods_and_only_offers_existing_pause_preview(test_provider, monkeypatch, kind):
+    from datetime import UTC, datetime
+    from handlers import admin_campaign_controls as controls
+    from services import growth_autopilot as service
+
+    campaign, calls = test_provider
+    source_post = direct.requests.post
+    monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
+    edit, control_edit, answer = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    monkeypatch.setattr(controls, "safe_edit", control_edit)
+    periods = []
+
+    def provider(url, **kwargs):
+        if not url.endswith("/reports"):
+            return source_post(url, **kwargs)
+        criteria = kwargs["json"]["params"]["SelectionCriteria"]
+        dates = (criteria["DateFrom"], criteria["DateTo"])
+        periods.append(dates)
+        calls.append("reports")
+        assert criteria["Filter"][0]["Values"] == ["765"]
+        current = dates[0] == "2026-12-13"
+        header = b"CampaignId\tImpressions\tClicks\tCost\n"
+        rows = (b"765\t1000\t50\t200.00\n" if current else b"765\t1000\t100\t100.00\n")
+        if kind == "stable":
+            rows = b"765\t1000\t100\t100.00\n"
+        if kind == "low_sample":
+            rows = b"765\t50\t5\t200.00\n" if current else b"765\t50\t10\t100.00\n"
+        if current and kind == "empty":
+            rows = b""
+        if current and kind == "status_changed":
+            campaign["State"] = "SUSPENDED"
+        if current and kind == "role_revoked":
+            monkeypatch.setattr("services.admin.staff_roles", lambda _uid: set())
+        if current and kind == "cabinet_changed":
+            monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766")
+        return SimpleNamespace(status_code=200, content=header + rows)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={growth_autopilot.GROWTH_AD_PAUSE_PERMISSION})
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT+":compare:7:765",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    buttons = [b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    pause = [b for b in buttons if b.text == "Проверить заявку на остановку"]
+    assert bool(pause) is (kind == "deterioration")
+    if kind in {"role_revoked", "cabinet_changed"}:
+        assert "200 ₽" not in text and len(periods) == 1
+        assert calls == ["get", "reports"]
+    else:
+        assert periods == [("2026-12-13", "2026-12-19"), ("2026-12-06", "2026-12-12")]
+        assert calls == ["get", "reports", "get", "reports"]
+        if kind == "deterioration":
+            assert "расход вырос" in text and "не доказательство продаж" in text
+            # Open the same existing guarded control owner, not a second direct write path.
+            cb.data = pause[0].callback_data
+            data = {}
+            async def update(values):
+                data.update(values)
+            state = SimpleNamespace(get_state=AsyncMock(return_value=None), update_data=update,
+                                    get_data=AsyncMock(side_effect=lambda: dict(data)))
+            await growth_autopilot.run(cb, state, ctx, None)
+            assert calls[-1] == "get"
+            preview = control_edit.await_args.args[1]
+            assert "#765" in preview and "без согласования" in preview
+            submit = next(b for row in control_edit.await_args.kwargs["reply_markup"].inline_keyboard
+                          for b in row if b.text == "Подать заявку")
+            cb.data = submit.callback_data
+            await growth_autopilot.run(cb, state, ctx, None)
+            assert "передана на согласование" in control_edit.await_args.args[1]
+    assert set(calls) <= {"get", "reports"}
+    assert bool(gateway.apply_gateway_snapshot()["latest"]) is (kind == "deterioration")
+
+
+def test_direct_single_report_refuses_disclosure_when_cabinet_changes_mid_read(test_provider, monkeypatch):
+    from services.growth_autopilot import build_provider_campaign_report
+    source_post = direct.requests.post
+
+    def provider(url, **kwargs):
+        if not url.endswith("/reports"):
+            return source_post(url, **kwargs)
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "different-account")
+        return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n765\t100\t10\t42.00\n")
+    monkeypatch.setattr(direct.requests, "post", provider)
+    with pytest.raises(direct.CampaignBlocked, match="Кабинет изменился"):
+        build_provider_campaign_report(staff_id=1, campaign_id=765)

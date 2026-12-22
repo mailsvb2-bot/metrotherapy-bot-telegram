@@ -531,6 +531,22 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
+    if parts[0] == "compare" and len(parts) in (2, 3) and parts[1] in {"7", "30"}:
+        from services.growth_autopilot import build_provider_campaign_review
+        days = parts[1]
+        rows = [[_direct_report_button("К отчёту", ":".join(parts[1:]))]]
+        try:
+            cid = bounded_int(parts[2]) if len(parts) == 3 else None
+            text, pause_id = await asyncio.to_thread(build_provider_campaign_review, staff_id=ctx.uid,
+                                                      campaign_id=cid, days=int(days))
+            if pause_id and (ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set())):
+                rows.insert(0, [InlineKeyboardButton(text="Проверить заявку на остановку",
+                    callback_data=f"admin:growth:autopilot:pause:pick:{pause_id}")])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+        rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
     if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():
         await _show_direct_choices(cb, ctx, parts[1], int(parts[2]))
         return True
@@ -539,15 +555,19 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         await safe_answer_callback(cb, "Выберите 1, 7 или 30 завершённых дней.", show_alert=True)
         return True
     campaign_id = None
+    can_compare = False
     try:
         campaign_id = bounded_int(parts[1]) if len(parts) == 2 else None
         text = await asyncio.to_thread(build_provider_campaign_report, staff_id=ctx.uid, days=int(days), campaign_id=campaign_id)
+        can_compare = days in {"7", "30"}
     except CampaignSelectionRequired:
         await _show_direct_choices(cb, ctx, days, 0)
         return True
     except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
         text = str(exc)
     rows = [[_direct_report_button(f"{n} дн.", f"{n}:{campaign_id}" if campaign_id else str(n)) for n in (1, 7, 30)]]
+    if can_compare:
+        rows.append([_direct_report_button("Сравнить с предыдущим периодом", f"compare:{days}:{campaign_id}" if campaign_id else f"compare:{days}")])
     if campaign_id:
         rows.append([_direct_report_button("Выбрать другую кампанию", f"list:{days}:0")])
     rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
