@@ -130,6 +130,10 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
         assert json.loads(row["attribution_json"])["campaign"]=="quote_first"
         assert row["measurement_scope"]=="first_party_link_v2" and row["dispatch_allowed"]==0
     assert conversion_hub_snapshot("all")["consent_counts"]["payment_success"] >= 1
+    from services.growth_autopilot import build_growth_autopilot_snapshot
+    cohorts = build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
+    assert next(c for c in cohorts if c["campaign"] == "quote_first")["paid"] == 1
+    assert next(c for c in cohorts if c["campaign"] == "quote_later")["paid"] == 0
     # Legacy/unbound provider metadata can never assert verified consent.
     other=record_payment_conversion_dry_run_safe(source_platform="yookassa",source_event="payment.succeeded",
         external_event_id="legacy-unbound",user_id=buyer,amount_minor=12300,currency="RUB",
@@ -230,6 +234,10 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
         assert all(r["dispatch_allowed"] == 0 and receipt not in r["attribution_json"] for r in rows)
     snapshot=conversion_hub_snapshot("all")
     assert snapshot["consent_counts"]["tariff_open"] == baseline + 1
+    from services.growth_autopilot import build_growth_autopilot_snapshot
+    cohort = next(c for c in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
+                  if c["campaign"] == "real_entry_" + channel)
+    assert (cohort["choices"], cohort["starts"], cohort["tariff_open"]) == (1, 1, 1)
 
 
 @pytest.mark.asyncio
@@ -324,3 +332,39 @@ def test_strict_event_storage_errors_propagate_and_legacy_events_fail_open(monke
     with pytest.raises(error):
         events.log_runtime_event(98217782,event_type="funnel_start_command",conn=BrokenConnection(),strict=True)
     events.log_runtime_event(98217782,event_type="funnel_start_command",conn=BrokenConnection())
+
+
+def test_verified_acquisition_cohort_is_a_single_receipt_not_an_aggregate_user_count():
+    from datetime import datetime, timedelta, timezone
+    from services.growth_autopilot import build_growth_autopilot_snapshot, build_growth_autopilot_report
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+    from services.growth_conversion_hub import enqueue_conversion_dry_run
+    from services.events import log_runtime_event
+
+    campaign = "cohort_receipt_unique"
+    link = create_ad_link("telegram_ads", campaign=campaign, creative="one")
+    user = 98177821
+    token = growth.issue_measurement_ticket(link["payload"], platform="telegram")
+    assert growth.redeem_measurement_ticket(user, platform="telegram", token=token)
+    assert growth.issue_measurement_ticket(link["payload"], platform="telegram")
+    for _ in range(2):
+        log_runtime_event(user, event_type="sub_menu_open", payload={}, source="telegram")
+    bridge = run_event_conversion_bridge_once(batch_size=500)
+    assert not bridge.error
+    row = next(r for r in _rows(campaign) if r["name"] == "funnel_start_command")
+    forged = enqueue_conversion_dry_run(conversion_type="payment_success", source_platform="yookassa",
+        source_event="payment.succeeded", external_event_id="synthetic-wrong-account", user_id=user+1,
+        amount_minor=1000, attribution={**json.loads(row["meta"]), "measurement_receipt":row["correlation_id"]})
+    assert forged.inserted
+    old = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE name='messenger_choice' AND meta LIKE ?",(old,f"%{campaign}%"))
+        assert conn.execute("SELECT measurement_receipt FROM growth_conversion_outbox WHERE id=?", (forged.row_id,)).fetchone()[0] == ""
+    summary = build_growth_autopilot_snapshot("all")["verified_acquisition"]
+    assert summary["complete"]
+    cohort = next(c for c in summary["items"] if c["campaign"] == campaign)
+    assert (cohort["choices"], cohort["starts"], cohort["tariff_open"], cohort["paid"]) == (2,1,1,0)
+    assert cohort["mature_choices"] == 2
+    report = build_growth_autopilot_report("all")
+    assert token not in report and row["correlation_id"] not in report
+    assert "Подтверждённые переходы" in report

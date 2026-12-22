@@ -119,7 +119,8 @@ def test_snapshot_counts_redirect_clicks_as_total_events(tmp_path, monkeypatch):
 
     assert snapshot["funnel"]["ad_clicks"] == 2
     assert snapshot["funnel"]["start_users"] == 1
-    assert snapshot["funnel"]["click_to_start_pct"] == 50.0
+    assert snapshot["funnel"]["click_to_start_pct"] is None
+    assert snapshot["verified_acquisition"]["complete"] is False
 
 
 def test_snapshot_builds_creative_diagnostics_from_attributed_events(tmp_path, monkeypatch):

@@ -165,7 +165,7 @@ def test_growth_action_inbox_format_is_read_only():
     assert "autopilot_can_apply_now=False" in card_text
 
 
-def test_scale_recommendation_requires_clean_real_ruble_evidence():
+def test_aggregate_payment_observation_requires_clean_real_ruble_evidence():
     from services.growth_autopilot_core import money_rub_from_minor
 
     base = {
@@ -176,9 +176,29 @@ def test_scale_recommendation_requires_clean_real_ruble_evidence():
         "access_alerts": {"count": 0},
         "data_quality": {"confidence": "high"},
     }
-    assert "scale_candidate" in {r["kind"] for r in diagnose_growth_snapshot(base)}
+    assert "observed_payments" in {r["kind"] for r in diagnose_growth_snapshot(base)}
+    assert "scale_candidate" not in {r["kind"] for r in diagnose_growth_snapshot(base)}
     for override in ({"evidence_available": False}, {"rub_paid_users": 2}, {"unverified_count": 1}, {"refund_review_count": 1}):
         candidate = {**base, "payments": {**base["payments"], **override}}
-        assert "scale_candidate" not in {r["kind"] for r in diagnose_growth_snapshot(candidate)}
+        assert "observed_payments" not in {r["kind"] for r in diagnose_growth_snapshot(candidate)}
     assert money_rub_from_minor(300099) == "3000,99 ₽"
     assert money_rub_from_minor(300000) == "3000 ₽"
+
+
+def test_optimization_cards_require_mature_same_receipt_campaign_evidence():
+    weak = {"campaign":"landing", "creative":"first", "platform":"vk",
+            "mature_choices":20, "mature_starts":3, "mature_paid":0}
+    strong = {"campaign":"good", "creative":"second", "platform":"telegram",
+              "mature_choices":20, "mature_starts":10, "mature_paid":3}
+    recent = {**strong, "campaign":"too_recent", "mature_choices":0, "mature_starts":0, "mature_paid":0}
+    snapshot = {"funnel":{"paid_users":100}, "payments":{"revenue_minor":200000,"evidence_available":True,"rub_paid_users":100},
+                "ad_links":{"links":3}, "verified_acquisition":{"complete":True,"items":[weak,strong,recent]}}
+    cards = diagnose_growth_snapshot(snapshot)
+    assert any(c["kind"] == "verified_entry_drop" and "landing" in c["title"] for c in cards)
+    assert any(c["kind"] == "verified_cost_review" and "good" in c["title"] for c in cards)
+    assert not any("too_recent" in c["title"] or c["kind"] == "scale_candidate" or c["autopilot_can_apply_now"] for c in cards)
+    snapshot["verified_acquisition"]["complete"] = False
+    assert not any(c["kind"].startswith("verified_") for c in diagnose_growth_snapshot(snapshot))
+    snapshot["verified_acquisition"]["complete"] = True
+    snapshot["access_alerts"] = {"count":1}
+    assert not any(c["kind"].startswith("verified_") or c["kind"]=="observed_payments" for c in diagnose_growth_snapshot(snapshot))

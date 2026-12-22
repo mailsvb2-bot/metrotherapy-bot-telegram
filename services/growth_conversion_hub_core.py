@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 DRY_RUN_MODE = "dry_run"
@@ -164,6 +165,13 @@ def build_dry_run_conversion(
         "amount_minor": max(0, safe_int(amount_minor)),
         "currency": (_clean(currency, limit=12) or "RUB").upper(),
         "attribution": normalize_attribution(attribution),
+        # Opaque internal receipt, never included in the exported attribution JSON.
+        "measurement_receipt": (
+            str((attribution or {}).get("measurement_receipt"))
+            if (attribution or {}).get("measurement_scope") == "first_party_link_v2"
+            and re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str((attribution or {}).get("measurement_receipt") or ""))
+            else ""
+        ),
         "payload": normalized_payload,
         "target_provider": _clean(target_provider, limit=64).lower() or "none",
         "mode": DRY_RUN_MODE,

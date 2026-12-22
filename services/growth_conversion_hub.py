@@ -12,6 +12,7 @@ from services.growth_conversion_event_bridge_core import trusted_start_attributi
 from services.growth_conversion_hub_core import (
     build_dry_run_conversion,
     format_conversion_hub_report,
+    normalize_attribution,
     payment_conversion_type,
     stable_json,
 )
@@ -78,13 +79,28 @@ def _conversion_time(item: dict[str, Any]) -> str:
 
 def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueResult:
     ensure_schema(conn)
+    receipt = item["measurement_receipt"]
+    if receipt:
+        proof = conn.execute(
+            "SELECT meta,source,correlation_id FROM events WHERE user_id=? "
+            "AND correlation_id=? AND name='funnel_start_command' LIMIT 1",
+            (item["user_id"], receipt),
+        ).fetchone()
+        canonical = trusted_start_attribution(proof[0], source=proof[1], correlation_id=proof[2]) if proof else {}
+        if (canonical.get("measurement_receipt") != receipt
+                or normalize_attribution(canonical) != item["attribution"]
+                or (item["source_platform"] != "yookassa" and proof[1] != item["source_platform"])):
+            item = {**item, "measurement_receipt": "", "attribution": {}}
+    elif item["attribution"].get("measurement_scope") == "first_party_link_v2":
+        # A caller cannot turn a label into a verified conversion.
+        item = {**item, "attribution": {}}
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO growth_conversion_outbox(
             conversion_type, source_platform, source_event, external_event_id,
             user_id, amount_minor, currency, attribution_json, payload_json,
-            target_provider, mode, status, dispatch_allowed, idempotency_key, created_at, measurement_scope
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            target_provider, mode, status, dispatch_allowed, idempotency_key, created_at, measurement_scope, measurement_receipt
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """.strip(),
         (
             item["conversion_type"],
@@ -103,6 +119,7 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
             item["idempotency_key"],
             _conversion_time(item),
             item["attribution"].get("measurement_scope", ""),
+            item["measurement_receipt"],
         ),
     )
     inserted = int(getattr(cursor, "rowcount", 0) or 0) > 0
@@ -261,6 +278,7 @@ def record_payment_conversion_dry_run_safe(
             # historical labels only for invoices lacking a canonical quote.
             local = dict(attribution or {})
             local.pop("measurement_scope", None)
+            local.pop("measurement_receipt", None)
             if source_platform == "yookassa":
                 proof = _quote_attribution(conn, payment_id=external_event_id, user_id=user_id)
                 if proof is not None:
