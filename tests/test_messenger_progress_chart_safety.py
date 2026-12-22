@@ -144,7 +144,7 @@ def test_invalid_scores_are_rejected_before_native_render(
     assert result is None
     assert len(observed) == 1
     assert "SELECT id" in observed[0].executed_sql
-    assert observed[0].params == (123,)
+    assert observed[0].params == (123, 1, "", "")
     assert not (tmp_path / "cache" / "metrotherapy_vk_charts").exists()
 
 
