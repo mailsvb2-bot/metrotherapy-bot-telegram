@@ -824,6 +824,27 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         monkeypatch.delenv("GROWTH_YANDEX_TOKEN")
         await admin_inline.admin_gate(cb, AsyncMock())
         assert "Проверка записей о ценах недоступна" in edit.await_args.args[1]
+        monkeypatch.setenv("GROWTH_YANDEX_TOKEN", "unused-fixture")
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
+        original = gateway._verified_price_copy
+
+        def changed_during_review(account, campaign_id):
+            rows = original(account, campaign_id)
+            if campaign_id == 766:
+                current = current_price("practice_start_7")
+                assert change_price("practice_start_7", expected=current, rub=current.rub + 1,
+                                    xtr=current.xtr, changed_by=2)
+            return rows
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway, "_verified_price_copy", changed_during_review)
+            await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Актуальность рекламы не подтверждена" in edit.await_args.args[1]
+        # A missing migration is not an empty campaign journal.
+        with gateway.db() as conn:
+            conn.execute("DROP TABLE growth_apply_executions")
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Актуальность рекламы не подтверждена" in edit.await_args.args[1]
         assert len(calls) == start, "no provider traffic, including after repricing"
 
     if case == "price_before_moderation":

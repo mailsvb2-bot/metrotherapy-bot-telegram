@@ -690,6 +690,7 @@ def _verified_image_references(account: str, campaign_id: int) -> list[tuple[int
 def campaign_tariff_review(*, actor: int, offset: int) -> tuple[list[dict[str, Any]], bool]:
     """Read-only review of recorded tariff bindings, not the live ad inventory."""
     from services.growth_yandex_campaigns import CampaignBlocked
+    from services.practice_package_prices import price_snapshot
 
     for action in ("campaign_launch", "campaign_resume", "creative_attach", "campaign_pause"):
         try:
@@ -702,6 +703,15 @@ def campaign_tariff_review(*, actor: int, offset: int) -> tuple[list[dict[str, A
     if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
         raise ValueError("Некорректная страница списка кампаний.")
     adapter = _campaign_adapter()
+    with db() as conn:
+        ensure_schema(conn)
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("growth_apply_executions_schema_not_migrated")
+    # Each material can carry multiple historical price references. A review
+    # must not show a mixture of catalog revisions if another operator edits
+    # prices during this read. Revisions are append-only, so comparison also
+    # detects a change back to the original amount.
+    price_revision = price_snapshot()
     allowed = sorted(adapter.allowed_ids)
     rows = []
     for campaign_id in allowed[offset:offset + 8]:
@@ -729,6 +739,8 @@ def campaign_tariff_review(*, actor: int, offset: int) -> tuple[list[dict[str, A
     require_campaign_operator(actor, action)
     if _campaign_adapter() != adapter:
         raise CampaignBlocked("Кабинет изменился во время проверки.")
+    if price_snapshot() != price_revision:
+        raise CampaignBlocked("Тарифы изменились во время проверки.")
     return rows, offset + 8 < len(allowed)
 
 

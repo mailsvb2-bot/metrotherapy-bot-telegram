@@ -556,7 +556,7 @@ _TARIFF_REVIEW_BACK = "admin:growth:autopilot:campaigns"
 
 
 async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
-    from services.growth_apply_gateway import campaign_tariff_review
+    from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, campaign_tariff_review
 
     if not _private_callback(cb):
         await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
@@ -572,7 +572,7 @@ async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     except PermissionError as exc:
         await safe_answer_callback(cb, str(exc), show_alert=True)
         return True
-    except (ValueError, sqlite3.Error, OSError, RuntimeError):
+    except (ValueError, sqlite3.Error, GrowthApplyGatewayUnavailable):
         await safe_edit(cb, "Проверка записей о ценах недоступна. Актуальность рекламы не подтверждена.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return True
