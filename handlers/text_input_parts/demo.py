@@ -9,6 +9,7 @@ from aiogram.types import CallbackQuery, Message
 
 from config.settings import settings
 from core.callback_utils import safe_answer_callback
+from core.candidate_access import exclusive_candidate_enabled
 from handlers.text_input_parts.common import add_job, parse_hhmm
 from handlers.text_input_parts.states import InputState
 from keyboards.inline import kb_back_main
@@ -53,14 +54,24 @@ async def pick_demo_kind(cb: CallbackQuery, state: FSMContext) -> None:
     kind = "work" if cb.data == "demo_kind_work" else "home"
     timezone_name, _ = _resolved_user_timezone(user_id)
 
+    message = _callback_message(cb)
+    if exclusive_candidate_enabled():
+        await state.clear()
+        if message is not None:
+            await message.answer(
+                "В этом временном тестовом режиме отправка по расписанию отключена. "
+                "Выбор времени сейчас не создаст доставку аудио.",
+                reply_markup=kb_back_main(),
+            )
+        return
+
     await state.update_data(demo_kind=kind)
     await state.set_state(InputState.demo_time)
 
-    message = _callback_message(cb)
     if message is None:
         return
     await message.answer(
-        "🕰 Укажите местное время, когда прислать демо-транс.\n\n"
+        "🕰 Укажите местное время, когда начать демо-практику.\n\n"
         "Напишите в формате HH:MM (например, 08:30).\n\n"
         "Рекомендация: выберите время, когда Вы едете на работу или домой — "
         "так проще оценить практику в реальном ритме дня.\n\n"
@@ -71,6 +82,14 @@ async def pick_demo_kind(cb: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(InputState.demo_time)
 async def msg_demo_time(message: Message, state: FSMContext) -> None:
+    if exclusive_candidate_enabled():
+        await state.clear()
+        await message.answer(
+            "В этом временном тестовом режиме отправка по расписанию отключена. "
+            "Демо не запланировано.",
+            reply_markup=kb_back_main(),
+        )
+        return
     parsed = parse_hhmm(message.text or "")
     if parsed is None:
         await message.answer(
@@ -95,7 +114,12 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
     now_utc = datetime.now(UTC)
 
     cancel_jobs(user_id, job_types=["demo_send", "demo_reminder"])
-    add_job(user_id, "demo_send", send_utc.isoformat(), {"kind": kind})
+    if not add_job(user_id, "demo_send", send_utc.isoformat(), {"kind": kind}):
+        await message.answer(
+            "Не удалось подтвердить новую отправку. Выберите другое время.",
+            reply_markup=kb_back_main(),
+        )
+        return
     log_event(
         user_id,
         "demo_scheduled",
@@ -103,20 +127,23 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
     )
 
     delta_sec = (send_utc - now_utc).total_seconds()
+    reminder_scheduled = False
     if delta_sec > 5 * 60:
         remind_utc = send_utc - timedelta(minutes=5)
-        add_job(user_id, "demo_reminder", remind_utc.isoformat(), {"kind": kind})
-        log_event(
-            user_id,
-            "demo_reminder_scheduled",
-            {"kind": kind, "remind_utc": remind_utc.isoformat(), "timezone": timezone_name},
-        )
+        reminder_scheduled = add_job(user_id, "demo_reminder", remind_utc.isoformat(), {"kind": kind})
+        if reminder_scheduled:
+            log_event(
+                user_id,
+                "demo_reminder_scheduled",
+                {"kind": kind, "remind_utc": remind_utc.isoformat(), "timezone": timezone_name},
+            )
 
     await state.clear()
+    day_label = "сегодня" if send_local.date() == now_local.date() else "завтра"
     confirmation = (
-        f"✅ Отлично. Я пришлю демо-транс в {send_local.strftime('%H:%M')} "
-        f"({timezone_name}).\n"
+        f"✅ Отлично. {day_label.capitalize()} в {send_local.strftime('%H:%M')} ({timezone_name}) пришлю шкалу состояния. "
+        "После Вашей оценки сразу отправлю демо-транс.\n"
     )
-    if delta_sec > 5 * 60:
+    if reminder_scheduled:
         confirmation += "И мягко напомню за 5 минут до отправки.\n"
     await message.answer(confirmation, reply_markup=kb_back_main())

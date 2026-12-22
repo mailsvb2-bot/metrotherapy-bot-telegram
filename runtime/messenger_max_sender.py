@@ -20,6 +20,8 @@ from runtime.messenger_transport_errors import (
 from services.messenger.media_assets import (
     get_cached_media_token,
     invalidate_media_token,
+    media_delivery_phase,
+    media_upload_lock,
     store_media_token,
 )
 from services.messenger.provider_transport import (
@@ -222,43 +224,46 @@ class MaxBotSender:
         return data["message"] if isinstance(data, dict) and data.get("message") is not None else data
 
     async def _ensure_media_token(self, file_path: Path, *, media_type: str) -> str:
-        cached = get_cached_media_token("max", file_path, media_type=media_type)
-        if cached is not None:
-            return cached.remote_token
-        token = self._token()
-        ssl_context = self._ssl_context()
-        try:
-            upload_meta = await asyncio.to_thread(
-                json_request,
-                f"{self._api_base()}/uploads?type={urllib.parse.quote(media_type)}",
-                method="POST",
-                headers={"Authorization": token},
-                payload=None,
-                retries=1,
-                ssl_context=ssl_context,
-            )
-        except ProviderPermanentHTTPError as exc:
-            raise self._permanent_http_error(exc) from exc
-        upload_url = str(upload_meta.get("url") or "").strip()
-        if not upload_url:
-            raise _max_error(f"{media_type}_upload", "url_missing")
-        try:
-            uploaded = await asyncio.to_thread(
-                multipart_upload,
-                upload_url,
-                field_name="data",
-                path=file_path,
-                ssl_context=ssl_context,
-            )
-        except ProviderPermanentHTTPError as exc:
-            raise self._permanent_http_error(exc) from exc
-        except ProviderUploadURLRejected as exc:
-            raise _max_error(f"{media_type}_upload", exc.code) from exc
-        media_token = str(self._upload_payload(upload_meta, uploaded, media_type=media_type).get("token") or "").strip()
-        if not media_token:
-            raise _max_error(f"{media_type}_upload", "token_missing")
-        store_media_token("max", file_path, media_token, media_type=media_type)
-        return media_token
+        async with media_upload_lock("max", file_path, media_type=media_type):
+            cached = get_cached_media_token("max", file_path, media_type=media_type)
+            if cached is not None:
+                return cached.remote_token
+            token = self._token()
+            ssl_context = self._ssl_context()
+            try:
+                with media_delivery_phase("max", media_type, "upload_url"):
+                    upload_meta = await asyncio.to_thread(
+                        json_request,
+                        f"{self._api_base()}/uploads?type={urllib.parse.quote(media_type)}",
+                        method="POST",
+                        headers={"Authorization": token},
+                        payload=None,
+                        retries=1,
+                        ssl_context=ssl_context,
+                    )
+            except ProviderPermanentHTTPError as exc:
+                raise self._permanent_http_error(exc) from exc
+            upload_url = str(upload_meta.get("url") or "").strip()
+            if not upload_url:
+                raise _max_error(f"{media_type}_upload", "url_missing")
+            try:
+                with media_delivery_phase("max", media_type, "upload_bytes"):
+                    uploaded = await asyncio.to_thread(
+                        multipart_upload,
+                        upload_url,
+                        field_name="data",
+                        path=file_path,
+                        ssl_context=ssl_context,
+                    )
+            except ProviderPermanentHTTPError as exc:
+                raise self._permanent_http_error(exc) from exc
+            except ProviderUploadURLRejected as exc:
+                raise _max_error(f"{media_type}_upload", exc.code) from exc
+            media_token = str(self._upload_payload(upload_meta, uploaded, media_type=media_type).get("token") or "").strip()
+            if not media_token:
+                raise _max_error(f"{media_type}_upload", "token_missing")
+            store_media_token("max", file_path, media_token, media_type=media_type)
+            return media_token
 
     async def _send_media_payload(
         self,

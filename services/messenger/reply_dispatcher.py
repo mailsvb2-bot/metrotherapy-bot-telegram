@@ -18,6 +18,7 @@ from runtime.messenger_vk_ui import (
 from services.events import log_event
 from services.messenger.audio_delivery import send_next_audio_to_user, send_replay_audio_to_user
 from services.messenger.audio_progress import confirm_pending_audio_delivery
+from services.messenger.media_assets import media_delivery_phase
 from services.messenger.outbound import SenderRegistry, UnsupportedMessengerDelivery
 from services.messenger.package_payment_ui import package_payment_text
 from services.messenger.progress_charts import build_vk_mood_progress_chart_path
@@ -111,9 +112,10 @@ async def _send_progress_chart_or_notice(
     canonical_user_id: int,
     period: str = "all",
 ) -> None:
-    chart_path = await asyncio.to_thread(
-        build_vk_mood_progress_chart_path, canonical_user_id, period=period
-    )
+    with media_delivery_phase(platform, "progress_chart", "render"):
+        chart_path = await asyncio.to_thread(
+            build_vk_mood_progress_chart_path, canonical_user_id, period=period
+        )
     if chart_path is None:
         await sender.send_text(
             external_user_id,

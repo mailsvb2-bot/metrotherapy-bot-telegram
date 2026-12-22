@@ -13,7 +13,24 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
+from uuid import uuid4
+from weakref import WeakValueDictionary
+
+
+_conversion_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+_conversion_locks_guard = threading.Lock()
+
+
+def _conversion_lock(target: Path) -> threading.Lock:
+    key = str(target.resolve())
+    with _conversion_locks_guard:
+        lock = _conversion_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _conversion_locks[key] = lock
+        return lock
 
 
 class MessengerOpusPreparationError(RuntimeError):
@@ -135,60 +152,63 @@ def ensure_messenger_opus_file(file_path: Path | str, *, platform: str) -> Path:
         return source
 
     target = _target_path(source, platform=clean_platform)
-    if target.exists() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
-        return target
+    with _conversion_lock(target):
+        if target.exists() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
+            return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Keep the final suffix as .opus so ffmpeg can select the correct muxer even
-    # for the atomic temporary file. The previous `<target>.tmp` ended in `.tmp`
-    # and could fail with "Unable to find a suitable output format".
-    tmp = target.with_name(f"{target.stem}.tmp{target.suffix}")
-    cmd = [
-        _ffmpeg_bin(clean_platform),
-        "-y",
-        "-i",
-        str(source),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "48000",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        _bitrate(clean_platform),
-        "-f",
-        "opus",
-        str(tmp),
-    ]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the final suffix as .opus so ffmpeg can select the correct muxer even
+        # for the atomic temporary file. The previous `<target>.tmp` ended in `.tmp`
+        # and could fail with "Unable to find a suitable output format".
+        tmp = target.with_name(f"{target.stem}.{uuid4().hex}.tmp{target.suffix}")
+        cmd = [
+            _ffmpeg_bin(clean_platform),
+            "-y",
+            "-i",
+            str(source),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            _bitrate(clean_platform),
+            "-f",
+            "opus",
+            str(tmp),
+        ]
 
-    try:
-        completed = subprocess.run(
-            cmd,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=_timeout_sec(clean_platform),
-        )
-    except FileNotFoundError as exc:
-        raise error_cls(
-            f"{clean_platform.upper()} native .opus delivery requires ffmpeg. "
-            "Install ffmpeg or set FFMPEG_BIN to an absolute executable path."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise error_cls(f"{clean_platform.upper()} .opus conversion timed out for {source}") from exc
-
-    if completed.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 0:
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        details = (completed.stderr or completed.stdout or "").strip()[-500:]
-        raise error_cls(f"{clean_platform.upper()} .opus conversion failed for {source}: {details}")
+            completed = subprocess.run(
+                cmd,
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=_timeout_sec(clean_platform),
+            )
+        except FileNotFoundError as exc:
+            tmp.unlink(missing_ok=True)
+            raise error_cls(
+                f"{clean_platform.upper()} native .opus delivery requires ffmpeg. "
+                "Install ffmpeg or set FFMPEG_BIN to an absolute executable path."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            tmp.unlink(missing_ok=True)
+            raise error_cls(f"{clean_platform.upper()} .opus conversion timed out for {source}") from exc
 
-    tmp.replace(target)
-    return target
+        if completed.returncode != 0 or not tmp.exists() or tmp.stat().st_size <= 0:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            details = (completed.stderr or completed.stdout or "").strip()[-500:]
+            raise error_cls(f"{clean_platform.upper()} .opus conversion failed for {source}: {details}")
+
+        tmp.replace(target)
+        return target
 
 
 def ensure_max_opus_file(file_path: Path | str) -> Path:
@@ -216,30 +236,30 @@ def ensure_max_opus_file(file_path: Path | str) -> Path:
     digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:16]
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", source.stem).strip("._") or "audio"
     target = cache_dir / f"{stem}.{digest}.mp3"
-    if target.is_file() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
-        return target
+    with _conversion_lock(target):
+        if target.is_file() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
+            return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Unique temporary name avoids races between prewarm and live delivery.
-    from uuid import uuid4
-    tmp = target.with_name(f"{target.stem}.{uuid4().hex}.tmp.mp3")
-    cmd = [
-        _ffmpeg_bin("max"), "-y", "-i", str(source), "-vn", "-ac", "2",
-        "-ar", "48000", "-c:a", "libmp3lame", "-b:a", "96k", "-f", "mp3", str(tmp),
-    ]
-    try:
-        completed = subprocess.run(
-            cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=_timeout_sec("max"),
-        )
-        if completed.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
-            raise MaxOpusPreparationError("MAX MP3 conversion failed")
-        tmp.replace(target)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MaxOpusPreparationError(f"MAX MP3 conversion failed: {type(exc).__name__}") from exc
-    finally:
-        tmp.unlink(missing_ok=True)
-    return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Unique temporary name avoids races between prewarm and live delivery.
+        tmp = target.with_name(f"{target.stem}.{uuid4().hex}.tmp.mp3")
+        cmd = [
+            _ffmpeg_bin("max"), "-y", "-i", str(source), "-vn", "-ac", "2",
+            "-ar", "48000", "-c:a", "libmp3lame", "-b:a", "96k", "-f", "mp3", str(tmp),
+        ]
+        try:
+            completed = subprocess.run(
+                cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=_timeout_sec("max"),
+            )
+            if completed.returncode != 0 or not tmp.is_file() or tmp.stat().st_size <= 0:
+                raise MaxOpusPreparationError("MAX MP3 conversion failed")
+            tmp.replace(target)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MaxOpusPreparationError(f"MAX MP3 conversion failed: {type(exc).__name__}") from exc
+        finally:
+            tmp.unlink(missing_ok=True)
+        return target
 
 
 def ensure_vk_opus_file(file_path: Path | str) -> Path:

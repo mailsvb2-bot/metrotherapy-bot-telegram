@@ -22,6 +22,8 @@ from runtime.messenger_vk_ui import prepare_vk_keyboard_json
 from services.messenger.media_assets import (
     get_cached_media_token,
     invalidate_media_token,
+    media_delivery_phase,
+    media_upload_lock,
     store_media_token,
 )
 from services.messenger.provider_transport import (
@@ -388,55 +390,59 @@ class VkBotSender:
         upload_type: str,
         cache_media_type: str,
     ) -> str:
-        cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
-        if cached is not None:
-            return cached.remote_token
+        async with media_upload_lock("vk", file_path, media_type=cache_media_type):
+            cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
+            if cached is not None:
+                return cached.remote_token
 
-        attempts = _vk_upload_attempt_count() if upload_type == "audio_message" else 1
-        last_error_code = "empty_response"
+            attempts = _vk_upload_attempt_count() if upload_type == "audio_message" else 1
+            last_error_code = "empty_response"
 
-        for attempt in range(1, attempts + 1):
-            upload_meta = await self._vk_method(
-                "docs.getMessagesUploadServer",
-                {"peer_id": str(external_user_id), "type": upload_type},
-            )
-            upload_url = str((upload_meta.get("response") or {}).get("upload_url") or "").strip()
-            if not upload_url:
-                raise _vk_error("docs_upload", "url_missing")
-
-            upload_path = _vk_audio_message_upload_path(file_path) if upload_type == "audio_message" else file_path
-            try:
-                try:
-                    uploaded = await asyncio.to_thread(
-                        multipart_upload,
-                        upload_url,
-                        field_name="file",
-                        path=upload_path,
+            for attempt in range(1, attempts + 1):
+                with media_delivery_phase("vk", cache_media_type, "upload_url"):
+                    upload_meta = await self._vk_method(
+                        "docs.getMessagesUploadServer",
+                        {"peer_id": str(external_user_id), "type": upload_type},
                     )
-                except ProviderUploadURLRejected as exc:
-                    raise _vk_error("docs_upload", exc.code) from exc
-            finally:
-                _cleanup_vk_upload_path(upload_path, file_path)
+                upload_url = str((upload_meta.get("response") or {}).get("upload_url") or "").strip()
+                if not upload_url:
+                    raise _vk_error("docs_upload", "url_missing")
 
-            uploaded_file = str(uploaded.get("file") or "").strip()
-            if uploaded_file:
-                break
+                upload_path = _vk_audio_message_upload_path(file_path) if upload_type == "audio_message" else file_path
+                try:
+                    try:
+                        with media_delivery_phase("vk", cache_media_type, "upload_bytes"):
+                            uploaded = await asyncio.to_thread(
+                                multipart_upload,
+                                upload_url,
+                                field_name="file",
+                                path=upload_path,
+                            )
+                    except ProviderUploadURLRejected as exc:
+                        raise _vk_error("docs_upload", exc.code) from exc
+                finally:
+                    _cleanup_vk_upload_path(upload_path, file_path)
 
-            last_error_code = _vk_error_code(uploaded)
-            if attempt < attempts and _vk_upload_response_is_retryable(uploaded):
-                await asyncio.sleep(_vk_upload_retry_backoff_sec(attempt))
-                continue
-            raise _vk_error("docs_upload", last_error_code)
-        else:
-            raise _vk_error("docs_upload", last_error_code)
+                uploaded_file = str(uploaded.get("file") or "").strip()
+                if uploaded_file:
+                    break
 
-        saved = await self._vk_method(
-            "docs.save",
-            {"file": uploaded_file, "title": file_path.stem[:128], "tags": "metrotherapy,audio"},
-        )
-        attachment = self._doc_attachment_from_save_response(saved)
-        store_media_token("vk", file_path, attachment, media_type=cache_media_type)
-        return attachment
+                last_error_code = _vk_error_code(uploaded)
+                if attempt < attempts and _vk_upload_response_is_retryable(uploaded):
+                    await asyncio.sleep(_vk_upload_retry_backoff_sec(attempt))
+                    continue
+                raise _vk_error("docs_upload", last_error_code)
+            else:
+                raise _vk_error("docs_upload", last_error_code)
+
+            with media_delivery_phase("vk", cache_media_type, "save"):
+                saved = await self._vk_method(
+                    "docs.save",
+                    {"file": uploaded_file, "title": file_path.stem[:128], "tags": "metrotherapy,audio"},
+                )
+            attachment = self._doc_attachment_from_save_response(saved)
+            store_media_token("vk", file_path, attachment, media_type=cache_media_type)
+            return attachment
 
     async def _upload_photo_attachment(
         self,
@@ -445,45 +451,49 @@ class VkBotSender:
         *,
         cache_media_type: str = "image:photo",
     ) -> str:
-        cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
-        if cached is not None:
-            return cached.remote_token
+        async with media_upload_lock("vk", file_path, media_type=cache_media_type):
+            cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
+            if cached is not None:
+                return cached.remote_token
 
-        upload_meta = await self._vk_method(
-            "photos.getMessagesUploadServer",
-            {"peer_id": str(external_user_id)},
-        )
-        upload_url = str((upload_meta.get("response") or {}).get("upload_url") or "").strip()
-        if not upload_url:
-            raise _vk_error("photos_upload", "url_missing")
+            with media_delivery_phase("vk", cache_media_type, "upload_url"):
+                upload_meta = await self._vk_method(
+                    "photos.getMessagesUploadServer",
+                    {"peer_id": str(external_user_id)},
+                )
+            upload_url = str((upload_meta.get("response") or {}).get("upload_url") or "").strip()
+            if not upload_url:
+                raise _vk_error("photos_upload", "url_missing")
 
-        try:
-            uploaded = await asyncio.to_thread(
-                multipart_upload,
-                upload_url,
-                field_name="photo",
-                path=file_path,
-            )
-        except ProviderUploadURLRejected as exc:
-            raise _vk_error("photos_upload", exc.code) from exc
+            try:
+                with media_delivery_phase("vk", cache_media_type, "upload_bytes"):
+                    uploaded = await asyncio.to_thread(
+                        multipart_upload,
+                        upload_url,
+                        field_name="photo",
+                        path=file_path,
+                    )
+            except ProviderUploadURLRejected as exc:
+                raise _vk_error("photos_upload", exc.code) from exc
 
-        server = uploaded.get("server")
-        photo = uploaded.get("photo")
-        upload_hash = uploaded.get("hash")
-        if server is None or photo is None or upload_hash is None:
-            raise _vk_error("photos_upload", _vk_error_code(uploaded))
+            server = uploaded.get("server")
+            photo = uploaded.get("photo")
+            upload_hash = uploaded.get("hash")
+            if server is None or photo is None or upload_hash is None:
+                raise _vk_error("photos_upload", _vk_error_code(uploaded))
 
-        saved = await self._vk_method(
-            "photos.saveMessagesPhoto",
-            {
-                "server": str(server),
-                "photo": str(photo),
-                "hash": str(upload_hash),
-            },
-        )
-        attachment = self._photo_attachment_from_save_response(saved)
-        store_media_token("vk", file_path, attachment, media_type=cache_media_type)
-        return attachment
+            with media_delivery_phase("vk", cache_media_type, "save"):
+                saved = await self._vk_method(
+                    "photos.saveMessagesPhoto",
+                    {
+                        "server": str(server),
+                        "photo": str(photo),
+                        "hash": str(upload_hash),
+                    },
+                )
+            attachment = self._photo_attachment_from_save_response(saved)
+            store_media_token("vk", file_path, attachment, media_type=cache_media_type)
+            return attachment
 
     async def _ensure_doc_attachment(
         self,
@@ -517,7 +527,8 @@ class VkBotSender:
         if kwargs.get("random_id") is None:
             kwargs["random_id"] = self._allocate_random_id()
         try:
-            return await self.send_text(external_user_id, caption, attachment=attachment, **kwargs)
+            with media_delivery_phase("vk", cache_media_type, "send"):
+                return await self.send_text(external_user_id, caption, attachment=attachment, **kwargs)
         except MessengerMediaTokenRejectedError:
             await asyncio.to_thread(
                 invalidate_media_token,
@@ -526,7 +537,8 @@ class VkBotSender:
                 media_type=cache_media_type,
             )
             fresh_attachment = await attachment_factory()
-            return await self.send_text(external_user_id, caption, attachment=fresh_attachment, **kwargs)
+            with media_delivery_phase("vk", cache_media_type, "send_retry"):
+                return await self.send_text(external_user_id, caption, attachment=fresh_attachment, **kwargs)
 
     async def send_image_file(
         self,

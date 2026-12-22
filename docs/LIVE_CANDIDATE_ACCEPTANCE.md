@@ -129,3 +129,24 @@ its immutable running-process SHA and HTTP probe are both verified. In an
 an expected inactive service; `systemctl is-active` returns nonzero for
 inactive and can unintentionally run a rollback trap inside a command
 substitution. Independent maximum runtime and timer remain mandatory.
+
+### Scheduled Telegram demo and response latency
+
+The exclusive same-bot trial intentionally does **not** run the background
+scheduler. It must not promise a scheduled message or count Telegram demo
+delivery as passed in that mode. In ordinary execution the configured local
+time schedules the PRE-score prompt; a user-selected score then triggers native
+demo audio, followed by listening confirmation and POST score. Exercise the
+durable queue, due-time boundary, native provider send and idempotent retry in
+an isolated environment with the scheduler enabled. Do not enable the full
+scheduler in an exclusive maintenance lease to force that proof.
+
+During acceptance distinguish the complete action duration from media
+preparation, cache wait, provider upload URL, bytes, attachment save, send and
+chart render timings. The shared media cache serializes uploads of the same
+asset within one event loop, including prewarm racing with a real request.
+Unrelated assets and independent providers remain concurrent. Conversion
+serializes per target within the process and keeps unique atomic temporary
+outputs. These mechanisms do not guarantee provider latency or replace
+real-client timing. Log only operation labels and elapsed time, not chat IDs,
+URLs, filenames, tokens or user payload.
