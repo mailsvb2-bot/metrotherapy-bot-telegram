@@ -41,7 +41,7 @@ def test_provider(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway, "db", isolated_db)
     monkeypatch.setattr(review, "db", isolated_db)
 
-    state = {"Id": 765, "Type": "UNIFIED_CAMPAIGN", "Currency": "RUB", "State": "ON",
+    state = {"Id": 765, "Type": "UNIFIED_CAMPAIGN", "Currency": "RUB", "TimeZone": "Europe/Moscow", "State": "ON",
              "Status": "ACCEPTED", "StatusPayment": "ALLOWED",
              "UnifiedCampaign": {"BiddingStrategy": {
                  "Search": {"BiddingStrategyType": "HIGHEST_POSITION",
@@ -2054,7 +2054,7 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
     campaign, calls = test_provider
     action = {"pause": "campaign_pause", "reduce": "budget_change", "increase": "budget_change"}.get(kind, "campaign_resume")
     campaign["State"] = "ON" if kind == "pause" else "SUSPENDED"
-    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "invalid" if kind == "invalid" else "100000")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "invalid" if kind == "invalid" else "402600" if kind == "increase" else "366000")
     now = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)
     clock = [now]
     monkeypatch.setattr(gateway, "_utc_now", lambda: clock[0])
@@ -2068,12 +2068,12 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
         if kind == "unavailable":
             raise direct.CampaignUnconfirmed("mock report unavailable")
         if kind == "changed_during_read":
-            monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "99000")
+            monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "365999")
         if kind == "midnight":
             clock[0] = datetime(2026, 12, 20, 21, tzinfo=timezone.utc)
         if kind in {"empty", "incomplete"}:
             return {}, frozenset({765}), 0
-        return {765: 50001 if kind == "near" else 45000 if kind == "increase" else 50000}, frozenset({765}), 0
+        return {765: 183001 if kind == "near" else 201300 if kind == "increase" else 183000}, frozenset({765}), 0
 
     monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", spend)
     budget = {"reduce": 45000, "increase": 55000}.get(kind, 50000)
@@ -2448,14 +2448,18 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
 
 @pytest.mark.parametrize("kind", [
     "within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory",
-    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget", "unknown_claim",
+    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget", "wrong_timezone", "unknown_claim",
     "claim_during_report", "foreign_claim",
 ])
 def test_monthly_guard_counts_full_account_before_any_write(test_provider, monkeypatch, kind):
     campaign, calls = test_provider
     campaign["State"] = "SUSPENDED"
     monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
-    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "150000" if kind == "active_other_fits" else "100000")
+    from datetime import UTC, datetime
+
+    monkeypatch.setattr(gateway, "_utc_now", lambda: datetime(2026, 12, 19, 21, tzinfo=UTC))
+    monkeypatch.setattr(review, "_utc_now", lambda: datetime(2026, 12, 19, 21, tzinfo=UTC))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "732000" if kind == "active_other_fits" else "366000")
     existing = direct.requests.post
     inspected = {"inventory": 0, "reports": 0}
     another = None
@@ -2481,9 +2485,9 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
         if url.endswith("/campaigns") and "States" in params.get("SelectionCriteria", {}):
             inspected["inventory"] += 1
             assert set(params["SelectionCriteria"]["States"]) >= {"CONVERTED", "ARCHIVED", "ON"}
-            assert set(params["FieldNames"]) >= {"Id", "Currency"}
+            assert set(params["FieldNames"]) >= {"Id", "Currency", "TimeZone"}
             other = {**campaign, "Id": 766, "State": "CONVERTED"}
-            if kind in {"active_other", "active_other_fits", "unsupported_budget"}:
+            if kind in {"active_other", "active_other_fits", "unsupported_budget", "wrong_timezone"}:
                 other["State"] = "ON"
             elif kind == "moderating_other":
                 other.update(State="OFF", Status="MODERATION")
@@ -2491,6 +2495,8 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
                 other["State"] = "SUSPENDED"
             if kind == "unsupported_budget":
                 other["Type"] = "TEXT_CAMPAIGN"
+            if kind == "wrong_timezone":
+                other["TimeZone"] = "Asia/Yekaterinburg"
             result = {"Campaigns": [campaign.copy(), other]}
             if kind == "partial_inventory":
                 result["LimitedBy"] = 2
@@ -2503,7 +2509,7 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
             assert ids in (["765"], ["765", "766"])
             rows = "CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t350.00\n"
             if "766" in ids and kind != "conversion_missing_cost":
-                rows += "766\t1\t1\t" + ("150.01" if kind == "extra_campaign_exceeds_threshold" else "150.00") + "\n"
+                rows += "766\t1\t1\t" + ("1480.01" if kind == "extra_campaign_exceeds_threshold" else "1480.00") + "\n"
             return SimpleNamespace(status_code=200, content=rows.encode())
         return existing(url, json=json, **kwargs)
 
@@ -2517,7 +2523,7 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
     if kind in {"active_other", "moderating_other"}:
         assert "с учётом других кампаний" in result["reason"]
     assert inspected == {"inventory": 0 if kind == "unknown_claim" else 1,
-                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "unknown_claim"} else 1}
+                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "wrong_timezone", "unknown_claim"} else 1}
     assert calls == (["get", "resume", "get"] if permitted else ["get"])
 
 
@@ -2974,3 +2980,88 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
             assert outcome["status"] == "verified" and writes == ["add", "update", "resume"]
         else:
             assert outcome["status"] == "blocked" and writes == ["add", "update"] and campaign["State"] == "SUSPENDED"
+
+
+@pytest.mark.parametrize("threshold,spend,expected", [
+    (60000, 0, "blocked"),       # 500 RUB net ⇒ 610 RUB gross in even one week
+    (100000, 0, "blocked"),      # recurring weekly cap exceeds the month
+    (366000, 183001, "blocked"), # even a one-kopeck excess must fail
+    (366000, 183000, "verified"),
+    (365999, 0, "blocked"),      # a later six-week calendar month is unsafe
+])
+def test_monthly_envelope_covers_vat_all_remaining_weeks_and_rollover(test_provider, monkeypatch, threshold, spend, expected):
+    from datetime import UTC, datetime
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", str(threshold))
+    now = datetime(2026, 12, 19, 21, tzinfo=UTC)  # 20 Dec, three calendar weeks left
+    monkeypatch.setattr(gateway, "_utc_now", lambda: now)
+    monkeypatch.setattr(review, "_utc_now", lambda: now)
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission",
+                        lambda *_args, **_kw: ({765: spend}, frozenset({765}), 0))
+    intent = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=intent["id"], actor=1)
+    assert result["status"] == expected
+    assert calls == (["get", "resume", "get"] if expected == "verified" else ["get"])
+
+
+@pytest.mark.parametrize("today,weeks", [("2026-08-01", 6), ("2026-12-20", 3), ("2026-12-31", 1), ("2027-02-01", 4)])
+def test_calendar_and_vat_reserve_is_integer_not_a_one_week_net_limit(today, weeks):
+    from datetime import date
+
+    envelope = direct.monthly_spend_envelope(today=date.fromisoformat(today), spent_minor=1000, net_weekly_minor=50001)
+    assert envelope.weeks_remaining == weeks
+    assert envelope.gross_weekly_minor == 61002  # ceil 50001 × 1.22
+    assert envelope.current_month_minor == 1000 + weeks * 61002
+    assert envelope.future_month_minor == 6 * 61002
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["fits", "over_next_month", "over_current_month", "unknown_limit", "partial", "revoked", "cabinet_changed"])
+async def test_owner_monthly_report_warns_and_offers_existing_pause_request_before_overspend(test_provider, monkeypatch, kind):
+    from datetime import UTC, datetime
+
+    state, _ = test_provider
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: datetime(2026, 12, 19, 21, tzinfo=UTC))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "366000" if kind != "over_next_month" else "365999")
+    existing = direct.requests.post
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    seen = []
+
+    def provider(url, *, json, **kwargs):
+        if url.endswith("/campaigns"):
+            seen.append("inventory")
+            assert "TimeZone" in json["params"]["FieldNames"]
+            row = dict(state)
+            if kind == "unknown_limit":
+                row["TimeZone"] = "Asia/Yekaterinburg"
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [row]}})
+        if url.endswith("/reports"):
+            seen.append("report")
+            if kind == "revoked":
+                monkeypatch.setattr("services.admin.is_superadmin", lambda _uid: False)
+            elif kind == "cabinet_changed":
+                monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-account")
+            rows = {"over_current_month": b"765\t1\t1\t1830.01\n", "partial": b""}.get(kind, b"765\t1\t1\t0.00\n")
+            return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n" + rows)
+        return existing(url, json=json, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=3, roles={"admin"}, staff_kb=None, is_superadmin=True, allowed_perms=None)
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT + ":month", message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    visible = kind not in {"unknown_limit", "revoked", "cabinet_changed"}
+    assert ("Недельный резерв с НДС (22%): 610.00 ₽" in text) == visible
+    assert ("Резерв на будущий месяц" in text) == visible
+    if kind in {"revoked", "cabinet_changed"}:
+        assert "Кабинет целиком" not in text and "Расход по отчёту" not in text
+    buttons = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any("Заявка на остановку" == b.text for row in buttons for b in row) == (kind in {"over_current_month", "over_next_month"})
+    assert seen == ["inventory", "report"]
+    assert not gateway.apply_gateway_snapshot()["latest"]

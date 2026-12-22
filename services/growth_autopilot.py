@@ -486,7 +486,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
     from os import getenv
     from zoneinfo import ZoneInfo
 
-    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns, bounded_int
+    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns, bounded_int, monthly_spend_envelope
 
     account_scope = _require_provider_report(staff_id)
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
@@ -495,7 +495,16 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
     since, until = today.replace(day=1), today if account_scope else today - timedelta(days=1)
     if since > until:
         return "Яндекс Директ · с начала месяца\nВ текущем месяце ещё нет завершённых дней по МСК.", False
-    amounts, expected = YandexCampaigns.from_env().monthly_spend(since, until, account_scope=account_scope)
+    cabinet = YandexCampaigns.from_env()
+    if account_scope:
+        amounts, expected, weekly = cabinet.monthly_spend_overview(since, until)
+    else:
+        amounts, expected = cabinet.monthly_spend(since, until, account_scope=False)
+        weekly = None
+    if _require_provider_report(staff_id) != account_scope:
+        raise PermissionError("Права изменились во время проверки. Откройте отчёт заново.")
+    if YandexCampaigns.from_env() != cabinet:
+        raise CampaignBlocked("Кабинет изменился во время проверки. Откройте отчёт заново.")
     raw_limit = getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
     try:
         threshold = bounded_int(raw_limit) if raw_limit else None
@@ -516,14 +525,28 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
         lines.append(f"{display} с НДС и с учётом абонемента: {money(confirmed)}.")
     else:
         lines.append("Расход не подтверждён: в отчёте нет строк.")
+    envelope = monthly_spend_envelope(today=today, spent_minor=confirmed, net_weekly_minor=weekly) if weekly is not None else None
+    if account_scope:
+        if envelope is None:
+            lines.append("Будущие расходы не подтверждены: не удалось проверить все активные недельные лимиты.")
+        else:
+            lines.append(f"Недельный резерв с НДС (22%): {money(envelope.gross_weekly_minor)}.")
+            if complete:
+                lines.append(f"Расход и резерв до конца месяца ({envelope.weeks_remaining} нед.): {money(envelope.current_month_minor)}.")
+            lines.append(f"Резерв на будущий месяц с 6 неполными/полными неделями: {money(envelope.future_month_minor)}.")
+    risk = threshold is not None and (confirmed >= threshold or (envelope is not None and envelope.required_minor > threshold))
     if threshold is not None:
         lines.append(f"Порог наблюдения: {money(threshold)}.")
         if confirmed >= threshold:
             lines.append("Подтверждённый расход достиг порога. Сверьте кабинет и рассмотрите остановку активных кампаний.")
+        elif risk:
+            lines.append("Месячного порога не хватает на текущие недельные лимиты. Проверьте и при необходимости остановите кампании.")
         elif not complete:
             lines.append("Нельзя определить, достигнут ли порог: данные неполные.")
+        elif account_scope and envelope is None:
+            lines.append("Текущий расход ниже порога, но будущий резерв не подтверждён. Повышение расходов будет заблокировано без полной проверки.")
         elif account_scope:
-            lines.append("По отчёту кабинета порог не достигнут. Перед повышением расходов бот повторно сверит отчёт и недельные лимиты других кампаний.")
+            lines.append("По отчёту и рассчитанному резерву порог не превышен. Перед повышением расходов бот повторно сверит весь кабинет.")
         else:
             lines.append("По выбранным кампаниям порог не достигнут. Перед повышением расходов бот отдельно проверит весь кабинет.")
     elif raw_limit:
@@ -534,4 +557,4 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
         lines.append("Сегодняшние расходы могут поступить с задержкой. Это не остаток бюджета и не автоостановка.")
     else:
         lines.append("Сегодняшних и ещё не загруженных расходов здесь нет. Это не остаток бюджета и не автоостановка.")
-    return "\n".join(lines), threshold is not None and confirmed >= threshold
+    return "\n".join(lines), risk
