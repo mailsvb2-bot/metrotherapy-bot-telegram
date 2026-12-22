@@ -168,7 +168,11 @@ def log_runtime_event(
             return
         with db() as c:
             _write(c)
-    except (sqlite3.Error, TypeError, ValueError, KeyError):
+    except sqlite3.Error:
         if strict:
             raise
-        logging.getLogger(__name__).exception("log_runtime_event failed (best-effort)")
+        logging.getLogger(__name__).exception("event storage failed (best-effort)")
+    except (TypeError, ValueError, KeyError):
+        if strict:
+            raise
+        logging.getLogger(__name__).exception("invalid runtime event (best-effort)")
