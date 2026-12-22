@@ -169,3 +169,36 @@ def test_tariff_chart_aligns_actual_days_not_unrelated_sequence_indexes(monkeypa
     charts.plot_tariffs_dynamics("Некорректная дата", [{"created": "invalid", "new_price": 100}], [])
     assert collected[-1].x_label == "Порядок записей (не календарь)"
     charts._CHART_CACHE.clear()
+
+
+def test_native_studio_inspection_accepts_real_jpeg_png_and_rejects_bad_bytes(monkeypatch, tmp_path):
+    fixtures = Path(__file__).parent / "fixtures" / "native_chart"
+    for path in fixtures.iterdir():
+        if path.suffix not in {".jpg", ".png"}:
+            continue
+        data = path.read_bytes()
+        chart_renderer.validate_ad_image(data)
+        with pytest.raises(chart_renderer.AdImageValidationError, match="invalid"):
+            chart_renderer.validate_ad_image(data[:-12])
+    with pytest.raises(chart_renderer.AdImageValidationError, match="too_large"):
+        chart_renderer.validate_ad_image(b"0" * (6 * 1024 * 1024 + 1))
+    with pytest.raises(chart_renderer.AdImageValidationError, match="invalid"):
+        chart_renderer.validate_ad_image(b"not an image")
+    tiny = Chart(640, 360, "График", "", -0.5, 0.5, (Tick(0, ""),),
+                 Axis("Оценка", -1, 1, (-1, 0, 1)), None, (indexed_series("Оценка", BLUE, [0.0]),))
+    with pytest.raises(chart_renderer.AdImageValidationError, match="dimensions"):
+        chart_renderer.validate_ad_image(chart_renderer.render_chart(tiny))
+    data = (fixtures / "ad-baseline.jpg").read_bytes()
+    missing = (tmp_path / "renderer", tmp_path / "font", tmp_path / "bold")
+    monkeypatch.setattr(chart_renderer, "_paths", lambda: missing)
+    with pytest.raises(chart_renderer.AdImageValidationError, match="validator_unavailable"):
+        chart_renderer.validate_ad_image(data)
+    missing[0].touch()
+    with patch.object(chart_renderer.subprocess, "run") as call:
+        call.return_value.returncode = 0
+        call.return_value.stdout = b"unexpected"
+        with pytest.raises(chart_renderer.AdImageValidationError, match="validator_unavailable"):
+            chart_renderer.validate_ad_image(data)
+        call.return_value.returncode = 1
+        with pytest.raises(chart_renderer.AdImageValidationError, match="validator_unavailable"):
+            chart_renderer.validate_ad_image(data)

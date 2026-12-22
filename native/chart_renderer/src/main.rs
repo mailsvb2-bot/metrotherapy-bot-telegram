@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod ad_image;
+
 use plotters::prelude::*;
 use plotters::style::text_anchor::{HPos, Pos, VPos};
 use serde::Deserialize;
@@ -386,6 +388,19 @@ fn run() -> Result<()> {
     // shell, or user information in argv. Fonts are pinned by the build.
     let mut args = std::env::args_os().skip(1);
     let font_path = args.next().ok_or("font required")?;
+    if font_path == "--validate-ad-image" {
+        if args.next().is_some() {
+            return Err("unexpected image validation argument".into());
+        }
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(ad_image::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut input)?;
+        let result = ad_image::inspect(&input).map_or_else(|err| err.code(), |()| "AD_IMAGE_OK");
+        io::stdout().lock().write_all(result.as_bytes())?;
+        return Ok(());
+    }
     register_font(font_path, FontStyle::Normal)?;
     if let Some(bold) = args.next() {
         register_font(bold, FontStyle::Bold)?;

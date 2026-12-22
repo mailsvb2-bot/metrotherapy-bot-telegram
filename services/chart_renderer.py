@@ -16,13 +16,19 @@ from typing import Any
 _ROOT = Path(__file__).resolve().parents[1] / "native" / "chart_renderer"
 _MAX_REQUEST = 8 * 1024 * 1024
 _MAX_PNG = 16 * 1024 * 1024
+_MAX_AD_IMAGE = 6 * 1024 * 1024
 _TIMEOUT_SECONDS = 8
 _CONCURRENT_RENDERERS = threading.BoundedSemaphore(4)
+_AD_IMAGE_INSPECTOR = threading.BoundedSemaphore(1)
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class ChartRenderError(RuntimeError):
     """A missing, busy, invalid or failed native renderer."""
+
+
+class AdImageValidationError(ValueError):
+    """A bounded native inspection failed; reason is a fixed machine code."""
 
 
 @dataclass(frozen=True)
@@ -172,18 +178,13 @@ def validate_png(data: bytes, width: int, height: int) -> None:
         raise ChartRenderError("chart_invalid_png")
 
 
-def render_chart(chart: Chart) -> bytes:
-    data = chart_payload(chart)
-    binary, font, bold = _paths()
-    if not all(path.is_file() for path in (binary, font, bold)):
-        raise ChartRenderError("chart_renderer_unavailable")
+def _execute_renderer(arguments: list[str], data: bytes) -> bytes:
     if not _CONCURRENT_RENDERERS.acquire(timeout=_TIMEOUT_SECONDS):
         raise ChartRenderError("chart_renderer_busy")
     try:
         try:
-            completed = subprocess.run(  # nosec B603 - executable under application root
-                [str(binary), str(font), str(bold)], input=data,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            completed = subprocess.run(  # nosec B603 - fixed executable, trusted flags only
+                arguments, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 timeout=_TIMEOUT_SECONDS, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -191,17 +192,48 @@ def render_chart(chart: Chart) -> bytes:
         if completed.returncode != 0:
             # Do not log request content, child stderr, or customer data.
             raise ChartRenderError("chart_renderer_failed")
-        validate_png(completed.stdout, chart.width, chart.height)
         return completed.stdout
     finally:
         _CONCURRENT_RENDERERS.release()
 
 
+def render_chart(chart: Chart) -> bytes:
+    data = chart_payload(chart)
+    binary, font, bold = _paths()
+    if not all(path.is_file() for path in (binary, font, bold)):
+        raise ChartRenderError("chart_renderer_unavailable")
+    output = _execute_renderer([str(binary), str(font), str(bold)], data)
+    validate_png(output, chart.width, chart.height)
+    return output
+
+
+def validate_ad_image(data: bytes) -> None:
+    """Verify the original still-image bytes without decoding in Python."""
+    if len(data) > _MAX_AD_IMAGE:
+        raise AdImageValidationError("too_large")
+    binary, _, _ = _paths()
+    if not binary.is_file() or not _AD_IMAGE_INSPECTOR.acquire(timeout=_TIMEOUT_SECONDS):
+        raise AdImageValidationError("validator_unavailable")
+    try:
+        try:
+            output = _execute_renderer([str(binary), "--validate-ad-image"], data)
+        except ChartRenderError as exc:
+            raise AdImageValidationError("validator_unavailable") from exc
+        if output != b"AD_IMAGE_OK":
+            raise AdImageValidationError({
+                b"AD_IMAGE_TOO_LARGE": "too_large",
+                b"AD_IMAGE_DIMENSIONS": "dimensions",
+                b"AD_IMAGE_INVALID": "invalid",
+            }.get(output, "validator_unavailable"))
+    finally:
+        _AD_IMAGE_INSPECTOR.release()
+
+
 def check_renderer() -> None:
     """Hermetic readiness probe; no customer records, files or network."""
     chart = Chart(
-        640, 360, "График", "", -0.5, 0.5, (Tick(0, "0"),),
+        640, 480, "График", "", -0.5, 0.5, (Tick(0, "0"),),
         Axis("Оценка", -1, 1, (-1, 0, 1)), None,
         (indexed_series("Оценка", BLUE, [0.0]),),
     )
-    render_chart(chart)
+    validate_ad_image(render_chart(chart))
