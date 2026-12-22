@@ -2082,14 +2082,17 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
 
 
 @pytest.mark.parametrize("kind", ["within", "near", "incomplete", "empty", "unavailable", "invalid",
-                                  "changed_during_read", "midnight", "pause", "reduce", "increase"])
+                                  "changed_during_read", "midnight", "pause", "reduce", "increase", "single_week_only", "tax_shortfall"])
 def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatch, kind):
     from datetime import date, datetime, timezone
 
     campaign, calls = test_provider
     action = {"pause": "campaign_pause", "reduce": "budget_change", "increase": "budget_change"}.get(kind, "campaign_resume")
     campaign["State"] = "ON" if kind == "pause" else "SUSPENDED"
-    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "invalid" if kind == "invalid" else "402600" if kind == "increase" else "366000")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {
+        "invalid": "invalid", "increase": "402600", "single_week_only": "100000",
+        "tax_shortfall": "200000",
+    }.get(kind, "366000"))
     now = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)
     clock = [now]
     monkeypatch.setattr(gateway, "_utc_now", lambda: clock[0])
@@ -2483,7 +2486,8 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
 
 @pytest.mark.parametrize("kind", [
     "within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory",
-    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget", "wrong_timezone", "unknown_claim",
+    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget",
+    "wrong_timezone", "foreign_time_zone", "unknown_time_zone", "unknown_claim",
     "claim_during_report", "foreign_claim",
 ])
 def test_monthly_guard_counts_full_account_before_any_write(test_provider, monkeypatch, kind):
@@ -2522,7 +2526,7 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
             assert set(params["SelectionCriteria"]["States"]) >= {"CONVERTED", "ARCHIVED", "ON"}
             assert set(params["FieldNames"]) >= {"Id", "Currency", "TimeZone"}
             other = {**campaign, "Id": 766, "State": "CONVERTED"}
-            if kind in {"active_other", "active_other_fits", "unsupported_budget", "wrong_timezone"}:
+            if kind in {"active_other", "active_other_fits", "unsupported_budget", "wrong_timezone", "foreign_time_zone", "unknown_time_zone"}:
                 other["State"] = "ON"
             elif kind == "moderating_other":
                 other.update(State="OFF", Status="MODERATION")
@@ -2532,6 +2536,10 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
                 other["Type"] = "TEXT_CAMPAIGN"
             if kind == "wrong_timezone":
                 other["TimeZone"] = "Asia/Yekaterinburg"
+            if kind == "foreign_time_zone":
+                other["TimeZone"] = "Asia/Novosibirsk"
+            if kind == "unknown_time_zone":
+                other.pop("TimeZone", None)
             result = {"Campaigns": [campaign.copy(), other]}
             if kind == "partial_inventory":
                 result["LimitedBy"] = 2
@@ -2558,7 +2566,7 @@ def test_monthly_guard_counts_full_account_before_any_write(test_provider, monke
     if kind in {"active_other", "moderating_other"}:
         assert "с учётом других кампаний" in result["reason"]
     assert inspected == {"inventory": 0 if kind == "unknown_claim" else 1,
-                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "wrong_timezone", "unknown_claim"} else 1}
+                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "wrong_timezone", "foreign_time_zone", "unknown_time_zone", "unknown_claim"} else 1}
     assert calls == (["get", "resume", "get"] if permitted else ["get"])
 
 
