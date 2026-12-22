@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -515,7 +516,6 @@ async def test_cancelled_confirmation_cannot_write_from_old_message(monkeypatch)
 async def test_creative_studio_attaches_only_approved_image_to_draft(test_provider, monkeypatch, tmp_path, lost_attachment):
     import base64
 
-    from PIL import Image
 
     from handlers import admin_visual_creatives as ui
     from services import metrotherapy_visual_creatives as studio
@@ -533,7 +533,7 @@ async def test_creative_studio_attaches_only_approved_image_to_draft(test_provid
     def materialize(item):
         assert item is job
         path = tmp_path / "creative.png"
-        Image.new("RGB", (480, 600), "navy").save(path)
+        path.write_bytes((Path(__file__).parent / "fixtures/native_chart/ad-480x600.png").read_bytes())
         return path
 
     monkeypatch.setattr(studio, "poll_metrotherapy_visual", poll)
@@ -604,6 +604,39 @@ async def test_creative_studio_attaches_only_approved_image_to_draft(test_provid
         assert calls == [*attempts, "get", "get ad"]
     assert state["State"] == "OFF" and ad["Status"] == "DRAFT"
     assert not (tmp_path / "creative.png").exists()
+
+
+@pytest.mark.parametrize("filename", ["ad-baseline.jpg", "ad-progressive.jpg", "ad-480x600.png", "ad-1080x1350.png"])
+def test_studio_image_validation_preserves_original_bytes_and_cleans_temp(monkeypatch, tmp_path, filename):
+    from services import metrotherapy_visual_creatives as studio
+
+    original = (Path(__file__).parent / "fixtures/native_chart" / filename).read_bytes()
+    path = tmp_path / filename
+    path.write_bytes(original)
+    job = SimpleNamespace(id="test-image", kind="image", status="succeeded", asset_ready=True)
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", lambda **_: job)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", lambda _: path)
+    assert studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1) == original
+    assert not path.exists()
+    path.write_bytes(original[:-12])
+    with pytest.raises(ValueError, match="неповреждённое"):
+        studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1)
+    assert not path.exists()
+
+
+def test_studio_image_validation_unavailable_is_fail_closed(monkeypatch, tmp_path):
+    from services import chart_renderer, metrotherapy_visual_creatives as studio
+
+    original = (Path(__file__).parent / "fixtures/native_chart/ad-480x600.png").read_bytes()
+    path = tmp_path / "creative.png"
+    path.write_bytes(original)
+    job = SimpleNamespace(id="test-image", kind="image", status="succeeded", asset_ready=True)
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", lambda **_: job)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", lambda _: path)
+    monkeypatch.setattr(chart_renderer, "_paths", lambda: (tmp_path / "missing", None, None))
+    with pytest.raises(ValueError, match="временно недоступна"):
+        studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1)
+    assert not path.exists()
 
 
 def test_creative_image_content_cannot_change_after_approval(test_provider, monkeypatch):
@@ -2790,7 +2823,6 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
     from aiogram.types import Chat, Message
-    from PIL import Image
 
     from handlers import admin_inline, admin_visual_creatives as form
     from services import visual_creative_gateway as visual
@@ -2810,9 +2842,7 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
     monkeypatch.setattr(form, "_can_use_visual_creatives", lambda uid: uid == 1)
     monkeypatch.setattr(form, "_can_use_creative_studio", lambda uid: uid == 1)
 
-    image = io.BytesIO()
-    Image.new("RGB", (1080, 1350), "blue").save(image, format="PNG")
-    preview = image.getvalue()
+    preview = (Path(__file__).parent / "fixtures/native_chart/ad-1080x1350.png").read_bytes()
     asset = VisualRenderAsset("feed", "image", 1080, 1350, "image/png", sha256(preview).hexdigest(), True, {})
     pack = VisualRenderPack("price-pack", "staff:1", "source-job", "succeeded", "", (asset,))
 

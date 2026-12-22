@@ -68,22 +68,12 @@ def test_optional_score_is_finite_and_bounded(value: Any, expected: float | None
     assert charts._optional_score(value) == expected
 
 
-class _Figure:
-    def __init__(self, payload: bytes = b"atomic-png") -> None:
-        self.payload = payload
-
-    def savefig(self, path: Path, *, format: str, dpi: int) -> None:
-        assert format == "png"
-        assert dpi == 140
-        Path(path).write_bytes(self.payload)
-
-
 def test_atomic_save_replaces_target_and_removes_stage(tmp_path: Path) -> None:
     target = tmp_path / "cache" / "progress.png"
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
 
-    assert charts._atomic_save_figure(_Figure(), target) is True
+    assert charts._atomic_save_png(b"atomic-png", target) is True
 
     assert target.read_bytes() == b"atomic-png"
     assert not list(target.parent.glob(".*.tmp"))
@@ -96,7 +86,7 @@ def test_atomic_save_rejects_empty_stage_and_preserves_existing_target(
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
 
-    assert charts._atomic_save_figure(_Figure(b""), target) is False
+    assert charts._atomic_save_png(b"", target) is False
 
     assert target.read_bytes() == b"old"
     assert not list(target.parent.glob(".*.tmp"))
@@ -132,7 +122,7 @@ def _db_context(rows: list[dict[str, Any]], observed: list[_RowsConnection]):
     return factory
 
 
-def test_invalid_scores_are_rejected_before_matplotlib_import(
+def test_invalid_scores_are_rejected_before_native_render(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:

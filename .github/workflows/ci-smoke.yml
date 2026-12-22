@@ -32,5 +32,8 @@ jobs:
           python -m pip install --no-cache-dir --disable-pip-version-check pip==26.1.2
           python -m pip install --no-cache-dir --require-hashes -r requirements.txt
 
+      - name: Build and verify native chart renderer
+        run: python scripts/build_chart_renderer.py --bootstrap
+
       - name: Smoke no polling
         run: python scripts/smoke.py

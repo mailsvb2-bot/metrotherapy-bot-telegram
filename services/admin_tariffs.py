@@ -1,49 +1,15 @@
 from __future__ import annotations
 
-import io
 import logging
-import os
 import sqlite3
 from collections import defaultdict
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from services.db import db
+from services.chart_renderer import Chart, Series, Tick, DEFAULT_BLUE, automatic_axis, render_chart
 
 log = logging.getLogger(__name__)
-
-_MPL_READY = False
-
-
-def _ensure_mpl() -> None:
-    """Ленивая инициализация matplotlib для админских графиков."""
-
-    global _MPL_READY
-    if _MPL_READY:
-        return
-    mpl_dir = (Path(__file__).resolve().parents[1] / "data" / "mplcache").resolve()
-    try:
-        mpl_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        log.exception("Не удалось создать каталог mplcache")
-    os.environ.setdefault("MPLCONFIGDIR", str(mpl_dir))
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-    except OSError:
-        log.exception("Не удалось инициализировать matplotlib")
-        raise
-    _MPL_READY = True
-
-
-def _plt():
-    _ensure_mpl()
-    import matplotlib.pyplot as plt  # type: ignore
-
-    return plt
-
 
 def _parse_plan_code_from_payload(payload: str | None) -> str | None:
     """payload формата sub:<plan_code>:<days> (или совместимые варианты)."""
@@ -68,7 +34,7 @@ def _to_day(ts: str | None) -> str | None:
 
 
 def _day_to_dt(day: str) -> datetime:
-    """Преобразует 'YYYY-MM-DD' в datetime для корректной оси X matplotlib."""
+    """Parse a calendar day for a real time axis."""
     return datetime.strptime(day, "%Y-%m-%d")
 
 
@@ -108,7 +74,6 @@ def build_tariff_dynamics_images(plans: list[dict]) -> list[tuple[str, bytes]]:
 
     Возвращает список (caption, png_bytes).
     """
-    plt = _plt()
     plan_map: dict[str, dict] = {}
     for raw_plan in plans or []:
         if not isinstance(raw_plan, dict):
@@ -214,31 +179,28 @@ def build_tariff_dynamics_images(plans: list[dict]) -> list[tuple[str, bytes]]:
         pay_series = [int(pay_by_day.get(day, 0)) for day in all_days]
         price_series = [int(price_by_day.get(day, 0)) for day in all_days]
 
-        # рисуем (ось X как даты, чтобы не было категориальных предупреждений)
-        import matplotlib.dates as mdates  # type: ignore
-
-        x = [_day_to_dt(day) for day in all_days]
-
-        fig, ax1 = plt.subplots(figsize=(10, 4))
-        try:
-            ax1.set_title(f"{title} ({code})")
-            ax1.set_xlabel("Дата")
-            ax1.set_ylabel("Цена, ₽")
-            ax1.plot(x, price_series, marker="o")
-
-            ax2 = ax1.twinx()
-            ax2.set_ylabel("Оплаты, шт")
-            ax2.bar(x, pay_series, alpha=0.3)
-
-            ax1.xaxis.set_major_locator(mdates.AutoDateLocator())
-            ax1.xaxis.set_major_formatter(mdates.ConciseDateFormatter(ax1.xaxis.get_major_locator()))
-            fig.autofmt_xdate(rotation=45)
-
-            fig.tight_layout()
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=140)
-            out.append((f"{title} — цена и оплаты", buf.getvalue()))
-        finally:
-            plt.close(fig)
+        # Calendar offsets retain irregular gaps instead of collapsing
+        # days with no payments. Same DB aggregation and both independent axes.
+        dates = [_day_to_dt(day) for day in all_days]
+        day_zero = dates[0]
+        x = [float((day-day_zero).days) for day in dates]
+        margin = max(0.5, x[-1]*0.05)
+        # Limit the *labels*, not history. Preserve first and last date.
+        step = max(1, (len(x)+9)//10)
+        label_indices = sorted(set(range(0, len(x), step)) | {len(x)-1})
+        ticks = tuple(Tick(x[i], dates[i].strftime("%d.%m.%y")) for i in label_indices)
+        prices = [float(value) for value in price_series]
+        payments = [float(value) for value in pay_series]
+        chart = Chart(
+            1400, 560, f"{title} ({code})", "Дата", -margin, x[-1]+margin, ticks,
+            automatic_axis("Цена, ₽", prices),
+            automatic_axis("Оплаты, шт", payments, include_zero=True, integers=True),
+            (
+                Series("", DEFAULT_BLUE, "line", tuple(zip(x, prices, strict=True))),
+                Series("", DEFAULT_BLUE, "bar", tuple(zip(x, payments, strict=True)),
+                       secondary=True, bar_width=0.8),
+            ),
+        )
+        out.append((f"{title} — цена и оплаты", render_chart(chart)))
 
     return out
