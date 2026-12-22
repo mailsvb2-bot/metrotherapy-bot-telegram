@@ -871,7 +871,7 @@ def _check_monthly_spend_before_write(
 ) -> None:
     """Optional account spend guard. It never replaces a provider-side hard limit."""
     from zoneinfo import ZoneInfo
-    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, monthly_spend_envelope
 
     if action not in {"campaign_launch", "campaign_resume", "budget_change"}:
         return
@@ -896,8 +896,10 @@ def _check_monthly_spend_before_write(
         raise CampaignBlocked("Месячный расход или лимиты кампаний Директа не подтверждены. Повышение расходов заблокировано.") from exc
     if not expected or set(recorded) != set(expected):
         raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
-    if sum(recorded.values()) + other_limits + budget > threshold:
-        raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний.")
+    envelope = monthly_spend_envelope(today=checked_day, spent_minor=sum(recorded.values()),
+                                     net_weekly_minor=budget, other_net_weekly_minor=other_limits)
+    if envelope.required_minor > threshold:
+        raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
     if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
         raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
