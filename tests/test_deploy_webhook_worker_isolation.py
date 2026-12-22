@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -384,3 +385,78 @@ def test_webhook_exposes_only_secret_safe_deploy_observability() -> None:
     assert "Free-form log text is never returned" in text
     assert "DEPLOY_LOG.read_text" not in text
     assert "completed.stderr" not in text[text.index("def _deploy_unit_counts"):]
+
+
+@pytest.mark.parametrize(
+    ("latest_marker", "should_classify", "expected_reason"),
+    [
+        ("workflow_cancelled:live-messenger-e2e.yml", True, "workflow_cancelled"),
+        ("workflow_pending:mobile-device-live-e2e.yml", True, "workflow_pending"),
+        ("workflow_cancelled:unexpected.yml secret=synthetic-secret", True, "unknown"),
+        (None, False, None),
+    ],
+)
+def test_messenger_gate_result_reaches_webhook_without_raw_logs(
+    tmp_path, monkeypatch, latest_marker, should_classify, expected_reason
+) -> None:
+    remote, app = tmp_path / "remote.git", tmp_path / "app"
+
+    def git(*args: str, cwd=tmp_path) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+
+    git("init", "--bare", str(remote))
+    git("init", "-b", "main", str(app))
+    git("-c", "user.name=Tests", "-c", "user.email=tests@example.test",
+        "commit", "--allow-empty", "-m", "release fixture", cwd=app)
+    trigger = git("rev-parse", "HEAD", cwd=app)
+    git("remote", "add", "origin", str(remote), cwd=app)
+    git("push", "origin", "main", cwd=app)
+    log = tmp_path / "deploy.log"
+    inner = tmp_path / "inner.sh"
+    attempt = f"""=== deploy trigger sha: {trigger} ===
+=== deploy queued started trigger={trigger}: now ==="""
+    failure = f"IMMUTABLE_DEPLOY_FAILED command=mandatory live messenger and device evidence for {trigger} code=1"
+    if latest_marker is None:
+        latest = f"{attempt}\n=== deploy pre-immutable stage=payment_guard ==="
+    else:
+        latest = f"{attempt}\nMANDATORY_LIVE_E2E_BLOCKED reason={latest_marker}\n{failure}"
+    inner.write_text(
+        f"cat >> \"$LOG_FILE\" <<'END'\n{attempt}\n"
+        f"MANDATORY_LIVE_E2E_BLOCKED reason=no_exact_sha_live_run:live-messenger-e2e.yml\n"
+        f"{failure}\n{latest}\nEND\nexit 1\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(OBSERVED_WORKER)], cwd=app, timeout=15, capture_output=True, text=True,
+        env={**os.environ, "APP_DIR": str(app), "LOG_FILE": str(log),
+             "DEPLOY_INNER_WORKER": str(inner), "DEPLOY_TRIGGER_SHA": trigger},
+    )
+    assert result.returncode == 1, result.stderr
+    audit = git("--git-dir", str(remote), "log", "-1", "--format=%s", "main")
+    module = _load_webhook_module()
+    status = module._safe_deploy_log_status(log)
+    monkeypatch.setattr(module, "_local_branch_topology", lambda: (["main"], None))
+    observed = {**status, "units": "0", "running": "0"}
+    monkeypatch.setattr(module, "_deploy_observability", lambda: observed)
+    responses = []
+    handler = SimpleNamespace(
+        path="/github-deploy", _send=lambda code, body: responses.append((code, body))
+    )
+    module.Handler.do_GET(handler)
+    (code, body), = responses
+    assert code == 200
+    if should_classify:
+        assert "stage=messenger_gate_blocked" in audit
+        assert f"gate_reason={expected_reason}" in audit
+        assert status["stage"] == "messenger_gate_blocked"
+        assert status["live_reason"] == expected_reason
+        assert status["code"] == "1"
+        assert f"deploy_live_reason={expected_reason}".encode() in body
+    else:
+        assert "stage=payment_guard_failed" in audit
+        assert "live_workflow" not in status
+    assert "synthetic-secret" not in audit
+    assert "synthetic-secret" not in repr(status)
+    assert b"synthetic-secret" not in body

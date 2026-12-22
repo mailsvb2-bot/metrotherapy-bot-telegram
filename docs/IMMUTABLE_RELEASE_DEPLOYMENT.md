@@ -51,10 +51,13 @@ The complete tree digest covers relative paths, file types, permission bits, sym
 `scripts/immutable_deploy.sh` performs this sequence:
 
 1. Verify canonical `origin/main` exists and resolves to one valid 40-character SHA without mutating GitHub; temporary reviewed PR branches may coexist.
-2. Fast-forward the source checkout.
+2. Fast-forward the source checkout. Resolve the release SHA from this tip,
+   skipping only a consecutive tail of known one-parent audit records whose
+   Git trees are identical to their parents. Keep the checkout on main.
 3. On the first rollout, build the previously deployed SHA and point `current` to it.
 4. Install the systemd override that executes `/var/lib/metrotherapy/runtime/current/.venv/bin/python`.
-5. Build and seal the candidate SHA.
+5. Require the real Windows and mobile jobs for the resolved SHA, then build
+   and seal that exact SHA. Never substitute a different commit's checks.
 6. Run strict candidate validation. This applies expand-compatible migrations.
 7. Run the previous release against the expanded schema and require schema readiness.
 8. Atomically set `previous` to the old `current`, then set `current` to the candidate.
@@ -189,3 +192,40 @@ limits, and live Telegram/VK/MAX delivery/replay/confirmation. A successful
 asset SHA-256 validation is **not** evidence that a 69-77 MB upload can be
 delivered by a particular provider. Do not activate a candidate when
 historical pending records lack a recoverable physical file identity.
+
+When the live-client proof blocks a release, the deployed build remains active.
+Look for `stage=messenger_gate_blocked` in the audit commit, or
+`deploy_last_stage=messenger_gate_blocked` in the deployed webhook's GET status.
+The status distinguishes a missing exact-SHA push run, an in-progress run,
+a cancelled run, and a completed non-green run. It identifies the blocking
+workflow without exposing the runner's output. Inspect or rerun the original
+push check after its required runners are available; a successful scheduled run
+or a run for a different commit cannot authorize this release.
+
+Both required device workflows use a separate shared concurrency group per
+workflow. Within each group, `queue: max` keeps waiting runs instead of replacing
+the only pending slot on a later push, dispatch or scheduled event. Only one
+run per group can use the authenticated device profiles at a time. GitHub caps
+each waiting queue at 100; if it grows, restore the required runner capacity
+rather than starting overlapping suites against the same profiles. A push
+without file changes (including the deploy worker's result-only commit) does
+not enter either queue. Every changed path still triggers the push check.
+Neither setting substitutes for an available runner, restarts an already
+cancelled run or relaxes the exact-SHA evidence requirements. Rerunning the
+deploy after all device checks finish uses one release SHA for candidate
+preparation, proof, archive, and deployed marker, even when main advances
+solely through audit records. A non-audit commit or a changed tree stops
+audit resolution and needs its own original push checks. Missing Git history
+fails closed. This does not schedule a new deployment when checks finish.
+
+### Confirming the running candidate
+
+Authenticated diagnostics on the existing `/healthz` and `/readyz` probes
+include `release_sha` for an immutable build. The process reads its own
+validated marker identity at startup; moving the `current` symlink does
+not change what an old process reports. Compare that field to the expected
+candidate on the isolated staging or production target. Use the existing
+protected diagnostics credentials; public health JSON is unchanged.
+Missing `release_sha` is unverified, not evidence that the SHA matches.
+This is runtime identity only; it does not replace the required authenticated
+messenger journeys or the checked deployment proof.

@@ -11,30 +11,85 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 REPO = "mailsvb2-bot/metrotherapy-bot-telegram"
-REQUIRED: dict[str, tuple[str, ...]] = {
-    "live-messenger-e2e.yml": (
-        "live / Windows 10 x64 / Telegram VK MAX",
-        "live / Windows 11 x64 / Telegram VK MAX",
-    ),
-    "mobile-device-live-e2e.yml": (
-        "required live / Android Phone / Telegram VK MAX",
-        "required live / Android Tablet / Telegram VK MAX",
-        "required live / iPhone / iOS / Telegram VK MAX",
-        "required live / iPad / iPadOS / Telegram VK MAX",
-    ),
+REQUIRED: dict[str, dict[str, frozenset[str]]] = {
+    "live-messenger-e2e.yml": {
+        "live / Windows 10 x64 / Telegram VK MAX": frozenset(
+            {"self-hosted", "windows", "x64", "metrotherapy-win10-live"},
+        ),
+        "live / Windows 11 x64 / Telegram VK MAX": frozenset(
+            {"self-hosted", "windows", "x64", "metrotherapy-win11-live"},
+        ),
+    },
+    "mobile-device-live-e2e.yml": {
+        "required live / Android Phone / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-phone-live"}),
+        "required live / Android Tablet / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-tablet-live"}),
+        "required live / iPhone / iOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ios-iphone-live"}),
+        "required live / iPad / iPadOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ipados-ipad-live"}),
+    },
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class LiveReleaseBlocked(RuntimeError):
     """Missing, skipped or failed real-device evidence."""
+
+
+_RESULT_PREFIXES = (
+    "[deploy-failure-result] ",
+    "[deploy-success-result] ",
+    "[ops-live-proof-result] ",
+    "_ops-live-proof-result_ ",
+    "[max-trust-install-result] ",
+    "[stars-provider-audit-result] ",
+    "[max-provider-audit-result] ",
+    "[vk-provider-audit-result] ",
+)
+
+
+def _git_output(source_dir: Path, *args: str) -> str:
+    try:
+        return subprocess.check_output(  # nosec B603
+            ["/usr/bin/git", "--no-replace-objects", "-C", str(source_dir), *args],
+            text=True, stderr=subprocess.DEVNULL, timeout=5,
+            encoding="utf-8", errors="replace",
+        ).strip("\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LiveReleaseBlocked("audit_history_unavailable") from exc
+
+
+def resolve_release_sha(tip: str, source_dir: Path) -> str:
+    """Keep the exact commit to build and test, excluding only the audit tail."""
+    if SHA_RE.fullmatch(tip) is None or tip == "0" * 40:
+        raise LiveReleaseBlocked("invalid_release_sha")
+    candidate = tip
+    for _ in range(129):
+        fields = _git_output(source_dir, "show", "-s", "--format=%T%x00%P%x00%s", candidate).split("\0", 2)
+        if len(fields) != 3 or not SHA_RE.fullmatch(fields[0]):
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        tree, parent_list, subject = fields
+        if not subject.startswith(_RESULT_PREFIXES):
+            return candidate
+        parents = parent_list.split()
+        if not parents:
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        if len(parents) != 1:
+            return candidate
+        parent = parents[0]
+        if SHA_RE.fullmatch(parent) is None:
+            raise LiveReleaseBlocked("audit_history_unavailable")
+        if _git_output(source_dir, "rev-parse", parent + "^{tree}") != tree:
+            return candidate
+        candidate = parent
+    raise LiveReleaseBlocked("audit_history_limit")
 
 
 def _github_json(path: str) -> dict[str, Any]:
@@ -73,12 +128,61 @@ def _github_json(path: str) -> dict[str, Any]:
     return result
 
 
+def verify_current_main_tip(sha: str, fetch: Any = _github_json) -> None:
+    """A recovery request must not be sent from a superseded main event."""
+    if SHA_RE.fullmatch(sha) is None or sha == "0" * 40:
+        raise LiveReleaseBlocked("invalid_release_sha")
+    ref = fetch(f"/repos/{REPO}/git/ref/heads/main")
+    obj = ref.get("object")
+    if (ref.get("ref") != "refs/heads/main" or not isinstance(obj, dict)
+            or obj.get("type") != "commit" or obj.get("sha") != sha):
+        raise LiveReleaseBlocked("recovery_main_advanced")
+
+
+def _required_steps(workflow: str, job_name: str) -> tuple[str, ...]:
+    if workflow == "live-messenger-e2e.yml":
+        os_caption = job_name.split(" / ")[1].removesuffix(" x64")
+        return (
+            "Checkout",
+            f"Prove persistent {os_caption} x64 runner",
+            "Install pinned live E2E harness",
+            "Run real Telegram VK MAX journeys",
+        )
+    return (
+        "Checkout",
+        "Prove real device and automation endpoint",
+        "Run real Telegram VK MAX user journeys",
+    )
+
+
+def _steps_succeeded(job: dict[str, Any], required: tuple[str, ...]) -> bool:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
+    previous = 0
+    for name in required:
+        matches = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
+        if len(matches) != 1:
+            return False
+        step = matches[0]
+        number = step.get("number")
+        if (
+            step.get("status") != "completed"
+            or step.get("conclusion") != "success"
+            or type(number) is not int
+            or number <= previous
+        ):
+            return False
+        previous = number
+    return True
+
+
 def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
     if SHA_RE.fullmatch(sha) is None or sha == "0" * 40:
         raise LiveReleaseBlocked("invalid_release_sha")
     verified: list[str] = []
     for workflow, required_jobs in REQUIRED.items():
-        query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "per_page": 30})
+        query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "branch": "main", "per_page": 30})
         runs = fetch(f"/repos/{REPO}/actions/workflows/{workflow}/runs?{query}").get("workflow_runs")
         if not isinstance(runs, list):
             raise LiveReleaseBlocked(f"invalid_runs:{workflow}")
@@ -87,25 +191,55 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
             if isinstance(run, dict)
             and run.get("head_sha") == sha
             and run.get("event") == "push"
+            and run.get("head_branch") == "main"
+            and run.get("path") == f".github/workflows/{workflow}"
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == REPO
         ]
         if not exact:
             raise LiveReleaseBlocked(f"no_exact_sha_live_run:{workflow}")
         # An earlier green result cannot hide a newer failed/restarted run.
         latest = max(exact, key=lambda run: (str(run.get("created_at", "")), int(run.get("run_attempt", 1))))
-        if latest.get("status") != "completed" or latest.get("conclusion") != "success":
-            raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
+        status, conclusion = latest.get("status"), latest.get("conclusion")
+        if status != "completed":
+            reason = (
+                "workflow_pending"
+                if status in ("requested", "waiting", "pending", "queued", "in_progress")
+                else "workflow_not_green"
+            )
+            raise LiveReleaseBlocked(f"{reason}:{workflow}")
+        if conclusion != "success":
+            reason = "workflow_cancelled" if conclusion == "cancelled" else "workflow_not_green"
+            raise LiveReleaseBlocked(f"{reason}:{workflow}")
         run_id = latest.get("id")
-        if not isinstance(run_id, int) or run_id <= 0:
+        if type(run_id) is not int or run_id <= 0:
             raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
         jobs = fetch(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100").get("jobs")
         if not isinstance(jobs, list):
             raise LiveReleaseBlocked(f"invalid_jobs:{workflow}")
-        for required in required_jobs:
+        for required, expected_labels in required_jobs.items():
             matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == required]
             if len(matching) != 1:
                 raise LiveReleaseBlocked(f"missing_or_duplicate_real_job:{workflow}:{required}")
-            if matching[0].get("status") != "completed" or matching[0].get("conclusion") != "success":
+            job = matching[0]
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
                 raise LiveReleaseBlocked(f"real_job_not_green:{workflow}:{required}")
+            labels = job.get("labels")
+            runner = job.get("runner_name")
+            runner_id = job.get("runner_id")
+            if (
+                job.get("head_sha") != sha
+                or job.get("run_id") != run_id
+                or type(runner_id) is not int
+                or runner_id <= 0
+                or not isinstance(runner, str)
+                or not runner.strip()
+                or not isinstance(labels, list)
+                or not expected_labels <= {label.casefold() for label in labels if isinstance(label, str)}
+                # Job success alone can include skipped conditional steps.
+                or not _steps_succeeded(job, _required_steps(workflow, required))
+            ):
+                raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
             verified.append(required)
     return verified
 
@@ -113,11 +247,25 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
+    parser.add_argument("--resolve-source-dir", type=Path)
+    parser.add_argument("--expected-main-tip", help="For a recovery dispatch, reject a superseded main event")
     args = parser.parse_args()
+    if args.resolve_source_dir is not None:
+        try:
+            print(resolve_release_sha(args.sha, args.resolve_source_dir))
+        except LiveReleaseBlocked as exc:
+            print(f"IMMUTABLE_DEPLOY_FAILED release identity reason={exc}", file=sys.stderr)
+            return 1
+        return 0
     try:
         verified = evaluate(args.sha)
+        if args.expected_main_tip is not None:
+            verify_current_main_tip(args.expected_main_tip)
     except LiveReleaseBlocked as exc:
         print(f"MANDATORY_LIVE_E2E_BLOCKED reason={exc}", file=sys.stderr)
+        if str(exc) == "recovery_main_advanced":
+            print("Main advanced during release recovery; reselect the exact material SHA.", file=sys.stderr)
+            return 1
         print(
             "Required: real Windows 10/11 authenticated Telegram/VK/MAX audio "
             "journeys and physical Android/iOS device E2E on this exact commit. "
