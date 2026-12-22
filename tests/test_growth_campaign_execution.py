@@ -2687,7 +2687,10 @@ async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_na
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("price_change", ["none", "approval", "moderation", "resume_current", "resume_changed", "resume_replaced"])
+@pytest.mark.parametrize("price_change", [
+    "none", "approval", "moderation", "moderation_replaced", "moderation_removed",
+    "resume_current", "resume_changed", "resume_replaced",
+])
 async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
     test_provider, monkeypatch, tmp_path, price_change,
 ):
@@ -2816,6 +2819,17 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
 
     result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
     assert result["status"] == "verified" and writes == ["add", "update"]
+    if price_change in ("moderation_replaced", "moderation_removed"):
+        # A priced studio asset was verified, then replaced outside the
+        # Gateway before a new moderation review. The visible draft cannot
+        # silently lose the price proof and become eligible for promotion.
+        responsive["AdImages"] = (
+            None if price_change == "moderation_removed" else {"Items": [{"ImageHash": "unverified-price-pack"}]}
+        )
+        with pytest.raises(direct.CampaignBlocked, match="Макет изменён"):
+            gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        assert writes == ["add", "update"]
+
     if price_change == "moderation":
         candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
         assert candidate["snapshot"]["image_hash"] == "preview-copy"

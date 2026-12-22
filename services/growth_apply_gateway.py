@@ -673,19 +673,27 @@ def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapsho
             _check_ad_price_copy(prepared, snapshot)
 
 
-def _check_resume_tariffs(adapter: Any, campaign_id: int) -> None:
-    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
-
-    copy = _verified_price_copy(adapter.account, campaign_id)
+def _verified_image_references(account: str, campaign_id: int) -> list[tuple[int, str, object]]:
     images = []
-    for row in _verified_creative_attachments(adapter.account, campaign_id):
+    for row in _verified_creative_attachments(account, campaign_id):
         evidence = _attachment_recovery_evidence(row["evidence_json"])
         ad_id, image_hash = evidence.get("ad_id"), evidence.get("image_hash")
         if evidence.get("campaign_id") == campaign_id and type(ad_id) is int and ad_id > 0 and isinstance(image_hash, str):
             reference = json.loads(row["payload_json"]).get("rendered_image")
             images.append((ad_id, image_hash, reference))
-    priced_images = {ad_id for ad_id, _, reference in images
-                     if reference is not None and (not isinstance(reference, dict) or reference.get("price") is not None)}
+    return images
+
+
+def _requires_image_price_proof(reference: object) -> bool:
+    return reference is not None and (not isinstance(reference, dict) or reference.get("price") is not None)
+
+
+def _check_resume_tariffs(adapter: Any, campaign_id: int) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    copy = _verified_price_copy(adapter.account, campaign_id)
+    images = _verified_image_references(adapter.account, campaign_id)
+    priced_images = {ad_id for ad_id, _, reference in images if _requires_image_price_proof(reference)}
     priced_ads = {ad_id for ad_id, _ in copy} | priced_images
     if not priced_ads:
         return  # The bot does not claim to verify manually authored prices.
@@ -699,12 +707,7 @@ def _check_resume_tariffs(adapter: Any, campaign_id: int) -> None:
     for _, prepared in copy:
         _check_ad_price_copy(prepared, snapshot)
     if ad_id in priced_images:
-        for image_ad, image_hash, reference in images:
-            if image_ad == ad_id and image_hash == snapshot["image_hash"]:
-                _require_current_render_price(reference)
-                break
-        else:
-            raise CampaignBlocked("Макет изменён вне согласованной заявки. Подготовьте новый черновик.")
+        _check_image_reference_price(images, ad_id, snapshot["image_hash"])
 
 
 def _require_current_render_price(reference: object) -> None:
@@ -717,21 +720,25 @@ def _require_current_render_price(reference: object) -> None:
         raise CampaignBlocked(str(exc)) from exc
 
 
-def _check_attached_image_price(account: str, campaign_id: int, ad_id: int, image_hash: object) -> None:
-    if not isinstance(image_hash, str) or image_hash == "none":
-        return
-    rows = _verified_creative_attachments(account, campaign_id)
-    for row in rows:
-        record = _attachment_recovery_evidence(row["evidence_json"])
-        if (record.get("campaign_id") == campaign_id and record.get("ad_id") == ad_id
-                and record.get("image_hash") == image_hash):
-            try:
-                _require_current_render_price(json.loads(row["payload_json"]).get("rendered_image"))
-            except ValueError as exc:
-                from services.growth_yandex_campaigns import CampaignBlocked
+def _check_image_reference_price(
+    images: list[tuple[int, str, object]], ad_id: int, image_hash: object,
+) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
 
-                raise CampaignBlocked(f"{exc} Отправьте на модерацию новый черновик с актуальным макетом.") from exc
+    known_priced_image = False
+    for image_ad, verified_hash, reference in images:
+        if image_ad != ad_id:
+            continue
+        if verified_hash == image_hash:
+            _require_current_render_price(reference)
             return
+        known_priced_image |= _requires_image_price_proof(reference)
+    if known_priced_image:
+        raise CampaignBlocked("Макет изменён вне согласованной заявки. Подготовьте новый черновик.")
+
+
+def _check_attached_image_price(account: str, campaign_id: int, ad_id: int, image_hash: object) -> None:
+    _check_image_reference_price(_verified_image_references(account, campaign_id), ad_id, image_hash)
 
 
 def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, Any]:
