@@ -27,7 +27,10 @@ def pct(part: int, whole: int) -> float | None:
 
 
 def money_rub_from_minor(amount_minor: int | float | None) -> str:
-    return f"{safe_float(amount_minor) / 100:.0f} ₽"
+    value = safe_int(amount_minor)
+    rubles, kopecks = divmod(abs(value), 100)
+    sign = "-" if value < 0 else ""
+    return f"{sign}{rubles},{kopecks:02d} ₽" if kopecks else f"{sign}{rubles} ₽"
 
 
 def parse_ad_spend_to_minor(value: Any) -> int | None:
@@ -67,6 +70,8 @@ def data_gaps(*, ad_links: dict[str, Any], payments: dict[str, Any], funnel: dic
         gaps.append("Нет /start-событий за период: click→start и start→payment пока не считаются.")
     if str(payments.get("status_source")) in {"missing_table", "error"}:
         gaps.append("Платёжная таблица недоступна для Growth Autopilot snapshot.")
+    if safe_int(payments.get("unverified_count")) or safe_int(payments.get("refund_review_count")):
+        gaps.append("Есть оплаты с неизвестным статусом/валютой или незавершённой сверкой возврата. Масштабирование не рекомендуется.")
     return gaps
 
 
@@ -125,8 +130,8 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         recs.append(recommendation(
             priority="red",
             kind="payment_access_guard",
-            title="Деньги есть, но доступ не найден",
-            evidence=[f"Проблемных оплат без активного доступа: {access_count}"],
+            title="Деньги есть, но выполнение покупки требует сверки",
+            evidence=[f"Подтверждённых оплат без подтверждения выполнения: {access_count}"],
             action="Сначала проверить выдачу доступа. Пока не масштабировать рекламу по этому периоду.",
             confidence="high",
             risk="high",
@@ -152,6 +157,9 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     checkout_started = safe_int(funnel.get("payment_started_users"))
     paid = _paid_users_from_snapshot(funnel=funnel, payments=payments)
     revenue_minor = safe_int(payments.get("revenue_minor"))
+    payment_truth = (payments.get("evidence_available") is not False
+                     and not safe_int(payments.get("unverified_count"))
+                     and not safe_int(payments.get("refund_review_count")))
 
     start_to_demo = pct(demo_sent, start_users)
     if start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
@@ -164,7 +172,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             confidence=confidence,
         ))
 
-    if demo_ack >= 10 and paid == 0:
+    if demo_ack >= 10 and paid == 0 and payment_truth:
         recs.append(recommendation(
             priority="red",
             kind="creative_offer_mismatch",
@@ -193,7 +201,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             risk="medium",
         ))
 
-    if checkout_started >= 3 and paid == 0:
+    if checkout_started >= 3 and paid == 0 and payment_truth:
         recs.append(recommendation(
             priority="red",
             kind="checkout_to_payment_drop",
@@ -208,12 +216,16 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             risk="medium",
         ))
 
-    if paid >= 3 and revenue_minor > 0 and access_count == 0:
+    if (payments.get("evidence_available") is True
+            and safe_int(payments.get("rub_paid_users")) >= 3
+            and revenue_minor > 0 and access_count == 0
+            and payment_truth
+            and confidence == "high"):
         recs.append(recommendation(
             priority="green",
             kind="scale_candidate",
             title="Есть оплаты — можно искать масштабирование",
-            evidence=[f"paid_users: {paid}", f"revenue: {money_rub_from_minor(revenue_minor)}", f"access_alerts: {access_count}"],
+            evidence=[f"rub_paid_users: {safe_int(payments.get('rub_paid_users'))}", f"confirmed_rub: {money_rub_from_minor(revenue_minor)}", f"access_alerts: {access_count}"],
             action="Показать лучшие источники/креативы, проверить CAC и только затем предложить +10–15% бюджета в каналах с высокой достоверностью данных.",
             confidence=confidence,
         ))
@@ -388,11 +400,15 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         f"— демо подтверждено: {safe_int(funnel.get('demo_ack_users'))} ({fmt_pct(funnel.get('demo_to_ack_pct'))} от demo)",
         f"— тарифы открыли: {safe_int(funnel.get('tariff_open_users'))} ({fmt_pct(funnel.get('ack_to_tariff_pct'))} от ack)",
         f"— checkout начали: {safe_int(funnel.get('payment_started_users'))} ({fmt_pct(pct(safe_int(funnel.get('payment_started_users')), safe_int(funnel.get('tariff_open_users'))))} от тарифов)",
-        f"— оплатили пользователей: {paid_users} ({fmt_pct(pct(paid_users, safe_int(funnel.get('payment_started_users'))))} от checkout; {fmt_pct(funnel.get('start_to_paid_pct'))} от /start)",
+        (f"— оплатили пользователей: {paid_users} ({fmt_pct(pct(paid_users, safe_int(funnel.get('payment_started_users'))))} от checkout; {fmt_pct(funnel.get('start_to_paid_pct'))} от /start)"
+         if payments.get("evidence_available") is not False else "— оплатили пользователей: данные недоступны; конверсии оплаты неизвестны"),
         "",
         "💰 Деньги / реклама",
-        f"— успешных платежей: {payment_rows}",
-        f"— выручка: {money_rub_from_minor(safe_int(payments.get('revenue_minor')))}",
+        f"— успешных платежей: {payment_rows}" if payments.get("evidence_available") is not False else "— успешных платежей: данные недоступны",
+        (f"— подтверждённые рублёвые оплаты без незавершённых возвратов: {money_rub_from_minor(safe_int(payments.get('revenue_minor')))}"
+         if payments.get("evidence_available") is True else "— подтверждённая сумма: данные недоступны"),
+        f"— Telegram Stars отдельно: {safe_int(payments.get('stars_units'))} XTR" if payments.get("evidence_available") is True else "— Telegram Stars: данные недоступны",
+        f"— требуют финансовой сверки: {safe_int(payments.get('unverified_count')) + safe_int(payments.get('refund_review_count'))}" if payments.get("evidence_available") is True else "— состояние финансовой сверки: неизвестно",
         f"— рекламных ссылок: {safe_int(ad_links.get('links'))}",
         f"— ссылок без расхода: {safe_int(ad_links.get('without_spend'))}",
         f"— расход из ссылок (низкая достоверность): {money_rub_from_minor(safe_int(ad_links.get('spend_minor_low_confidence')))}",

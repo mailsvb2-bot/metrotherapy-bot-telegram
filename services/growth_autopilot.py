@@ -189,57 +189,16 @@ def _demo_counts(period: str) -> dict[str, int]:
     }
 
 
-def _payment_summary(period: str) -> dict[str, Any]:
-    start = _period_start(period)
+def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from services.admin_growth_ops import read_payment_evidence_in_conn
+
     try:
         with db() as conn:
-            cols = _table_columns(conn, "payments")
-            if not cols:
-                return {
-                    "payments": 0,
-                    "paid_users": 0,
-                    "revenue_minor": 0,
-                    "currency": "RUB",
-                    "status_source": "missing_table",
-                }
-
-            status_col = "provider_status" if "provider_status" in cols else ("status" if "status" in cols else "")
-            amount_col = "amount" if "amount" in cols else ("amount_minor" if "amount_minor" in cols else "")
-            created_col = "created_at" if "created_at" in cols else ("paid_at" if "paid_at" in cols else "")
-            currency_col = "currency" if "currency" in cols else ""
-            user_expr = "user_id" if "user_id" in cols else "NULL"
-
-            conditions: list[str] = []
-            params: list[Any] = []
-            if status_col:
-                conditions.append(f"COALESCE({status_col}, 'succeeded') IN ('succeeded','paid','success','captured')")
-            if start and created_col:
-                conditions.append(f"COALESCE({created_col}, '') >= ?")
-                params.append(start)
-            where = "WHERE " + " AND ".join(conditions) if conditions else ""
-
-            amount_expr = f"COALESCE({amount_col}, 0)" if amount_col else "0"
-            currency_expr = f"COALESCE(MAX({currency_col}), 'RUB')" if currency_col else "'RUB'"
-            row = conn.execute(
-                "SELECT "
-                "COUNT(*) AS payments, "
-                f"COUNT(DISTINCT {user_expr}) AS paid_users, "
-                f"SUM({amount_expr}) AS revenue_minor, "
-                f"{currency_expr} AS currency "
-                f"FROM payments {where}",
-                tuple(params),
-            ).fetchone()
-            data = _rowdict(row) or {}
-            return {
-                "payments": safe_int(data.get("payments")),
-                "paid_users": safe_int(data.get("paid_users")),
-                "revenue_minor": safe_int(data.get("revenue_minor")),
-                "currency": str(data.get("currency") or "RUB"),
-                "status_source": status_col or "none",
-            }
-    except (sqlite3.Error, OSError, TypeError):
-        log.debug("payment summary failed", exc_info=True)
-        return {"payments": 0, "paid_users": 0, "revenue_minor": 0, "currency": "RUB", "status_source": "error"}
+            return read_payment_evidence_in_conn(conn, start=_period_start(period))
+    except (sqlite3.Error, OSError, TypeError, RuntimeError):
+        log.warning("growth payment evidence unavailable", exc_info=True)
+        return {"payments": 0, "paid_users": 0, "revenue_minor": 0,
+                "status_source": "error", "evidence_available": False}, []
 
 
 def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
@@ -283,27 +242,6 @@ def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
     }
 
 
-def _safe_access_alerts(period: str, *, limit: int = 20) -> list[dict[str, Any]]:
-    start = _period_start(period)
-    period_clause = "AND COALESCE(p.created_at, '') >= ?" if start else ""
-    params: tuple[Any, ...] = (start, int(limit)) if start else (int(limit),)
-    return _fetch_rows(
-        f"""
-        SELECT p.id, p.user_id, p.amount, p.currency, p.created_at, p.provider_status,
-               u.username, u.first_name,
-               s.status AS subscription_status, s.scope, s.plan_type
-        FROM payments p
-        LEFT JOIN users u ON u.user_id = p.user_id
-        LEFT JOIN subscriptions s ON s.user_id = p.user_id AND COALESCE(s.status, '') = 'active'
-        WHERE COALESCE(p.provider_status, 'succeeded') IN ('succeeded', 'paid', 'captured')
-          AND s.user_id IS NULL
-          {period_clause}
-        ORDER BY p.id DESC
-        LIMIT ?
-        """.strip(),
-        params,
-    )
-
 
 def _safe_segments() -> dict[str, int]:
     try:
@@ -340,11 +278,10 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     period = normalize_period(period)
     events = _event_counts(period)
     demo = _demo_counts(period)
-    payments = _payment_summary(period)
+    payments, access_alert_rows = _payment_evidence(period)
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
-    access_alert_rows = _safe_access_alerts(period)
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
 
@@ -391,7 +328,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "creative_diagnostics": creative_diagnostics,
         "funnel": funnel,
         "payments": payments,
-        "access_alerts": {"count": len(access_alert_rows), "rows": access_alert_rows[:5]},
+        "access_alerts": {"count": safe_int(payments.get("fulfillment_review_count")), "rows": access_alert_rows[:5], "available": payments.get("evidence_available")},
         "segments": segments,
         "funnel2": funnel2,
     }

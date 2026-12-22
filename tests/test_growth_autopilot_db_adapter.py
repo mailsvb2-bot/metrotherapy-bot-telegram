@@ -41,7 +41,10 @@ def _setup(conn: sqlite3.Connection) -> None:
             amount INTEGER,
             currency TEXT,
             created_at TEXT,
-            provider_status TEXT
+            provider_status TEXT,
+            processing_status TEXT DEFAULT 'grant_pending',
+            side_effects_done_at_utc TEXT,
+            problem TEXT
         );
         CREATE TABLE subscriptions(user_id INTEGER, status TEXT, scope TEXT, plan_type TEXT);
         CREATE TABLE admin_ad_links(
@@ -199,3 +202,66 @@ def test_snapshot_keeps_access_alerts_inside_selected_period(tmp_path, monkeypat
 
     assert snapshot["access_alerts"]["count"] == 1
     assert snapshot["access_alerts"]["rows"][0]["user_id"] == 202
+
+
+def test_growth_money_and_fulfillment_use_confirmed_provider_facts(tmp_path, monkeypatch):
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN
+    from services.growth_autopilot_core import format_growth_autopilot_report
+
+    path = tmp_path / "growth_money.db"
+    stamp = "2026-05-10T12:00:00+00:00"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        rows = [
+            (101, 100000, "RUB", "succeeded", "side_effects_done", stamp, ""),
+            (102, 1200, "XTR", "succeeded", "side_effects_done", stamp, ""),  # gift or consumed practice
+            (103, 200000, "RUB", "succeeded", "grant_pending", None, ""),
+            (104, 999999, "RUB", None, "received", None, ""),
+            (105, 888888, "RUB", "succeeded", "refund_partial_recorded", stamp, "partial_refund"),
+            (106, 777777, "RUB", "refunded", "refunded", stamp, ""),
+            (107, 666666, None, "succeeded", "side_effects_done", stamp, ""),
+            (108, 555555, "RUB", "pending", "provider_waiting", None, ""),
+            (SYNTHETIC_USER_ID_MIN, 444444, "RUB", "succeeded", "side_effects_done", stamp, ""),
+        ]
+        for uid, amount, currency, status, processing, done, problem in rows:
+            conn.execute("INSERT INTO payments(user_id,amount,currency,created_at,provider_status,processing_status,side_effects_done_at_utc,problem) VALUES(?,?,?,?,?,?,?,?)",
+                         (uid, amount, currency, stamp, status, processing, done, problem))
+        conn.execute("INSERT INTO subscriptions VALUES(103,'active','morning','5')")
+        conn.execute("INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at) VALUES('vk','test','a','100rub','p','https://example.test',?)", (stamp,))
+        conn.execute("INSERT INTO events VALUES('funnel_start_command',101,'{}',?)", (stamp,))
+    _patch_snapshot_dependencies(monkeypatch, path)
+    result = growth_autopilot.build_growth_autopilot_snapshot("today")
+    money = result["payments"]
+    assert money["payments"] == 3 and money["paid_users"] == 3 and money["rub_paid_users"] == 2
+    assert money["revenue_minor"] == 300000 and money["stars_units"] == 1200
+    assert money["unverified_count"] == 2 and money["refund_review_count"] == 1
+    assert result["access_alerts"]["count"] == 1
+    assert [row["user_id"] for row in result["access_alerts"]["rows"]] == [103]
+    assert "scale_candidate" not in {rec["kind"] for rec in result["recommendations"]}
+    assert "payment_access_guard" in {rec["kind"] for rec in result["recommendations"]}
+    report = format_growth_autopilot_report(result)
+    assert "3000 ₽" in report and "1200 XTR" in report and "требуют финансовой сверки: 3" in report
+
+
+def test_growth_payment_review_count_is_not_capped_by_sample(tmp_path, monkeypatch):
+    path = tmp_path / "review.db"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        for uid in range(1, 26):
+            conn.execute("INSERT INTO payments(user_id,amount,currency,created_at,provider_status) VALUES(?,1000,'RUB','2026-05-10T12:00:00+00:00','succeeded')", (uid,))
+    _patch_snapshot_dependencies(monkeypatch, path)
+    result = growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert result["access_alerts"]["count"] == 25
+    assert len(result["access_alerts"]["rows"]) == 5
+
+
+def test_missing_financial_schema_means_unknown_not_zero_money(tmp_path, monkeypatch):
+    path = tmp_path / "unknown.db"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        conn.execute("DROP TABLE payments")
+    _patch_snapshot_dependencies(monkeypatch, path)
+    result = growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert result["payments"]["evidence_available"] is False
+    assert result["access_alerts"]["available"] is False
+    assert "данные недоступны" in growth_autopilot.format_growth_autopilot_report(result)

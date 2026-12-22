@@ -24,6 +24,7 @@ from runtime import messenger_vk_sender
 from runtime.messenger_webhooks import _register_vk_routes
 from services.accounts.audio_progress import get_audio_state, mark_audio_completed, mark_audio_sent
 from services.accounts.identity import ensure_account, resolve_account_for_identity
+from services.admin_growth_ops import read_payment_evidence_in_conn
 from services.db import db
 from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
@@ -248,6 +249,12 @@ def _exercise_wide_messenger_account() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge consumed twice")
 
 
+def _growth_money() -> dict[str, Any]:
+    with db() as conn:
+        money, _ = read_payment_evidence_in_conn(conn, start=None)
+    return money
+
+
 def _exercise_payment_and_refund() -> tuple[int, str]:
     suffix = uuid.uuid4().hex
     user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
@@ -256,6 +263,7 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
     package = package_by_id(package_id)
     payload = build_stars_payload(buyer_user_id=user_id, package_id=package_id)
     amount = telegram_stars_price(package_id)
+    before_money = _growth_money()
 
     first = record_successful_stars_payment(
         user_id=user_id,
@@ -285,6 +293,13 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
     cancel_prepared_stars_refund(charge_id, error="ci_provider_not_called")
     if get_wallet(user_id).available_tokens != package.tokens:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund hold rollback contract")
+    after_money = _growth_money()
+    if (after_money["stars_units"] - before_money["stars_units"] != amount
+            or after_money["revenue_minor"] != before_money["revenue_minor"]
+            or after_money["payments"] - before_money["payments"] != 1
+            or after_money["fulfillment_review_count"] != before_money["fulfillment_review_count"]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Growth Stars denomination/fulfillment evidence")
+    print("POSTGRES_CI_GROWTH_STARS_EVIDENCE_OK")
     return user_id, charge_id
 
 
@@ -488,10 +503,18 @@ def _exercise_yookassa_checkout_quote() -> None:
     if not bind_checkout_payment(quote, provider_obj):
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED checkout binding")
     event = {"event": "payment.succeeded", "object": provider_obj}
+    before_money = _growth_money()
     if not all(record_yookassa_webhook(event).side_effects_done for _ in range(2)):
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment did not reconcile")
     if get_wallet(user_id).available_tokens != package.tokens:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment not credited exactly once")
+    after_money = _growth_money()
+    if (after_money["revenue_minor"] - before_money["revenue_minor"] != quote.amount_minor
+            or after_money["stars_units"] != before_money["stars_units"]
+            or after_money["payments"] - before_money["payments"] != 1
+            or after_money["fulfillment_review_count"] != before_money["fulfillment_review_count"]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Growth YooKassa denomination/fulfillment evidence")
+    print("POSTGRES_CI_GROWTH_YOOKASSA_EVIDENCE_OK")
     print("POSTGRES_CI_YOOKASSA_CHECKOUT_QUOTE_OK")
 
 

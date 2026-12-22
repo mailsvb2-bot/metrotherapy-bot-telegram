@@ -163,3 +163,22 @@ def test_growth_action_inbox_format_is_read_only():
     assert "не меняют бюджеты" in inbox_text
     assert "manual_review_required" in card_text
     assert "autopilot_can_apply_now=False" in card_text
+
+
+def test_scale_recommendation_requires_clean_real_ruble_evidence():
+    from services.growth_autopilot_core import money_rub_from_minor
+
+    base = {
+        "funnel": {"paid_users": 3},
+        "payments": {"payments": 3, "paid_users": 3, "rub_paid_users": 3,
+                     "revenue_minor": 300099, "evidence_available": True},
+        "ad_links": {"links": 1, "without_spend": 0},
+        "access_alerts": {"count": 0},
+        "data_quality": {"confidence": "high"},
+    }
+    assert "scale_candidate" in {r["kind"] for r in diagnose_growth_snapshot(base)}
+    for override in ({"evidence_available": False}, {"rub_paid_users": 2}, {"unverified_count": 1}, {"refund_review_count": 1}):
+        candidate = {**base, "payments": {**base["payments"], **override}}
+        assert "scale_candidate" not in {r["kind"] for r in diagnose_growth_snapshot(candidate)}
+    assert money_rub_from_minor(300099) == "3000,99 ₽"
+    assert money_rub_from_minor(300000) == "3000 ₽"
