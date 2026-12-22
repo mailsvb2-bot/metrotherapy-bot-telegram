@@ -119,7 +119,7 @@ from runtime.health_server import start_health_runtime
 from services.messenger.setup import build_setup_status
 
 from core.startup_checks import run_startup_checks
-from core.candidate_access import exclusive_candidate_enabled, validate_exclusive_startup
+from core.candidate_access import candidate_demo_scope, exclusive_candidate_enabled, validate_exclusive_startup
 
 from core.middlewares import (
     SoftRateLimitMiddleware,
@@ -184,7 +184,7 @@ async def create_application():
         try:
             start_db_writer()
             db_writer_started = True
-            if not exclusive_candidate_enabled():
+            if not exclusive_candidate_enabled() or candidate_demo_scope() is not None:
                 start_scheduler(bot)
                 scheduler_started = True
             try:

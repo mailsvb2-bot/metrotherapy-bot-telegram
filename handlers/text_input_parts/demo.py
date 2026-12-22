@@ -9,13 +9,14 @@ from aiogram.types import CallbackQuery, Message
 
 from config.settings import settings
 from core.callback_utils import safe_answer_callback
-from core.candidate_access import exclusive_candidate_enabled
+from core.candidate_access import candidate_demo_scope, exclusive_candidate_enabled
 from handlers.text_input_parts.common import parse_hhmm
 from handlers.text_input_parts.states import InputState
 from keyboards.inline import kb_back_main
 from services.delivery_preferences import get_user_timezone
 from services.events import log_event
 from services.jobs import replace_demo_schedule
+from services.scheduler import candidate_demo_scheduler_ready
 
 router = Router()
 UTC = ZoneInfo("UTC")
@@ -55,7 +56,8 @@ async def pick_demo_kind(cb: CallbackQuery, state: FSMContext) -> None:
     timezone_name, _ = _resolved_user_timezone(user_id)
 
     message = _callback_message(cb)
-    if exclusive_candidate_enabled():
+    scope = candidate_demo_scope() if exclusive_candidate_enabled() else None
+    if exclusive_candidate_enabled() and (scope is None or user_id != scope.actor_id or not candidate_demo_scheduler_ready()):
         await state.clear()
         if message is not None:
             await message.answer(
@@ -82,7 +84,8 @@ async def pick_demo_kind(cb: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(InputState.demo_time)
 async def msg_demo_time(message: Message, state: FSMContext) -> None:
-    if exclusive_candidate_enabled():
+    scope = candidate_demo_scope() if exclusive_candidate_enabled() else None
+    if exclusive_candidate_enabled() and (scope is None or _message_user_id(message) != scope.actor_id or not candidate_demo_scheduler_ready()):
         await state.clear()
         await message.answer(
             "В этом временном тестовом режиме отправка по расписанию отключена. "
@@ -112,6 +115,14 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
         send_local += timedelta(days=1)
     send_utc = send_local.astimezone(UTC)
     now_utc = datetime.now(UTC)
+    if scope is not None and not scope.accepts(user_id, send_utc.timestamp()):
+        deadline = datetime.fromtimestamp(scope.expires_at - 10, timezone)
+        await message.answer(
+            f"Временное тестирование заканчивается в {deadline.strftime('%H:%M')} ({timezone_name}). "
+            "Выберите время внутри этого окна; отправка за его пределами не запланирована.",
+            reply_markup=kb_back_main(),
+        )
+        return
 
     reminder_scheduled = (send_utc - now_utc).total_seconds() > 5 * 60
     remind_utc = send_utc - timedelta(minutes=5) if reminder_scheduled else None

@@ -323,18 +323,21 @@ def cancel_post_prompt(user_id: int, session_id: int | str) -> None:
             )
 
 
-def _claim_due_jobs_postgres(*, now_utc_iso: str, stale_before: str, limit: int, token: str) -> list[ClaimedJob]:
+def _claim_due_jobs_postgres(*, now_utc_iso: str, stale_before: str, limit: int, token: str, demo_user_id: int | None = None, demo_window: tuple[str, str] | None = None) -> list[ClaimedJob]:
     """Atomically claim due jobs using native Postgres row locks."""
+    scope = "AND user_id=? AND job_type IN ('demo_send','demo_reminder') AND run_at_utc>=? AND run_at_utc<?" if demo_user_id is not None else ""
+    scope_params = (demo_user_id, *(demo_window or ())) if demo_user_id is not None else ()
     with db() as conn:
         with tx(conn):
             rows = conn.execute(
-                """
+                f"""
                 WITH due AS (
                     SELECT id
                     FROM jobs
                     WHERE done_at IS NULL
                       AND run_at_utc <= ?
                       AND (locked_at IS NULL OR locked_at <= ?)
+                      {scope}
                     ORDER BY id ASC
                     LIMIT ?
                     FOR UPDATE SKIP LOCKED
@@ -346,26 +349,29 @@ def _claim_due_jobs_postgres(*, now_utc_iso: str, stale_before: str, limit: int,
                   AND jobs.done_at IS NULL
                 RETURNING jobs.id, jobs.user_id, jobs.job_type, jobs.run_at_utc,
                           jobs.payload, jobs.job_key, jobs.retries, jobs.lock_token
-                """.strip(),
-                (now_utc_iso, stale_before, int(limit), now_utc_iso, token),
+                """.strip(),  # nosec B608 - fixed optional scope and bound user id
+                (now_utc_iso, stale_before, *scope_params, int(limit), now_utc_iso, token),
             ).fetchall()
     return _claimed_jobs_from_rows(list(rows), fallback_token=token)
 
 
-def _claim_due_jobs_sqlite(*, now_utc_iso: str, stale_before: str, limit: int, token: str) -> list[ClaimedJob]:
+def _claim_due_jobs_sqlite(*, now_utc_iso: str, stale_before: str, limit: int, token: str, demo_user_id: int | None = None, demo_window: tuple[str, str] | None = None) -> list[ClaimedJob]:
+    scope = "AND user_id=? AND job_type IN ('demo_send','demo_reminder') AND run_at_utc>=? AND run_at_utc<?" if demo_user_id is not None else ""
+    scope_params = (demo_user_id, *(demo_window or ())) if demo_user_id is not None else ()
     with db() as conn:
         with tx(conn):
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, user_id, job_type, run_at_utc, payload, job_key, retries
                 FROM jobs
                 WHERE done_at IS NULL
                   AND run_at_utc <= ?
                   AND (locked_at IS NULL OR locked_at <= ?)
+                  {scope}
                 ORDER BY id ASC
                 LIMIT ?
-                """.strip(),
-                (now_utc_iso, stale_before, int(limit)),
+                """.strip(),  # nosec B608 - fixed optional scope and bound user id
+                (now_utc_iso, stale_before, *scope_params, int(limit)),
             ).fetchall()
 
             if not rows:
@@ -401,7 +407,7 @@ def _claim_due_jobs_sqlite(*, now_utc_iso: str, stale_before: str, limit: int, t
     return _claimed_jobs_from_rows(list(claimed), fallback_token=token)
 
 
-def claim_due_jobs(now_utc_iso: str, *, limit: int = 50, lock_ttl_sec: int = 120) -> list[ClaimedJob]:
+def claim_due_jobs(now_utc_iso: str, *, limit: int = 50, lock_ttl_sec: int = 120, demo_user_id: int | None = None, demo_window: tuple[str, str] | None = None) -> list[ClaimedJob]:
     """Claim due jobs with a DB lock.
 
     In production/Postgres this is a native atomic UPDATE ... RETURNING claim with
@@ -411,10 +417,19 @@ def claim_due_jobs(now_utc_iso: str, *, limit: int = 50, lock_ttl_sec: int = 120
     now_dt = datetime.fromisoformat(now_utc_iso)
     stale_before = (now_dt - timedelta(seconds=int(lock_ttl_sec))).replace(microsecond=0).isoformat()
     token = uuid.uuid4().hex
-
+    if (demo_user_id is None) != (demo_window is None):
+        raise ValueError("Candidate demo user and lease window must be supplied together")
+    scope_kwargs: dict[str, Any] = {}
+    if demo_user_id is not None and demo_window is not None:
+        if type(demo_user_id) is not int or demo_user_id <= 0:
+            raise ValueError("Invalid candidate demo user")
+        begin, end = (normalize_utc_iso(value) for value in demo_window)
+        if begin >= end:
+            raise ValueError("Invalid candidate demo lease window")
+        scope_kwargs = {"demo_user_id": demo_user_id, "demo_window": (begin, end)}
     if CONFIG.uses_postgres:
-        return _claim_due_jobs_postgres(now_utc_iso=now_utc_iso, stale_before=stale_before, limit=int(limit), token=token)
-    return _claim_due_jobs_sqlite(now_utc_iso=now_utc_iso, stale_before=stale_before, limit=int(limit), token=token)
+        return _claim_due_jobs_postgres(now_utc_iso=now_utc_iso, stale_before=stale_before, limit=int(limit), token=token, **scope_kwargs)
+    return _claim_due_jobs_sqlite(now_utc_iso=now_utc_iso, stale_before=stale_before, limit=int(limit), token=token, **scope_kwargs)
 
 
 def lock_job(job_id: int, lock_token: str) -> bool:

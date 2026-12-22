@@ -18,6 +18,8 @@ from services.mood import get_session
 from services.mood_text_flow import complete_pre_score_and_send, complete_post_score_and_send_next
 from services.practice_tokens import get_wallet
 
+pytestmark = pytest.mark.usefixtures("isolated_job_db")
+
 
 class Message:
     def __init__(self, user_id, text):
@@ -230,3 +232,76 @@ async def test_user_new_time_with_conflicting_reminder_preserves_previous_schedu
     with db() as conn:
         rows = conn.execute("SELECT run_at_utc FROM jobs WHERE user_id=? AND done_at IS NULL ORDER BY run_at_utc", (uid,)).fetchall()
     assert [row["run_at_utc"] for row in rows] == ["2026-12-23T06:55:00+00:00", "2026-12-23T07:00:00+00:00"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_schedule_accepts_only_time_within_authorized_lease(monkeypatch):
+    from core.candidate_access import CandidateDemoScope
+    uid = 812348
+    zone = ZoneInfo("Europe/Moscow")
+    local = datetime(2026, 12, 22, 23, 55, 10, tzinfo=zone)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return local.astimezone(tz) if tz else local.replace(tzinfo=None)
+    monkeypatch.setattr(demo, "datetime", Clock)
+    monkeypatch.setattr(demo, "get_user_timezone", lambda user_id: "Europe/Moscow")
+    monkeypatch.setattr(demo, "exclusive_candidate_enabled", lambda: True)
+    monkeypatch.setattr(demo, "candidate_demo_scope", lambda: CandidateDemoScope(uid, int(local.timestamp())-10, int((local + timedelta(minutes=4)).timestamp())))
+    monkeypatch.setattr(demo, "candidate_demo_scheduler_ready", lambda: False)
+    disabled, state = Message(uid, "23:56"), State()
+    await demo.msg_demo_time(disabled, state)
+    assert "отключена" in disabled.answers[-1]
+    monkeypatch.setattr(demo, "candidate_demo_scheduler_ready", lambda: True)
+    valid, state = Message(uid, "23:56"), State()
+    await demo.msg_demo_time(valid, state)
+    assert state.cleared and "шкалу состояния" in valid.answers[-1]
+    late, state = Message(uid, "00:10"), State()
+    await demo.msg_demo_time(late, state)
+    assert not state.cleared and "отправка за его пределами не запланирована" in late.answers[-1]
+    with db() as conn:
+        rows = conn.execute("SELECT user_id,job_type,run_at_utc FROM jobs").fetchall()
+    assert len(rows) == 1 and rows[0]["user_id"] == uid and rows[0]["job_type"] == "demo_send"
+    assert datetime.fromisoformat(rows[0]["run_at_utc"]) == local.replace(second=0) + timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["normal", "enabled", "disabled", "wrong-actor", "no-worker", "no-message"])
+async def test_demo_kind_selection_respects_scheduler_availability(monkeypatch, mode):
+    from unittest.mock import AsyncMock
+    from core.candidate_access import CandidateDemoScope
+    from handlers.text_input_parts.states import InputState
+
+    uid = 812349
+    msg = Message(uid, "")
+    state = SimpleNamespace(clear=AsyncMock(), update_data=AsyncMock(), set_state=AsyncMock())
+    cb = SimpleNamespace(from_user=SimpleNamespace(id=uid), data="demo_kind_work")
+    monkeypatch.setattr(demo, "safe_answer_callback", AsyncMock())
+    monkeypatch.setattr(demo, "_callback_message", lambda cb: None if mode == "no-message" else msg)
+    monkeypatch.setattr(demo, "exclusive_candidate_enabled", lambda: mode != "normal")
+    monkeypatch.setattr(demo, "candidate_demo_scope", lambda: None if mode == "disabled" else CandidateDemoScope(uid + (mode == "wrong-actor"), 1000, 1300))
+    monkeypatch.setattr(demo, "candidate_demo_scheduler_ready", lambda: mode != "no-worker")
+    await demo.pick_demo_kind(cb, state)
+    if mode in {"normal", "enabled", "no-message"}:
+        state.update_data.assert_awaited_once_with(demo_kind="work")
+        state.set_state.assert_awaited_once_with(InputState.demo_time)
+        state.clear.assert_not_awaited()
+        if mode != "no-message":
+            assert "HH:MM" in msg.answers[-1]
+    else:
+        state.clear.assert_awaited_once()
+        state.set_state.assert_not_awaited()
+        assert "отключена" in msg.answers[-1]
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("actor,window", [(11, None), (None, ("2026-12-22T21:00:00+00:00", "2026-12-22T21:10:00+00:00")), (0, ("2026-12-22T21:00:00+00:00", "2026-12-22T21:10:00+00:00")), (11, ("2026-12-22T21:10:00+00:00", "2026-12-22T21:00:00+00:00"))])
+def test_invalid_demo_queue_scope_never_falls_back_to_unrestricted_claim(actor, window):
+    from services.jobs import add_job, claim_due_jobs
+    now = "2026-12-22T21:00:00+00:00"
+    assert add_job(11, "funnel_offer", now)
+    with pytest.raises(ValueError):
+        claim_due_jobs(now, demo_user_id=actor, demo_window=window)
+    with db() as conn:
+        assert conn.execute("SELECT locked_at FROM jobs").fetchone()[0] is None

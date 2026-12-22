@@ -150,3 +150,7 @@ serializes per target within the process and keeps unique atomic temporary
 outputs. These mechanisms do not guarantee provider latency or replace
 real-client timing. Log only operation labels and elapsed time, not chat IDs,
 URLs, filenames, tokens or user payload.
+
+### Проверка доставки по выбранному времени в ограниченном same-bot trial
+
+Прежние временные сессии по умолчанию не запускают планировщик. Если владелец отдельно согласовал живую проверку доставки на тех же ботах, в **новом** root-controlled lease точного кандидата допускается явно указать `"scheduled_demo": true` до запуска процесса. Это не продление старого lease и не разрешение на переключение само по себе. Допустим только один заданный Telegram actor, только `demo_send` и `demo_reminder`, только время внутри lease с защитным запасом 10 секунд. Канонический Engine обрабатывает их через обычную очередь; остальные фоновые владельцы и precise scheduler не запускаются. После истечения или отзыва lease тот же guard блокирует новые внешние вызовы; уже принятый провайдером запрос отозвать нельзя. Нельзя обещать отправку за пределами lease либо при неработающем или зависшем тестовом worker. `scheduler_profile=exclusive_demo` — диагностическое свидетельство ограниченного тестового режима, не признак production readiness. Результат подтверждается фактическим PRE → аудио → Прослушал → POST на точном SHA; все ранее обязательные live/device release checks остаются обязательными.

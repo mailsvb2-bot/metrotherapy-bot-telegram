@@ -9,13 +9,14 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
-from core.candidate_access import exclusive_candidate_enabled
+from core.candidate_access import candidate_demo_scope, exclusive_candidate_enabled
 from keyboards.inline import kb_micro_question
 from services.payments.ui import kb_tariffs
 from services.demo_analytics import demo_sent_kinds, record_demo_ack
 from services.demo_policy import can_repeat_demo_for_user
 from services.events import log_event
 from services.jobs import replace_demo_schedule
+from services.scheduler import candidate_demo_scheduler_ready
 from services.personalization import get_micro_question, should_offer_micro_question
 
 router = Router()
@@ -64,9 +65,12 @@ async def demo_send_other(cb: CallbackQuery):
             reply_markup=kb_tariffs(user_id),
         )
 
+    now = datetime.now(UTC).replace(microsecond=0)
     if exclusive_candidate_enabled():
-        return await message.answer("В этом временном тестовом режиме отправка по расписанию отключена.")
-    run_now = datetime.now(UTC).replace(microsecond=0).isoformat()
+        scope = candidate_demo_scope()
+        if scope is None or not candidate_demo_scheduler_ready() or not scope.accepts(user_id, now.timestamp()):
+            return await message.answer("Отправка по расписанию недоступна в текущем временном тестовом окне.")
+    run_now = now.isoformat()
     if not replace_demo_schedule(user_id, run_now, {"kind": kind, "src": "cross"}):
         return await message.answer("Не удалось подтвердить отправку. Прежнее расписание не изменено.")
     log_event(user_id, "demo_cross_requested", {"kind": kind})

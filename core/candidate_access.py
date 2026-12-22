@@ -7,6 +7,8 @@ unchanged.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -82,9 +84,7 @@ def _read_lease() -> dict[str, Any]:
         raise CandidateAccessBlocked("exclusive candidate lease is unavailable") from exc
 
 
-def require_candidate_lease() -> None:
-    if not exclusive_candidate_enabled():
-        return
+def _validated_candidate_lease() -> dict[str, Any]:
     if normalize_app_env() != "stage" or os.getenv("METRO_CANDIDATE_PROOF_ENABLED") != "1":
         raise CandidateAccessBlocked("exclusive candidate requires explicit stage proof mode")
     if set(candidate_actors()) != PLATFORMS or any(len(users) != 1 for users in candidate_actors().values()):
@@ -94,6 +94,43 @@ def require_candidate_lease() -> None:
         raise CandidateAccessBlocked("exclusive candidate lease is expired or does not bind this release")
     if Path(f"/proc/{payload['retired_pid']}").exists():
         raise CandidateAccessBlocked("original production process still exists")
+    return payload
+
+
+def require_candidate_lease() -> None:
+    if exclusive_candidate_enabled():
+        _validated_candidate_lease()
+
+
+@dataclass(frozen=True)
+class CandidateDemoScope:
+    actor_id: int
+    issued_at: int
+    expires_at: int
+
+    def accepts(self, user_id: int, due_at: float) -> bool:
+        return user_id == self.actor_id and self.issued_at <= due_at < self.expires_at - 10
+
+    def job_window(self) -> tuple[str, str]:
+        return (datetime.fromtimestamp(self.issued_at, timezone.utc).isoformat(),
+                datetime.fromtimestamp(self.expires_at - 10, timezone.utc).isoformat())
+
+
+def candidate_demo_scope() -> CandidateDemoScope | None:
+    """The root-owned, exact-release lease must explicitly permit scheduled demo proof.
+
+    This is not a general scheduler authorization. Missing/old leases default off.
+    Only the designated Telegram actor can receive a scheduled PRE/reminder.
+    """
+    if not exclusive_candidate_enabled():
+        return None
+    payload = _validated_candidate_lease()
+    if payload.get("scheduled_demo") is not True:
+        return None
+    actor_id = int(next(iter(candidate_actors()["telegram"])))
+    if actor_id > 2**63 - 1:
+        raise CandidateAccessBlocked("scheduled demo actor is outside the database identity range")
+    return CandidateDemoScope(actor_id, payload["issued_at"], payload["expires_at"])
 
 
 def validate_exclusive_startup() -> None:

@@ -489,6 +489,29 @@ def _exercise_atomic_demo_schedule() -> None:
             conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type IN ('demo_send','demo_reminder')", (uid,))
 
 
+def _exercise_candidate_demo_claim_scope() -> None:
+    from services.jobs import add_job, claim_due_jobs
+
+    # Fresh isolated CI database; no worker or messenger is called.
+    uid = 9_100_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    other = uid + 1
+    due = "2099-12-24T08:00:00+00:00"
+    old_due = "2099-12-24T06:00:00+00:00"
+    try:
+        for actor, kind in ((uid, "demo_send"), (uid, "demo_reminder"), (uid, "funnel_offer"), (other, "demo_send")):
+            assert add_job(actor, kind, due, {"kind": "work"})
+        assert add_job(uid, "demo_send", old_due, {"kind": "home"})
+        claimed = claim_due_jobs(due, demo_user_id=uid, demo_window=("2099-12-24T07:00:00+00:00", "2099-12-24T09:00:00+00:00"))
+        assert {(job.user_id, job.job_type) for job in claimed} == {(uid, "demo_send"), (uid, "demo_reminder")}
+        with db() as conn:
+            rows = conn.execute("SELECT user_id, job_type, run_at_utc, locked_at FROM jobs WHERE user_id IN (?,?)", (uid, other)).fetchall()
+        assert len(rows) == 5
+        assert all(bool(row["locked_at"]) == (row["user_id"] == uid and row["run_at_utc"] == due and row["job_type"] in {"demo_send", "demo_reminder"}) for row in rows)
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id IN (?,?) AND run_at_utc IN (?,?)", (uid, other, due, old_due))
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -499,6 +522,7 @@ def main() -> int:
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
     _exercise_atomic_demo_schedule()
+    _exercise_candidate_demo_claim_scope()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

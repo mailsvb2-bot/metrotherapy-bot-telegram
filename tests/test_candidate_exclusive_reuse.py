@@ -278,3 +278,121 @@ async def test_exclusive_webhook_listener_does_not_expose_payment_or_growth_rout
                 assert response.status == 404
     finally:
         await runtime.stop()
+
+
+def test_scheduled_demo_requires_explicit_root_lease_and_exact_actor(exclusive, monkeypatch):
+    assert access.candidate_demo_scope() is None
+    exclusive["scheduled_demo"] = True
+    scope = access.candidate_demo_scope()
+    assert scope is not None and scope.actor_id == 11 and scope.expires_at == 1600
+    assert scope.accepts(11, 1500) and not scope.accepts(12, 1500)
+    assert not scope.accepts(11, 1599)
+    exclusive["scheduled_demo"] = "true"
+    assert access.candidate_demo_scope() is None
+    exclusive["scheduled_demo"] = True
+    monkeypatch.setattr(access, "time", lambda: 1600)
+    with pytest.raises(access.CandidateAccessBlocked):
+        access.candidate_demo_scope()
+
+
+@pytest.mark.asyncio
+async def test_exclusive_engine_claims_only_designated_demo_and_reminder(exclusive, monkeypatch, tmp_path, isolated_job_db):
+    from core import engine as engine_module
+    from services.db import db
+    from services.db_writer import start_db_writer, stop_db_writer
+    from services.jobs import add_job
+
+    exclusive["scheduled_demo"] = True
+    due = "1970-01-01T00:20:00+00:00"
+    audio = tmp_path / "demo.mp3"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setattr(engine_module, "pick_demo_file", lambda kind: audio)
+    monkeypatch.setattr(engine_module, "utc_now_iso", lambda: due)
+    monkeypatch.setenv("ENGINE_TICK_MIN_INTERVAL", "0")
+    assert add_job(11, "demo_send", due, {"kind": "work"})
+    assert add_job(11, "demo_reminder", due, {"kind": "work"})
+    assert add_job(12, "demo_send", due, {"kind": "home"})
+    assert add_job(11, "funnel_offer", due, {"kind": "home"})
+    assert add_job(11, "demo_send", "1970-01-01T00:01:00+00:00", {"kind": "home"})
+    bot = SimpleNamespace(send_message=AsyncMock())
+    start_db_writer()
+    try:
+        await engine_module.Engine().tick(bot)
+    finally:
+        await stop_db_writer()
+    assert [call.args[0] for call in bot.send_message.await_args_list] == [11, 11]
+    assert "Перед прослушиванием" in bot.send_message.await_args_list[0].args[1]
+    with db() as conn:
+        rows = conn.execute("SELECT user_id, job_type, done_at, locked_at FROM jobs ORDER BY id").fetchall()
+    assert [bool(row["done_at"]) for row in rows] == [True, True, False, False, False]
+    assert not any(row["locked_at"] for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_exclusive_scheduler_starts_only_existing_engine_owner(exclusive, monkeypatch):
+    from core.engine import engine
+    from services import scheduler
+    from services import auto_audio
+    from core.runtime import self_healing
+    import asyncio
+
+    exclusive["scheduled_demo"] = True
+    tick = AsyncMock()
+    monkeypatch.setattr(engine, "tick", tick)
+    monkeypatch.setattr(auto_audio, "tick", AsyncMock(side_effect=AssertionError("ordinary audio worker forbidden")))
+    monkeypatch.setattr(self_healing, "SelfHealingEngine", lambda: (_ for _ in ()).throw(AssertionError("ordinary healing forbidden")))
+    bot = SimpleNamespace()
+    scheduler.start_scheduler(bot)
+    try:
+        for _ in range(20):
+            if tick.await_count:
+                break
+            await asyncio.sleep(.1)
+        tick.assert_awaited()
+        assert scheduler.candidate_demo_scheduler_ready()
+        assert not scheduler.get_precise_scheduler()._running
+        assert scheduler.scheduler_health_snapshot()["scheduler_profile"] == "exclusive_demo"
+    finally:
+        await scheduler.stop_scheduler()
+
+
+@pytest.mark.asyncio
+async def test_exclusive_engine_revalidates_current_actor_at_effect_boundary(exclusive):
+    from core import engine as engine_module
+    exclusive["scheduled_demo"] = True
+    bot = SimpleNamespace(send_message=AsyncMock())
+    for uid, kind in ((12, "demo_send"), (11, "funnel_offer")):
+        job = engine_module.Job(id=1, user_id=uid, job_type=kind, run_at_utc="2026-12-22T21:00:00+00:00", payload="{}")
+        with pytest.raises(access.CandidateAccessBlocked):
+            await engine_module.Engine()._execute_job(bot, job, {})
+    bot.send_message.assert_not_called()
+
+
+def test_candidate_actor_outside_database_range_is_not_admitted(exclusive, monkeypatch):
+    exclusive["scheduled_demo"] = True
+    monkeypatch.setenv("METRO_CANDIDATE_PROOF_ACTORS", '{"telegram":["9223372036854775808"],"vk":["12"],"max":["13"]}')
+    with pytest.raises(access.CandidateAccessBlocked, match="database identity range"):
+        access.candidate_demo_scope()
+
+
+@pytest.mark.asyncio
+async def test_exclusive_engine_does_not_claim_any_jobs_without_scheduler_authorization(exclusive, monkeypatch):
+    from core import engine as engine_module
+    claim = AsyncMock(side_effect=AssertionError("unrestricted queue claim forbidden"))
+    monkeypatch.setattr(engine_module, "claim_due_jobs", claim)
+    await engine_module.Engine().tick(SimpleNamespace())
+    claim.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["normal", "no-task", "stopped", "stale-loop", "stuck-owner", "fresh-owner", "idle"])
+def test_candidate_demo_requires_recent_worker_and_engine_progress(exclusive, monkeypatch, mode):
+    from services import scheduler
+    monkeypatch.setattr(scheduler.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(scheduler, "exclusive_candidate_enabled", lambda: mode != "normal")
+    monkeypatch.setattr(scheduler, "_bg_task", None if mode == "no-task" else SimpleNamespace(done=lambda: mode == "stopped"))
+    monkeypatch.setattr(scheduler, "_bg_started_at_monotonic", 90.0)
+    monkeypatch.setattr(scheduler, "_bg_last_tick_at_monotonic", 91.0 if mode == "stale-loop" else 99.0)
+    owner = {} if mode == "idle" else {"engine.tick": SimpleNamespace(done=lambda: False)}
+    monkeypatch.setattr(scheduler, "_owner_tasks", owner)
+    monkeypatch.setattr(scheduler, "_owner_started_at", {"engine.tick": 90.0 if mode == "stuck-owner" else 99.0})
+    assert scheduler.candidate_demo_scheduler_ready() is (mode in {"fresh-owner", "idle"})
