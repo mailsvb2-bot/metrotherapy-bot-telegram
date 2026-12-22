@@ -46,10 +46,17 @@ def _fixture_fetch(module, *, changed_sha: bool = False, skipped: bool = False,
                 "status": "in_progress" if pending else "completed",
                 "conclusion": None if pending else "success",
             }]}
+        steps = (
+            ["Checkout", "Prove persistent Windows {version} x64 runner",
+             "Install pinned live E2E harness", "Run real Telegram VK MAX journeys"] if windows else
+            ["Checkout", "Prove real device and automation endpoint", "Run real Telegram VK MAX user journeys"]
+        )
         jobs = [
             {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success",
              "run_id": run_id, "head_sha": SHA, "runner_id": i + 21, "runner_name": f"test-device-{i}",
-             "labels": ["self-hosted", *(["Windows", "X64"] if windows else []), label]}
+             "labels": ["self-hosted", *(["Windows", "X64"] if windows else []), label],
+             "steps": [{"name": step.format(version=10 + i), "status": "completed", "conclusion": "success",
+                        "number": j} for j, step in enumerate(steps, start=1)]}
             for i, (name, label) in enumerate(zip(module.REQUIRED[workflow], labels, strict=True))
         ]
         return {"jobs": jobs[1:] if absent else jobs}
@@ -165,6 +172,12 @@ def test_runner_proof_matches_the_device_matrix_configuration() -> None:
         for case in matrix:
             name = data["name"].replace("${{ matrix.os_caption }}", case.get("os_caption", ""))
             name = name.replace("${{ matrix.display_name }}", case.get("display_name", ""))
+            expanded_steps = tuple(
+                step["name"].replace("${{ matrix.os_caption }}", case.get("os_caption", ""))
+                for step in data["steps"]
+                if "if" not in step
+            )
+            assert module._required_steps(path.name, name) == expanded_steps
             expected[name] = frozenset(
                 label.replace("${{ matrix.runner_label }}", case["runner_label"]).casefold()
                 for label in data["runs-on"]
@@ -304,3 +317,31 @@ def test_candidate_preparation_uses_checked_identity_without_moving_main(tmp_pat
     assert f"IMMUTABLE_CANDIDATE_SLOT_EMPTY sha={release} path={releases / release}" in output
     assert _git(repo, "rev-parse", "HEAD") == audit
     assert not list(releases.iterdir())
+
+
+@pytest.mark.parametrize("run_id", (97, 98))
+@pytest.mark.parametrize("defect", ("missing", "skipped", "duplicate", "out_of_order", "running", "missing_preflight"))
+def test_green_job_still_requires_completed_device_journey(run_id: int, defect: str) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if f"/runs/{run_id}/jobs" in path:
+            steps = result["jobs"][-1]["steps"]
+            if defect == "missing":
+                steps.pop()
+            elif defect == "skipped":
+                steps[-1]["conclusion"] = "skipped"
+            elif defect == "duplicate":
+                steps.append({**steps[-1], "number": 10})
+            elif defect == "out_of_order":
+                steps[-1]["number"] = 1
+            elif defect == "running":
+                steps[-1]["status"] = "in_progress"
+            else:
+                steps.pop(1)
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked, match="workflow_not_green"):
+        module.evaluate(SHA, fetch=fetch)

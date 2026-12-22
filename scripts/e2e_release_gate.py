@@ -128,6 +128,44 @@ def _github_json(path: str) -> dict[str, Any]:
     return result
 
 
+def _required_steps(workflow: str, job_name: str) -> tuple[str, ...]:
+    if workflow == "live-messenger-e2e.yml":
+        os_caption = job_name.split(" / ")[1].removesuffix(" x64")
+        return (
+            "Checkout",
+            f"Prove persistent {os_caption} x64 runner",
+            "Install pinned live E2E harness",
+            "Run real Telegram VK MAX journeys",
+        )
+    return (
+        "Checkout",
+        "Prove real device and automation endpoint",
+        "Run real Telegram VK MAX user journeys",
+    )
+
+
+def _steps_succeeded(job: dict[str, Any], required: tuple[str, ...]) -> bool:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
+    previous = 0
+    for name in required:
+        matches = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
+        if len(matches) != 1:
+            return False
+        step = matches[0]
+        number = step.get("number")
+        if (
+            step.get("status") != "completed"
+            or step.get("conclusion") != "success"
+            or type(number) is not int
+            or number <= previous
+        ):
+            return False
+        previous = number
+    return True
+
+
 def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
     if SHA_RE.fullmatch(sha) is None or sha == "0" * 40:
         raise LiveReleaseBlocked("invalid_release_sha")
@@ -187,6 +225,8 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
                 or not runner.strip()
                 or not isinstance(labels, list)
                 or not expected_labels <= {label.casefold() for label in labels if isinstance(label, str)}
+                # Job success alone can include skipped conditional steps.
+                or not _steps_succeeded(job, _required_steps(workflow, required))
             ):
                 raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
             verified.append(required)
