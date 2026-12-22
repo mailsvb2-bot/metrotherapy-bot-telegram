@@ -178,7 +178,7 @@ def read_payment_evidence_in_conn(conn: Any, *, start: str | None, limit: int = 
     params.append(max(1, min(int(limit), 100)))
     rows = _rows(conn.execute(query, tuple(params)).fetchall())
     if not rows:
-        raise RuntimeError("payment evidence query returned no aggregate")
+        raise sqlite3.DatabaseError("payment evidence query returned no aggregate")
     summary: dict[str, Any] = {k: _safe_int(rows[0].get(k)) for k in (
         "payments","paid_users","rub_paid_users","revenue_minor","stars_units",
         "refund_review_count","unverified_count","fulfillment_review_count",
@@ -196,7 +196,7 @@ def access_alerts(*, limit: int = 20) -> list[dict[str, Any]] | None:
         with db() as conn:
             _, rows = read_payment_evidence_in_conn(conn, start=None, limit=limit)
             return rows
-    except (sqlite3.Error, OSError, TypeError, RuntimeError):
+    except (sqlite3.Error, OSError):
         return None
 
 

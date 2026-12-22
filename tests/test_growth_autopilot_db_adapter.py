@@ -265,3 +265,41 @@ def test_missing_financial_schema_means_unknown_not_zero_money(tmp_path, monkeyp
     assert result["payments"]["evidence_available"] is False
     assert result["access_alerts"]["available"] is False
     assert "данные недоступны" in growth_autopilot.format_growth_autopilot_report(result)
+
+
+def test_payment_evidence_missing_aggregate_is_unavailable_not_zero(monkeypatch, tmp_path):
+    import pytest
+    from services import admin_growth_ops
+
+    class EmptyResult:
+        def execute(self, *_):
+            return self
+
+        def fetchall(self):
+            return []
+
+    with pytest.raises(sqlite3.DatabaseError, match="no aggregate"):
+        admin_growth_ops.read_payment_evidence_in_conn(EmptyResult(), start=None)
+
+    path = tmp_path / "report_empty.db"
+    with _fake_db(path) as conn:
+        _setup(conn)
+    _patch_snapshot_dependencies(monkeypatch, path)
+    monkeypatch.setattr(admin_growth_ops, "db", lambda: _fake_db(path))
+
+    def no_aggregate(*args, **kwargs):
+        raise sqlite3.DatabaseError("payment evidence query returned no aggregate")
+
+    monkeypatch.setattr(admin_growth_ops, "read_payment_evidence_in_conn", no_aggregate)
+    money, alerts = growth_autopilot._payment_evidence("today")
+    assert money["evidence_available"] is False and alerts == []
+    assert admin_growth_ops.access_alerts() is None
+
+    def unexpected_error(*args, **kwargs):
+        raise TypeError("broken payment contract")
+
+    monkeypatch.setattr(admin_growth_ops, "read_payment_evidence_in_conn", unexpected_error)
+    with pytest.raises(TypeError, match="broken payment contract"):
+        growth_autopilot._payment_evidence("today")
+    with pytest.raises(TypeError, match="broken payment contract"):
+        admin_growth_ops.access_alerts()

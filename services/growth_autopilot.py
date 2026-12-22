@@ -195,7 +195,7 @@ def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]
     try:
         with db() as conn:
             return read_payment_evidence_in_conn(conn, start=_period_start(period))
-    except (sqlite3.Error, OSError, TypeError, RuntimeError):
+    except (sqlite3.Error, OSError):
         log.warning("growth payment evidence unavailable", exc_info=True)
         return {"payments": 0, "paid_users": 0, "revenue_minor": 0,
                 "status_source": "error", "evidence_available": False}, []
