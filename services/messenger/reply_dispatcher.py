@@ -21,7 +21,8 @@ from services.messenger.audio_progress import confirm_pending_audio_delivery
 from services.messenger.media_assets import media_delivery_phase
 from services.messenger.outbound import SenderRegistry, UnsupportedMessengerDelivery
 from services.messenger.package_payment_ui import package_payment_text
-from services.messenger.progress_charts import build_vk_mood_progress_chart_path
+from services.chart_renderer import ChartRenderError
+from services.messenger.progress_charts import build_vk_mood_progress_chart_snapshot, chart_tempfile_path
 from services.messenger.text_ui import MessengerReply
 from services.mood_text_flow import (
     complete_pre_score_and_send,
@@ -112,11 +113,20 @@ async def _send_progress_chart_or_notice(
     canonical_user_id: int,
     period: str = "all",
 ) -> None:
-    with media_delivery_phase(platform, "progress_chart", "render"):
-        chart_path = await asyncio.to_thread(
-            build_vk_mood_progress_chart_path, canonical_user_id, period=period
+    try:
+        with media_delivery_phase(platform, "progress_chart", "render"):
+            chart = await asyncio.to_thread(
+                build_vk_mood_progress_chart_snapshot, canonical_user_id, period=period
+            )
+    except (ChartRenderError, OSError):
+        log.exception("%s progress chart render failed", platform.upper())
+        await sender.send_text(
+            external_user_id,
+            "⚠️ Временно не удалось построить график. Попробуйте позже.",
+            **_vk_kwargs(platform, {}, canonical_user_id),
         )
-    if chart_path is None:
+        return
+    if chart is None:
         await sender.send_text(
             external_user_id,
             "📈 Пока недостаточно данных для графика. Пройдите цикл: шкала ДО → аудио → Прослушал → шкала ПОСЛЕ.",
@@ -124,15 +134,19 @@ async def _send_progress_chart_or_notice(
         )
         return
     try:
-        await _send_progress_chart_file(
-            platform=platform,
-            sender=sender,
-            external_user_id=external_user_id,
-            chart_path=chart_path,
-            caption="📈 Ваш график изменения состояния",
-            canonical_user_id=canonical_user_id,
-        )
-        log.info("%s progress chart sent: user_id=%s path=%s", platform.upper(), canonical_user_id, chart_path)
+        # A newer rating may replace the cache while the provider obtains
+        # its upload URL. Send a private snapshot, not an evictable cache path.
+        with chart_tempfile_path() as chart_path:
+            await asyncio.to_thread(chart_path.write_bytes, chart.data)
+            await _send_progress_chart_file(
+                platform=platform,
+                sender=sender,
+                external_user_id=external_user_id,
+                chart_path=chart_path,
+                caption=chart.title,
+                canonical_user_id=canonical_user_id,
+            )
+        log.info("%s progress chart sent: user_id=%s", platform.upper(), canonical_user_id)
     except (MessengerTransportError, UnsupportedMessengerDelivery, OSError):
         log.exception("%s progress chart send failed", platform.upper())
         await sender.send_text(

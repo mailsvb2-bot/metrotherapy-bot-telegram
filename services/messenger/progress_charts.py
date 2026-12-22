@@ -6,6 +6,9 @@ import logging
 import math
 import os
 import tempfile
+import threading
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -21,6 +24,10 @@ from services.mood import series as mood_series
 from services.state_ratings import series as state_series
 
 log = logging.getLogger(__name__)
+
+_progress_lock_guard = threading.Lock()
+_progress_locks: weakref.WeakValueDictionary[tuple[Path, int, str], Any] = weakref.WeakValueDictionary()
+
 
 
 @dataclass(frozen=True)
@@ -92,10 +99,16 @@ def with_chart_tempfile(chart: MessengerProgressChart, callback: Callable[[Path]
     returns or raises.
     """
 
-    with tempfile.TemporaryDirectory(prefix="metrotherapy_chart_") as tmp_dir:
-        path = Path(tmp_dir) / "chart.png"
+    with chart_tempfile_path() as path:
         path.write_bytes(bytes(chart.data))
         return callback(path)
+
+
+@contextmanager
+def chart_tempfile_path():
+    """Private, send-lifetime path for APIs that require a reopenable file."""
+    with tempfile.TemporaryDirectory(prefix="metrotherapy_chart_") as tmp_dir:
+        yield Path(tmp_dir) / "chart.png"
 
 
 def _optional_score(value: Any) -> float | None:
@@ -181,8 +194,34 @@ def _chart_cache_fingerprint(records: list[dict[str, Any]]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
+def _progress_lock(user_id: int, period: str):
+    key = (_chart_cache_dir(), int(user_id), _progress_period(period))
+    with _progress_lock_guard:
+        lock = _progress_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _progress_locks[key] = lock
+        return lock
+
+
 def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> Path | None:
-    """Build VK/MAX mood chart with data-aware cache and selected period."""
+    """Return the cache path for inspection; delivery uses the byte snapshot."""
+    with _progress_lock(user_id, period):
+        result = _build_vk_mood_progress_chart(user_id, period=period)
+        return result[0] if result is not None else None
+
+
+def build_vk_mood_progress_chart_snapshot(user_id: int, *, period: str = "all") -> MessengerProgressChart | None:
+    """Share rendering per canonical account/period, never share a mutable upload path."""
+    with _progress_lock(user_id, period):
+        result = _build_vk_mood_progress_chart(user_id, period=period)
+        if result is None:
+            return None
+        return MessengerProgressChart("📈 Ваш график изменения состояния", "metrotherapy_state_change.png", result[1])
+
+
+def _build_vk_mood_progress_chart(user_id: int, *, period: str) -> tuple[Path, bytes] | None:
+    """One cache/render owner returns both the path and the exact immutable bytes."""
     period = _progress_period(period)
     first_day, end_day = "", ""
     if period != "all":
@@ -250,12 +289,13 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
         try:
             if out_path.stat().st_size > 16 * 1024 * 1024:
                 raise ChartRenderError("chart_invalid_png")
-            validate_png(out_path.read_bytes(), 1400, 770)
+            png = out_path.read_bytes()
+            validate_png(png, 1400, 770)
         except (ChartRenderError, OSError):
             log.warning("VK progress chart invalid cache; regenerating user_id=%s", uid)
         else:
             log.info("VK progress chart cache hit: user_id=%s path=%s", user_id, out_path)
-            return out_path
+            return out_path, png
 
     lo, hi = x_bounds(len(labels), start=1, bars=True)
     series = []
@@ -267,7 +307,6 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
         series.append(indexed_series(
             "Изменение", DEFAULT_BLUE, delta_values, start=1, kind="bar", bar_width=0.8,
         ))
-    saved = False
     try:
         # Keep the canonical -10..+10 receive scale and all points. The
         # renderer thins crowded labels but never drops observations.
@@ -277,12 +316,12 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
             Axis("Оценка состояния от -10 до +10", -10.5, 10.5,
                  tuple(i*2.5 for i in range(-4, 5))), None, tuple(series), zero_line=True,
         )
-        saved = _atomic_save_png(render_chart(chart), out_path)
-    except (ChartRenderError, ValueError, OSError):
+        png = render_chart(chart)
+        if not _atomic_save_png(png, out_path):
+            raise ChartRenderError("chart_cache_write_failed")
+    except (ChartRenderError, ValueError, OSError) as exc:
         log.exception("VK progress chart rendering failed: user_id=%s", user_id)
-
-    if not saved:
-        return None
+        raise ChartRenderError("chart_progress_render_failed") from exc
 
     legacy_path = out_dir / f"progress_{uid}.png"
     stale_paths = [legacy_path, *out_dir.glob(f"progress_{uid}_{period}_*.png")]
@@ -300,4 +339,4 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
             )
 
     log.info("VK progress chart built: user_id=%s path=%s", user_id, out_path)
-    return out_path
+    return out_path, png
