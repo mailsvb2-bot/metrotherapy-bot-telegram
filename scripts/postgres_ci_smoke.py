@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -301,6 +302,17 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
             or after_money["payments"] - before_money["payments"] != 1
             or after_money["fulfillment_review_count"] != before_money["fulfillment_review_count"]):
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED Growth Stars denomination/fulfillment evidence")
+    reference = "xtr:" + hashlib.sha256(charge_id.encode("utf-8")).hexdigest()
+    with db() as conn:
+        conversions = conn.execute(
+            """SELECT conversion_type, currency, amount_minor, dispatch_allowed, target_provider
+               FROM growth_conversion_outbox WHERE source_platform='telegram_stars' AND external_event_id=?""",
+            (reference,),
+        ).fetchall()
+    if (len(conversions) != 1 or conversions[0]["conversion_type"] != "payment_success"
+            or conversions[0]["currency"] != "XTR" or int(conversions[0]["amount_minor"]) != amount
+            or conversions[0]["dispatch_allowed"] or conversions[0]["target_provider"] != "none"):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Stars conversion idempotency and isolation")
     print("POSTGRES_CI_GROWTH_STARS_EVIDENCE_OK")
     return user_id, charge_id
 
@@ -343,6 +355,13 @@ def _exercise_concurrent_refunded_payment_replay() -> None:
         ).fetchone()
     if row["provider_status"] != "refunded" or row["processing_status"] != "refunded":
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund state reverted by duplicate payment")
+    with db() as conn:
+        conversion_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM growth_conversion_outbox WHERE source_platform='telegram_stars' AND external_event_id=?",
+            ("xtr:" + hashlib.sha256(charge_id.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+    if int(conversion_count["n"]) != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay changed gross conversion count")
     print("POSTGRES_CI_REFUNDED_STARS_REPLAY_OK")
 
 

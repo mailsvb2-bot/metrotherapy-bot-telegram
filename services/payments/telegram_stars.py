@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -493,6 +494,32 @@ def _mark_payment_error(charge_id: str, exc: BaseException) -> str:
     return ""
 
 
+def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
+    """Record a local, gross fulfilled purchase, never a provider dispatch."""
+    try:
+        from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    except ImportError:
+        return
+    # The canonical outbox retains user_id for privacy deletion; it needs
+    # only a deterministic opaque purchase reference, not the charge token
+    # or the invoice payload (which may contain a private gift link).
+    reference = hashlib.sha256(charge_id.encode("utf-8")).hexdigest()
+    record_payment_conversion_dry_run_safe(
+        source_platform=STARS_PROVIDER,
+        source_event="payment.succeeded",
+        external_event_id=f"xtr:{reference}",
+        user_id=order.buyer_user_id,
+        amount_minor=order.amount_xtr,
+        currency=STARS_CURRENCY,
+        gift=order.is_gift,
+        payload={
+            "package_id": order.package_id,
+            "provider_status": "succeeded",
+            "gift_token_present": order.is_gift,
+        },
+    )
+
+
 def record_successful_stars_payment(
     *,
     user_id: int,
@@ -549,6 +576,9 @@ def record_successful_stars_payment(
     if existing.get("processing_status") == "refunded":
         return _refund_replay_result("completed")
     if existing.get("side_effects_done_at_utc"):
+        # A previous optional analytics write may have failed. Replay the
+        # exact business fact through the same idempotent conversion owner.
+        _record_completed_conversion(order, charge_id)
         return StarsPaymentResult(
             completed=True,
             duplicate=True,
@@ -600,6 +630,7 @@ def record_successful_stars_payment(
         log.exception("Telegram Stars post-payment processing failed: charge_id=%s", charge_id)
         raise StarsPaymentError("stars_post_payment_processing_failed") from exc
 
+    _record_completed_conversion(order, charge_id)
     log_event(
         order.buyer_user_id,
         "telegram_stars_paid",

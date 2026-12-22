@@ -188,6 +188,9 @@ def payment_conversion_type(*, gift: bool = False) -> str:
 
 def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
+    by_provider = dict(snapshot.get("payment_counts_by_provider") or {})
+    stars = dict(by_provider.get("telegram_stars") or {})
+    yookassa = dict(by_provider.get("yookassa") or {})
     lines = [
         "🧪 Conversion Hub",
         "Локальный подсчёт. События не отправляются в рекламные кабинеты.",
@@ -196,6 +199,9 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         f"Всего подготовлено локально: {safe_int(snapshot.get('total'))}",
         f"Payment success: {safe_int(counts.get('payment_success'))}",
         f"Gift paid: {safe_int(counts.get('gift_paid'))}",
+        "Подтверждённые покупки и подарки (валовые события, не выручка после возвратов):",
+        f"— YooKassa: {safe_int(yookassa.get('payment_success'))} / {safe_int(yookassa.get('gift_paid'))}",
+        f"— Telegram Stars: {safe_int(stars.get('payment_success'))} / {safe_int(stars.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
         "",

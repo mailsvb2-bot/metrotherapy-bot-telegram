@@ -247,19 +247,23 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
             params.append(start)
         count_rows = conn.execute(
             f"""
-            SELECT conversion_type, COUNT(*) AS n
+            SELECT conversion_type, source_platform, COUNT(*) AS n
             FROM growth_conversion_outbox
             {where}
-            GROUP BY conversion_type
+            GROUP BY conversion_type, source_platform
             """.strip(),
             tuple(params),
         ).fetchall()
 
-    counts = {
-        str(row["conversion_type"] if hasattr(row, "keys") else row[0]):
-        int((row["n"] if hasattr(row, "keys") else row[1]) or 0)
-        for row in count_rows
-    }
+    counts: dict[str, int] = {}
+    payment_counts: dict[str, dict[str, int]] = {}
+    for row in count_rows:
+        kind = str(row["conversion_type"] if hasattr(row, "keys") else row[0])
+        platform = str(row["source_platform"] if hasattr(row, "keys") else row[1])
+        count = int((row["n"] if hasattr(row, "keys") else row[2]) or 0)
+        counts[kind] = counts.get(kind, 0) + count
+        if kind in {"payment_success", "gift_paid"}:
+            payment_counts.setdefault(platform, {})[kind] = count
     return {
         "ok": True,
         "period": normalized_period,
@@ -267,6 +271,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         "dispatch_allowed": False,
         "total": sum(counts.values()),
         "counts": counts,
+        "payment_counts_by_provider": payment_counts,
     }
 
 
