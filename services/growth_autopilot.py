@@ -487,10 +487,22 @@ def _require_provider_report(staff_id: int) -> bool:
 def list_provider_report_campaigns(*, staff_id: int, offset: int = 0) -> tuple[list[tuple[int, str]], bool]:
     from services.growth_yandex_campaigns import YandexCampaigns
 
-    _require_provider_report(staff_id)
+    scope = _require_provider_report(staff_id)
     if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
         raise ValueError("Некорректная страница списка кампаний.")
-    return YandexCampaigns.from_env().campaign_choices(offset)
+    cabinet = YandexCampaigns.from_env()
+    choices = cabinet.campaign_choices(offset)
+    _check_report_scope(staff_id, scope, cabinet)
+    return choices
+
+
+def _check_report_scope(staff_id: int, owner: bool, cabinet: Any) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns
+
+    if _require_provider_report(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки. Откройте отчёт заново.")
+    if YandexCampaigns.from_env() != cabinet:
+        raise CampaignBlocked("Кабинет изменился во время проверки. Откройте отчёт заново.")
 
 
 def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
@@ -499,7 +511,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
 
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, YandexCampaigns
 
-    _require_provider_report(staff_id)
+    scope = _require_provider_report(staff_id)
     if type(days) is not int or days not in {1, 7, 30}:
         raise CampaignBlocked("Выберите 1, 7 или 30 завершённых дней.")
     today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
@@ -510,6 +522,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
             raise CampaignSelectionRequired("Выберите кампанию.")
         campaign_id, = cabinet.allowed_ids
     report = cabinet.results(campaign_id, since, until)
+    _check_report_scope(staff_id, scope, cabinet)
     if not report["row_count"]:
         return (f"Яндекс Директ · кампания #{campaign_id}\n"
                 f"Период (МСК): {since} — {until}\n"
@@ -529,6 +542,52 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
     ))
 
+
+
+def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, days: int) -> tuple[str, int | None]:
+    """Two equal, completed Direct report periods; only a human-review proposal."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, YandexCampaigns
+
+    owner = _require_provider_report(staff_id)
+    if type(days) is not int or days not in {7, 30}:
+        raise CampaignBlocked("Выберите 7 или 30 завершённых дней.")
+    cabinet = YandexCampaigns.from_env()
+    if campaign_id is None:
+        if len(cabinet.allowed_ids) != 1:
+            raise CampaignSelectionRequired("Выберите кампанию.")
+        campaign_id, = cabinet.allowed_ids
+    today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    since, until = today - timedelta(days=days), today - timedelta(days=1)
+    previous_since, previous_until = since - timedelta(days=days), since - timedelta(days=1)
+    current = cabinet.results(campaign_id, since, until)
+    _check_report_scope(staff_id, owner, cabinet)
+    previous = cabinet.results(campaign_id, previous_since, previous_until)
+    _check_report_scope(staff_id, owner, cabinet)
+    lines = [f"Сравнение кампании Директа #{campaign_id}", f"МСК: {previous_since} — {previous_until} / {since} — {until}."]
+    if not current["row_count"] or not previous["row_count"]:
+        return "\n".join([*lines, "В одном из периодов нет подтверждённых строк. Выводы об эффективности и заявка на остановку не предлагаются."]), None
+    def metrics(row: dict[str, Any]) -> str:
+        from services.growth_autopilot_core import money_rub_from_minor
+        impressions, clicks, spent = int(row["impressions"]), int(row["clicks"]), int(row["spend_minor"])
+        ctr = f"{100 * clicks / impressions:.2f}%" if impressions else "нет данных"
+        cpc = money_rub_from_minor(round(spent / clicks)) if clicks else "нет данных"
+        return f"расход {money_rub_from_minor(spent)}, показы {impressions}, клики {clicks}, CTR {ctr}, CPC {cpc}."
+    lines.extend(["Ранее: " + metrics(previous), "Сейчас: " + metrics(current)])
+    # Conservative heuristic, not a significance test or proof of conversion.
+    comparable = (min(int(current["impressions"]), int(previous["impressions"])) >= 100
+                  and int(previous["clicks"]) >= 20 and int(previous["spend_minor"]) > 0
+                  and (current["state"], current["moderation"]) == (previous["state"], previous["moderation"]))
+    deterioration = (comparable and int(current["spend_minor"]) * 4 >= int(previous["spend_minor"]) * 5
+                     and int(current["clicks"]) * 4 <= int(previous["clicks"]) * 3)
+    if deterioration:
+        lines.append("Сигнал для проверки: расход вырос не менее чем на 25%, а кликов стало не менее чем на 25% меньше. Проверьте объявление и посадочную страницу.")
+    elif comparable:
+        lines.append("Выраженное ухудшение по этому правилу не подтверждено. Повышать бюджет по этому сравнению нельзя.")
+    else:
+        lines.append("Недостаточно сопоставимых данных или изменился статус кампании. Продолжайте наблюдение.")
+    lines.append("Это сравнение кликов, не доказательство продаж или ROMI. Данные могут уточняться. Бюджет и показы не менялись.")
+    return "\n".join(lines), campaign_id if deterioration and current["state"] == "ON" else None
 
 
 def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
