@@ -551,6 +551,59 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     return True
 
 
+_TARIFF_REVIEW = "admin:growth:autopilot:tariff_review"
+_TARIFF_REVIEW_BACK = "admin:growth:autopilot:campaigns"
+
+
+async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_apply_gateway import campaign_tariff_review
+
+    if not _private_callback(cb):
+        await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+        return True
+    raw = data.removeprefix(_TARIFF_REVIEW + ":")
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 4:
+        await safe_answer_callback(cb, "Выберите страницу проверки.", show_alert=True)
+        return True
+    offset = int(raw)
+    buttons = [[InlineKeyboardButton(text="К управлению рекламой", callback_data=_TARIFF_REVIEW_BACK)]]
+    try:
+        results, more = await asyncio.to_thread(campaign_tariff_review, actor=ctx.uid, offset=offset)
+    except PermissionError as exc:
+        await safe_answer_callback(cb, str(exc), show_alert=True)
+        return True
+    except (ValueError, sqlite3.Error, OSError, RuntimeError):
+        await safe_edit(cb, "Проверка записей о ценах недоступна. Актуальность рекламы не подтверждена.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return True
+    lines = ["🏷 Проверка цен в рекламе", "",
+             "Только история подтверждённых действий. Не проверяет текущие показы в кабинете.",
+             "Старые материалы могут быть уже заменены. Сверьте их перед новыми показами.", ""]
+    for row in results:
+        label = f"Кампания #{row['campaign_id']}: "
+        if row["stale_copy"] or row["stale_image"]:
+            label += (f"⚠️ нужна сверка (текст: {row['stale_copy']}, изображение: {row['stale_image']}).")
+        elif row["recorded"]:
+            label += "в сохранённых проверках цены актуальны."
+        else:
+            label += "связь с тарифом не подтверждена."
+        lines.append(label)
+    if not results:
+        lines.append("Нет кампаний на этой странице.")
+    lines.extend(["", "При старой цене: проверьте кампанию, при необходимости остановите показы и подготовьте новый черновик."])
+    nav = []
+    if offset:
+        nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"{_TARIFF_REVIEW}:{offset - 8}"))
+    if more:
+        nav.append(InlineKeyboardButton(text="Далее →", callback_data=f"{_TARIFF_REVIEW}:{offset + 8}"))
+    if nav:
+        buttons.insert(0, nav)
+    if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
+        buttons.insert(0, [_pause_campaign_button()])
+    await safe_edit(cb, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    return True
+
+
 def _pause_campaign_button() -> InlineKeyboardButton:
     return InlineKeyboardButton(text="Заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")
 
@@ -566,6 +619,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
         await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
         return True
+    if data.startswith(_TARIFF_REVIEW + ":"):
+        return await _show_tariff_review(cb, ctx, data)
     if data.startswith(_DIRECT_REPORT + ":"):
         return await _show_direct_report(cb, ctx, data)
     if data.startswith("admin:growth:autopilot:apply:recheck:"):
@@ -663,6 +718,11 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
                     text=label, callback_data=f"admin:growth:autopilot:{action_key}:list:0",
                 )])
+        if ctx.is_superadmin or any(campaign_action_permission(action) in (ctx.allowed_perms or set())
+                                    for action in ("campaign_launch", "campaign_resume", "creative_attach", "campaign_pause")):
+            keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text="🏷 Проверка цен в рекламе", callback_data=f"{_TARIFF_REVIEW}:0",
+            )])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
             if (

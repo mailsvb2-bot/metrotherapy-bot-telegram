@@ -621,7 +621,7 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price", "price_resume_current", "price_resume_changed", "price_resume_edited"])
+@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price", "price_resume_current", "price_resume_changed", "price_resume_edited", "price_review"])
 async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
     from handlers import admin_inline
 
@@ -766,6 +766,65 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
     assert state["State"] == "OFF" and all(ad["Status"] == "DRAFT" for ad in stages["Ads"])
 
+
+    if case == "price_review":
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_launch")})
+        monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+        edit, answer = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                             message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        start = len(calls)
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", ",".join(str(i) for i in range(758, 767)))
+        await admin_inline.admin_gate(cb, AsyncMock())
+        button = _find_button(edit, "🏷 Проверка цен в рекламе")
+        cb.data = button
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Кампания #765: в сохранённых проверках цены актуальны" in edit.await_args.args[1]
+        assert "Кампания #758: связь с тарифом не подтверждена" in edit.await_args.args[1]
+        cb.data = _find_button(edit, "Далее →")
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Кампания #766:" in edit.await_args.args[1] and "Кампания #765:" not in edit.await_args.args[1]
+        cb.data = _find_button(edit, "← Назад")
+        monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+        assert change_price("practice_start_7", expected=before, rub=before.rub + 1, xtr=before.xtr, changed_by=2)
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Кампания #765: ⚠️ нужна сверка (текст: 1, изображение: 0)" in edit.await_args.args[1]
+        assert "Не проверяет текущие показы" in edit.await_args.args[1]
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "unrelated-cabinet")
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Кампания #765: связь с тарифом не подтверждена" in edit.await_args.args[1]
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "test-agency")
+        cb.message.chat.type = "supergroup"
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "только в личном" in answer.await_args.args[1]
+        cb.message.chat.type = "private"
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Нет права" in answer.await_args.args[1]
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: True)
+        cb.data = button.rsplit(":", 1)[0] + ":bad"
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Выберите страницу" in answer.await_args.args[1]
+        cb.data = button.rsplit(":", 1)[0] + ":3"
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Актуальность рекламы не подтверждена" in edit.await_args.args[1]
+        cb.data = button
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "966")
+        ctx.allowed_perms.add(gateway.campaign_action_permission("campaign_pause"))
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert _find_button(edit, "Заявка на остановку").endswith(":pause:list:0")
+        assert "Кампания #765" not in edit.await_args.args[1]
+        cb.data = button.rsplit(":", 1)[0] + ":8"
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Нет кампаний на этой странице" in edit.await_args.args[1]
+        cb.data = button
+        monkeypatch.delenv("GROWTH_YANDEX_TOKEN")
+        await admin_inline.admin_gate(cb, AsyncMock())
+        assert "Проверка записей о ценах недоступна" in edit.await_args.args[1]
+        assert len(calls) == start, "no provider traffic, including after repricing"
 
     if case == "price_before_moderation":
         monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
@@ -2820,6 +2879,9 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
 
     result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
     assert result["status"] == "verified" and writes == ["add", "update"]
+    assert gateway.campaign_tariff_review(actor=1, offset=0) == (
+        [{"campaign_id": 765, "recorded": 1, "stale_copy": 0, "stale_image": 0}], False,
+    )
     if price_change.endswith(("_aged", "_reused")):
         # The approved journal can outlive deleted drafts. Neither 100 newer
         # attachments nor reattaching identical image bytes without a price
@@ -2845,6 +2907,9 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
                 )
     if price_change in ("moderation_aged", "moderation_reused"):
         edit_tariff()
+        assert gateway.campaign_tariff_review(actor=1, offset=0) == (
+            [{"campaign_id": 765, "recorded": 1, "stale_copy": 0, "stale_image": 1}], False,
+        )
         with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
             gateway.preview_moderation_candidate(actor=1, campaign_id=765)
         assert writes == ["add", "update"]

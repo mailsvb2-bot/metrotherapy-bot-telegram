@@ -687,6 +687,51 @@ def _verified_image_references(account: str, campaign_id: int) -> list[tuple[int
     return images
 
 
+def campaign_tariff_review(*, actor: int, offset: int) -> tuple[list[dict[str, Any]], bool]:
+    """Read-only review of recorded tariff bindings, not the live ad inventory."""
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    for action in ("campaign_launch", "campaign_resume", "creative_attach", "campaign_pause"):
+        try:
+            require_campaign_operator(actor, action)
+        except PermissionError:
+            continue
+        break
+    else:
+        raise PermissionError("Нет права на проверку рекламных материалов.")
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise ValueError("Некорректная страница списка кампаний.")
+    adapter = _campaign_adapter()
+    allowed = sorted(adapter.allowed_ids)
+    rows = []
+    for campaign_id in allowed[offset:offset + 8]:
+        copy = _verified_price_copy(adapter.account, campaign_id)
+        images = _verified_image_references(adapter.account, campaign_id)
+        recorded: set[int] = set()
+        stale_copy: set[int] = set()
+        stale_image: set[int] = set()
+        for ad_id, prepared in copy:
+            recorded.add(ad_id)
+            try:
+                _check_prepared_copy_price(prepared)
+            except CampaignBlocked:
+                stale_copy.add(ad_id)
+        for ad_id, _, reference in images:
+            if not _requires_image_price_proof(reference):
+                continue
+            recorded.add(ad_id)
+            try:
+                _require_current_render_price(reference)
+            except CampaignBlocked:
+                stale_image.add(ad_id)
+        rows.append({"campaign_id": campaign_id, "recorded": len(recorded),
+                     "stale_copy": len(stale_copy), "stale_image": len(stale_image)})
+    require_campaign_operator(actor, action)
+    if _campaign_adapter() != adapter:
+        raise CampaignBlocked("Кабинет изменился во время проверки.")
+    return rows, offset + 8 < len(allowed)
+
+
 def _requires_image_price_proof(reference: object) -> bool:
     return reference is not None and (not isinstance(reference, dict) or reference.get("price") is not None)
 

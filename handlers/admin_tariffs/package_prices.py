@@ -111,7 +111,9 @@ async def handle_callback(cb: CallbackQuery, state: FSMContext, data: str) -> No
     await clear_price_session(state)
     text = (
         f"Цена сохранена: {session['rub']} ₽ / {session['xtr']} Stars.\n"
-        "Новые экраны покупки и новые материалы с подстановкой цены используют её."
+        "Новые экраны покупки и новые материалы с подстановкой цены используют её.\n"
+        "Ранее подготовленную рекламу проверьте в «Управление рекламой → Проверка цен в рекламе». "
+        "Показы и старые макеты автоматически не менялись."
         if changed else "Цена не сохранена: данные уже изменились. Откройте редактор заново."
     )
     await safe_edit_admin(cb, state, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[

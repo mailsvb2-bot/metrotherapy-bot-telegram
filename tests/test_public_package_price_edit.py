@@ -70,6 +70,8 @@ async def test_admin_click_edit_confirm_and_revocation(monkeypatch):
     ctx = AdminCtx(uid=USER, roles={"admin"}, is_superadmin=False, allowed_perms={"admin:tariffs"}, staff_kb=None)
     await click(confirm)
     assert (current_price(PACKAGE).rub, current_price(PACKAGE).xtr) == (3199, 1900)
+    assert "Проверка цен в рекламе" in edit.await_args.args[2]
+    assert "Показы и старые макеты автоматически не менялись" in edit.await_args.args[2]
     await click(confirm)
     assert current_price(PACKAGE).revision == 1
     assert f"ID {USER}" in recent_price_changes()[0]
