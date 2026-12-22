@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PREPARER = ROOT / "scripts" / "prepare_immutable_candidate.sh"
+RELEASE_GATE = ROOT / "scripts" / "e2e_release_gate.py"
 VALIDATOR = ROOT / "scripts" / "validate_project.py"
 
 
@@ -31,7 +32,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, str, Path, dict[str, str]]:
     _run("git", "config", "user.name", "Candidate Test", cwd=repo)
     _run("git", "config", "user.email", "candidate@example.test", cwd=repo)
     (repo / "app.txt").write_text("candidate\n", encoding="utf-8")
-    _run("git", "add", "app.txt", cwd=repo)
+    fixture_scripts = repo / "scripts"
+    fixture_scripts.mkdir()
+    shutil.copyfile(RELEASE_GATE, fixture_scripts / RELEASE_GATE.name)
+    _run("git", "add", "app.txt", "scripts/e2e_release_gate.py", cwd=repo)
     _run("git", "commit", "-m", "candidate", cwd=repo)
     sha = _run("git", "rev-parse", "HEAD", cwd=repo)
 
@@ -108,12 +112,16 @@ def test_referenced_invalid_candidate_is_never_removed(tmp_path: Path) -> None:
     target = runtime / "releases" / sha
     target.mkdir()
     (runtime / "current").symlink_to(target)
+    _run("git", "commit", "--allow-empty", "-m", "[deploy-failure-result] previous attempt", cwd=repo)
+    audit = _run("git", "rev-parse", "HEAD", cwd=repo)
+    assert audit != sha
 
     completed = _invoke(repo, env)
 
     assert completed.returncode == 7
     assert target.is_dir()
     assert "refusing to remove referenced invalid candidate" in completed.stderr
+    assert _run("git", "rev-parse", "HEAD", cwd=repo) == audit
 
 
 def test_release_validator_preserves_precompiled_tree() -> None:

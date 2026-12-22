@@ -129,12 +129,27 @@ publish_deploy_failure_result() {
 
   if [ -f "$LOG_FILE" ] && [ -n "$TRIGGER_SHA" ]; then
     segment="$(awk -v needle="=== deploy trigger sha: $TRIGGER_SHA ===" '
-      $0 == needle { found=1; buf="" }
-      found { print }
-    ' "$LOG_FILE" | tail -n 800)"
+      /^=== deploy trigger sha: [0-9a-f]+ ===$/ { found=($0 == needle); count=0 }
+      found { lines[count++ % 800]=$0 }
+      END {
+        if (found)
+          for (i=(count > 800 ? count - 800 : 0); i < count; i++) print lines[i % 800]
+      }
+    ' "$LOG_FILE")"
   fi
 
-  if printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED command=mandatory production backup, restore and readiness gate code='; then
+  matched="$(printf '%s\n' "$segment" | grep -E '^IMMUTABLE_DEPLOY_FAILED command=mandatory live messenger and device evidence for [0-9a-f]{40} code=[0-9]+$' | tail -1 || true)"
+  if [ -n "$matched" ]; then
+    stage="messenger_gate_blocked"
+    gate_substage="unknown"
+    gate_reason="unknown"
+    local live_marker=""
+    live_marker="$(printf '%s\n' "$segment" | sed -nE 's/^MANDATORY_LIVE_E2E_BLOCKED reason=(no_exact_sha_live_run|workflow_pending|workflow_cancelled|workflow_not_green):(live-messenger-e2e|mobile-device-live-e2e)\.yml$/\1 \2/p' | tail -1)"
+    if [ -n "$live_marker" ]; then
+      gate_reason="${live_marker%% *}"
+      gate_substage="${live_marker##* }"
+    fi
+  elif printf '%s\n' "$segment" | grep -Fq 'IMMUTABLE_DEPLOY_FAILED command=mandatory production backup, restore and readiness gate code='; then
     stage="production_gate_failed"
     gate_substage="$(printf '%s\n' "$segment" | classify_production_gate_substage)"
     if [ "$gate_substage" = "postgres_restore_drill" ]; then
@@ -201,10 +216,15 @@ publish_deploy_failure_result() {
   case "$bounded_code" in ''|*[!0-9]*) bounded_code="$inner_code" ;; esac
   case "$inner_code" in ''|*[!0-9]*) inner_code="1" ;; esac
 
-  if [ "$stage" = "production_gate_failed" ]; then
+  if [ "$stage" = "production_gate_failed" ] || [ "$stage" = "messenger_gate_blocked" ]; then
     message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage gate_substage=$gate_substage gate_reason=$gate_reason code=$bounded_code worker_code=$inner_code"
   else
     message="[deploy-failure-result] trigger=${TRIGGER_SHA:0:12} status=error stage=$stage code=$bounded_code worker_code=$inner_code"
+  fi
+
+  # Preserve the local status even if the GitHub audit push cannot be published.
+  if [ "$stage" = "messenger_gate_blocked" ]; then
+    printf '=== %s ===\n' "$message" >> "$LOG_FILE"
   fi
 
   for attempt in 1 2 3; do
@@ -214,7 +234,9 @@ publish_deploy_failure_result() {
     if [ -z "$parent_sha" ] || [ -z "$tree_sha" ]; then sleep "$attempt"; continue; fi
     result_sha="$(printf '%s\n' "$message" | git -C "$APP_DIR" -c user.name="Metrotherapy Deploy Failure Audit" -c user.email="deploy-failure-audit@metrotherapy.local" commit-tree "$tree_sha" -p "$parent_sha" -F - 2>/dev/null || true)"
     if [ -n "$result_sha" ] && git -C "$APP_DIR" push origin "$result_sha:refs/heads/main" >/dev/null 2>&1; then
-      printf '=== %s ===\n' "$message" >> "$LOG_FILE"
+      if [ "$stage" != "messenger_gate_blocked" ]; then
+        printf '=== %s ===\n' "$message" >> "$LOG_FILE"
+      fi
       return 0
     fi
     sleep "$attempt"

@@ -105,6 +105,10 @@ Write-Host "▶ Cleaning caches, bytecode, logs and local DB artifacts..."
 Clean-Artifacts
 Assert-CleanTree
 
+Write-Host "▶ Building native chart renderer..."
+python scripts/build_chart_renderer.py --bootstrap
+if ($LASTEXITCODE -ne 0) { Die "Native chart renderer build failed." }
+
 Write-Host "▶ Running strict validator (prod)..."
 $env:APP_ENV = "prod"
 $env:VALIDATOR_RELEASE_MODE = "1"

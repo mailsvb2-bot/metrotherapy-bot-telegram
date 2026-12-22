@@ -15,6 +15,7 @@ from typing import Any, Callable
 from config.settings import settings
 from core.paths import DATA_DIR
 from services.charts import plot_mood, plot_overall, plot_state_ratings
+from services.chart_renderer import Axis, Chart, ChartRenderError, Tick, DEFAULT_BLUE, ORANGE, indexed_series, render_chart, validate_png, x_bounds
 from services.db.read_only import get_db_ro
 from services.mood import series as mood_series
 from services.state_ratings import series as state_series
@@ -129,7 +130,7 @@ def _latest_session_id(records: list[dict[str, Any]]) -> int:
     return max(session_ids, default=len(records))
 
 
-def _atomic_save_figure(figure: Any, out_path: Path) -> bool:
+def _atomic_save_png(png: bytes, out_path: Path) -> bool:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stage_path: Path | None = None
     try:
@@ -140,7 +141,7 @@ def _atomic_save_figure(figure: Any, out_path: Path) -> bool:
             delete=False,
         ) as tmp:
             stage_path = Path(tmp.name)
-        figure.savefig(stage_path, format="png", dpi=140)
+        stage_path.write_bytes(png)
         if not stage_path.is_file() or stage_path.stat().st_size <= 0:
             raise OSError("chart_stage_empty")
         os.replace(stage_path, out_path)
@@ -183,6 +184,17 @@ def _chart_cache_fingerprint(records: list[dict[str, Any]]) -> str:
 def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> Path | None:
     """Build VK/MAX mood chart with data-aware cache and selected period."""
     period = _progress_period(period)
+    first_day, end_day = "", ""
+    if period != "all":
+        try:
+            today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date()
+        except (ValueError, KeyError):
+            today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        target_day = today if period == "today" else today - timedelta(days=1)
+        # Filter before the bounded history window, using the user/day index.
+        # A busy day must not hide yesterday's actual ratings.
+        first_day, end_day = target_day.isoformat(), (target_day + timedelta(days=1)).isoformat()
+
     with get_db_ro() as conn:
         rows = conn.execute(
             """
@@ -190,22 +202,15 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
             FROM mood_sessions
             WHERE user_id=?
               AND (pre_score IS NOT NULL OR post_score IS NOT NULL)
+              AND (? = 1 OR (day >= ? AND day < ?))
             ORDER BY id DESC
             LIMIT 80
             """,
-            (int(user_id),),
+            (int(user_id), int(period == "all"), first_day, end_day),
         ).fetchall()
 
-    # Select the newest bounded window in SQL, then restore chronological order
-    # for labels and plots. This keeps cache keys moving after the 80th session.
+    # Bound the selected period, then restore chronological order.
     records = [dict(row) for row in reversed(rows)]
-    if period != "all":
-        try:
-            today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date()
-        except (ValueError, KeyError):
-            today = datetime.now(ZoneInfo("Europe/Moscow")).date()
-        target_day = today if period == "today" else today - timedelta(days=1)
-        records = [row for row in records if str(row.get("day") or "")[:10] == target_day.isoformat()]
     if not records:
         return None
 
@@ -240,64 +245,41 @@ def build_vk_mood_progress_chart_path(user_id: int, *, period: str = "all") -> P
     latest_session_id = _latest_session_id(records)
     out_dir = _chart_cache_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"progress_{uid}_{period}_{latest_session_id}_{len(records)}_{_chart_cache_fingerprint(records)}.png"
-    if out_path.exists() and out_path.is_file() and out_path.stat().st_size > 0:
-        log.info("VK progress chart cache hit: user_id=%s path=%s", user_id, out_path)
-        return out_path
+    out_path = out_dir / f"progress_{uid}_{period}_{latest_session_id}_{len(records)}_native1_{_chart_cache_fingerprint(records)}.png"
+    if out_path.is_file():
+        try:
+            if out_path.stat().st_size > 16 * 1024 * 1024:
+                raise ChartRenderError("chart_invalid_png")
+            validate_png(out_path.read_bytes(), 1400, 770)
+        except (ChartRenderError, OSError):
+            log.warning("VK progress chart invalid cache; regenerating user_id=%s", uid)
+        else:
+            log.info("VK progress chart cache hit: user_id=%s path=%s", user_id, out_path)
+            return out_path
 
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        log.exception("VK progress chart: matplotlib unavailable")
-        return None
-
-    x_values = list(range(1, len(labels) + 1))
-    figure, axis = plt.subplots(figsize=(10, 5.5))
+    lo, hi = x_bounds(len(labels), start=1, bars=True)
+    series = []
+    if any(value is not None for value in pre_values):
+        series.append(indexed_series("До", DEFAULT_BLUE, pre_values, start=1))
+    if any(value is not None for value in post_values):
+        series.append(indexed_series("После", ORANGE, post_values, start=1))
+    if any(value is not None for value in delta_values):
+        series.append(indexed_series(
+            "Изменение", DEFAULT_BLUE, delta_values, start=1, kind="bar", bar_width=0.8,
+        ))
     saved = False
     try:
-        if any(value is not None for value in pre_values):
-            axis.plot(
-                x_values,
-                [value if value is not None else float("nan") for value in pre_values],
-                marker="o",
-                label="До",
-            )
-        if any(value is not None for value in post_values):
-            axis.plot(
-                x_values,
-                [value if value is not None else float("nan") for value in post_values],
-                marker="o",
-                label="После",
-            )
-        if any(value is not None for value in delta_values):
-            axis.bar(
-                x_values,
-                [value if value is not None else 0 for value in delta_values],
-                alpha=0.25,
-                label="Изменение",
-            )
-
-        axis.axhline(0, linewidth=1)
-        axis.set_title("Метротерапия — динамика состояния")
-        axis.set_ylabel("Оценка состояния от -10 до +10")
-        axis.set_xlabel("Практики")
-        axis.set_ylim(-10.5, 10.5)
-        axis.set_xticks(x_values)
-        axis.set_xticklabels(labels)
-        axis.grid(True, axis="y", alpha=0.3)
-        axis.legend(loc="best")
-
-        figure.tight_layout()
-        saved = _atomic_save_figure(figure, out_path)
-    except RuntimeError:
+        # Keep the canonical -10..+10 receive scale and all points. The
+        # renderer thins crowded labels but never drops observations.
+        chart = Chart(
+            1400, 770, "Метротерапия — динамика состояния", "Практики",
+            lo, hi, tuple(Tick(float(i), name) for i, name in enumerate(labels, 1)),
+            Axis("Оценка состояния от -10 до +10", -10.5, 10.5,
+                 tuple(i*2.5 for i in range(-4, 5))), None, tuple(series), zero_line=True,
+        )
+        saved = _atomic_save_png(render_chart(chart), out_path)
+    except (ChartRenderError, ValueError, OSError):
         log.exception("VK progress chart rendering failed: user_id=%s", user_id)
-    except ValueError:
-        log.exception("VK progress chart data rejected: user_id=%s", user_id)
-    finally:
-        plt.close(figure)
 
     if not saved:
         return None

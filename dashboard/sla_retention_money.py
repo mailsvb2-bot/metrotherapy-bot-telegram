@@ -5,7 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
+from pathlib import Path
 from typing import Any, Sequence
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 SLA_LATENCY_MS = (200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0)
 RETENTION_RATE = (0.55, 0.50, 0.44, 0.36, 0.28, 0.18)
@@ -101,52 +107,39 @@ def build_report(*, mau: int = DEFAULT_MAU) -> dict[str, Any]:
 
 
 def build_figures(*, mau: int = DEFAULT_MAU) -> list[Any]:
-    """Build figures only when explicitly requested by an operator."""
-
-    import matplotlib.pyplot as plt
+    """Build the same three chart specifications, without a plotting dependency."""
+    from services.chart_renderer import Chart, Series, Tick, DEFAULT_BLUE, automatic_axis
 
     rows = model_rows(mau=mau)
-    latency = [row["sla_latency_ms"] for row in rows]
-    retention = [row["retention_rate"] for row in rows]
-    arpu = [row["arpu_rub"] for row in rows]
-    monthly_revenue = [row["monthly_revenue_rub"] for row in rows]
-
-    figures: list[Any] = []
-
-    figure, axis = plt.subplots()
-    axis.plot(latency, retention, marker="o")
-    axis.set_xlabel("Задержка SLA (мс)")
-    axis.set_ylabel("Месячное удержание")
-    axis.set_title("Синтетическая модель: задержка SLA → удержание")
-    axis.grid(True)
-    figures.append(figure)
-
-    figure, axis = plt.subplots()
-    axis.plot(retention, arpu, marker="o")
-    axis.set_xlabel("Месячное удержание")
-    axis.set_ylabel("ARPU (₽)")
-    axis.set_title("Синтетическая модель: удержание → ARPU")
-    axis.grid(True)
-    figures.append(figure)
-
-    figure, axis = plt.subplots()
-    axis.plot(latency, monthly_revenue, marker="o")
-    axis.set_xlabel("Задержка SLA (мс)")
-    axis.set_ylabel("Выручка в месяц (₽)")
-    axis.set_title(f"Синтетическая модель: SLA → выручка ({_validated_mau(mau):,} MAU)")
-    axis.grid(True)
-    figures.append(figure)
-
-    return figures
+    specs = []
+    for x_key, y_key, x_label, y_label, title in (
+        ("sla_latency_ms", "retention_rate", "Задержка SLA (мс)", "Месячное удержание",
+         "Синтетическая модель: задержка SLA → удержание"),
+        ("retention_rate", "arpu_rub", "Месячное удержание", "ARPU (₽)",
+         "Синтетическая модель: удержание → ARPU"),
+        ("sla_latency_ms", "monthly_revenue_rub", "Задержка SLA (мс)", "Выручка в месяц (₽)",
+         f"Синтетическая модель: SLA → выручка ({_validated_mau(mau):,} MAU)"),
+    ):
+        points = tuple((row[x_key], row[y_key]) for row in rows)
+        x_axis = automatic_axis(x_label, [x for x, _ in points])
+        y_axis = automatic_axis(y_label, [y for _, y in points])
+        specs.append(Chart(
+            1280, 720, title, x_label, x_axis.min, x_axis.max,
+            tuple(Tick(x, f"{x:g}") for x in x_axis.ticks),
+            y_axis, None, (Series("", DEFAULT_BLUE, "line", points),)
+        ))
+    return specs
 
 
 def show(*, mau: int = DEFAULT_MAU) -> None:
-    """Compatibility helper for an explicit interactive visualization."""
+    """Explicit local visualization, including headless operator PNG previews."""
+    from dashboard.native_plots import show_charts
+    from services.chart_renderer import ChartRenderError
 
-    import matplotlib.pyplot as plt
-
-    build_figures(mau=mau)
-    plt.show()
+    try:
+        show_charts(build_figures(mau=mau))
+    except (ChartRenderError, OSError, ArithmeticError):
+        raise SlaModelInputError("plot_failed") from None
 
 
 def _error_report(code: str) -> dict[str, Any]:

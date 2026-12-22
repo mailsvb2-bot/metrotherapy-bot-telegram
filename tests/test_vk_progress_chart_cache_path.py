@@ -39,8 +39,11 @@ def test_vk_progress_chart_reuses_existing_stable_cache(monkeypatch, tmp_path: P
     out_dir.mkdir(parents=True, exist_ok=True)
     record = _Cursor().fetchall()[0]
     cache_key = charts._chart_cache_fingerprint([record])
-    cached_path = out_dir / f"progress_{user_id}_all_42_1_{cache_key}.png"
-    cached_path.write_bytes(b"cached-png")
+    cached_path = out_dir / f"progress_{user_id}_all_42_1_native1_{cache_key}.png"
+    monkeypatch.setattr(charts, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(charts, "get_db_ro", _fake_db)
+    assert charts.build_vk_mood_progress_chart_path(user_id) == cached_path.resolve()
+    png = cached_path.read_bytes()
 
     old_mtime = 1_700_000_000
     os.utime(cached_path, (old_mtime, old_mtime))
@@ -51,7 +54,7 @@ def test_vk_progress_chart_reuses_existing_stable_cache(monkeypatch, tmp_path: P
     result = charts.build_vk_mood_progress_chart_path(user_id)
 
     assert result == cached_path.resolve()
-    assert cached_path.read_bytes() == b"cached-png"
+    assert cached_path.read_bytes() == png
     assert cached_path.stat().st_mtime == old_mtime
 
 
@@ -65,3 +68,13 @@ def test_progress_period_rejects_unknown_values():
     assert charts._progress_period("today") == "today"
     assert charts._progress_period("yesterday") == "yesterday"
     assert charts._progress_period("anything_else") == "all"
+
+def test_corrupt_cached_png_is_replaced(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(charts, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(charts, "get_db_ro", _fake_db)
+    path = charts.build_vk_mood_progress_chart_path(987654321)
+    assert path is not None
+    original = path.read_bytes()
+    path.write_bytes(b"truncated")
+    assert charts.build_vk_mood_progress_chart_path(987654321) == path
+    assert path.read_bytes() == original

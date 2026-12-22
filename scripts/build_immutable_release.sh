@@ -155,6 +155,7 @@ if [ ! -f "$BUILD_DIR/$LOCK_FILE" ]; then
 fi
 
 "$RELEASE_PIP" install --no-compile --require-hashes -r "$BUILD_DIR/$LOCK_FILE"
+PYTHONDONTWRITEBYTECODE=1 "$RELEASE_PYTHON" "$BUILD_DIR/scripts/build_chart_renderer.py" --bootstrap
 # Remove any bytecode created by ensurepip/pip. Production runs with
 # PYTHONDONTWRITEBYTECODE=1, so release contents remain sealed after publication.
 find "$BUILD_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} +
