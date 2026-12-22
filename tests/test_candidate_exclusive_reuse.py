@@ -396,3 +396,16 @@ def test_candidate_demo_requires_recent_worker_and_engine_progress(exclusive, mo
     monkeypatch.setattr(scheduler, "_owner_tasks", owner)
     monkeypatch.setattr(scheduler, "_owner_started_at", {"engine.tick": 90.0 if mode == "stuck-owner" else 99.0})
     assert scheduler.candidate_demo_scheduler_ready() is (mode in {"fresh-owner", "idle"})
+
+
+@pytest.mark.asyncio
+async def test_provider_worker_revalidates_lease_and_rejects_foreign_prewarm(exclusive, monkeypatch, tmp_path):
+    from runtime import messenger_demo_prewarm as prewarm
+    source = tmp_path / "demo.ogg"
+    source.write_bytes(b"fixture")
+    monkeypatch.setattr(prewarm, "pick_demo_file", lambda *_: pytest.fail("foreign prewarm must not touch audio"))
+    with pytest.raises(access.CandidateAccessBlocked):
+        await prewarm.prewarm_selected_demo_media(platform="vk", external_user_id="99", action="demo_work")
+    monkeypatch.setattr(access, "time", lambda: exclusive["expires_at"])
+    with pytest.raises(access.CandidateAccessBlocked):
+        access.candidate_guarded_call(lambda: pytest.fail("expired candidate must not call provider"))

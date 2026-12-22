@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.candidate_access import require_candidate_actor
+from core.candidate_access import candidate_guarded_call, require_candidate_actor
 from config.settings import settings
 from runtime.messenger_transport_errors import (
     MessengerMediaTokenRejectedError,
@@ -249,6 +249,7 @@ class VkBotSender:
         auth_key = "access" + "_token"
         request_params = {**params, auth_key: self._token(), "v": self._api_version()}
         data = await asyncio.to_thread(
+            candidate_guarded_call,
             form_request,
             f"https://api.vk.com/method/{method}",
             request_params,
@@ -391,7 +392,7 @@ class VkBotSender:
         cache_media_type: str,
     ) -> str:
         async with media_upload_lock("vk", file_path, media_type=cache_media_type):
-            cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
+            cached = await asyncio.to_thread(get_cached_media_token, "vk", file_path, media_type=cache_media_type)
             if cached is not None:
                 return cached.remote_token
 
@@ -408,11 +409,12 @@ class VkBotSender:
                 if not upload_url:
                     raise _vk_error("docs_upload", "url_missing")
 
-                upload_path = _vk_audio_message_upload_path(file_path) if upload_type == "audio_message" else file_path
+                upload_path = await asyncio.to_thread(_vk_audio_message_upload_path, file_path) if upload_type == "audio_message" else file_path
                 try:
                     try:
                         with media_delivery_phase("vk", cache_media_type, "upload_bytes"):
                             uploaded = await asyncio.to_thread(
+                                candidate_guarded_call,
                                 multipart_upload,
                                 upload_url,
                                 field_name="file",
@@ -441,7 +443,7 @@ class VkBotSender:
                     {"file": uploaded_file, "title": file_path.stem[:128], "tags": "metrotherapy,audio"},
                 )
             attachment = self._doc_attachment_from_save_response(saved)
-            store_media_token("vk", file_path, attachment, media_type=cache_media_type)
+            await asyncio.to_thread(store_media_token, "vk", file_path, attachment, media_type=cache_media_type)
             return attachment
 
     async def _upload_photo_attachment(
@@ -452,7 +454,7 @@ class VkBotSender:
         cache_media_type: str = "image:photo",
     ) -> str:
         async with media_upload_lock("vk", file_path, media_type=cache_media_type):
-            cached = get_cached_media_token("vk", file_path, media_type=cache_media_type)
+            cached = await asyncio.to_thread(get_cached_media_token, "vk", file_path, media_type=cache_media_type)
             if cached is not None:
                 return cached.remote_token
 
@@ -468,6 +470,7 @@ class VkBotSender:
             try:
                 with media_delivery_phase("vk", cache_media_type, "upload_bytes"):
                     uploaded = await asyncio.to_thread(
+                        candidate_guarded_call,
                         multipart_upload,
                         upload_url,
                         field_name="photo",
@@ -492,7 +495,7 @@ class VkBotSender:
                     },
                 )
             attachment = self._photo_attachment_from_save_response(saved)
-            store_media_token("vk", file_path, attachment, media_type=cache_media_type)
+            await asyncio.to_thread(store_media_token, "vk", file_path, attachment, media_type=cache_media_type)
             return attachment
 
     async def _ensure_doc_attachment(
@@ -535,6 +538,7 @@ class VkBotSender:
                 "vk",
                 file_path,
                 media_type=cache_media_type,
+                expected_remote_token=attachment,
             )
             fresh_attachment = await attachment_factory()
             with media_delivery_phase("vk", cache_media_type, "send_retry"):
@@ -589,6 +593,7 @@ class VkBotSender:
     async def prewarm_audio_file(self, external_user_id: str, file_path: Path) -> str:
         """Prepare and cache a reusable VK audio attachment without sending it."""
 
+        require_candidate_actor("vk", external_user_id)
         return await self._ensure_doc_attachment(str(external_user_id), file_path)
 
     async def send_audio_file(

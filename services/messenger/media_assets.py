@@ -104,14 +104,16 @@ def _token_expired(updated_at: object, *, max_age_sec: int) -> bool:
     return age < 0 or age > max_age_sec
 
 
-def invalidate_media_token(platform: str, path: Path, *, media_type: str = "audio") -> bool:
+def invalidate_media_token(platform: str, path: Path, *, media_type: str = "audio", expected_remote_token: str | None = None) -> bool:
+    """Invalidate only the token actually rejected by the provider, if supplied."""
     asset_key = build_asset_key(path)
     with db() as conn:
         with tx(conn):
-            cursor = conn.execute(
-                "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?",
-                (str(platform), asset_key, str(media_type)),
-            )
+            params = (str(platform), asset_key, str(media_type))
+            if expected_remote_token is None:
+                cursor = conn.execute("DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?", params)
+            else:
+                cursor = conn.execute("DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=?", (*params, expected_remote_token))
     return int(getattr(cursor, "rowcount", 0) or 0) > 0
 
 
@@ -140,15 +142,15 @@ def get_cached_media_token(platform: str, path: Path, *, media_type: str = "audi
         if stale_file or expired or not str(row["remote_token"] or "").strip():
             with tx(conn):
                 conn.execute(
-                    "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=?",
-                    (str(platform), asset_key, str(media_type)),
+                    "DELETE FROM messenger_media_assets WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=? AND updated_at=?",
+                    (str(platform), asset_key, str(media_type), row["remote_token"], row["updated_at"]),
                 )
             return None
         now = utc_now().replace(microsecond=0).isoformat()
         with tx(conn):
             conn.execute(
-                "UPDATE messenger_media_assets SET last_used_at=? WHERE platform=? AND asset_key=? AND media_type=?",
-                (now, str(platform), asset_key, str(media_type)),
+                "UPDATE messenger_media_assets SET last_used_at=? WHERE platform=? AND asset_key=? AND media_type=? AND remote_token=? AND updated_at=?",
+                (now, str(platform), asset_key, str(media_type), row["remote_token"], row["updated_at"]),
             )
     return MediaAssetToken(
         platform=str(row["platform"]),

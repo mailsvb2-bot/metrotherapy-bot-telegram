@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 from time import time
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from core.environment import normalize_app_env
 from core.release_identity import BOOTED_RELEASE_SHA
@@ -100,6 +100,15 @@ def _validated_candidate_lease() -> dict[str, Any]:
 def require_candidate_lease() -> None:
     if exclusive_candidate_enabled():
         _validated_candidate_lease()
+
+
+_T = TypeVar("_T")
+
+
+def candidate_guarded_call(call: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Revalidate at actual provider worker entry, not before waiting for a thread."""
+    require_candidate_lease()
+    return call(*args, **kwargs)
 
 
 @dataclass(frozen=True)

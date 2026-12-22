@@ -512,6 +512,28 @@ def _exercise_candidate_demo_claim_scope() -> None:
             conn.execute("DELETE FROM jobs WHERE user_id IN (?,?) AND run_at_utc IN (?,?)", (uid, other, due, old_due))
 
 
+def _exercise_concurrent_media_cache_rejection() -> None:
+    from tempfile import TemporaryDirectory
+    from services.messenger.media_assets import get_cached_media_token, invalidate_media_token, store_media_token
+
+    # Real PostgreSQL, synthetic token/file; no network or production data.
+    with TemporaryDirectory(prefix="metro-media-smoke-") as temporary:
+        path = Path(temporary) / "fixture.ogg"
+        path.write_bytes(b"synthetic")
+        for platform in ("vk", "max"):
+            try:
+                store_media_token(platform, path, "old-token", media_type="audio")
+                assert invalidate_media_token(platform, path, media_type="audio", expected_remote_token="old-token")
+                store_media_token(platform, path, "new-token", media_type="audio")
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda _: invalidate_media_token(platform, path, media_type="audio", expected_remote_token="old-token"), range(2)))
+                assert results == [False, False]
+                cached = get_cached_media_token(platform, path, media_type="audio")
+                assert cached is not None and cached.remote_token == "new-token"
+            finally:
+                invalidate_media_token(platform, path, media_type="audio")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -523,6 +545,7 @@ def main() -> int:
     _exercise_payment_retry_claim_concurrency()
     _exercise_atomic_demo_schedule()
     _exercise_candidate_demo_claim_scope()
+    _exercise_concurrent_media_cache_rejection()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 
