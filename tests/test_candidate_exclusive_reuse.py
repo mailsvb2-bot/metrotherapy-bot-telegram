@@ -409,3 +409,19 @@ async def test_provider_worker_revalidates_lease_and_rejects_foreign_prewarm(exc
     monkeypatch.setattr(access, "time", lambda: exclusive["expires_at"])
     with pytest.raises(access.CandidateAccessBlocked):
         access.candidate_guarded_call(lambda: pytest.fail("expired candidate must not call provider"))
+
+
+def test_provider_transport_retry_never_starts_after_exclusive_lease_expires(exclusive, monkeypatch):
+    from services.messenger import provider_transport
+    attempts = []
+    def operation():
+        attempts.append("attempt")
+        if len(attempts) == 1:
+            raise TimeoutError("synthetic provider timeout")
+        return {"ok": True}
+    def expire(_seconds):
+        monkeypatch.setattr(access, "time", lambda: exclusive["expires_at"])
+    monkeypatch.setattr(provider_transport.time, "sleep", expire)
+    with pytest.raises(access.CandidateAccessBlocked):
+        provider_transport._with_retries(operation, retries=3)
+    assert attempts == ["attempt"]

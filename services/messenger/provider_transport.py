@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 from uuid import uuid4
 
+from core.candidate_access import require_candidate_lease
+
 _T = TypeVar("_T")
 _UPLOAD_CHUNK_SIZE = 256 * 1024
 _BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan")
@@ -80,6 +82,9 @@ def _with_retries(operation: Callable[[], _T], *, retries: int | None = None) ->
     last_exc: Exception | None = None
     max_attempts = min(max(1, int(retries if retries is not None else _retry_count())), 20)
     for attempt in range(1, max_attempts + 1):
+        # An authorized attempt may outlive the trial, but a retry is a new
+        # external operation. Check the same root lease after every backoff.
+        require_candidate_lease()
         try:
             return operation()
         except urllib.error.HTTPError as exc:
