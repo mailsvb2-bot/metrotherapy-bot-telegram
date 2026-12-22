@@ -41,6 +41,8 @@ from services.payments.telegram_stars import (
 )
 from services.payments.telegram_stars_refunds import (
     cancel_prepared_stars_refund,
+    complete_stars_refund,
+    mark_stars_refund_provider_succeeded,
     prepare_stars_refund,
     preview_stars_refund,
 )
@@ -303,6 +305,47 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
     return user_id, charge_id
 
 
+def _exercise_concurrent_refunded_payment_replay() -> None:
+    user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    charge_id = f"postgres-ci-refund-replay-{uuid.uuid4().hex}"
+    package_id = "practice_start_7"
+    payload = build_stars_payload(buyer_user_id=user_id, package_id=package_id)
+    amount = telegram_stars_price(package_id)
+
+    def pay():
+        return record_successful_stars_payment(
+            user_id=user_id, payload=payload, total_amount=amount,
+            currency="XTR", telegram_charge_id=charge_id,
+        )
+
+    pay()
+    prepare_stars_refund(charge_id, requested_by=user_id)
+    # This is synthetic provider evidence on the disposable CI database,
+    # never an actual refund call.
+    mark_stars_refund_provider_succeeded(charge_id)
+    barrier = Barrier(4)
+
+    def run(index: int) -> str:
+        barrier.wait()
+        if index == 0:
+            return complete_stars_refund(charge_id).status
+        return pay().refund_status
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        dispositions = list(pool.map(run, range(4)))
+    if dispositions[0] != "completed" or any(s not in {"provider_refunded", "completed"} for s in dispositions[1:]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay disposition")
+    if pay().refund_status != "completed" or get_wallet(user_id).available_tokens != 0:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay wallet")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT provider_status,processing_status FROM payments WHERE telegram_charge_id=?", (charge_id,)
+        ).fetchone()
+    if row["provider_status"] != "refunded" or row["processing_status"] != "refunded":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund state reverted by duplicate payment")
+    print("POSTGRES_CI_REFUNDED_STARS_REPLAY_OK")
+
+
 def _exercise_concurrent_payment_grant() -> None:
     user_id = 8_500_000_000 + (uuid.uuid4().int % 1_000_000_000)
     payment_id = f"postgres-ci-concurrent-{uuid.uuid4().hex}"
@@ -545,6 +588,7 @@ def main() -> int:
     _exercise_wide_messenger_account()
     _, charge_id = _exercise_payment_and_refund()
     _assert_ledgers(charge_id)
+    _exercise_concurrent_refunded_payment_replay()
     _exercise_concurrent_payment_grant()
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()

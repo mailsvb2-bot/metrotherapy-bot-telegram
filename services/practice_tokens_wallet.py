@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from services.accounts.identity import ensure_account
 from services.db import db, tx
@@ -229,6 +229,7 @@ def grant_tokens_for_payment(
     user_id: int,
     package_id: str,
     source: str = "webhook",
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> tuple[bool, PracticeWallet, int | None]:
     uid = canonical_practice_user_id(int(user_id))
     package = get_package(package_id)
@@ -248,6 +249,8 @@ def grant_tokens_for_payment(
 
     with db() as conn:
         with tx(conn):
+            if payment_guard is not None:
+                payment_guard(conn)
             ensure_wallet(conn, uid)
             existing = conn.execute(
                 """

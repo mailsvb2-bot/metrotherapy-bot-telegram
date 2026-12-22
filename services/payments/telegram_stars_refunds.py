@@ -5,7 +5,7 @@ from typing import Any
 
 from core.time_utils import utc_now
 from services.db import db, tx
-from services.payments.telegram_stars import STARS_CURRENCY, STARS_PROVIDER, parse_stars_payload
+from services.payments.telegram_stars import STARS_CURRENCY, STARS_PROVIDER, lock_stars_payment_transition, parse_stars_payload
 from services.practice_token_lots import (
     finalize_payment_lot_refund,
     hold_payment_lot_for_refund,
@@ -317,6 +317,20 @@ def prepare_stars_refund(telegram_charge_id: str, *, requested_by: int) -> Stars
 
     with db() as conn:
         with tx(conn):
+            refund_state, processing = lock_stars_payment_transition(conn, charge_id)
+            # Do not let a preview of a failed grant race a payment retry.
+            # The payment owner changes it to grant_pending under the same lock.
+            if refund_state:
+                raise StarsRefundError("refund_already_in_progress")
+            if processing not in {"side_effects_done", "action_required"} or (
+                plan.reason == "charged_without_entitlement" and processing != "action_required"
+            ):
+                raise StarsRefundError("payment_entitlement_not_settled")
+            if plan.reason == "charged_without_entitlement" and conn.execute(
+                "SELECT 1 FROM payment_token_grants WHERE provider=? AND provider_payment_id=?",
+                (STARS_PROVIDER, charge_id),
+            ).fetchone() is not None:
+                raise StarsRefundError("payment_entitlement_not_settled")
             existing = _dict(
                 conn.execute(
                     "SELECT status, attempts FROM telegram_stars_refunds WHERE telegram_charge_id=?",

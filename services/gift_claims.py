@@ -4,7 +4,7 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from services.db import db, tx
 from services.practice_token_contract import package_by_id
@@ -95,6 +95,7 @@ def mark_gift_paid(
     provider: str,
     provider_payment_id: str,
     source_platform: str,
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> None:
     token = normalize_gift_token(gift_token)
     if not is_gift_token(token):
@@ -102,6 +103,8 @@ def mark_gift_paid(
     package_by_id(package_id)
     with db() as conn:
         with tx(conn):
+            if payment_guard is not None:
+                payment_guard(conn)
             conn.execute(
                 """
                 INSERT INTO gift_claims(

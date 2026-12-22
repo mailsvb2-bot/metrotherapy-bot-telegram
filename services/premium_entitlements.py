@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from services.accounts.identity import ensure_account
 from services.db import db, tx
@@ -241,6 +241,7 @@ def grant_premium_entitlements_for_payment(
     provider_payment_id: str,
     source: str = "webhook",
     fallback_platform: str = MessengerPlatform.TELEGRAM.value,
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> PremiumGrantResult:
     uid = _canonical_premium_user_id(int(user_id), platform=fallback_platform)
     package = package_by_id(package_id)
@@ -256,6 +257,8 @@ def grant_premium_entitlements_for_payment(
 
     with db() as conn:
         with tx(conn):
+            if payment_guard is not None:
+                payment_guard(conn)
             ensure_schema(conn)
             if VIDEO_ENTITLEMENT in entitlement_types:
                 video_granted = _insert_entitlement(
