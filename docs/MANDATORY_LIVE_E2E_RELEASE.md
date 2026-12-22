@@ -14,8 +14,11 @@ menu -> free practice -> score BEFORE -> **new audio attachment in the client**
   Telegram, VK and MAX;
 - successful non-skipped *physical* Android phone, Android tablet, iPhone and
   iPad jobs, each testing Telegram, VK and MAX;
-- workflow `push` runs for that exact SHA (not an older successful run);
-- each required job completed successfully, not merely its parent workflow.
+- a `main` push run from this repository and the canonical workflow file
+  for that exact SHA (not an older successful run);
+- each required job is successful and is bound to the same run and SHA,
+  with the required device labels and an actual assigned runner. A green
+  workflow or a matching job name alone is not proof.
 
 `queued`, `skipped`, missing profiles, missing devices, missing permission,
 invalid evidence, API failures and timeouts **block new deployments**.
@@ -47,6 +50,21 @@ permission to disable the gate or to mark the release healthy.
 4. Verify the job runs in GitHub Actions on the exact proposed `main` SHA.
    Once the required live evidence is green, the ordinary immutable deployment
    can pass this additional pre-switch gate.
+
+## Retry the same tested release
+
+If the original webhook was received before the required checks finished,
+wait for the exact material main SHA's two Windows and four physical-device
+jobs. After candidate acceptance, dispatch **Production deploy recovery**
+on main with `expected_release_sha` equal to that tested material SHA.
+The workflow resolves any same-tree deploy audit tail, verifies all six
+required jobs using the existing release gate and signs only that SHA.
+The server independently checks the evidence again before its ordinary
+immutable switch. This does not create another main commit or require new
+device runs just to retry the same source. A changed main release, invalid
+SHA, or missing/failed live evidence blocks the retry. A queued webhook is
+not proof of a successful deployment; confirm the running process SHA and
+live messenger behavior afterwards.
 
 ## Important limitations
 

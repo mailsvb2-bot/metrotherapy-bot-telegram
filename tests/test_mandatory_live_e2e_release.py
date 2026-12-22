@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -26,26 +27,39 @@ def _module():
 def _fixture_fetch(module, *, changed_sha: bool = False, skipped: bool = False,
                    pending: bool = False, absent: bool = False):
     def fetch(path: str):
+        windows = "live-messenger" in path or "/runs/97/" in path
+        run_id = 97 if windows else 98
+        workflow = "live-messenger-e2e.yml" if windows else "mobile-device-live-e2e.yml"
+        labels = (("metrotherapy-win10-live", "metrotherapy-win11-live") if windows else
+                  ("metrotherapy-android-phone-live", "metrotherapy-android-tablet-live",
+                   "metrotherapy-ios-iphone-live", "metrotherapy-ipados-ipad-live"))
         if "/actions/workflows/" in path:
             return {"workflow_runs": [{
-                "id": 97 if "live-messenger" in path else 98,
+                "id": run_id,
                 "head_sha": "b" * 40 if changed_sha else SHA,
+                "head_branch": "main",
+                "head_repository": {"full_name": "mailsvb2-bot/metrotherapy-bot-telegram"},
+                "path": f".github/workflows/{workflow}",
                 "event": "push",
                 "created_at": "2026-11-20T07:00:00Z",
                 "run_attempt": 1,
                 "status": "in_progress" if pending else "completed",
                 "conclusion": None if pending else "success",
             }]}
-        names = (
-            module.REQUIRED["live-messenger-e2e.yml"]
-            if "/runs/97/" in path else module.REQUIRED["mobile-device-live-e2e.yml"]
+        steps = (
+            ["Checkout", "Prove persistent Windows {version} x64 runner",
+             "Install pinned live E2E harness", "Run real Telegram VK MAX journeys"] if windows else
+            ["Checkout", "Prove real device and automation endpoint", "Run real Telegram VK MAX user journeys"]
         )
-        if absent:
-            names = names[1:]
-        return {"jobs": [
-            {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success"}
-            for name in names
-        ]}
+        jobs = [
+            {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success",
+             "run_id": run_id, "head_sha": SHA, "runner_id": i + 21, "runner_name": f"test-device-{i}",
+             "labels": ["self-hosted", *(["Windows", "X64"] if windows else []), label],
+             "steps": [{"name": step.format(version=10 + i), "status": "completed", "conclusion": "success",
+                        "number": j} for j, step in enumerate(steps, start=1)]}
+            for i, (name, label) in enumerate(zip(module.REQUIRED[workflow], labels, strict=True))
+        ]
+        return {"jobs": jobs[1:] if absent else jobs}
     return fetch
 
 
@@ -61,6 +75,35 @@ def test_gate_fails_closed_without_exact_live_proof(change: str) -> None:
     module = _module()
     with pytest.raises(module.LiveReleaseBlocked):
         module.evaluate(SHA, fetch=_fixture_fetch(module, **{change: True}))
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("run", "head_branch", "same-commit-not-main"),
+        ("run", "head_repository", {"full_name": "elsewhere/same-repo"}),
+        ("run", "path", ".github/workflows/another-suite.yml"),
+        ("job", "run_id", 99),
+        ("job", "head_sha", "b" * 40),
+        ("job", "runner_id", 0),
+        ("job", "runner_name", ""),
+        ("job", "labels", ["self-hosted", "Windows", "X64", "different-runner"]),
+        ("job", "labels", ["self-hosted", "Linux", "X64", "metrotherapy-win10-live"]),
+    ],
+)
+def test_green_label_is_not_proof_without_main_and_device_binding(target, field, value) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        key = "workflow_runs" if target == "run" else "jobs"
+        if key in result:
+            result[key][0][field] = value
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked):
+        module.evaluate(SHA, fetch=fetch)
 
 
 @pytest.mark.parametrize("sha", ("", "x" * 40, "0" * 40, "a" * 39))
@@ -93,6 +136,55 @@ def test_real_messenger_workflows_have_no_silent_opt_out() -> None:
         assert "persist-credentials: false" in content
 
 
+@pytest.mark.parametrize(
+    ("workflow", "group"),
+    [(WINDOWS, "live-messenger-e2e"), (MOBILE, "mobile-device-live-e2e")],
+)
+def test_device_workflows_keep_waiting_release_runs_without_overlapping_devices(
+    workflow: Path, group: str,
+) -> None:
+    import yaml
+
+    config = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    triggers = config["on"]
+    # Per GitHub's push diff filtering, ** includes every changed path but
+    # has no match against a tree-identical deployment audit commit.
+    assert triggers["push"] == {"branches": ["main"], "paths": ["**"]}
+    assert "workflow_dispatch" in triggers
+    assert "schedule" in triggers
+    # All triggers share the same group (and authenticated test profiles).
+    # GitHub's default single pending slot silently replaces the prior run.
+    assert config["concurrency"] == {
+        "group": group,
+        "queue": "max",
+        "cancel-in-progress": "false",
+    }
+
+
+def test_runner_proof_matches_the_device_matrix_configuration() -> None:
+    import yaml
+
+    module = _module()
+    for path, job_key in ((WINDOWS, "real-client-journeys"), (MOBILE, "required-mobile")):
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"][job_key]
+        matrix = data["strategy"]["matrix"]["include"]
+        expected = {}
+        for case in matrix:
+            name = data["name"].replace("${{ matrix.os_caption }}", case.get("os_caption", ""))
+            name = name.replace("${{ matrix.display_name }}", case.get("display_name", ""))
+            expanded_steps = tuple(
+                step["name"].replace("${{ matrix.os_caption }}", case.get("os_caption", ""))
+                for step in data["steps"]
+                if "if" not in step
+            )
+            assert module._required_steps(path.name, name) == expanded_steps
+            expected[name] = frozenset(
+                label.replace("${{ matrix.runner_label }}", case["runner_label"]).casefold()
+                for label in data["runs-on"]
+            )
+        assert module.REQUIRED[path.name] == expected
+
+
 def test_audio_evidence_requires_attachment_not_text_only() -> None:
     browser = BROWSER.read_text(encoding="utf-8")
     mobile = MOBILE_JOURNEY.read_text(encoding="utf-8")
@@ -101,3 +193,295 @@ def test_audio_evidence_requires_attachment_not_text_only() -> None:
     assert "toBeGreaterThan(previousAudioCount)" in browser
     assert "LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED" in mobile
     assert "before_audio_count" in mobile
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "reason"),
+    [
+        ("queued", None, "workflow_pending"),
+        ("completed", "cancelled", "workflow_cancelled"),
+        ("completed", "failure", "workflow_not_green"),
+        ("provider-secret-status", "provider-secret-conclusion", "workflow_not_green"),
+    ],
+)
+def test_messenger_gate_distinguishes_queue_from_cancellation_without_echoing_api(
+    status, conclusion, reason
+) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if "live-messenger-e2e.yml" in path:
+            result["workflow_runs"][0].update(status=status, conclusion=conclusion)
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked) as exc:
+        module.evaluate(SHA, fetch=fetch)
+    assert str(exc.value) == f"{reason}:live-messenger-e2e.yml"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["/usr/bin/git", "-C", str(repo), *args], text=True, timeout=10,
+    ).strip()
+
+
+def _commit(repo: Path, message: str, *, data: str | None = None) -> str:
+    if data is not None:
+        (repo / "app.txt").write_text(data, encoding="utf-8")
+        _git(repo, "add", "app.txt")
+    _git(repo, "-c", "user.name=Release Test", "-c", "user.email=release@example.test",
+         "commit", "--allow-empty", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_audit_tail_does_not_change_sha_used_for_exact_device_proof(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    release = _commit(tmp_path, "VK fixed", data="vk")
+    _commit(tmp_path, "[deploy-failure-result] first")
+    audit = _commit(tmp_path, "[ops-live-proof-result] second")
+
+    module = _module()
+    selected = module.resolve_release_sha(audit, tmp_path)
+    assert selected == release
+    assert _git(tmp_path, "rev-parse", "HEAD") == audit
+    assert _git(tmp_path, "rev-parse", selected + "^{tree}") == _git(
+        tmp_path, "rev-parse", audit + "^{tree}",
+    )
+    fixture = _fixture_fetch(module)
+
+    def fetch(path: str):
+        result = fixture(path)
+        if "workflow_runs" in result:
+            assert f"head_sha={release}" in path
+            result["workflow_runs"][0]["head_sha"] = release
+        if "jobs" in result:
+            for job in result["jobs"]:
+                job["head_sha"] = release
+        return result
+
+    assert len(module.evaluate(selected, fetch=fetch)) == 6
+    with pytest.raises(module.LiveReleaseBlocked, match="no_exact_sha_live_run"):
+        module.evaluate(audit, fetch=lambda _path: {"workflow_runs": []})
+
+
+@pytest.mark.parametrize(
+    ("subject", "changed"),
+    [("ordinary empty commit", False), ("[deploy-failure-result] changes files", True)],
+)
+def test_audit_resolution_never_substitutes_another_commit_for_new_source(
+    tmp_path: Path, subject: str, changed: bool,
+) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    _commit(tmp_path, "prior release", data="old")
+    new = _commit(tmp_path, subject, data="new" if changed else None)
+    audit = _commit(tmp_path, "[deploy-success-result] later")
+    assert _module().resolve_release_sha(audit, tmp_path) == new
+
+
+def test_audit_resolution_fails_closed_when_parent_is_not_available(tmp_path: Path) -> None:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _commit(repo, "fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] pending")
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--quiet", "--depth=1", repo.as_uri(), str(shallow))
+    module = _module()
+    with pytest.raises(module.LiveReleaseBlocked, match="audit_history_unavailable"):
+        module.resolve_release_sha(audit, shallow)
+
+
+def test_candidate_preparation_uses_checked_identity_without_moving_main(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import sys
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    release = _commit(repo, "VK fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] missing device proof")
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
+    shutil.copyfile(ROOT / "scripts" / "immutable_release.py", scripts / "immutable_release.py")
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    env = os.environ | {"METRO_RUNTIME_ROOT": str(tmp_path), "SYSTEM_PYTHON": sys.executable}
+    output = subprocess.check_output(
+        ["/usr/bin/bash", str(ROOT / "scripts" / "prepare_immutable_candidate.sh"), str(repo)],
+        text=True, timeout=10, env=env,
+    )
+    assert f"IMMUTABLE_CANDIDATE_SLOT_EMPTY sha={release} path={releases / release}" in output
+    assert _git(repo, "rev-parse", "HEAD") == audit
+    assert not list(releases.iterdir())
+
+
+@pytest.mark.parametrize("run_id", (97, 98))
+@pytest.mark.parametrize("defect", ("missing", "skipped", "duplicate", "out_of_order", "running", "missing_preflight"))
+def test_green_job_still_requires_completed_device_journey(run_id: int, defect: str) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if f"/runs/{run_id}/jobs" in path:
+            steps = result["jobs"][-1]["steps"]
+            if defect == "missing":
+                steps.pop()
+            elif defect == "skipped":
+                steps[-1]["conclusion"] = "skipped"
+            elif defect == "duplicate":
+                steps.append({**steps[-1], "number": 10})
+            elif defect == "out_of_order":
+                steps[-1]["number"] = 1
+            elif defect == "running":
+                steps[-1]["status"] = "in_progress"
+            else:
+                steps.pop(1)
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked, match="workflow_not_green"):
+        module.evaluate(SHA, fetch=fetch)
+
+
+@pytest.mark.parametrize(
+    "mode", ("ready", "wrong_release", "wrong_checkout", "pending_windows", "pending_mobile",
+             "skipped_mobile", "main_advanced"),
+)
+def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(tmp_path: Path, mode: str) -> None:
+    import hashlib
+    import hmac
+    import json
+    import os
+    import sys
+
+    import yaml
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    release = _commit(repo, "VK fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] waiting for devices")
+    workflow = yaml.load(
+        (ROOT / ".github" / "workflows" / "production-deploy-recovery.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["expected_release_sha"]["required"] == "true"
+    job = workflow["jobs"]["recover"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert job["steps"][0]["with"]["fetch-depth"] == "0"
+    assert job["steps"][0]["with"]["persist-credentials"] == "false"
+    select, queue = job["steps"][1:3]
+    assert select["id"] == "release" and queue["id"] == "recover"
+    assert queue["env"]["TRIGGER_SHA"] == "${{ steps.release.outputs.sha }}"
+    assert "if" not in queue  # default: only run after successful preceding steps
+
+    # Execute the real workflow selection shell and real gate CLI. Replace only
+    # the GitHub HTTP transport with exact, independent-run fixtures.
+    module = _module()
+    fixture = _fixture_fetch(module)
+    responses = {}
+    for workflow_name, run_id in (("live-messenger-e2e.yml", 97), ("mobile-device-live-e2e.yml", 98)):
+        path = f"/repos/{module.REPO}/actions/workflows/{workflow_name}/runs"
+        record = fixture(path)
+        record["workflow_runs"][0]["head_sha"] = release
+        if ((mode == "pending_mobile" and run_id == 98)
+                or (mode == "pending_windows" and run_id == 97)):
+            record["workflow_runs"][0].update(status="queued", conclusion=None)
+        responses[path] = record
+        path = f"/repos/{module.REPO}/actions/runs/{run_id}/jobs"
+        record = fixture(path)
+        for row in record["jobs"]:
+            row["head_sha"] = release
+        if mode == "skipped_mobile" and run_id == 98:
+            record["jobs"][-1]["conclusion"] = "skipped"
+        responses[path] = record
+    responses[f"/repos/{module.REPO}/git/ref/heads/main"] = {
+        "ref": "refs/heads/main",
+        "object": {"type": "commit", "sha": "c" * 40 if mode == "main_advanced" else audit},
+    }
+
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "e2e_release_gate.py").write_text(
+        "import io, json, os, runpy, urllib.parse, urllib.request\n"
+        "def mock(request, timeout):\n"
+        "    url = urllib.parse.urlsplit(request.full_url)\n"
+        "    assert url.netloc == 'api.github.com'\n"
+        "    if '/actions/workflows/' in url.path:\n"
+        "        assert urllib.parse.parse_qs(url.query)['head_sha'] == [os.environ['FIXTURE_RELEASE']]\n"
+        "    return io.BytesIO(json.dumps(json.loads(os.environ['FIXTURE_RESPONSES'])[url.path]).encode())\n"
+        "urllib.request.urlopen = mock\n"
+        f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "gh-output"
+    env = os.environ | {
+        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_OUTPUT": str(output),
+        "MAIN_TIP": "d" * 40 if mode == "wrong_checkout" else audit,
+        "EXPECTED_RELEASE_SHA": audit if mode == "wrong_release" else release,
+        "FIXTURE_RESPONSES": json.dumps(responses),
+        "FIXTURE_RELEASE": release,
+    }
+    selected = subprocess.run(
+        ["/usr/bin/bash", "-c", select["run"]], cwd=repo, env=env,
+        text=True, capture_output=True, check=False, timeout=15,
+    )
+    if mode != "ready":
+        assert selected.returncode != 0
+        if mode == "pending_mobile":
+            assert "workflow_pending:mobile-device-live-e2e.yml" in selected.stderr
+        elif mode == "pending_windows":
+            assert "workflow_pending:live-messenger-e2e.yml" in selected.stderr
+        elif mode == "skipped_mobile":
+            assert "real_job_not_green:mobile-device-live-e2e.yml" in selected.stderr
+        elif mode == "main_advanced":
+            assert "recovery_main_advanced" in selected.stderr
+        else:
+            assert not output.exists()
+        return
+
+    assert selected.returncode == 0, selected.stderr
+    assert output.read_text(encoding="utf-8") == f"sha={release}\n"
+    assert "MANDATORY_LIVE_E2E_OK" in selected.stdout
+    # Execute the actual signed queue step with a local curl recording stub:
+    # no external connection or production state change.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "curl.json"
+    stub = bin_dir / "curl"
+    stub.write_text(
+        f"#!/usr/bin/env python\nimport json,sys\n"
+        f"with open({str(log)!r}, 'w') as f: json.dump(sys.argv[1:],f)\n"
+        "print('deploy queued')\n", encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    post = subprocess.run(
+        ["/usr/bin/bash", "-c", queue["run"]], cwd=repo,
+        env=env | {"PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                   "TRIGGER_SHA": release, "DEPLOY_WEBHOOK_SECRET": "local-test-secret",
+                   "DEPLOY_ENDPOINT": "https://example.test/no-network"},
+        check=False, capture_output=True, text=True, timeout=15,
+    )
+    assert post.returncode == 0, post.stderr
+    args = json.loads(log.read_text(encoding="utf-8"))
+    payload = args[args.index("--data") + 1]
+    assert json.loads(payload) == {"ref": "refs/heads/main", "after": release}
+    signature = hmac.new(b"local-test-secret", payload.encode(), hashlib.sha256).hexdigest()
+    assert f"X-Hub-Signature-256: sha256={signature}" in args
+    assert _git(repo, "rev-parse", "HEAD") == audit
+
+
+def test_main_material_ci_runs_cannot_be_cancelled_by_an_unrelated_audit_sha():
+    import yaml
+    suffix = "-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'branch' }}"
+    for name in ("ci.yml", "critical-static.yml", "release-gate.yml", "user-scenario-matrix.yml"):
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+        # Preserve PR coalescing; on main each exact push gets independent
+        # validation even if a subsequent audit commit has identical files.
+        assert workflow["concurrency"]["group"].endswith(suffix), name
+        assert workflow["concurrency"]["cancel-in-progress"] is True, name

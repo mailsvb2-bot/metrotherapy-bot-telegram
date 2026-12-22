@@ -15,6 +15,9 @@ on:
         type: boolean
   push:
     branches: [main]
+    # Empty deploy-audit commits must not replace the queued release SHA
+    # in this workflow's concurrency group. All changed paths qualify.
+    paths: ['**']
   schedule:
     - cron: '47 2 * * *'
 
@@ -23,6 +26,7 @@ permissions:
 
 concurrency:
   group: mobile-device-live-e2e
+  queue: max
   cancel-in-progress: false
 
 jobs:
