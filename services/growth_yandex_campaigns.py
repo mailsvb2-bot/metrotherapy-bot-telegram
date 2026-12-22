@@ -369,6 +369,16 @@ class YandexCampaigns:
         authorize()
         return {**self.reconcile_created_draft(request_id, candidates[0], payload), "found_by": "draft_marker"}
 
+    def report_landing_url(self, campaign_id: int) -> str:
+        """Read the exact current link of a single accepted responsive ad."""
+        self.require_target(campaign_id)
+        ad = self._single_ad(campaign_id, None, with_copy=True)
+        creative = ad.get("ResponsiveAd")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "ACCEPTED"
+                or not isinstance(creative, dict) or not isinstance(creative.get("Href"), str)):
+            raise CampaignUnconfirmed("Посадочная ссылка объявления не подтверждена.")
+        return creative["Href"]
+
     def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)
         if campaign.get("Currency") != "RUB":

@@ -132,8 +132,9 @@ def test_ad_links_report_is_plain_admin_text(tmp_path, monkeypatch):
 
 
 def test_acquisition_sources_cover_owned_and_partner_channels():
-    assert set(admin_ad_links._ALLOWED_SOURCES) == {
+    assert set(admin_ad_links.ad_link_sources()) == {
         "telegram_ads",
+        "yandex_direct",
         "telegram_post",
         "vk_post",
         "max_post",
@@ -141,3 +142,15 @@ def test_acquisition_sources_cover_owned_and_partner_channels():
         "website",
         "partner",
     }
+
+
+def test_direct_link_uses_existing_registered_entry_and_not_telegram_ads(tmp_path, monkeypatch):
+    path = tmp_path / "direct_adlink.db"
+    monkeypatch.setattr(admin_ad_links, "db", lambda: _fake_db(path))
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    _prepare_ad_links_db(path)
+    item = admin_ad_links.create_ad_link("yandex_direct")
+    assert item["source"] == "yandex_direct"
+    assert item["source_label"] == "Яндекс Директ"
+    assert item["tracking_url"] == "https://metrotherapy.ru/pay/r/ad_1"
+    assert admin_ad_links.resolve_ad_link_payload(item["payload"])["source"] == "yandex_direct"

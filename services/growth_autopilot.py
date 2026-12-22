@@ -181,15 +181,22 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
         return []
 
 
-def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
-    """Exact bounded acquisition receipts from the existing event and conversion owners."""
-    start = _period_start(period)
-    params = ("growth-measurement:%", start or "")
+def _verified_acquisition_window(*, start: str | None, end: str | None = None,
+                                 tracking_payload: str | None = None,
+                                 attribution: dict[str, str] | None = None) -> dict[str, Any]:
+    """Exact bounded acquisition receipts from the existing event and conversion owners.
+
+    A campaign label is not a link identity.  Only the registered short
+    payload stored in the consent receipt may identify an individual link.
+    """
+    from services.growth_conversion_event_bridge_core import parse_event_meta
+
+    params = ("growth-measurement:%", start or "", end or "", end or "")
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
            WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
-             AND e.correlation_id LIKE ? AND e.created_at>=?
+             AND e.correlation_id LIKE ? AND e.created_at>=? AND (?='' OR e.created_at<?)
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
@@ -206,10 +213,31 @@ def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
     try:
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
-        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now())
+        complete = len(rows) <= 2000
+        selected = rows[:2000]
+        if tracking_payload is not None:
+            exact = []
+            for row in selected:
+                meta = parse_event_meta(row.get("meta"))
+                if not meta:
+                    complete = False
+                    continue
+                if meta.get("payload") != tracking_payload:
+                    continue
+                if not attribution or any(meta.get(key) != attribution.get(key) for key in ("source", "campaign", "creative")):
+                    complete = False
+                    continue
+                exact.append(row)
+            selected = exact
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now())
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+
+
+
+def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
+    return _verified_acquisition_window(start=_period_start(period))
 
 
 def _demo_counts(period: str) -> dict[str, int]:
@@ -481,6 +509,68 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
 
 
 
+def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_id: int,
+                          periods: tuple[tuple[Any, Any], ...]) -> list[str]:
+    """Compare exact consented link cohorts, never imply provider-attributed sales."""
+    import re
+    from datetime import time
+    from os import getenv
+    from zoneinfo import ZoneInfo
+    from services.admin_ad_links import build_click_tracking_url, resolve_ad_link_payload
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    configured = getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    match = re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/pay/r/(ad_[1-9][0-9]{0,17})", configured)
+    if not match:
+        return ["Для сопоставления переходов нужна собственная зарегистрированная ссылка /pay/r/ad_…."]
+    payload = match[1]
+    try:
+        attribution = resolve_ad_link_payload(payload)
+    except (OSError, RuntimeError, sqlite3.Error):
+        attribution = None
+    _check_report_scope(staff_id, owner, cabinet)
+    if not attribution or build_click_tracking_url(payload) != configured:
+        return ["Посадочная ссылка не подтверждена в реестре Метротерапии. Переходы не сопоставлены."]
+    try:
+        observed = cabinet.report_landing_url(campaign_id)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        _check_report_scope(staff_id, owner, cabinet)
+        return ["Не удалось прочитать единственное принятое объявление. Переходы не сопоставлены."]
+    _check_report_scope(staff_id, owner, cabinet)
+    if observed != configured:
+        return ["Текущая ссылка объявления отличается от зарегистрированной. Переходы не сопоставлены."]
+    moscow = ZoneInfo("Europe/Moscow")
+    cohorts = []
+    for since, until in periods:
+        start = datetime.combine(since, time.min, tzinfo=moscow).astimezone(timezone.utc).isoformat()
+        end = datetime.combine(until + timedelta(days=1), time.min, tzinfo=moscow).astimezone(timezone.utc).isoformat()
+        cohorts.append(_verified_acquisition_window(start=start, end=end, tracking_payload=payload, attribution=attribution))
+    _check_report_scope(staff_id, owner, cabinet)
+    if (getenv("GROWTH_YANDEX_LANDING_URL", "").strip() != configured
+            or build_click_tracking_url(payload) != configured
+            or resolve_ad_link_payload(payload) != attribution
+            or cabinet.report_landing_url(campaign_id) != configured):
+        raise CampaignBlocked("Посадочная ссылка изменилась во время проверки. Откройте отчёт заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    lines = ["", "Подтверждённые переходы по текущей посадочной ссылке (с согласием):"]
+    if not all(row["complete"] for row in cohorts):
+        return [*lines, "Данные неполны или превышен лимит проверки. Выводы о переходах не формируются."]
+    for label, row in zip(("Ранее", "Сейчас"), cohorts, strict=True):
+        lines.append(f"{label}: выбор мессенджера {row['choices']}, вход {row['starts']}, демо {row['demo_ack']}, "
+                     f"тарифы {row['tariff_open']}, переходы с оплатой {row['paid']} (по дате выбора).")
+    latest = cohorts[-1]
+    mature = [item for item in latest["items"] if item["mature_choices"]]
+    choices = sum(item["mature_choices"] for item in mature)
+    starts = sum(item["mature_starts"] for item in mature)
+    if choices >= 20 and starts * 100 < choices * 35:
+        lines.append("Сигнал: менее 35% зрелых переходов дошли до входа. Проверьте запуск мессенджеров, а не повышайте бюджет.")
+    elif not choices:
+        lines.append("Нет зрелых переходов. Отсутствие согласий не означает нулевую эффективность.")
+    lines.append("Это когорта ссылки, а не доказанная атрибуция кампании: ссылка может использоваться вне Директа "
+                 "и меняться со временем. Оплаты учитываются к моменту отчёта, а не как выручка периода. CAC и ROMI не рассчитаны.")
+    return lines
+
+
 def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, days: int) -> tuple[str, int | None]:
     """Two equal, completed Direct report periods; only a human-review proposal."""
     from zoneinfo import ZoneInfo
@@ -524,6 +614,8 @@ def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, da
     else:
         lines.append("Недостаточно сопоставимых данных или изменился статус кампании. Продолжайте наблюдение.")
     lines.append("Это сравнение кликов, не доказательство продаж или ROMI. Данные могут уточняться. Бюджет и показы не менялись.")
+    lines.extend(_provider_link_review(cabinet, staff_id=staff_id, owner=owner, campaign_id=campaign_id,
+                                       periods=((previous_since, previous_until), (since, until))))
     return "\n".join(lines), campaign_id if deterioration and current["state"] == "ON" else None
 
 

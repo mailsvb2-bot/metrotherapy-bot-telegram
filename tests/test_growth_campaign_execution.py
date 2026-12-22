@@ -3520,3 +3520,102 @@ def test_original_video_upload_source_checks_staff_scope_and_cleans_temp_file(ca
             studio.read_metrotherapy_ad_video(job_id="../wrong" if case == "wrong_job" else "studio_job", staff_id=17,
                                              rendered_video={"mime_type": "image/jpeg"} if case == "wrong_mime" else None)
         assert path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start"])
+async def test_direct_review_joins_current_registered_link_to_exact_consent_cohorts(test_provider, monkeypatch, kind):
+    import json
+    from datetime import UTC, datetime
+
+    from services import growth_autopilot as service
+    from services.admin_ad_links import create_ad_link
+    from services.db import db
+    from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+    from services.growth_conversion_event_bridge_core import trusted_start_attribution
+    from services.growth_conversion_hub import enqueue_conversion_dry_run
+    from services.migrations.growth_measurement_ticket_v1 import apply
+
+    _, calls = test_provider
+    source_post = direct.requests.post
+    monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    link = create_ad_link("yandex_direct", campaign="same", creative="same")
+    foreign = create_ad_link("yandex_direct", campaign="same", creative="same")
+    landing = link["tracking_url"]
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", landing if kind != "unregistered" else "https://metrotherapy.ru/pay/r/ad_999999999")
+    with db() as conn:
+        apply(conn)
+
+    def visit(item, channel, uid, timestamp, paid=False):
+        monkeypatch.setattr("services.events._now_utc_iso", lambda: timestamp)
+        ticket = issue_measurement_ticket(item["payload"], platform=channel)
+        assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
+        assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
+        if paid:
+            with db() as conn:
+                row = conn.execute("SELECT meta, source, correlation_id FROM events WHERE user_id=? AND name='funnel_start_command' ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+            proof = trusted_start_attribution(row[0], source=row[1], correlation_id=row[2])
+            assert enqueue_conversion_dry_run(conversion_type="payment_success", source_platform=channel,
+                source_event="payment_success", external_event_id=f"synthetic-{uid}", user_id=uid,
+                amount_minor=99000, attribution=proof).inserted
+
+    # 21:00 UTC is midnight in Moscow. A different registered link can
+    # deliberately have identical marketing labels; it must not be joined.
+    visit(link, "telegram", 551001, "2026-12-12T20:59:59+00:00")
+    visit(link, "vk", 551002, "2026-12-12T21:00:00+00:00", paid=True)
+    visit(link, "max", 551003, "2026-12-16T00:00:00+00:00")
+    visit(foreign, "vk", 551004, "2026-12-14T00:00:00+00:00", paid=True)
+    visit(link, "telegram", 551005, "2026-12-19T21:00:00+00:00", paid=True)
+    if kind == "low_start":
+        monkeypatch.setattr("services.events._now_utc_iso", lambda: "2026-12-15T00:00:00+00:00")
+        for _ in range(20):
+            assert issue_measurement_ticket(link["payload"], platform="max")
+    if kind == "incomplete":
+        with db() as conn:
+            row = conn.execute("SELECT id,meta FROM events WHERE name='messenger_choice' AND meta LIKE ? ORDER BY id LIMIT 1", (f"%{link['payload']}%",)).fetchone()
+            metadata = json.loads(row[1])
+            metadata["campaign"] = "forged"
+            conn.execute("UPDATE events SET meta=? WHERE id=?", (json.dumps(metadata), row[0]))
+
+    ad_reads = 0
+
+    def provider(url, **kwargs):
+        nonlocal ad_reads
+        if url.endswith("/reports"):
+            calls.append("reports")
+            return SimpleNamespace(status_code=200,
+                content=b"CampaignId\tImpressions\tClicks\tCost\n765\t1000\t100\t100.00\n")
+        if url.endswith("/ads"):
+            calls.append("ads_get")
+            assert kwargs["json"]["method"] == "get"
+            ad_reads += 1
+            if kind == "revoked":
+                monkeypatch.setattr("services.admin.staff_roles", lambda _uid: set())
+            href = foreign["tracking_url"] if kind == "foreign" or (kind == "changed" and ad_reads > 1) else landing
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Ads": [{
+                "Id": 7651, "CampaignId": 765, "AdGroupId": 7652, "Type": "RESPONSIVE_AD",
+                "State": "ON", "Status": "ACCEPTED", "ResponsiveAd": {"Href": href}}]}})
+        return source_post(url, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", AsyncMock())
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT+":compare:7:765",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    if kind == "exact":
+        assert "Ранее: выбор мессенджера 1, вход 1, демо 0, тарифы 0, переходы с оплатой 0" in text
+        assert "Сейчас: выбор мессенджера 2, вход 2, демо 0, тарифы 0, переходы с оплатой 1" in text
+        assert "CAC и ROMI не рассчитаны" in text and ad_reads == 2
+    elif kind == "low_start":
+        assert "Сейчас: выбор мессенджера 22, вход 2" in text
+        assert "менее 35% зрелых переходов" in text
+    else:
+        assert "Сейчас: выбор мессенджера" not in text
+    assert "551002" not in text and "growth-measurement:" not in text
+    assert not gateway.apply_gateway_snapshot()["latest"]
+    assert set(calls) <= {"get", "reports", "ads_get"}

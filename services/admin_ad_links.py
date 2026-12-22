@@ -12,6 +12,7 @@ from services.db import db
 
 _ALLOWED_SOURCES = {
     "telegram_ads": "Telegram Ads",
+    "yandex_direct": "Яндекс Директ",
     "telegram_post": "Пост в Telegram",
     "vk_post": "Пост во ВКонтакте",
     "max_post": "Пост в MAX",
@@ -21,6 +22,10 @@ _ALLOWED_SOURCES = {
 }
 _TELEGRAM_START_MAX_LEN = 64
 _SHORT_PAYLOAD_RE = re.compile(r"^ad_(\d+)$")
+
+
+def ad_link_sources() -> dict[str, str]:
+    return dict(_ALLOWED_SOURCES)
 
 
 def _utc_now() -> datetime:
