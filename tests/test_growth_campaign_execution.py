@@ -2107,8 +2107,8 @@ def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatc
         if kind == "midnight":
             clock[0] = datetime(2026, 12, 20, 21, tzinfo=timezone.utc)
         if kind in {"empty", "incomplete"}:
-            return {}, frozenset({765}), 0
-        return {765: 183001 if kind == "near" else 201300 if kind == "increase" else 183000}, frozenset({765}), 0
+            return {}, frozenset({765}), ()
+        return {765: 183001 if kind == "near" else 201300 if kind == "increase" else 183000}, frozenset({765}), ()
 
     monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", spend)
     budget = {"reduce": 45000, "increase": 55000}.get(kind, 50000)
@@ -2139,7 +2139,7 @@ def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeyp
         return fake_snapshot.copy()
 
     monkeypatch.setattr(direct.YandexCampaigns, "moderation_snapshot", snapshot)
-    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 10001}, frozenset({765}), 0))
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 10001}, frozenset({765}), ()))
     state.update(State="OFF", Status="DRAFT")
     row = _approve(gateway.create_campaign_change(
         action="campaign_launch", campaign_id=765, actor=1, ad_id=27, previous_weekly_minor=50000, weekly_budget_minor=50000,
@@ -2288,7 +2288,7 @@ async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(te
         campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
     elif kind == "resume_monthly_forbidden":
         monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
-        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 99999}, frozenset({765}), 0))
+        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 99999}, frozenset({765}), ()))
     await admin_inline.admin_gate(cb, state)
     rows = gateway.apply_gateway_snapshot()["latest"]
     assert calls == ["get", "get", "get"] and campaign["State"] == "SUSPENDED"
@@ -3031,7 +3031,7 @@ def test_monthly_envelope_covers_vat_all_remaining_weeks_and_rollover(test_provi
     monkeypatch.setattr(gateway, "_utc_now", lambda: now)
     monkeypatch.setattr(review, "_utc_now", lambda: now)
     monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission",
-                        lambda *_args, **_kw: ({765: spend}, frozenset({765}), 0))
+                        lambda *_args, **_kw: ({765: spend}, frozenset({765}), ()))
     intent = _approve(gateway.create_campaign_change(
         action="campaign_resume", campaign_id=765, actor=1,
         previous_weekly_minor=50000, weekly_budget_minor=50000,
@@ -3053,12 +3053,13 @@ def test_calendar_and_vat_reserve_is_integer_not_a_one_week_net_limit(today, wee
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["fits", "over_next_month", "over_current_month", "unknown_limit", "partial", "revoked", "cabinet_changed"])
+@pytest.mark.parametrize("kind", ["fits", "over_next_month", "over_current_month", "unknown_limit", "partial", "revoked", "cabinet_changed", "threshold_changed", "midnight"])
 async def test_owner_monthly_report_warns_and_offers_existing_pause_request_before_overspend(test_provider, monkeypatch, kind):
     from datetime import UTC, datetime
 
     state, _ = test_provider
-    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: datetime(2026, 12, 19, 21, tzinfo=UTC))
+    clock = [datetime(2026, 12, 19, 21, tzinfo=UTC)]
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: clock[0])
     monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "366000" if kind != "over_next_month" else "365999")
     existing = direct.requests.post
     edit = AsyncMock()
@@ -3079,6 +3080,10 @@ async def test_owner_monthly_report_warns_and_offers_existing_pause_request_befo
                 monkeypatch.setattr("services.admin.is_superadmin", lambda _uid: False)
             elif kind == "cabinet_changed":
                 monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-account")
+            elif kind == "threshold_changed":
+                monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "999999")
+            elif kind == "midnight":
+                clock[0] = datetime(2026, 12, 20, 21, tzinfo=UTC)
             rows = {"over_current_month": b"765\t1\t1\t1830.01\n", "partial": b""}.get(kind, b"765\t1\t1\t0.00\n")
             return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n" + rows)
         return existing(url, json=json, **kwargs)
@@ -3088,10 +3093,10 @@ async def test_owner_monthly_report_warns_and_offers_existing_pause_request_befo
     cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT + ":month", message=SimpleNamespace(chat=SimpleNamespace(type="private")))
     await growth_autopilot.run(cb, None, ctx, None)
     text = edit.await_args.args[1]
-    visible = kind not in {"unknown_limit", "revoked", "cabinet_changed"}
+    visible = kind not in {"unknown_limit", "revoked", "cabinet_changed", "threshold_changed", "midnight"}
     assert ("Недельный резерв с НДС (22%): 610.00 ₽" in text) == visible
     assert ("Резерв на будущий месяц" in text) == visible
-    if kind in {"revoked", "cabinet_changed"}:
+    if kind in {"revoked", "cabinet_changed", "threshold_changed", "midnight"}:
         assert "Кабинет целиком" not in text and "Расход по отчёту" not in text
     buttons = edit.await_args.kwargs["reply_markup"].inline_keyboard
     assert any("Заявка на остановку" == b.text for row in buttons for b in row) == (kind in {"over_current_month", "over_next_month"})
@@ -3190,3 +3195,27 @@ def test_direct_single_report_refuses_disclosure_when_cabinet_changes_mid_read(t
     monkeypatch.setattr(direct.requests, "post", provider)
     with pytest.raises(direct.CampaignBlocked, match="Кабинет изменился"):
         build_provider_campaign_report(staff_id=1, campaign_id=765)
+
+
+
+@pytest.mark.parametrize(("threshold", "expected"), [(805218, "blocked"), (805223, "blocked"), (805224, "verified")])
+def test_monthly_guard_rounds_each_campaign_before_summing_gross_weeks(test_provider, monkeypatch, threshold, expected):
+    from datetime import UTC, datetime
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", str(threshold))
+    now = datetime(2026, 12, 19, 21, tzinfo=UTC)
+    monkeypatch.setattr(gateway, "_utc_now", lambda: now)
+    monkeypatch.setattr(review, "_utc_now", lambda: now)
+    # Each other campaign costs 36602 gross kopecks per week, not
+    # 36601.22 rounded together. The old aggregate reserve was 805218.
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission",
+                        lambda *_args, **_kw: ({765: 0, 766: 0, 767: 0}, frozenset({765, 766, 767}), (30001, 30001)))
+    intent = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=intent["id"], actor=1)
+    assert result["status"] == expected
+    assert calls == (["get", "resume", "get"] if expected == "verified" else ["get"])

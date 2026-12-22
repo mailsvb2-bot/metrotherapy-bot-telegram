@@ -111,7 +111,8 @@ class MonthlySpendEnvelope:
         return max(self.current_month_minor, self.future_month_minor)
 
 
-def monthly_spend_envelope(*, today: date, spent_minor: int, net_weekly_minor: int) -> MonthlySpendEnvelope:
+def monthly_spend_envelope(*, today: date, spent_minor: int, net_weekly_minor: int = 0,
+                           other_net_weekly_minor: tuple[int, ...] = ()) -> MonthlySpendEnvelope:
     """Conservative RUB planning reserve, not a provider-side hard limit.
 
     Direct weekly budgets exclude VAT; reports include VAT. For the Russian
@@ -121,7 +122,13 @@ def monthly_spend_envelope(*, today: date, spent_minor: int, net_weekly_minor: i
     """
     last = monthrange(today.year, today.month)[1]
     weeks = (today.weekday() + last - today.day) // 7 + 1
-    gross = (net_weekly_minor * 122 + 99) // 100
+    limits = (net_weekly_minor, *other_net_weekly_minor)
+    if any(type(value) is not int or value < 0 for value in (spent_minor, *limits)):
+        raise CampaignBlocked("Некорректный расход или недельный лимит.")
+    # Round each campaign's gross reserve upward, not their aggregate:
+    # merging fractional kopecks must never make an otherwise blocked
+    # multi-campaign request pass the spending guard.
+    gross = sum((value * 122 + 99) // 100 for value in limits)
     return MonthlySpendEnvelope(weeks, gross, spent_minor + gross * weeks, gross * 6)
 
 
@@ -414,8 +421,8 @@ class YandexCampaigns:
         ids = frozenset(self._monthly_campaign_inventory(account_scope=account_scope))
         return self._monthly_costs(ids, since, until), ids
 
-    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> int:
-        total = 0
+    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> tuple[int, ...]:
+        limits: list[int] = []
         for cid, row in inventory.items():
             state, status = row.get("State"), row.get("Status")
             if state not in ("ARCHIVED", "CONVERTED", "ENDED", "OFF", "ON", "SUSPENDED"):
@@ -435,10 +442,10 @@ class YandexCampaigns:
             limit = self._budget_minor(row) if row.get("Type") == "UNIFIED_CAMPAIGN" else 0
             if limit <= 0:
                 raise CampaignUnconfirmed("Недельный лимит другой кампании не подтверждён.")
-            total += limit
-        return total
+            limits.append(limit)
+        return tuple(limits)
 
-    def monthly_spend_overview(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int], int | None]:
+    def monthly_spend_overview(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int], tuple[int, ...] | None]:
         """Owner view of spend plus recurring authorized limits; incomplete limits remain unknown."""
         inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
         ids = frozenset(inventory)
@@ -450,7 +457,7 @@ class YandexCampaigns:
 
     def monthly_spend_admission(
         self, campaign_id: int, since: date, until: date,
-    ) -> tuple[dict[int, int], frozenset[int], int]:
+    ) -> tuple[dict[int, int], frozenset[int], tuple[int, ...]]:
         self.require_target(campaign_id)
         inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
         other_limits = self._ongoing_weekly_limits(inventory, exclude=campaign_id)

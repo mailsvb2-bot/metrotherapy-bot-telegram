@@ -542,13 +542,16 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
     if since > until:
         return "Яндекс Директ · с начала месяца\nВ текущем месяце ещё нет завершённых дней по МСК.", False
     cabinet = YandexCampaigns.from_env()
+    raw_limit = getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
     if account_scope:
         amounts, expected, weekly = cabinet.monthly_spend_overview(since, until)
     else:
         amounts, expected = cabinet.monthly_spend(since, until, account_scope=False)
         weekly = None
     _check_report_scope(staff_id, account_scope, cabinet)
-    raw_limit = getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
+    if (getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != raw_limit
+            or _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != today):
+        raise CampaignBlocked("Порог или период изменился. Откройте отчёт заново.")
     try:
         threshold = bounded_int(raw_limit) if raw_limit else None
     except CampaignBlocked:
@@ -568,7 +571,7 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
         lines.append(f"{display} с НДС и с учётом абонемента: {money(confirmed)}.")
     else:
         lines.append("Расход не подтверждён: в отчёте нет строк.")
-    envelope = monthly_spend_envelope(today=today, spent_minor=confirmed, net_weekly_minor=weekly) if weekly is not None else None
+    envelope = monthly_spend_envelope(today=today, spent_minor=confirmed, other_net_weekly_minor=weekly) if weekly is not None else None
     if account_scope:
         if envelope is None:
             lines.append("Будущие расходы не подтверждены: не удалось проверить все активные недельные лимиты.")

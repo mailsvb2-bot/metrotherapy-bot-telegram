@@ -1126,7 +1126,7 @@ def _check_monthly_spend_before_write(
     if not expected or set(recorded) != set(expected):
         raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
     envelope = monthly_spend_envelope(today=checked_day, spent_minor=sum(recorded.values()),
-                                     net_weekly_minor=other_limits + budget)
+                                     net_weekly_minor=budget, other_net_weekly_minor=other_limits)
     if envelope.required_minor > threshold:
         raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
