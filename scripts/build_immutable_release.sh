@@ -12,6 +12,12 @@ AUDIO_OWNER="${AUDIO_OWNER:-root}"
 APP_GROUP="${APP_GROUP:-metrotherapy}"
 REQUIRE_VERSIONED_AUDIO="${REQUIRE_VERSIONED_AUDIO:-1}"
 SHA="${1:-${RELEASE_SHA:-}}"
+BUILD_MODE="${2:-candidate}"
+if [ "$BUILD_MODE" != "candidate" ] && [ "$BUILD_MODE" != "--historical-recovery" ]; then
+  echo "BUILD_IMMUTABLE_RELEASE_FAILED unknown build mode" >&2
+  exit 2
+fi
+
 
 is_valid_sha() {
   case "${1:-}" in
@@ -155,7 +161,35 @@ if [ ! -f "$BUILD_DIR/$LOCK_FILE" ]; then
 fi
 
 "$RELEASE_PIP" install --no-compile --require-hashes -r "$BUILD_DIR/$LOCK_FILE"
-PYTHONDONTWRITEBYTECODE=1 "$RELEASE_PYTHON" "$BUILD_DIR/scripts/build_chart_renderer.py" --bootstrap
+# A clean rebuild of a pre-native release must reproduce its own archived
+# renderer, not execute a script from the mutable main checkout. The explicit
+# recovery mode is allowed only for a complete historical Python chart
+# contract; a missing/partial native contract always fails closed.
+build_archived_chart_renderer() {
+  local marker_count=0 marker
+  for marker in scripts/build_chart_renderer.py native/chart_renderer/Cargo.toml services/chart_renderer.py; do
+    if [ -e "$BUILD_DIR/$marker" ] || [ -L "$BUILD_DIR/$marker" ]; then
+      if [ ! -f "$BUILD_DIR/$marker" ] || [ -L "$BUILD_DIR/$marker" ]; then
+        echo "BUILD_IMMUTABLE_RELEASE_FAILED invalid chart contract: $marker" >&2
+        return 12
+      fi
+      marker_count=$((marker_count + 1))
+    fi
+  done
+  if [ "$marker_count" -eq 3 ]; then
+    PYTHONDONTWRITEBYTECODE=1 "$RELEASE_PYTHON" "$BUILD_DIR/scripts/build_chart_renderer.py" --bootstrap
+  elif [ "$BUILD_MODE" = "--historical-recovery" ] && [ "$marker_count" -eq 0 ] \
+      && [ ! -e "$BUILD_DIR/native/chart_renderer" ] \
+      && [ -f "$BUILD_DIR/services/charts.py" ] \
+      && grep -iq '^matplotlib==' "$BUILD_DIR/$LOCK_FILE" \
+      && grep -iq '^pillow==' "$BUILD_DIR/$LOCK_FILE"; then
+    echo "IMMUTABLE_RELEASE_HISTORICAL_CHART_CONTRACT sha=$SHA"
+  else
+    echo "BUILD_IMMUTABLE_RELEASE_FAILED incomplete archived chart contract" >&2
+    return 12
+  fi
+}
+build_archived_chart_renderer
 # Remove any bytecode created by ensurepip/pip. Production runs with
 # PYTHONDONTWRITEBYTECODE=1, so release contents remain sealed after publication.
 find "$BUILD_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} +
