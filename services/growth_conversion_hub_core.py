@@ -30,6 +30,7 @@ _ATTRIBUTION_KEYS = (
     "utm_campaign",
     "utm_creative",
     "utm_content",
+    "measurement_scope",
     "ad_spend",
     "payload",
 )
@@ -61,7 +62,7 @@ def normalize_attribution(value: dict[str, Any] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for key in _ATTRIBUTION_KEYS:
         cleaned = _clean(source.get(key), limit=240 if key == "payload" else 120)
-        if cleaned:
+        if cleaned and (key != "measurement_scope" or cleaned == "first_party_link_v2"):
             out[key] = cleaned
     if "source" not in out and "utm_source" in out:
         out["source"] = out["utm_source"]
@@ -189,6 +190,7 @@ def payment_conversion_type(*, gift: bool = False) -> str:
 def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
     by_messenger = dict(snapshot.get("messenger_counts") or {})
+    consent_counts = dict(snapshot.get("consent_counts") or {})
     lines = [
         "🧪 Conversion Hub",
         "Локальный подсчёт. События не отправляются в рекламные кабинеты.",
@@ -199,6 +201,7 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         f"Gift paid: {safe_int(counts.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
+        f"С подтверждённым согласием на локальный учёт: демо {safe_int(consent_counts.get('demo_ack'))}, тарифы {safe_int(consent_counts.get('tariff_open'))}, покупки {safe_int(consent_counts.get('payment_success'))}, подарки {safe_int(consent_counts.get('gift_paid'))}.",
         "Прослушивания демо / открытие тарифов, по мессенджеру (события, не уникальные пользователи):",
         *[f"— {label}: {safe_int((by_messenger.get(key) or {}).get('demo_ack'))} / {safe_int((by_messenger.get(key) or {}).get('tariff_open'))}"
           for key, label in (("telegram", "Telegram"), ("vk", "VK"), ("max", "MAX"), ("unknown", "Источник не подтверждён"))],

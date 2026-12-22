@@ -95,11 +95,12 @@ def log_runtime_event(
     correlation_id: str | None = None,
     decision_id: str | None = None,
     conn=None,
+    strict: bool = False,
 ) -> None:
     """Event v2 per Constitution, but backward-compatible with legacy `events` table.
 
     Writes into `events` using only columns that actually exist in the DB schema.
-    Never raises (best-effort): runtime must not crash because of analytics.
+    Best-effort by default; strict transaction owners can require an atomic receipt.
     """
     tok = get_current_token()
 
@@ -138,6 +139,9 @@ def log_runtime_event(
             )
             return
 
+        if strict:
+            raise RuntimeError("event_receipt_schema_unavailable")
+
         # Common v2-lite schema without decision/correlation columns.
         if {"event_type", "source", "payload", "timestamp_utc"}.issubset(cols):
             c.execute(
@@ -164,7 +168,7 @@ def log_runtime_event(
             return
         with db() as c:
             _write(c)
-    except sqlite3.Error:
-        logging.getLogger(__name__).exception("log_runtime_event failed (best-effort)")
-    except (TypeError, ValueError, KeyError):
+    except (sqlite3.Error, TypeError, ValueError, KeyError):
+        if strict:
+            raise
         logging.getLogger(__name__).exception("log_runtime_event failed (best-effort)")

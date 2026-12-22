@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import os
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,7 @@ from services.growth_click_tracking import (
     entry_payload_without_measurement,
     has_registered_ad_payload,
     build_platform_redirect_target,
-    record_choice_landing,
-    record_messenger_choice,
+    issue_measurement_ticket,
     render_messenger_choice_html,
 )
 from services.messenger.preflight import check_all_preflights
@@ -415,13 +415,6 @@ async def _ready(request: web.Request) -> web.Response:
     return web.json_response(response_payload, status=status)
 
 
-async def _record_growth_best_effort(func: Any, *args: Any, **kwargs: Any) -> None:
-    try:
-        await asyncio.to_thread(func, *args, **kwargs)
-    except (RuntimeError, OSError, TypeError, ValueError):
-        log.debug('growth click tracking skipped', exc_info=True)
-
-
 def _growth_redirect_headers() -> dict[str, str]:
     return {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff"}
@@ -465,14 +458,17 @@ async def growth_platform_redirect(request: web.Request) -> web.Response:
     if not await asyncio.to_thread(has_registered_ad_payload, payload):
         raise web.HTTPSeeOther(target, headers=_growth_redirect_headers())
 
-    tracked = build_platform_redirect_target(payload, platform)
-    if not tracked:
-        raise web.HTTPNotFound(text="messenger unavailable")
-    # Same event owners and dashboard; explicit POST only, no request headers,
-    # client identifiers or external click IDs anywhere in these events.
-    await _record_growth_best_effort(record_choice_landing, payload, first_party_opt_in=True)
-    await _record_growth_best_effort(record_messenger_choice, payload, platform=platform, first_party_opt_in=True)
-    raise web.HTTPSeeOther(tracked, headers=_growth_redirect_headers())
+    # A reusable public ad identifier is not proof of a visitor's consent.
+    # Issue a short-lived first-party capability only after the explicit POST.
+    try:
+        ticket = await asyncio.to_thread(issue_measurement_ticket, payload, platform=platform)
+    except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
+        ticket = ""
+    if ticket:
+        tracked = build_platform_redirect_target(ticket, platform)
+        if tracked:
+            raise web.HTTPSeeOther(tracked, headers=_growth_redirect_headers())
+    raise web.HTTPSeeOther(target, headers=_growth_redirect_headers())
 
 
 # Backward-compatible private aliases for existing internal callers/tests.

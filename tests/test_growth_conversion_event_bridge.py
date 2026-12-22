@@ -11,6 +11,7 @@ from services import growth_conversion_hub
 from services.growth_conversion_event_bridge_core import map_event_to_conversion
 from services.migrations.growth_conversion_bridge_state_v2 import apply as apply_bridge_state_v2
 from services.migrations.growth_conversion_outbox_v1 import apply as apply_outbox_v1
+from services.migrations.growth_measurement_ticket_v1 import apply as apply_measurement_ticket
 
 
 class _DbCtx:
@@ -54,6 +55,7 @@ def _prepare(path: Path) -> None:
         )
         apply_outbox_v1(conn)
         apply_bridge_state_v2(conn)
+        apply_measurement_ticket(conn)
 
 
 def _insert_event(conn, *, user_id: int, name: str = "", event: str = "", meta=None) -> int:

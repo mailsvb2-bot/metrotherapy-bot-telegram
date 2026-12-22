@@ -338,18 +338,19 @@ async def test_http_handlers_and_growth_redirect(monkeypatch: pytest.MonkeyPatch
         tokens.append(payload)
         return f"https://example/{payload}"
 
-    async def record(*args: Any, **kwargs: Any) -> None:
+    def record(*args: Any, **kwargs: Any) -> str:
         calls.append((args, kwargs))
+        raise AssertionError("GET or HEAD must not issue a measurement ticket")
 
     monkeypatch.setattr(health_server, "build_click_redirect_target", target)
-    monkeypatch.setattr(health_server, "_record_growth_best_effort", record)
+    monkeypatch.setattr(health_server, "issue_measurement_ticket", record)
     for method, payload in (("GET", "ad_47"), ("HEAD", "src_vendor"), ("GET", "gift_abc")):
         request = SimpleNamespace(method=method, match_info={"payload": payload},
                                   headers={"User-Agent": "unused", "Referer": "unused"})
         with pytest.raises(HTTPFound) as redirected:
             await health_server._growth_click_redirect(request)
         assert redirected.value.headers["Referrer-Policy"] == "no-referrer"
-    assert tokens == ["", "", "gift_abc"]
+    assert tokens == ["acq_none", "", "gift_abc"]
     assert calls == []
 
 

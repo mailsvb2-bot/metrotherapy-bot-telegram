@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from core.time_utils import normalize_utc_iso
 from services.db import db
+from services.growth_conversion_event_bridge_core import trusted_start_attribution
 from services.growth_conversion_hub_core import (
     build_dry_run_conversion,
     format_conversion_hub_report,
@@ -81,8 +83,8 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
         INSERT OR IGNORE INTO growth_conversion_outbox(
             conversion_type, source_platform, source_event, external_event_id,
             user_id, amount_minor, currency, attribution_json, payload_json,
-            target_provider, mode, status, dispatch_allowed, idempotency_key, created_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            target_provider, mode, status, dispatch_allowed, idempotency_key, created_at, measurement_scope
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """.strip(),
         (
             item["conversion_type"],
@@ -100,6 +102,7 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
             1 if item["dispatch_allowed"] else 0,
             item["idempotency_key"],
             _conversion_time(item),
+            item["attribution"].get("measurement_scope", ""),
         ),
     )
     inserted = int(getattr(cursor, "rowcount", 0) or 0) > 0
@@ -194,6 +197,49 @@ def _failed_enqueue_result(
     )
 
 
+def _quote_attribution(conn: Any, *, payment_id: str, user_id: int) -> dict[str, Any] | None:
+    """Verified payments use first-party consent before the immutable quote.
+    Legacy payments have no authoritative quote timestamp (return None).
+    A new quote without proof deliberately returns empty attribution.
+    """
+    if not table_exists(conn, "yookassa_checkout_quotes"):
+        return None
+    quote = conn.execute(
+        "SELECT user_id,created_at,source FROM yookassa_checkout_quotes WHERE provider_payment_id=?",
+        (payment_id,),
+    ).fetchone()
+    if quote is None:
+        return None
+    if int(quote[0]) != int(user_id) or not quote[1]:
+        return {}
+    try:
+        issued = datetime.fromisoformat(normalize_utc_iso(quote[1]))
+    except (TypeError, ValueError):
+        return {}
+    latest = conn.execute(
+        """SELECT meta, source, correlation_id, created_at FROM events
+           WHERE user_id=? AND COALESCE(NULLIF(name,''), event,'')='funnel_start_command'
+           AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')<=?
+           AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=?
+           ORDER BY id DESC LIMIT 1""",
+        (user_id, issued.isoformat()[:19], (issued-timedelta(days=30)).isoformat()[:19]),
+    ).fetchone()
+    if latest is None:
+        return {}
+    try:
+        occurred = datetime.fromisoformat(normalize_utc_iso(latest[3]))
+    except (TypeError, ValueError):
+        return {}
+    # SQLite quotes have one-second precision. Never guess whether a same-
+    # second start occurred before checkout, or transfer a later campaign.
+    if not issued-timedelta(days=30) <= occurred < issued:
+        return {}
+    if str(latest[1]) != str(quote[2]):
+        return {}
+    proof = trusted_start_attribution(latest[0], source=latest[1], correlation_id=latest[2])
+    return proof if proof.get("measurement_scope") == "first_party_link_v2" else {}
+
+
 def record_payment_conversion_dry_run_safe(
     *,
     source_platform: str,
@@ -209,18 +255,29 @@ def record_payment_conversion_dry_run_safe(
     """Best-effort payment ingestion that can never fail the payment path."""
 
     try:
-        return enqueue_conversion_dry_run(
-            conversion_type=payment_conversion_type(gift=gift),
-            source_platform=source_platform,
-            source_event=source_event,
-            external_event_id=external_event_id,
-            user_id=user_id,
-            amount_minor=amount_minor,
-            currency=currency,
-            attribution=attribution,
-            payload=payload,
-            target_provider="none",
-        )
+        with db() as conn:
+            ensure_schema(conn)
+            # Provider metadata is not proof of a visitor's consent. Keep
+            # historical labels only for invoices lacking a canonical quote.
+            local = dict(attribution or {})
+            local.pop("measurement_scope", None)
+            if source_platform == "yookassa":
+                proof = _quote_attribution(conn, payment_id=external_event_id, user_id=user_id)
+                if proof is not None:
+                    local = proof
+            return enqueue_conversion_dry_run_tx(
+                conn,
+                conversion_type=payment_conversion_type(gift=gift),
+                source_platform=source_platform,
+                source_event=source_event,
+                external_event_id=external_event_id,
+                user_id=user_id,
+                amount_minor=amount_minor,
+                currency=currency,
+                attribution=local,
+                payload=payload,
+                target_provider="none",
+            )
     except sqlite3.Error as exc:
         return _failed_enqueue_result(
             exc,
@@ -266,7 +323,8 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
             params.append(start[:19])
         count_rows = conn.execute(
             f"""
-            SELECT conversion_type, source_platform, COUNT(*) AS n
+            SELECT conversion_type, source_platform, COUNT(*) AS n,
+                   SUM(CASE WHEN measurement_scope='first_party_link_v2' THEN 1 ELSE 0 END) AS consent_n
             FROM growth_conversion_outbox
             {where}
             GROUP BY conversion_type, source_platform
@@ -275,12 +333,14 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         ).fetchall()
 
     counts: dict[str, int] = {}
+    consent_counts: dict[str, int] = {}
     messenger_counts: dict[str, dict[str, int]] = {}
     for row in count_rows:
         kind = str(row["conversion_type"] if hasattr(row, "keys") else row[0])
         platform = str(row["source_platform"] if hasattr(row, "keys") else row[1])
         count = int((row["n"] if hasattr(row, "keys") else row[2]) or 0)
         counts[kind] = counts.get(kind, 0) + count
+        consent_counts[kind] = consent_counts.get(kind, 0) + int((row["consent_n"] if hasattr(row, "keys") else row[3]) or 0)
         if kind in {"demo_ack", "tariff_open"}:
             messenger = platform if platform in {"telegram", "vk", "max"} else "unknown"
             bucket = messenger_counts.setdefault(messenger, {})
@@ -292,6 +352,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         "dispatch_allowed": False,
         "total": sum(counts.values()),
         "counts": counts,
+        "consent_counts": consent_counts,
         "messenger_counts": messenger_counts,
     }
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 _EVENT_TO_CONVERSION = {
@@ -12,7 +13,7 @@ _EVENT_TO_CONVERSION = {
 # Campaign labels used for internal aggregate analysis. Neither event details,
 # advertising click identifiers nor free-form start payloads belong in the outbox.
 _LOCAL_ATTRIBUTION_KEYS = frozenset({
-    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content",
+    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content", "measurement_scope",
 })
 
 
@@ -35,6 +36,16 @@ def parse_event_meta(value: Any) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def trusted_start_attribution(meta: Any, *, source: Any, correlation_id: Any) -> dict[str, Any]:
+    """Only the canonical one-shot receipt can mark local consent as verified."""
+    data = parse_event_meta(meta)
+    result = {key: value for key, value in data.items() if key in _LOCAL_ATTRIBUTION_KEYS}
+    if (source not in {"telegram", "vk", "max"} or
+        not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str(correlation_id or ""))):
+        result.pop("measurement_scope", None)
+    return result
 
 
 def supported_event_names() -> tuple[str, ...]:
