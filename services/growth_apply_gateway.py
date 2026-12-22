@@ -572,6 +572,9 @@ def preview_ad_preparation(*, actor: int, campaign_id: int) -> dict[str, Any]:
 
 
 def _verified_creative_attachments(account: str, campaign_id: int) -> list[Any]:
+    # Eligibility depends on the entire campaign history, not the last page
+    # of the admin journal. Deleted and later-created ads may leave older
+    # verified image/video bindings in use.
     with db() as conn:
         if not table_exists(conn, "growth_apply_executions"):
             return []
@@ -580,7 +583,7 @@ def _verified_creative_attachments(account: str, campaign_id: int) -> list[Any]:
                JOIN growth_apply_requests r ON r.id=e.request_id
                WHERE e.target_key=? AND e.status='verified' AND r.action_type='creative_attach'
                  AND r.target_platform='yandex_direct' AND r.status='approved'
-               ORDER BY e.finished_at DESC, e.request_id DESC LIMIT 100""",
+               ORDER BY e.finished_at DESC, e.request_id DESC""",
             (f"yandex_direct:{account}:{campaign_id}",),
         ).fetchall()
 
@@ -725,15 +728,17 @@ def _check_image_reference_price(
 ) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked
 
-    known_priced_image = False
+    known_priced_image = matched = False
     for image_ad, verified_hash, reference in images:
         if image_ad != ad_id:
             continue
         if verified_hash == image_hash:
+            # Identical provider image bytes retain their original price
+            # binding even if later reattached without studio metadata.
             _require_current_render_price(reference)
-            return
+            matched = True
         known_priced_image |= _requires_image_price_proof(reference)
-    if known_priced_image:
+    if known_priced_image and not matched:
         raise CampaignBlocked("Макет изменён вне согласованной заявки. Подготовьте новый черновик.")
 
 

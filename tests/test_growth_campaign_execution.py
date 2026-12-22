@@ -2689,7 +2689,8 @@ async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_na
 @pytest.mark.asyncio
 @pytest.mark.parametrize("price_change", [
     "none", "approval", "moderation", "moderation_replaced", "moderation_removed",
-    "resume_current", "resume_changed", "resume_replaced",
+    "resume_current", "resume_changed", "resume_replaced", "moderation_aged", "resume_aged", "moderation_reused", "resume_reused",
+    "resume_current_aged", "resume_current_reused",
 ])
 async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
     test_provider, monkeypatch, tmp_path, price_change,
@@ -2819,6 +2820,34 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
 
     result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
     assert result["status"] == "verified" and writes == ["add", "update"]
+    if price_change.endswith(("_aged", "_reused")):
+        # The approved journal can outlive deleted drafts. Neither 100 newer
+        # attachments nor reattaching identical image bytes without a price
+        # reference may erase an existing binding for the advertised image.
+        import json
+
+        with gateway.db() as conn:
+            stamp = gateway._utc_now().isoformat()
+            reused = price_change.endswith("_reused")
+            for i in range(1 if reused else 100):
+                request_key = f"fixture-existing-creative-{i}"
+                row = conn.execute(
+                    """INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,
+                        payload_json,policy_json,status,requested_by,requested_at)
+                        VALUES (?, 'creative_attach', 'yandex_direct', '765', '{}', '{}', 'approved', 1, ?)
+                        RETURNING id""", (request_key, stamp),
+                ).fetchone()
+                conn.execute(
+                    """INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,
+                        claimed_at,finished_at) VALUES (?,1,'yandex_direct:test-agency:765','verified',?,?,?)""",
+                    (row["id"], json.dumps({"campaign_id": 765, "ad_id": 27 if reused else 1000 + i,
+                                           "image_hash": "preview-copy" if reused else f"other-{i}"}), stamp, stamp),
+                )
+    if price_change in ("moderation_aged", "moderation_reused"):
+        edit_tariff()
+        with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
+            gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        assert writes == ["add", "update"]
     if price_change in ("moderation_replaced", "moderation_removed"):
         # A priced studio asset was verified, then replaced outside the
         # Gateway before a new moderation review. The visible draft cannot
@@ -2850,12 +2879,12 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
             action="campaign_resume", campaign_id=765, actor=1,
             previous_weekly_minor=50000, weekly_budget_minor=50000, reviewed_control=candidate,
         ))
-        if price_change == "resume_changed":
+        if price_change in ("resume_changed", "resume_aged", "resume_reused"):
             edit_tariff()
         elif price_change == "resume_replaced":
             responsive["AdImages"] = {"Items": [{"ImageHash": "unverified-price-pack"}]}
         outcome = gateway.execute_campaign_change(request_id=resume["id"], actor=1)
-        if price_change == "resume_current":
+        if price_change in ("resume_current", "resume_current_aged", "resume_current_reused"):
             assert outcome["status"] == "verified" and writes == ["add", "update", "resume"]
         else:
             assert outcome["status"] == "blocked" and writes == ["add", "update"] and campaign["State"] == "SUSPENDED"
