@@ -3227,3 +3227,296 @@ def test_monthly_guard_rounds_each_campaign_before_summing_gross_weeks(test_prov
     result = gateway.execute_campaign_change(request_id=intent["id"], actor=1)
     assert result["status"] == expected
     assert calls == (["get", "resume", "get"] if expected == "verified" else ["get"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [
+    "ready", "pending_then_ready", "error", "lost_id", "lost_status", "stale_claim",
+    "new_price_before_upload", "new_price_after_upload", "changed_asset", "revoked",
+])
+async def test_studio_video_upload_and_attachment_use_one_guarded_gateway(
+    test_provider, monkeypatch, tmp_path, kind,
+):
+    import base64
+    import io
+    import json
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import Chat, Message
+
+    from handlers import admin_inline, admin_visual_creatives as form
+    from services import visual_creative_gateway as visual
+    from services.practice_package_prices import change_price, current_price
+    from services.visual_creative_render_gateway import VisualRenderAsset, VisualRenderPack
+
+    campaign, _ = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Видео студии")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICE_PRACTICE_START_7", "1500")
+    monkeypatch.setenv("VISUAL_GATEWAY_URL", "https://visual.example.test")
+    monkeypatch.setenv("VISUAL_CREATIVE_OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(visual, "_headers", lambda **_: {})
+    monkeypatch.setattr(form, "_can_use_visual_creatives", lambda uid: uid == 1)
+
+    preview = (Path(__file__).parent / "fixtures/creative_video/direct-ready-1080x1920.mp4").read_bytes()
+    digest = sha256(preview).hexdigest()
+    asset = VisualRenderAsset("story", "video", 1080, 1920, "video/mp4", digest, True, {})
+    pack = VisualRenderPack("video-pack", "staff:1", "video-source", "succeeded", "", (asset,))
+    content = [preview]
+
+    class VideoResponse(io.BytesIO):
+        headers = {"Content-Type": "video/mp4"}
+
+    def fetch_preview(request, **_):
+        assert request.full_url.endswith("/v1/creative/render-packs/video-pack/content/story?scope_id=staff%3A1")
+        return VideoResponse(content[0])
+
+    monkeypatch.setattr(visual, "_open_gateway_response", fetch_preview)
+    package = "practice_start_7"
+    pricing = current_price(package)
+    variant = SimpleNamespace(concept=f"Абонемент [[price:{package}:rub]]", generation_id="generation-1",
+                              composition={"body": f"Абонемент {pricing.rub} ₽"})
+    status = ["CONVERTING" if kind in {"pending_then_ready", "stale_claim"} else "ERROR" if kind == "error" else "READY"]
+    mutations = []
+    video_state_reads = []
+    original = direct.requests.post
+    responsive = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+                  "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+
+    def provider(url, *, json, **kwargs):
+        op = json["method"]
+        surface = url.rsplit("/", 1)[-1]
+        if op != "get":
+            mutations.append(f"{op}:{surface}")
+        if surface == "campaigns":
+            if json["params"].get("FieldNames") == ["Id", "Name"]:
+                data = {"Campaigns": [campaign]}
+            else:
+                return original(url, json=json, **kwargs)
+        elif surface == "advideos" and op == "add":
+            item, = json["params"]["AdVideos"]
+            assert base64.b64decode(item["VideoData"]) == preview
+            assert item["Name"] == f"metro-{digest[:24]}.mp4"
+            # Claim must already exist before upload.
+            with gateway.db() as conn:
+                row = conn.execute("SELECT status FROM growth_apply_executions").fetchone()
+                assert row["status"] == "claimed"
+            if kind == "lost_id":
+                raise requests.Timeout("mock upload accepted, ID response lost")
+            data = {"AddResults": [{"Id": "studio-video-1"}]}
+        elif surface == "advideos":
+            assert op == "get" and json["params"]["SelectionCriteria"]["Ids"] == ["studio-video-1"]
+            video_state_reads.append(status[0])
+            # The known provider ID is journaled before the first readback.
+            with gateway.db() as conn:
+                record = conn.execute("SELECT evidence_json FROM growth_apply_executions ORDER BY request_id LIMIT 1").fetchone()
+                assert "studio-video-1" in record["evidence_json"]
+            if kind == "lost_status" and len(video_state_reads) == 1:
+                raise requests.Timeout("mock status unavailable")
+            data = {"AdVideos": [{"Id": "studio-video-1", "Status": status[0]}]}
+        elif surface == "creatives":
+            assert op == "add" and json["params"] == {"Creatives": [{"VideoExtensionCreative": {"VideoId": "studio-video-1"}}]}
+            data = {"AddResults": [{"Id": 311}]}
+        elif surface == "ads" and op == "update":
+            assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"VideoExtensionIds": {"Items": [311]}}}]}
+            responsive["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
+            data = {"UpdateResults": [{"Id": 27}]}
+        else:
+            assert op == "get" and surface == "ads"
+            data = {"Ads": [{"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+                              "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": responsive}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    edit, sent, alert = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={form.VISUAL_CREATIVE_PERMISSION, gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = Chat(id=1, type="private")
+    user = SimpleNamespace(id=1)
+    message = SimpleNamespace(chat=chat, from_user=user, answer_video=AsyncMock(), answer=sent, message_id=6)
+    cb = SimpleNamespace(from_user=user, message=Message(message_id=7, chat=chat, date=datetime.now(UTC)))
+
+    async def click(mock, label):
+        cb.data = next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in row if b.text.startswith(label))
+        await admin_inline.admin_gate(cb, state)
+
+    await form._send_render_pack(message, pack, variant_id="test", state=state, variant=variant)
+    assert message.answer_video.await_count == 1
+    await click(sent, "Выбрать черновик")
+    await click(edit, "Видео студии")
+    await click(edit, "Подать заявку")
+    row, = gateway.apply_gateway_snapshot()["latest"]
+    assert row["action_type"] == "creative_upload_video" and row["status"] == "pending_review"
+    assert mutations == []
+    request = _approve(row)
+    data = json.loads(request["payload_json"])
+    assert data["creative_sha256"] == digest and data["rendered_video"]["sha256"] == digest
+
+    def change_tariff():
+        assert change_price(package, expected=pricing, rub=pricing.rub + 100, xtr=1500, changed_by=1)
+
+    if kind == "new_price_before_upload":
+        change_tariff()
+        with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        assert not mutations
+        return
+    if kind == "changed_asset":
+        content[0] = preview + b"changed"
+    if kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        with pytest.raises(PermissionError):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        assert not mutations
+        return
+
+    result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+    if kind == "changed_asset":
+        assert result["status"] == "blocked" and not mutations
+        return
+    assert mutations == ["add:advideos"] and responsive["VideoExtensions"] is None
+    if kind == "lost_id":
+        assert result["status"] == "unknown"
+        assert not gateway.apply_gateway_snapshot()["latest"][0]["video_upload_reconciliation"]
+        with pytest.raises(direct.CampaignBlocked, match="ручная сверка"):
+            gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+        with pytest.raises(direct.CampaignBlocked, match="Повтора"):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        return
+    if kind == "error":
+        assert result["status"] == "blocked" and result["video_upload_status"] == "ERROR"
+        assert gateway.video_catalog(actor=1, campaign_id=765) == []
+        return
+    if kind in {"pending_then_ready", "lost_status", "stale_claim"}:
+        assert result["status"] == "unknown"
+        if kind == "stale_claim":
+            # Simulate a process termination after its durable ID write.
+            with gateway.db() as conn:
+                conn.execute("UPDATE growth_apply_executions SET status='claimed',finished_at=NULL,claimed_at=?",
+                             ((datetime.now(UTC) - timedelta(minutes=6)).isoformat(),))
+        assert gateway.apply_gateway_snapshot()["latest"][0]["video_upload_reconciliation"]
+        status[0] = "READY"
+        assert gateway.reconcile_campaign_change(request_id=request["id"], actor=1)["video_uploaded"] is True
+    else:
+        assert result["status"] == "verified" and result["video_uploaded"] is True
+    assert mutations == ["add:advideos"]
+    if kind == "new_price_after_upload":
+        change_tariff()
+        assert gateway.video_catalog(actor=1, campaign_id=765) == []
+        with pytest.raises(direct.CampaignBlocked, match="Тариф изменился"):
+            gateway.create_campaign_change(action="creative_attach", actor=1, campaign_id=765, ad_id=27, video_id="studio-video-1")
+        assert gateway.campaign_tariff_review(actor=1, offset=0)[0][0]["stale_video"] == 1
+        assert mutations == ["add:advideos"]
+        return
+    # The second action independently verifies and attaches the uploaded ID.
+    assert gateway.video_catalog(actor=1, campaign_id=765) == [("studio-video-1", f"Видео студии · заявка #{request['id']}")]
+    attach = gateway.create_campaign_change(action="creative_attach", actor=1, campaign_id=765, ad_id=27, video_id="studio-video-1")
+    assert mutations == ["add:advideos"]
+    proof = json.loads(_approve(attach)["payload_json"])
+    assert proof["uploaded_video_request_id"] == request["id"] and proof["creative_sha256"] == digest
+    attached = gateway.execute_campaign_change(request_id=attach["id"], actor=1)
+    assert attached["status"] == "verified" and attached["video_attached"] is True
+    assert mutations == ["add:advideos", "add:creatives", "update:ads"]
+    assert campaign["State"] == "OFF" and campaign["Status"] == "DRAFT"
+
+
+def test_video_probe_rejects_missing_or_invalid_media(tmp_path, monkeypatch):
+    from services import metrotherapy_visual_creatives as studio
+
+    source = Path(__file__).parent / "fixtures/creative_video/direct-ready-1080x1920.mp4"
+    assert studio._validated_ad_video(source) == source.read_bytes()
+    corrupt = tmp_path / "fake.mp4"
+    corrupt.write_bytes(b"not video")
+    with pytest.raises(ValueError, match="MP4"):
+        studio._validated_ad_video(corrupt)
+    monkeypatch.setattr(studio.shutil, "which", lambda _: None)
+    with pytest.raises(ValueError, match="ffprobe"):
+        studio._validated_ad_video(source)
+
+
+@pytest.mark.parametrize("case", ["oversize_probe", "not_tracks", "bad_duration", "wrong_codec", "tiny_frame", "squareish_frame", "slow_frame", "bad_audio", "zero_rate", "empty_file", "missing_file", "changed_after_probe", "removed_after_probe", "valid_audio"])
+def test_video_probe_rejects_unusable_provider_tracks(case, tmp_path, monkeypatch):
+    import json
+    from services import metrotherapy_visual_creatives as studio
+
+    video = {"codec_type": "video", "codec_name": "h264", "width": 1080, "height": 1920, "avg_frame_rate": "25/1"}
+    audio = {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2, "bit_rate": "64000"}
+    metadata = {"streams": [video], "format": {"duration": "6", "format_name": "mov,mp4,m4a"}}
+    path = tmp_path / "preview.mp4"
+    path.write_bytes(b"mock media bytes")
+    if case == "not_tracks":
+        metadata["streams"] = {"bad": video}
+    elif case == "bad_duration":
+        metadata["format"]["duration"] = "nan"
+    elif case == "wrong_codec":
+        video["codec_name"] = "vp9"
+    elif case == "tiny_frame":
+        video["width"] = 100
+    elif case == "squareish_frame":
+        video["width"] = 1800
+    elif case == "slow_frame":
+        video["avg_frame_rate"] = "10/1"
+    elif case == "zero_rate":
+        video["avg_frame_rate"] = "1/0"
+    elif case in {"bad_audio", "valid_audio"}:
+        metadata["streams"].append(audio)
+        if case == "bad_audio":
+            audio["channels"] = 1
+    elif case == "empty_file":
+        path.write_bytes(b"")
+    elif case == "missing_file":
+        path.unlink()
+
+    def probe(*args, **kwargs):
+        assert kwargs["timeout"] == 15 and kwargs["check"] is True
+        if case == "changed_after_probe":
+            path.write_bytes(b"")
+        elif case == "removed_after_probe":
+            path.unlink()
+        return SimpleNamespace(stdout=b"x" * 65537 if case == "oversize_probe" else json.dumps(metadata).encode())
+
+    monkeypatch.setattr(studio.shutil, "which", lambda _: "/usr/bin/ffprobe")
+    monkeypatch.setattr(studio.subprocess, "run", probe)
+    if case == "valid_audio":
+        assert studio._validated_ad_video(path) == b"mock media bytes"
+    else:
+        with pytest.raises(ValueError):
+            studio._validated_ad_video(path)
+
+
+@pytest.mark.parametrize("case", ["unready", "unavailable", "image", "success", "wrong_job", "wrong_mime"])
+def test_original_video_upload_source_checks_staff_scope_and_cleans_temp_file(case, tmp_path, monkeypatch):
+    from services import metrotherapy_visual_creatives as studio
+    from services.visual_creative_gateway import VisualCreativeGatewayError
+
+    source = Path(__file__).parent / "fixtures/creative_video/direct-ready-1080x1920.mp4"
+    path = tmp_path / "download.mp4"
+    path.write_bytes(source.read_bytes())
+    def poll(**kwargs):
+        assert kwargs == {"job_id": "studio_job", "scope_id": "staff:17"}
+        if case == "unavailable":
+            raise VisualCreativeGatewayError("not found")
+        return SimpleNamespace(kind="image" if case == "image" else "video", status="queued" if case == "unready" else "succeeded", asset_ready=case != "unready")
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", poll)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", lambda _: path)
+    if case == "success":
+        assert studio.read_metrotherapy_ad_video(job_id="studio_job", staff_id=17) == source.read_bytes()
+        assert not path.exists()
+    else:
+        if case == "wrong_mime":
+            monkeypatch.setattr(studio, "require_current_image_price", lambda *a, **k: None)
+        with pytest.raises(ValueError):
+            studio.read_metrotherapy_ad_video(job_id="../wrong" if case == "wrong_job" else "studio_job", staff_id=17,
+                                             rendered_video={"mime_type": "image/jpeg"} if case == "wrong_mime" else None)
+        assert path.exists()

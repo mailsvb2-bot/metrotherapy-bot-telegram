@@ -88,14 +88,14 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             await safe_edit(cb, "Выберите кампанию с одним черновиком объявления.", reply_markup=_markup(rows))
         elif action == "pick":
             draft = await asyncio.to_thread(preview_video_attachment, actor=ctx.uid, campaign_id=bounded_int(value))
-            catalog = await asyncio.to_thread(video_catalog, actor=ctx.uid)
+            catalog = await asyncio.to_thread(video_catalog, actor=ctx.uid, campaign_id=draft["campaign_id"])
             token = token_hex(8)
             flow = {"token": token, "expires": time() + 300, "draft": draft, "catalog": catalog}
             await state.set_state(_STATE)
             await state.update_data({_KEY: flow})
             rows = [[_button(label, f"use:{i}:{token}")] for i, (_, label) in enumerate(catalog)]
             rows.append([_button("Ввести ID видео", f"id:{token}")])
-            await safe_edit(cb, "Выберите готовое видео из настроенного списка или вставьте его ID из Директа.",
+            await safe_edit(cb, "Выберите готовое видео студии или кабинета из списка либо вставьте ID из Директа.",
                             reply_markup=_markup(rows, token))
         else:
             flow = await _flow(state)
@@ -118,7 +118,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
                 await safe_edit(cb, text, reply_markup=keyboard)
             elif action == "send" and flow.get("video_id"):
                 if flow.get("from_catalog") and (flow["video_id"], flow["label"]) not in await asyncio.to_thread(
-                    video_catalog, actor=ctx.uid,
+                    video_catalog, actor=ctx.uid, campaign_id=flow["draft"]["campaign_id"],
                 ):
                     raise ValueError("Список видео изменился. Снова откройте форму.")
                 draft = flow["draft"]

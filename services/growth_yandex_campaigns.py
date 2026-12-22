@@ -884,12 +884,69 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ не подтвердил номер созданного объекта.")
         return value
 
-    def require_ready_video(self, video_id: str) -> None:
+    def read_video_status(self, video_id: str) -> str:
+        video_id = normalized_video_id(video_id)
         row = self._one_provider_row(self._call("get", {
             "SelectionCriteria": {"Ids": [video_id]}, "FieldNames": ["Id", "Status"], "Page": {"Limit": 1},
         }, endpoint=_VIDEOS_ENDPOINT), "AdVideos")
-        if row.get("Id") != video_id or row.get("Status") != "READY":
+        status = row.get("Status")
+        if row.get("Id") != video_id or status not in {"READY", "ERROR", "CONVERTING", "NEW"}:
             raise CampaignBlocked("Директ не подтвердил готовность этого видео в кабинете.")
+        return str(status)
+
+    def require_ready_video(self, video_id: str) -> None:
+        if self.read_video_status(video_id) != "READY":
+            raise CampaignBlocked("Директ не подтвердил готовность этого видео в кабинете.")
+
+    def upload_draft_video(
+        self, campaign_id: int, ad_id: int, video: bytes, *, authorize: Callable[[], None],
+        record_upload: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        """Upload only. A later, separate approved attachment may use its ID."""
+        from services.metrotherapy_visual_creatives import DIRECT_VIDEO_MAX_BYTES
+
+        if not video or len(video) > DIRECT_VIDEO_MAX_BYTES:
+            raise CampaignBlocked("Видео превышает допустимый размер.")
+        self._read_video_draft(campaign_id, ad_id, [])
+        identity = sha256(video).hexdigest()
+        authorize()
+        # Official AdVideos.add accepts exactly one base64 binary with Name.
+        result = self._one_provider_row(self._call("add", {"AdVideos": [{
+            "VideoData": base64.b64encode(video).decode("ascii"),
+            "Name": f"metro-{identity[:24]}.mp4",
+        }]}, endpoint=_VIDEOS_ENDPOINT), "AddResults")
+        if result.get("Errors") and not result.get("Id"):
+            raise CampaignBlocked("Директ отклонил загрузку видео.")
+        try:
+            video_id = normalized_video_id(result.get("Id"))
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Директ не подтвердил ID загруженного видео. Повтора не будет.") from exc
+        if result.get("Errors"):
+            raise CampaignUnconfirmed("Директ вернул противоречивый результат загрузки. Повтора не будет.")
+        observation = {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
+                       "creative_sha256": identity, "video_upload": True}
+        # Record the actual returned ID before another network operation.
+        # If interrupted, the same claim can only be read back, never repeated.
+        try:
+            record_upload(observation)
+            return self.reconcile_uploaded_video(campaign_id, ad_id, video_id, identity)
+        except CampaignReadbackUnconfirmed:
+            raise
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            raise CampaignReadbackUnconfirmed(
+                "Видео поставлено в очередь Директа; проверьте его состояние. Повторной загрузки не будет.",
+                **observation,
+            ) from exc
+
+    def reconcile_uploaded_video(self, campaign_id: int, ad_id: int, video_id: str, identity: str) -> dict[str, Any]:
+        self.require_target(campaign_id)
+        status = self.read_video_status(video_id)
+        observation = {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
+                       "creative_sha256": identity, "video_upload_status": status, "video_upload": True}
+        if status in {"NEW", "CONVERTING"}:
+            raise CampaignReadbackUnconfirmed("Видео ещё обрабатывается Директом. Повторной загрузки не будет.",
+                                              **observation)
+        return {**observation, "video_uploaded": status == "READY", "observed_only": True}
 
     @staticmethod
     def _video_extensions(creative: Any) -> list[int]:

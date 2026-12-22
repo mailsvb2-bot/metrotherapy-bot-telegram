@@ -26,7 +26,7 @@ from services.admin import (
 from services.admin_permissions import VISUAL_CREATIVE_PERMISSION
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable, create_campaign_change, list_creative_attachment_campaigns,
-    preview_image_attachment, require_campaign_operator,
+    preview_image_attachment, preview_video_attachment, require_campaign_operator,
 )
 from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
@@ -165,14 +165,17 @@ def _image_button(label: str, action: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=label, callback_data=_DIRECT_IMAGE_PREFIX + action)
 
 
-def _image_digest(path: Path) -> str | None:
+def _asset_digest(path: Path, *, kind: str) -> str | None:
+    from services.metrotherapy_visual_creatives import DIRECT_VIDEO_MAX_BYTES
+    limit = DIRECT_VIDEO_MAX_BYTES if kind == "video" else 6 * 1024 * 1024
     with path.open("rb") as stream:
-        image = stream.read(6 * 1024 * 1024 + 1)
-    return hashlib.sha256(image).hexdigest() if 0 < len(image) <= 6 * 1024 * 1024 else None
+        asset = stream.read(limit + 1)
+    return hashlib.sha256(asset).hexdigest() if 0 < len(asset) <= limit else None
 
 
-async def _offer_direct_image(
-    message: Message, state: FSMContext, job_id: str, path: Path, *, rendered_image: dict[str, Any] | None = None,
+async def _offer_direct_asset(
+    message: Message, state: FSMContext, job_id: str, path: Path, *, kind: str = "image",
+    rendered_image: dict[str, Any] | None = None, rendered_video: dict[str, Any] | None = None,
 ) -> None:
     uid = _uid(message)
     if uid is None or message.chat.type != "private" or not _JOB_ID_RE.fullmatch(job_id):
@@ -180,8 +183,8 @@ async def _offer_direct_image(
     if await state.get_state() is not None:
         return
     try:
-        await asyncio.to_thread(require_campaign_operator, uid, "creative_attach")
-        digest = await asyncio.to_thread(_image_digest, path)
+        await asyncio.to_thread(require_campaign_operator, uid, "creative_upload_video" if kind == "video" else "creative_attach")
+        digest = await asyncio.to_thread(_asset_digest, path, kind=kind)
     except (PermissionError, OSError):
         return
     if not digest or await state.get_state() is not None:
@@ -189,9 +192,10 @@ async def _offer_direct_image(
     token = token_hex(6)
     await state.update_data({_DIRECT_IMAGE_KEY: {
         "token": token, "actor": uid, "chat": _chat_id(message), "expires": time() + 300,
-        "job": job_id, "digest": digest, "rendered_image": rendered_image,
+        "job": job_id, "digest": digest, "kind": kind, "rendered_image": rendered_image, "rendered_video": rendered_video,
     }})
-    prompt = ("Этот готовый макет можно добавить к выключенному черновику Директа."
+    prompt = ("Это видео можно согласовать для загрузки в Директ. Прикрепление к черновику — отдельная заявка."
+              if kind == "video" else "Этот готовый макет можно добавить к выключенному черновику Директа."
               if rendered_image is not None else "Изображение можно добавить к выключенному черновику Директа.")
     await message.answer(prompt,
                          reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -203,7 +207,7 @@ async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: Admin
     try:
         message = cb.message
         if not isinstance(message, Message) or message.chat.type != "private":
-            raise ValueError("Заявка на изображение доступна только в личном чате.")
+            raise ValueError("Заявка на креатив доступна только в личном чате.")
         if not await asyncio.to_thread(_can_use_visual_creatives, ctx.uid):
             raise PermissionError("Нет доступа к студии изображений.")
         await asyncio.to_thread(require_campaign_operator, ctx.uid, "creative_attach")
@@ -214,6 +218,7 @@ async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: Admin
                 or flow["actor"] != ctx.uid or flow["chat"] != message.chat.id
                 or current_state is not None):
             raise ValueError("Форма устарела. Снова откройте готовое изображение.")
+        video = flow.get("kind") == "video"
         rows: list[list[InlineKeyboardButton]] = []
         if action == "list" and value.isascii() and value.isdigit() and len(value) <= 4:
             offset = int(value)
@@ -230,13 +235,14 @@ async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: Admin
                 rows.append(nav)
             await state.update_data({_DIRECT_IMAGE_KEY: {**flow, "token": next_token, "draft": None,
                                                           "choices": [cid for cid, _ in choices]}})
-            text = "Выберите кампанию. Принимаются только выключенные черновики без изображения."
+            text = ("Выберите выключенный черновик без видео." if video else
+                    "Выберите кампанию. Принимаются только выключенные черновики без изображения.")
             token = next_token
         elif action == "pick":
             cid = bounded_int(value)
             if cid not in flow.get("choices", ()):
                 raise ValueError("Сначала выберите кампанию из списка.")
-            draft = await asyncio.to_thread(preview_image_attachment, actor=ctx.uid, campaign_id=cid)
+            draft = await asyncio.to_thread(preview_video_attachment if video else preview_image_attachment, actor=ctx.uid, campaign_id=cid)
             if await state.get_state() is not None or (await state.get_data()).get(_DIRECT_IMAGE_KEY) != flow:
                 raise ValueError("Форма уже изменилась. Снова откройте готовое изображение.")
             next_token = token_hex(6)
@@ -244,19 +250,25 @@ async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: Admin
             rows = [[_image_button("Подать заявку", f"{next_token}:send:")]]
             text = (f"Кампания: {escape(draft['campaign_name'] or 'Без названия')} · #{cid}\n"
                     f"Черновик объявления #{draft['ad_id']}.\n"
-                    "Выбранное изображение будет прикреплено только после согласования и отдельного исполнения.")
+                    + ("Загрузка видео в кабинет потребует согласования и отдельного исполнения. "
+                       "После обработки видеоролика создайте отдельную заявку на прикрепление."
+                       if video else "Выбранное изображение будет прикреплено только после согласования и отдельного исполнения."))
             token = next_token
         elif action == "send" and flow.get("draft"):
             draft = flow["draft"]
+            reference_key = "rendered_video" if video else "rendered_image"
+            review_key = "reviewed_video" if video else "reviewed_image"
+            source = {reference_key: flow[reference_key]} if flow.get(reference_key) is not None else {}
             row = await asyncio.to_thread(
-                create_campaign_change, action="creative_attach", actor=ctx.uid, campaign_id=draft["campaign_id"],
+                create_campaign_change, action="creative_upload_video" if video else "creative_attach",
+                actor=ctx.uid, campaign_id=draft["campaign_id"],
                 ad_id=draft["ad_id"], creative_job_id=flow["job"],
-                reviewed_image={**draft, "creative_sha256": flow["digest"]}, submission_id=f"ui-image:{token}",
-                **({"rendered_image": flow["rendered_image"]} if flow.get("rendered_image") is not None else {}),
+                submission_id=f"ui-{'video-upload' if video else 'image'}:{token}",
+                **{review_key: {**draft, "creative_sha256": flow["digest"]}}, **source,
             )
             if (await state.get_data()).get(_DIRECT_IMAGE_KEY) == flow:
                 await state.update_data({_DIRECT_IMAGE_KEY: None})
-            text = f"Заявка #{row['id']} передана на согласование. Изображение не отправлено в Директ."
+            text = f"Заявка #{row['id']} передана на согласование. " + ("Видео не загружено в Директ." if video else "Изображение не отправлено в Директ.")
             token = ""
         elif action == "cancel":
             await state.update_data({_DIRECT_IMAGE_KEY: None})
@@ -291,10 +303,12 @@ async def _send_job(message: Message, job, state: FSMContext | None = None) -> N
         try:
             if job.kind == "video":
                 await message.answer_video(FSInputFile(path), caption=caption)
+                if state is not None:
+                    await _offer_direct_asset(message, state, job.id, path, kind="video")
             else:
                 await message.answer_photo(FSInputFile(path), caption=caption)
                 if state is not None:
-                    await _offer_direct_image(message, state, job.id, path)
+                    await _offer_direct_asset(message, state, job.id, path)
         finally:
             await asyncio.to_thread(_remove_local_materialization, path)
         return
@@ -334,16 +348,21 @@ async def _send_render_pack(
     try:
         caption = f"Creative Studio · {selected} · {variant_id}"
         asset = ready[selected]
-        if str(getattr(asset, "kind", "")) == "video":
+        video = str(getattr(asset, "kind", "")) == "video"
+        if video:
             await message.answer_video(FSInputFile(path), caption=caption)
         else:
             await message.answer_photo(FSInputFile(path), caption=caption)
-            if state is not None and variant is not None and _can_use_visual_creatives(_uid(message) or 0):
-                body = variant.composition.get("body")
-                await _offer_direct_image(message, state, pack.source_job_id, path, rendered_image={
-                    "pack_id": pack.id, "format_id": selected, "mime_type": asset.mime_type, "sha256": asset.sha256,
-                    **({"price": {"concept": variant.concept, "body": body}} if variant.generation_id is not None else {}),
-                })
+        if state is not None and variant is not None and _can_use_visual_creatives(_uid(message) or 0):
+            body = variant.composition.get("body")
+            reference = {
+                "pack_id": pack.id, "format_id": selected, "mime_type": asset.mime_type, "sha256": asset.sha256,
+                **({"price": {"concept": variant.concept, "body": body}} if variant.generation_id is not None else {}),
+            }
+            if video:
+                await _offer_direct_asset(message, state, pack.source_job_id, path, kind="video", rendered_video=reference)
+            else:
+                await _offer_direct_asset(message, state, pack.source_job_id, path, rendered_image=reference)
     finally:
         await asyncio.to_thread(_remove_local_materialization, path)
 
