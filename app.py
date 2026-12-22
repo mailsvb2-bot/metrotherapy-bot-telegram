@@ -119,6 +119,7 @@ from runtime.health_server import start_health_runtime
 from services.messenger.setup import build_setup_status
 
 from core.startup_checks import run_startup_checks
+from core.candidate_access import exclusive_candidate_enabled, validate_exclusive_startup
 
 from core.middlewares import (
     SoftRateLimitMiddleware,
@@ -183,15 +184,16 @@ async def create_application():
         try:
             start_db_writer()
             db_writer_started = True
-            start_scheduler(bot)
-            scheduler_started = True
+            if not exclusive_candidate_enabled():
+                start_scheduler(bot)
+                scheduler_started = True
             try:
                 webhook_runtime = await start_messenger_webhook_runtime(bot=bot, dispatcher=dp)
             except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):  # validator: allow-wide-except
                 webhook_runtime = None
                 selected_transport = telegram_transport()
                 log.exception('Messenger/Telegram webhook runtime failed to start')
-                if selected_transport == 'webhook' or production:
+                if selected_transport == 'webhook' or production or exclusive_candidate_enabled():
                     raise
                 log.warning('Continuing without optional messenger webhook runtime in non-prod polling mode')
 
@@ -201,6 +203,8 @@ async def create_application():
                 health_runtime = None
                 log.exception('Health runtime failed to start')
                 if production:
+                    raise
+                if exclusive_candidate_enabled():
                     raise
                 log.warning('Continuing without health endpoint in non-prod mode')
 
@@ -272,6 +276,7 @@ async def create_application():
             )
         )
 
+    validate_exclusive_startup()
     token = (settings.BOT_TOKEN or "").strip()
     if not token:
         raise SystemExit("BOT_TOKEN is empty. Put it into .env (see .env.example)")

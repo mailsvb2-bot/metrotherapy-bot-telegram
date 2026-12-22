@@ -60,3 +60,44 @@ python scripts/mobile_live_journey.py --target android-phone
 Each messenger receives a fresh, random `/start release_probe_<nonce>` before and after the normal journey. Only the opted-in, allowlisted stage actor gets a response containing that nonce and the server's own immutable boot SHA. This exercises the actual messenger ingress and outgoing reply path, not just HTTP health. It rejects a stale message, a wrong/missing SHA, a test chat hitting production, partial audio mode, or a custom command driver masquerading as an Appium client. The ordinary `/start`, public navigation, PRE, new audio attachment, observed playback progress, confirmation and POST journey remains the same. A stage proof does not claim audible speaker output (the operator may listen separately) or cover payments.
 
 Record the actual material SHA, device OS/form factor, test time, all three chat proofs before/after, full journey results, and protected ready/health identity. Keep missing devices explicit. Do not turn a partial manual run into a synthetic green GitHub check. Only the existing acceptance policy can authorize production promotion.
+
+## 3. Explicit same-bot maintenance trial (when separate test bots do not exist)
+
+Independent stage above remains the default. Reuse of the existing provider
+identities is a distinct, explicitly authorized **temporary** test, never a
+release or a bypass of the six mandatory device checks. First obtain the
+owner's approval for the maintenance window and restore. Check for other
+active accounts. Do not copy production data or commercial credentials.
+
+Use `python -m scripts.prepare_exclusive_candidate` from the exact immutable
+candidate with a private isolated PostgreSQL URL file and private VK
+confirmation value file, the running production PID, candidate root, and a
+new private output environment file. Its read-only production check identifies
+exactly one verified linked administrator across Telegram, VK and MAX and
+refuses another active account during the last 24 hours. The existing
+`check_candidate_isolation` script accepts identical channel identities only
+with explicit `--exclusive-reuse`, separate database/login and state, matching
+callback URL and port, distinct diagnostics port, and commercial actions
+disabled. Ordinary isolation validation rejects reuse.
+
+Use an unprivileged stage service, separate PostgreSQL cluster/role/data,
+and schedule an independent root-owned rollback before stopping the
+production unit. Verify the stopped service's exact PID no longer exists,
+and enforce systemd service conflicts. Only then create a root-owned,
+non-writable-by-stage lease under the candidate guard directory:
+`{"mode":"exclusive-candidate","sha":"<exact material SHA>","issued_at":<epoch seconds>,"expires_at":<epoch seconds>,"retired_pid":<original PID>}`.
+The lease expires within 30 minutes. Stage startup and provider ingress
+require it; no current release symlink is changed. The stage listener reuses
+the existing callback port only during the approved pause and refuses
+payment webhooks with retry status. Growth landing and privacy-export routes,
+scheduler and commercial actions are off.
+
+The Telegram API owner checks an entire getUpdates batch before returning it
+to the polling dispatcher. If any update is not from the one designated
+private actor, that batch is refused without advancing the polling offset.
+VK and MAX undesignated callbacks receive retry status before acknowledgement
+or durable intake. All outgoing user-targeted messenger calls are restricted
+to that actor. Stop stage promptly if a foreign update is queued or the lease
+expires. Restore production and verify its original SHA and health. Do not
+drop pending updates, alter production callback registration permanently, or
+assert the live device matrix passed on the strength of a partial trial.

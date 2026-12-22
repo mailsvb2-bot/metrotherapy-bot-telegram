@@ -118,7 +118,9 @@ def _port(env: dict[str, str], key: str, default: str = "") -> int:
     return int(value)
 
 
-def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_root: Path) -> None:
+def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_root: Path, *, exclusive_reuse: bool = False) -> None:
+    if (stage.get("METRO_CANDIDATE_EXCLUSIVE_REUSE") == "1") != exclusive_reuse:
+        raise IsolationError("exclusive reuse requires explicit separate validation")
     if stage.get("APP_ENV") != "stage" or prod.get("APP_ENV") not in {"prod", "production"}:
         raise IsolationError("expected explicit stage and running production environments")
     if stage.get("METRO_CANDIDATE_PROOF_ENABLED") != "1":
@@ -139,17 +141,33 @@ def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_ro
     for key in ("METRO_WRITABLE_ROOT", "METRO_DATA_DIR", "METRO_LOGS_DIR", "METRO_RUNTIME_ROOT", "MPLCONFIGDIR", "LOG_PATH", "METRO_DB_PATH"):
         if not _path_inside(_required(stage, key), root):
             raise IsolationError(f"{key} escapes isolated candidate state root")
-    for key in ("BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "MAX_BOT_TOKEN", "MAX_WEBHOOK_SECRET", "VK_GROUP_TOKEN", "VK_GROUP_ID", "VK_SECRET"):
-        _distinct(stage, prod, key, alias="TELEGRAM_BOT_TOKEN" if key == "BOT_TOKEN" else None)
-    # Existing deployments may identify a MAX bot only by its public link.
-    # Require the known production identity form; a different token alone is
-    # not proof that a rotated credential names a different bot.
-    if prod.get("MAX_BOT_NAME", "").strip():
-        _distinct(stage, prod, "MAX_BOT_NAME")
-    if prod.get("MAX_BOT_LINK_BASE", "").strip():
-        _distinct(stage, prod, "MAX_BOT_LINK_BASE")
-    elif not prod.get("MAX_BOT_NAME", "").strip():
-        raise IsolationError("production MAX identity is unknown")
+    if exclusive_reuse:
+        # Same provider identities are allowed only for a separately
+        # authorized maintenance trial. Runtime requires a root-controlled,
+        # exact-SHA, expiring lease and proof that the original PID is gone.
+        for key in ("BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "MAX_BOT_TOKEN", "MAX_WEBHOOK_SECRET", "VK_GROUP_TOKEN", "VK_GROUP_ID", "VK_SECRET"):
+            observed = prod.get(key, "").strip() or (prod.get("TELEGRAM_BOT_TOKEN", "").strip() if key == "BOT_TOKEN" else "")
+            if not observed or _required(stage, key) != observed:
+                raise IsolationError(f"exclusive candidate {key} must match the designated bot")
+        for key in ("MAX_BOT_NAME", "MAX_BOT_LINK_BASE"):
+            if prod.get(key, "").strip() and _required(stage, key) != prod[key].strip():
+                raise IsolationError("exclusive candidate MAX identity differs")
+        if not (prod.get("MAX_BOT_NAME", "").strip() or prod.get("MAX_BOT_LINK_BASE", "").strip()):
+            raise IsolationError("production MAX identity is unknown")
+        if not _path_inside(_required(stage, "METRO_CANDIDATE_LEASE_PATH"), root):
+            raise IsolationError("exclusive candidate lease escapes isolated state")
+    else:
+        for key in ("BOT_TOKEN", "TELEGRAM_BOT_USERNAME", "MAX_BOT_TOKEN", "MAX_WEBHOOK_SECRET", "VK_GROUP_TOKEN", "VK_GROUP_ID", "VK_SECRET"):
+            _distinct(stage, prod, key, alias="TELEGRAM_BOT_TOKEN" if key == "BOT_TOKEN" else None)
+        # Existing deployments may identify a MAX bot only by its public link.
+        # Require the known production identity form; a different token alone is
+        # not proof that a rotated credential names a different bot.
+        if prod.get("MAX_BOT_NAME", "").strip():
+            _distinct(stage, prod, "MAX_BOT_NAME")
+        if prod.get("MAX_BOT_LINK_BASE", "").strip():
+            _distinct(stage, prod, "MAX_BOT_LINK_BASE")
+        elif not prod.get("MAX_BOT_NAME", "").strip():
+            raise IsolationError("production MAX identity is unknown")
     _required(stage, "HEALTHCHECK_DIAGNOSTICS_TOKEN")
     if prod.get("HEALTHCHECK_DIAGNOSTICS_TOKEN", "").strip():
         _distinct(stage, prod, "HEALTHCHECK_DIAGNOSTICS_TOKEN")
@@ -165,7 +183,12 @@ def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_ro
             raise IsolationError(f"{key} must use a separate loopback listener")
     candidate_ports = {_port(stage, "HEALTHCHECK_PORT"), _port(stage, "MESSENGER_WEBHOOK_PORT")}
     prod_ports = {_port(prod, "HEALTHCHECK_PORT", "8082"), _port(prod, "MESSENGER_WEBHOOK_PORT", prod.get("WEBHOOK_PORT", "8081"))}
-    if len(candidate_ports) != 2 or candidate_ports & prod_ports:
+    if exclusive_reuse:
+        if (len(candidate_ports) != 2
+                or _port(stage, "MESSENGER_WEBHOOK_PORT") != _port(prod, "MESSENGER_WEBHOOK_PORT", prod.get("WEBHOOK_PORT", "8081"))
+                or _port(stage, "HEALTHCHECK_PORT") in prod_ports):
+            raise IsolationError("exclusive candidate must reuse only the old callback port, not the health port")
+    elif len(candidate_ports) != 2 or candidate_ports & prod_ports:
         raise IsolationError("candidate listeners overlap production")
     try:
         stage_url = urlsplit(_required(stage, "MESSENGER_PUBLIC_BASE_URL"))
@@ -173,15 +196,24 @@ def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_ro
     except ValueError as exc:
         raise IsolationError("invalid messenger callback base URL") from exc
     if (stage_url.scheme != "https" or not stage_url.hostname or stage_url.username or stage_url.password
-            or stage_url.query or stage_url.fragment or not prod_url.hostname or stage_url.hostname == prod_url.hostname):
+            or stage_url.query or stage_url.fragment or not prod_url.hostname):
+        raise IsolationError("candidate callback base must be an explicit HTTPS URL")
+    if exclusive_reuse:
+        if stage_url != prod_url:
+            raise IsolationError("exclusive candidate must preserve the designated callback base")
+    elif stage_url.hostname == prod_url.hostname:
         raise IsolationError("candidate callbacks require a distinct HTTPS test hostname")
-    for key in ("PAYMENT_HTTP_ENABLED", "TELEGRAM_STARS_ENABLED", "AI_ENABLED", "PREWARM_ENABLED"):
+    disabled = ["PAYMENT_HTTP_ENABLED", "TELEGRAM_STARS_ENABLED", "AI_ENABLED", "PREWARM_ENABLED"]
+    if exclusive_reuse:
+        disabled.extend(("PRIVACY_EXPORT_HTTP_ENABLED", "GROWTH_AD_EXECUTION_ENABLED", "SOVEREIGN_ENABLED",
+                         "TELEGRAM_LEGACY_TOKEN_WEBHOOK_ENABLED"))
+    for key in disabled:
         if stage.get(key) != "0":
             raise IsolationError(f"{key} must explicitly be 0 in candidate")
     # Do not provision commercial provider credentials in this free-journey target.
     for key, value in stage.items():
         if value and (key in {"PAY_PROVIDER_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} or
-                      (key.startswith(("YOOKASSA_", "YANDEX_DIRECT_", "VK_ADS_")) and any(part in key for part in ("TOKEN", "SECRET", "SHOP_ID", "API_KEY")))):
+                      (key.startswith(("YOOKASSA_", "YANDEX_DIRECT_", "GROWTH_YANDEX_", "VK_ADS_")) and any(part in key for part in ("TOKEN", "SECRET", "SHOP_ID", "API_KEY")))):
             raise IsolationError(f"commercial credential {key} is not permitted in candidate")
     try:
         actors = json.loads(_required(stage, "METRO_CANDIDATE_PROOF_ACTORS"))
@@ -192,6 +224,8 @@ def validate_isolation(stage: dict[str, str], prod: dict[str, str], candidate_ro
     for values in actors.values():
         if not isinstance(values, list) or not values or not all(isinstance(actor, str) and re.fullmatch(r"[1-9][0-9]{0,19}", actor) for actor in values):
             raise IsolationError("candidate actors must be explicit provider identities")
+        if exclusive_reuse and len(values) != 1:
+            raise IsolationError("exclusive candidate requires one explicit actor per channel")
 
 
 def main() -> int:
@@ -199,16 +233,20 @@ def main() -> int:
     parser.add_argument("--production-pid", type=int, required=True)
     parser.add_argument("--candidate-env", type=Path, required=True)
     parser.add_argument("--candidate-root", type=Path, required=True)
+    parser.add_argument("--exclusive-reuse", action="store_true", help="configuration check only; separate maintenance lease required")
     args = parser.parse_args()
     try:
-        validate_isolation(_parse_candidate(args.candidate_env), _process_environment(args.production_pid), args.candidate_root)
+        validate_isolation(_parse_candidate(args.candidate_env), _process_environment(args.production_pid), args.candidate_root, exclusive_reuse=args.exclusive_reuse)
     except IsolationError as exc:
         print(f"CANDIDATE_CONFIGURATION_BLOCKED: {exc}")
         return 2
     except (OSError, UnicodeError, ValueError):
         print("CANDIDATE_CONFIGURATION_BLOCKED: cannot read or validate candidate/production configuration")
         return 2
-    print("CANDIDATE_CONFIGURATION_ISOLATED (configuration only; not a deployed candidate or provider proof)")
+    if args.exclusive_reuse:
+        print("EXCLUSIVE_CANDIDATE_CONFIGURATION_OK (original service must stop; exact release lease required)")
+    else:
+        print("CANDIDATE_CONFIGURATION_ISOLATED (configuration only; not a deployed candidate or provider proof)")
     return 0
 
 

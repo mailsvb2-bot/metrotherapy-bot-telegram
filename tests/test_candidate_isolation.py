@@ -94,3 +94,44 @@ def test_older_production_identity_can_use_observed_max_link_and_fresh_health_se
     stage["MAX_BOT_LINK_BASE"] = prod["MAX_BOT_LINK_BASE"] + "?start=other"
     with pytest.raises(IsolationError, match="MAX link"):
         validate_isolation(stage, prod, root)
+
+@pytest.mark.parametrize("kind", ["good", "ordinary", "shared-database", "shared-health", "other-bot", "other-callback", "advertising-key", "second-actor", "lease-escape"])
+def test_same_bot_maintenance_configuration_is_separate_from_independent_stage(isolated_env, kind):
+    from scripts.prepare_exclusive_candidate import make_environment
+
+    _, prod, root = isolated_env
+    prod["GROWTH_YANDEX_TOKEN"] = "commercial-fixture-never-copy"
+    actors = {"telegram": ["11"], "vk": ["12"], "max": ["13"]}
+    stage = make_environment(prod, root=root, database_url="postgresql://test:test@localhost/test_db",
+                             actors=actors, vk_confirmation="fixture-confirmation", health_port=18082)
+    assert stage["BOT_TOKEN"] == prod["BOT_TOKEN"]
+    assert stage["PAYMENT_HTTP_ENABLED"] == "0" and "GROWTH_YANDEX_TOKEN" not in stage
+    if kind == "shared-database":
+        stage["DATABASE_URL"] = prod["DATABASE_URL"]
+    if kind == "shared-health":
+        stage["HEALTHCHECK_PORT"] = "8082"
+    if kind == "other-bot":
+        stage["MAX_BOT_TOKEN"] = "different"
+    if kind == "other-callback":
+        stage["MESSENGER_PUBLIC_BASE_URL"] = "https://stage.example.test"
+    if kind == "advertising-key":
+        stage["GROWTH_YANDEX_TOKEN"] = "commercial-fixture"
+    if kind == "second-actor":
+        stage["METRO_CANDIDATE_PROOF_ACTORS"] = '{"telegram":["11","99"],"vk":["12"],"max":["13"]}'
+    if kind == "lease-escape":
+        stage["METRO_CANDIDATE_LEASE_PATH"] = "/var/lib/metrotherapy/lease.json"
+    if kind == "good":
+        validate_isolation(stage, prod, root, exclusive_reuse=True)
+    else:
+        with pytest.raises(IsolationError):
+            validate_isolation(stage, prod, root, exclusive_reuse=kind != "ordinary")
+
+
+def test_only_one_verified_admin_is_eligible_for_same_bot_trial():
+    from scripts.prepare_exclusive_candidate import select_actor
+
+    one = [(101, "telegram", "11"), (101, "vk", "12"), (101, "max", "13")]
+    assert select_actor(one + [(102, "telegram", "21")]) == (101, {"telegram": ["11"], "vk": ["12"], "max": ["13"]})
+    for invalid in (one[:2], one + [(102, "telegram", "21"), (102, "vk", "22"), (102, "max", "23")]):
+        with pytest.raises(IsolationError):
+            select_actor(invalid)

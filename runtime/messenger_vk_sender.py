@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.candidate_access import require_candidate_actor
 from config.settings import settings
 from runtime.messenger_transport_errors import (
     MessengerMediaTokenRejectedError,
@@ -240,6 +241,9 @@ class VkBotSender:
         return (self.api_version or getattr(settings, "VK_API_VERSION", "") or "5.199").strip()
 
     async def _vk_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        for key in ("user_id", "peer_id"):
+            if key in params:
+                require_candidate_actor("vk", params[key])
         auth_key = "access" + "_token"
         request_params = {**params, auth_key: self._token(), "v": self._api_version()}
         data = await asyncio.to_thread(
@@ -270,6 +274,8 @@ class VkBotSender:
         peer_id: str | None = None,
         text: str = "Открываю…",
     ) -> dict[str, Any]:
+        require_candidate_actor("vk", user_id)
+        require_candidate_actor("vk", peer_id or user_id)
         clean_event_id = str(event_id or "").strip()
         clean_user_id = str(user_id or "").strip()
         if not clean_event_id or not clean_user_id:
@@ -291,6 +297,7 @@ class VkBotSender:
         return int(time.time_ns() % 2147483647) or 1
 
     async def send_text(self, external_user_id: str, text: str, **kwargs: Any):
+        require_candidate_actor("vk", external_user_id)
         random_id = kwargs.get("random_id")
         if random_id is None:
             random_id = self._allocate_random_id()
@@ -529,6 +536,7 @@ class VkBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("vk", external_user_id)
         cache_media_type = "image:photo"
         return await self._send_with_attachment_recovery(
             external_user_id,
@@ -551,6 +559,7 @@ class VkBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("vk", external_user_id)
         cache_media_type = f"doc:{file_path.suffix.lower() or 'file'}"
         return await self._send_with_attachment_recovery(
             external_user_id,
@@ -578,6 +587,7 @@ class VkBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("vk", external_user_id)
         upload_type = self._vk_upload_type_for_audio(file_path)
         cache_media_type = f"audio:{upload_type}"
         return await self._send_with_attachment_recovery(

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.candidate_access import require_candidate_actor
 from config.settings import settings
 from runtime import messenger_max_ui as max_ui
 from runtime.messenger_transport_errors import (
@@ -191,6 +192,7 @@ class MaxBotSender:
         raise _max_error(f"{media_type}_upload", "token_missing")
 
     async def send_text(self, external_user_id: str, text: str, **kwargs: Any):
+        require_candidate_actor("max", external_user_id)
         token = self._token()
         url = f"{self._api_base()}/messages?user_id={urllib.parse.quote(str(external_user_id))}"
         attachments = list(kwargs.get("attachments") or max_ui.native_keyboard_attachments(str(text or "")))
@@ -371,6 +373,7 @@ class MaxBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("max", external_user_id)
         return await self._send_media_file(
             external_user_id,
             file_path,
@@ -392,6 +395,7 @@ class MaxBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("max", external_user_id)
         return await self._send_media_file(
             external_user_id,
             file_path,
@@ -408,6 +412,7 @@ class MaxBotSender:
         caption: str | None = None,
         **kwargs: Any,
     ):
+        require_candidate_actor("max", external_user_id)
         return await self._send_media_file(
             external_user_id,
             file_path,

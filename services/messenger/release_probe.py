@@ -7,10 +7,10 @@ same release. A fresh client nonce must traverse the actual messenger ingress
 and reply pipeline. This diagnostic is deliberately unavailable in production.
 """
 
-import json
 import os
 import re
 
+from core.candidate_access import candidate_actor_allowed
 from core.environment import normalize_app_env
 from core.release_identity import BOOTED_RELEASE_SHA
 
@@ -32,18 +32,6 @@ def candidate_probe_response(payload: str, *, platform: str, external_user_id: s
         return None
     if platform not in _PLATFORMS or not BOOTED_RELEASE_SHA or external_user_id is None:
         return None
-    # Use provider identities, not a linked internal account or caller-chosen
-    # number. No wildcard, coercion of booleans or default actor is admitted.
-    actor = str(external_user_id)
-    if not re.fullmatch(r"[1-9][0-9]{0,19}", actor):
-        return None
-    try:
-        configured = json.loads(os.getenv("METRO_CANDIDATE_PROOF_ACTORS", ""))
-    except (ValueError, TypeError):
-        return None
-    allowed = configured.get(platform) if isinstance(configured, dict) else None
-    if not isinstance(allowed, list) or not all(isinstance(item, str) and re.fullmatch(r"[1-9][0-9]{0,19}", item) for item in allowed):
-        return None
-    if actor not in allowed:
+    if not candidate_actor_allowed(platform, external_user_id):
         return None
     return f"METRO_CANDIDATE_PROOF {match.group(1)} {BOOTED_RELEASE_SHA}"
