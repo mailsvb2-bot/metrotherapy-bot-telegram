@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,7 +26,7 @@ class Result:
         return self.rows
 
 
-def test_payload_day_and_mpl_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_payload_and_day_helpers() -> None:
     assert admin_tariffs._parse_plan_code_from_payload(None) is None
     assert admin_tariffs._parse_plan_code_from_payload("other") is None
     assert admin_tariffs._parse_plan_code_from_payload("sub: basic :30") == "basic"
@@ -38,67 +36,16 @@ def test_payload_day_and_mpl_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path) 
     assert admin_tariffs._to_day("2026-07-20T12:00:00") == "2026-07-20"
     assert admin_tariffs._day_to_dt("2026-07-20").day == 20
 
-    admin_tariffs._MPL_READY = True
-    admin_tariffs._ensure_mpl()
-    admin_tariffs._MPL_READY = False
-    import matplotlib
 
-    used: list[str] = []
-    monkeypatch.setattr(matplotlib, "use", lambda backend: used.append(backend))
-    monkeypatch.delenv("MPLCONFIGDIR", raising=False)
-    admin_tariffs._ensure_mpl()
-    assert used == ["Agg"]
-    assert admin_tariffs._MPL_READY is True
-    assert os.environ.get("MPLCONFIGDIR")
-
-
-class Axis:
-    def __init__(self) -> None:
-        self.xaxis = SimpleNamespace(
-            get_major_locator=lambda: "locator",
-            set_major_locator=lambda value: None,
-            set_major_formatter=lambda value: None,
-        )
-
-    def set_title(self, value: str) -> None:
-        return None
-
-    def set_xlabel(self, value: str) -> None:
-        return None
-
-    def set_ylabel(self, value: str) -> None:
-        return None
-
-    def plot(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def bar(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def twinx(self) -> "Axis":
-        return Axis()
-
-
-class Figure:
-    def autofmt_xdate(self, **kwargs: Any) -> None:
-        return None
-
-    def tight_layout(self) -> None:
-        return None
-
-    def savefig(self, buf: Any, **kwargs: Any) -> None:
-        buf.write(b"PNG")
 
 
 class Plot:
     def __init__(self) -> None:
-        self.closed: list[Any] = []
+        self.charts = []
 
-    def subplots(self, **kwargs: Any) -> tuple[Figure, Axis]:
-        return Figure(), Axis()
-
-    def close(self, fig: Any) -> None:
-        self.closed.append(fig)
+    def render(self, chart) -> bytes:
+        self.charts.append(chart)
+        return b"PNG"
 
 
 class PaymentsConn:
@@ -138,7 +85,7 @@ class HistoryConn:
 
 def test_build_tariff_dynamics_with_and_without_paid_at(monkeypatch: pytest.MonkeyPatch) -> None:
     plot = Plot()
-    monkeypatch.setattr(admin_tariffs, "_plt", lambda: plot)
+    monkeypatch.setattr(admin_tariffs, "render_chart", plot.render)
     connections = iter([PaymentsConn(paid_at=True), HistoryConn()])
     monkeypatch.setattr(admin_tariffs, "db", lambda: DbContext(next(connections)))
     images = admin_tariffs.build_tariff_dynamics_images([
@@ -151,10 +98,17 @@ def test_build_tariff_dynamics_with_and_without_paid_at(monkeypatch: pytest.Monk
         "Базовый — цена и оплаты", "Премиум — цена и оплаты"
     }
     assert all(payload == b"PNG" for _, payload in images)
-    assert len(plot.closed) == 2
+    assert len(plot.charts) == 2
+    basic = plot.charts[0]
+    assert basic.y.label == "Цена, ₽"
+    assert basic.secondary_y.label == "Оплаты, шт"
+    assert basic.series[0].values == ((0.0, 120.0), (1.0, 150.0))
+    assert basic.series[1].values == ((0.0, 0.0), (1.0, 1.0))
+    assert basic.series[1].secondary
+    assert [tick.label for tick in basic.x_ticks] == ["19.07.26", "20.07.26"]
 
     plot2 = Plot()
-    monkeypatch.setattr(admin_tariffs, "_plt", lambda: plot2)
+    monkeypatch.setattr(admin_tariffs, "render_chart", plot2.render)
     connections = iter([PaymentsConn(paid_at=False), HistoryConn(fail=True)])
     monkeypatch.setattr(admin_tariffs, "db", lambda: DbContext(next(connections)))
     images = admin_tariffs.build_tariff_dynamics_images([
@@ -163,7 +117,7 @@ def test_build_tariff_dynamics_with_and_without_paid_at(monkeypatch: pytest.Monk
     assert images == [("Базовый — цена и оплаты", b"PNG")]
 
     plot3 = Plot()
-    monkeypatch.setattr(admin_tariffs, "_plt", lambda: plot3)
+    monkeypatch.setattr(admin_tariffs, "render_chart", plot3.render)
     connections = iter([PaymentsConn(fail_cols=True), HistoryConn(fail=True)])
     monkeypatch.setattr(admin_tariffs, "db", lambda: DbContext(next(connections)))
     assert admin_tariffs.build_tariff_dynamics_images([]) == [

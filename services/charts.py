@@ -1,5 +1,4 @@
 from __future__ import annotations
-import sqlite3
 import logging
 
 
@@ -8,21 +7,23 @@ import logging
 Требования:
 - Отправлять как изображение (photo) прямо в чат.
 - 3 графика: работа, дом, общая динамика.
-- Разные цвета линий (используем стандартные цвета matplotlib).
+- Разные цвета линий, общий нативный PNG-рендер.
 - Без сброса данных: строим по всей истории.
 """
 
-import io
-import hashlib
 import time
 import os
 from collections import OrderedDict
 from threading import RLock
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from config.settings import settings
-from core.runtime_paths import matplotlib_cache_dir
 from typing import Any
+
+from services.chart_renderer import (
+    Axis, Chart, Series, Tick, RED, BLUE, DEFAULT_BLUE, ORANGE, automatic_axis,
+    chart_cache_key, finite_number, indexed_series, render_chart, x_bounds,
+)
 
 # Bounded PNG cache: fast repeated clicks without unbounded process memory growth.
 _CHART_CACHE: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
@@ -74,56 +75,15 @@ def _chart_cache_put(key: str, data: bytes) -> None:
             total_bytes -= len(old_payload)
 
 
-def _chart_cache_key(prefix: str, kind_title: str, rows: list[dict[str, Any]]) -> str:
-    tail = rows[-20:] if rows else []
-    payload = repr((kind_title, len(rows), [(_rget(r, 'ts') or _rget(r, 'date'), _rget(r, 'pre'), _rget(r, 'post')) for r in tail]))
-    h = hashlib.sha256(payload.encode('utf-8', errors='ignore')).hexdigest()
-    return f"{prefix}:{h}"
+def _cached_render(chart: Chart) -> bytes:
+    key = chart_cache_key(chart)
+    cached = _chart_cache_get(key)
+    if cached is not None:
+        return cached
+    out = render_chart(chart)
+    _chart_cache_put(key, out)
+    return out
 
-
-# Убираем зависимость от домашней директории и прав доступа (Принцип B)
-_MPL_READY = False
-
-
-def _ensure_mpl() -> None:
-    """Ленивая инициализация matplotlib.
-
-    Matplotlib при первом импорте может долго строить font cache (10+ секунд).
-    Чтобы бот не "тормозил" на первом пользовательском апдейте, не импортируем
-    matplotlib на уровне модуля.
-    """
-
-    global _MPL_READY
-    if _MPL_READY:
-        return
-    _mpl_dir = matplotlib_cache_dir()
-    try:
-        _mpl_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        logging.getLogger(__name__).exception("Не удалось создать каталог mplcache")
-    os.environ.setdefault("MPLCONFIGDIR", str(_mpl_dir))
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-
-        # Use matplotlib bundled font to avoid system font discovery surprises
-        matplotlib.rcParams["font.family"] = "DejaVu Sans"
-        matplotlib.rcParams["font.sans-serif"] = ["DejaVu Sans"]
-        logging.getLogger("matplotlib").setLevel(logging.WARNING)
-        logging.getLogger("matplotlib.font_manager").setLevel(logging.WARNING)
-        logging.getLogger("matplotlib.category").setLevel(logging.WARNING)
-    except OSError:
-        logging.getLogger(__name__).exception("Не удалось инициализировать matplotlib")
-        raise
-    _MPL_READY = True
-
-
-def _plt():
-    _ensure_mpl()
-    import matplotlib.pyplot as plt # type: ignore
-
-    return plt
 
 def _rget(r: Any, key: str, default: Any = None) -> Any:
     """Безопасно достаёт значение из dict / sqlite3.Row / любых mapping-подобных."""
@@ -139,7 +99,7 @@ def _to_points(rows: list[dict[str, Any]], key: str) -> list[float | None]:
     out: list[float | None] = []
     for r in rows:
         v = _rget(r, key)
-        out.append(float(v) if v is not None else None)
+        out.append(finite_number(v))
     return out
 
 
@@ -155,15 +115,17 @@ def _x_labels(rows: list[dict[str, Any]], max_labels: int = 8) -> tuple[list[int
         return ([0], [""])
 
     def _fmt_time(r: dict[str, Any]) -> str:
-        created = (_rget(r, "created") or "").strip()
+        created = str(_rget(r, "created") or "").strip()
         if not created:
-            # fallback: дата
             return str(_rget(r, "day") or "")[5:]
         try:
             dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-            dt = dt.astimezone(ZoneInfo(getattr(settings, "TIMEZONE", "Europe/Moscow")))
-            return dt.strftime("%H:%M")
-        except (ValueError, TypeError):
+            dt = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(
+                ZoneInfo(getattr(settings, "TIMEZONE", "Europe/Moscow")))
+            # Keep the requested local time, plus its date so identical
+            # clock times across different practices remain distinguishable.
+            return dt.strftime("%d.%m.%y\n%H:%M")
+        except (ValueError, TypeError, KeyError):
             return str(_rget(r, "day") or "")[5:]
 
     if n == 1:
@@ -175,198 +137,96 @@ def _x_labels(rows: list[dict[str, Any]], max_labels: int = 8) -> tuple[list[int
     return tick_pos, tick_lbl
 
 
+def _ticks(rows: list[dict[str, Any]]) -> tuple[Tick, ...]:
+    positions, labels = _x_labels(rows)
+    return tuple(Tick(float(position), label) for position, label in zip(positions, labels, strict=True))
+
+
+def _mood_axis() -> Axis:
+    return Axis("самооценка", -10.5, 10.5, tuple(i*2.5 for i in range(-4, 5)))
+
+
 def plot_mood(kind_title: str, rows: list[dict[str, Any]]) -> bytes:
-    plt = _plt()
-    key = _chart_cache_key('mood', kind_title, rows)
-    cached = _chart_cache_get(key)
-    if cached is not None:
-        return cached
-
-    """График по конкретному виду (работа/дом)."""
-    fig = plt.figure(figsize=(8, 4.2), dpi=160)
-    ax = fig.add_subplot(111)
-
-    xs = list(range(len(rows)))
-    pre = _to_points(rows, "pre")
-    post = _to_points(rows, "post")
-
-    # По запросу UX: "что было" — красным, "что стало" — синим
-    ax.plot(xs, pre, marker="o", linewidth=1.6, label="что было", color="red")
-    ax.plot(xs, post, marker="o", linewidth=1.6, label="что стало", color="blue")
-
-    ax.set_title(kind_title, fontsize=16, fontweight='bold')
-    ax.set_ylabel('самооценка', fontsize=12)
-    ax.set_ylim(-10.5, 10.5)
-    ax.grid(True, linewidth=0.5, alpha=0.5)
-    handles, labels = ax.get_legend_handles_labels()
-    ax.legend(handles[::-1], labels[::-1], loc='best', fontsize=11)
-
-    tick_pos, tick_lbl = _x_labels(rows)
-    ax.set_xticks(tick_pos)
-    ax.set_xticklabels(tick_lbl, rotation=0)
-
-    buf = io.BytesIO()
-    fig.tight_layout()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    out = buf.getvalue()
-    _chart_cache_put(key, out)
-    return out
+    """Graph for the actual work/home/user rating history, with red before and blue after."""
+    lo, hi = x_bounds(len(rows))
+    return _cached_render(Chart(
+        1280, 672, kind_title, "", lo, hi, _ticks(rows), _mood_axis(), None,
+        (indexed_series("что стало", BLUE, _to_points(rows, "post")),
+         indexed_series("что было", RED, _to_points(rows, "pre"))),
+    ))
 
 
 def plot_overall(rows_work: list[dict[str, Any]], rows_home: list[dict[str, Any]]) -> bytes:
-    plt = _plt()
-    key = _chart_cache_key('overall', 'overall', (rows_work or []) + (rows_home or []))
-    cached = _chart_cache_get(key)
-    if cached is not None:
-        return cached
-
-    """Общая динамика: среднее состояние (pre/post) по всем сессиям."""
-
-    # Соединяем серии по времени создания (упрощённо: по id/вставке сохраняется порядок)
+    """Aggregate the same chronologically ordered before/after averages."""
     rows = (rows_work or []) + (rows_home or [])
-    # сорт по created, если есть
     try:
-        rows.sort(key=lambda r: _rget(r, "created") or "")
-    except (TypeError, KeyError) as e:
-        logging.getLogger(__name__).exception("Chart sorting error: %s", e)
-
-    xs = list(range(len(rows)))
+        rows.sort(key=lambda row: _rget(row, "created") or "")
+    except (TypeError, KeyError) as exc:
+        logging.getLogger(__name__).exception("Chart sorting error: %s", exc)
     avg: list[float | None] = []
-    for r in rows:
-        pre = _rget(r, "pre")
-        post = _rget(r, "post")
-        vals = [v for v in (pre, post) if v is not None]
-        avg.append(float(sum(vals) / len(vals)) if vals else None)
-
-    fig = plt.figure(figsize=(8, 4.2), dpi=160)
-    ax = fig.add_subplot(111)
-    ax.plot(xs, avg, marker="o", linewidth=1.8, label="среднее")
-    ax.set_title('Общая динамика состояния', fontsize=16, fontweight='bold')
-    ax.set_ylabel('самооценка', fontsize=12)
-    ax.set_ylim(-10.5, 10.5)
-    ax.grid(True, linewidth=0.5, alpha=0.5)
-    handles, labels = ax.get_legend_handles_labels()
-    ax.legend(handles[::-1], labels[::-1], loc='best', fontsize=11)
-
-    tick_pos, tick_lbl = _x_labels(rows)
-    ax.set_xticks(tick_pos)
-    ax.set_xticklabels(tick_lbl, rotation=0)
-
-    buf = io.BytesIO()
-    fig.tight_layout()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    out = buf.getvalue()
-    _chart_cache_put(key, out)
-    return out
+    for row in rows:
+        values = [value for value in (finite_number(_rget(row, "pre")), finite_number(_rget(row, "post"))) if value is not None]
+        avg.append(sum(values)/len(values) if values else None)
+    lo, hi = x_bounds(len(rows))
+    return _cached_render(Chart(
+        1280, 672, "Общая динамика состояния", "", lo, hi, _ticks(rows), _mood_axis(), None,
+        (indexed_series("среднее", DEFAULT_BLUE, avg),),
+    ))
 
 
 def plot_state_ratings(title: str, rows: list[dict[str, Any]]) -> bytes:
-    """График "как я прямо сейчас" (оценки 1..10).
+    """Standalone state ratings, 1..10; missing ratings remain gaps."""
+    lo, hi = x_bounds(len(rows))
+    return _cached_render(Chart(
+        1280, 672, title, "", lo, hi, _ticks(rows),
+        Axis("оценка", 0.5, 10.5, tuple(float(i) for i in range(1, 11))), None,
+        (indexed_series("оценка", DEFAULT_BLUE, _to_points(rows, "rating")),),
+    ))
 
-    rows: [{"created": ..., "rating": ...}]
-    """
-    plt = _plt()
-    key = _chart_cache_key('state', title, rows)
-    cached = _chart_cache_get(key)
-    if cached is not None:
-        return cached
 
-    fig = plt.figure(figsize=(8, 4.2), dpi=160)
-    ax = fig.add_subplot(111)
-    xs = list(range(len(rows)))
-    ys: list[float | None] = []
-    for r in rows:
-        try:
-            ys.append(float(_rget(r, 'rating')))
-        except (TypeError, ValueError):
-            ys.append(None)
-
-    ax.plot(xs, ys, marker="o", linewidth=1.8, label="оценка")
-    ax.set_title(title, fontsize=16, fontweight='bold')
-    ax.set_ylabel('оценка', fontsize=12)
-    ax.set_ylim(0.5, 10.5)
-    ax.set_yticks(list(range(1, 11)))
-    ax.grid(True, linewidth=0.5, alpha=0.5)
-
-    tick_pos, tick_lbl = _x_labels(rows)
-    ax.set_xticks(tick_pos)
-    ax.set_xticklabels(tick_lbl, rotation=0)
-    ax.legend(loc='best', fontsize=11)
-
-    buf = io.BytesIO()
-    fig.tight_layout()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    out = buf.getvalue()
-    _chart_cache_put(key, out)
-    return out
+def _chart_day(row: dict[str, Any], key: str) -> datetime | None:
+    try:
+        date_value = datetime.fromisoformat(str(_rget(row, key) or "").replace("Z", "+00:00"))
+        if date_value.tzinfo:
+            date_value = date_value.astimezone(ZoneInfo(settings.TIMEZONE))
+        return datetime.combine(date_value.date(), datetime.min.time())
+    except (ValueError, TypeError, KeyError):
+        return None
 
 
 def plot_tariffs_dynamics(title: str, price_events: list[dict[str, Any]], payments_daily: list[dict[str, Any]]) -> bytes:
-    """График для админки: изменения цен + оплаты.
-
-    price_events: [{"created": iso, "new_price": int, "code": str}]
-    payments_daily: [{"day": "YYYY-MM-DD", "cnt": int, "amount": int}]
-    """
-    plt = _plt()
-
-    payload = repr((len(price_events), price_events[-20:], len(payments_daily), payments_daily[-20:]))
-    key = f"tariffs_dyn:{hashlib.sha256(payload.encode('utf-8', errors='ignore')).hexdigest()}"
-    cached = _chart_cache_get(key)
-    if cached is not None:
-        return cached
-
-    fig = plt.figure(figsize=(8.2, 4.4), dpi=160)
-    ax1 = fig.add_subplot(111)
-
-    # --- price change events ---
-    xs1 = list(range(len(price_events)))
-    ys1: list[float | None] = []
-    for e in price_events:
-        try:
-            ys1.append(float(_rget(e, "new_price")))
-        except (TypeError, ValueError):
-            ys1.append(None)
-    if price_events:
-        ax1.plot(xs1, ys1, marker="o", linewidth=1.2, label="новая цена (события)")
-    ax1.set_ylabel("цена, ₽")
-    ax1.grid(True, linewidth=0.5, alpha=0.5)
-
-    # X labels from events (time)
-    if price_events:
-        tick_pos, tick_lbl = _x_labels(price_events)
-        ax1.set_xticks(tick_pos)
-        ax1.set_xticklabels(tick_lbl, rotation=0)
+    """Compare price events and daily payments on the same calendar axis."""
+    prices = _to_points(price_events, "new_price")
+    counts = [finite_number(_rget(row, "cnt")) or 0.0 for row in payments_daily]
+    price_dates = [_chart_day(row, "created") or _chart_day(row, "day") for row in price_events]
+    payment_dates = [_chart_day(row, "day") for row in payments_daily]
+    all_dates = price_dates + payment_dates
+    if all_dates and all(day is not None for day in all_dates):
+        calendar = sorted(set(day for day in all_dates if day is not None))
+        origin = calendar[0]
+        date_x = {day: float((day-origin).days) for day in calendar}
+        def points(dates, values):
+            return tuple(sorted(((date_x[day], value) for day, value in zip(dates, values, strict=True)), key=lambda pair: pair[0]))
+        px, cx = points(price_dates, prices), points(payment_dates, counts)
+        margin = max(0.5, date_x[calendar[-1]]*0.05)
+        lo, hi = -margin, date_x[calendar[-1]]+margin
+        step = max(1, (len(calendar)+7)//8)
+        labels = sorted(set(range(0, len(calendar), step)) | {len(calendar)-1})
+        ticks = tuple(Tick(date_x[calendar[i]], calendar[i].strftime("%d.%m.%y")) for i in labels)
+        label = "Дата"
     else:
-        ax1.set_xticks([0])
-        ax1.set_xticklabels([""])
-
-    # --- payments per day (secondary axis) ---
-    ax2 = ax1.twinx()
-    xs2 = list(range(len(payments_daily)))
-    ys2: list[float] = []
-    for p in payments_daily:
-        try:
-            ys2.append(float(_rget(p, "cnt") or 0))
-        except (TypeError, ValueError):
-            ys2.append(0.0)
-    if payments_daily:
-        ax2.plot(xs2, ys2, marker="s", linewidth=1.2, label="оплат/день")
-    ax2.set_ylabel("оплат/день")
-
-    ax1.set_title(title, fontsize=15, fontweight="bold")
-    # combined legend
-    h1, l1 = ax1.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    if h1 or h2:
-        ax1.legend(h1 + h2, l1 + l2, loc="best", fontsize=10)
-
-    buf = io.BytesIO()
-    fig.tight_layout()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    out = buf.getvalue()
-    _chart_cache_put(key, out)
-    return out
+        # Keep the old value visibility for damaged/missing dates, but do
+        # not misrepresent independent sequences as aligned observations.
+        px, cx = tuple(enumerate(prices)), tuple(enumerate(counts))
+        lo, hi = x_bounds(max(len(prices), len(counts)))
+        ticks = ()
+        label = "Порядок записей (не календарь)" if all_dates else ""
+    series = []
+    if prices:
+        series.append(Series("новая цена (события)", DEFAULT_BLUE, "line", px))
+    if counts:
+        series.append(Series("оплат/день", ORANGE, "line", cx, secondary=True))
+    return _cached_render(Chart(
+        1312, 704, title, label, lo, hi, ticks, automatic_axis("цена, ₽", prices),
+        automatic_axis("оплат/день", counts, integers=True), tuple(series),
+    ))

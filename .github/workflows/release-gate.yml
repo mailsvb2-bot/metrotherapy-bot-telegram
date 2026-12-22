@@ -40,6 +40,9 @@ jobs:
           python -m pip install --no-cache-dir --disable-pip-version-check pip==26.1.2
           python -m pip install --no-cache-dir --require-hashes -r requirements-dev.txt
 
+      - name: Build, audit and verify native chart renderer
+        run: python scripts/build_chart_renderer.py --bootstrap --audit
+
       - name: Regression contour
         run: |
           set -o pipefail

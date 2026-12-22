@@ -128,6 +128,9 @@ fn tick_label(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }
+    if value.abs() >= 1e8 || value.abs() < 0.01 {
+        return format!("{value:.2e}");
+    }
     if value.fract() == 0.0 {
         format!("{value:.0}")
     } else {
@@ -379,8 +382,8 @@ fn register_font(path: std::ffi::OsString, style: FontStyle) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    // Evaluation binary only: explicit trusted font path. No network, DB,
-    // shell, or user information in argv. Future deployment must pin font.
+    // Explicit trusted font paths from the canonical caller. No network, DB,
+    // shell, or user information in argv. Fonts are pinned by the build.
     let mut args = std::env::args_os().skip(1);
     let font_path = args.next().ok_or("font required")?;
     register_font(font_path, FontStyle::Normal)?;

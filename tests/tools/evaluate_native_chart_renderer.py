@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 
 def number(value):
@@ -94,12 +93,15 @@ def synthetic_read_db(conn):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--legacy-root", required=True, type=Path,
+                        help="Isolated checkout of the old Matplotlib owners (for comparison only)")
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--font", required=True, type=Path)
     parser.add_argument("--font-bold", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=8)
     args = parser.parse_args()
+    sys.path.insert(0, str(args.legacy_root.resolve()))
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="metro-chart-eval-") as work:
         os.environ.update(APP_ENV="test", LOAD_DOTENV="0", METRO_DB_ENGINE="sqlite",

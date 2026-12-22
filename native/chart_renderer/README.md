@@ -1,11 +1,9 @@
 # Rust chart renderer evaluation (not enabled in production)
 
-This isolated candidate evaluates replacing the Python Matplotlib/Pillow
-rendering stack. It does not change any bot entry point, dependency lock,
-systemd unit, deployment script, persisted chart, or production database.
+This draft migrates bot chart owners to the Rust rendering stack. The actual working production version is not changed. The operator-only dashboards keep explicit plotting via locally saved PNG previews (also usable headlessly); the review includes removing the legacy plotting dependencies. The legacy evaluator remains offline, isolated from runtime.
 It uses Plotters' bitmap backend, ab_glyph fonts and PNG encoding, with a
 bounded JSON request on stdin and a PNG on stdout. The caller must provide
-a known font file; the eventual release must pin and verify its fonts.
+a known font file; the build pins and verifies the bundled licensed fonts.
 
 ## Reproduce
 
@@ -15,14 +13,15 @@ and the Rust 1.97.1 toolchain available:
 ```sh
 cargo test --locked --manifest-path native/chart_renderer/Cargo.toml
 cargo build --release --locked --manifest-path native/chart_renderer/Cargo.toml
-python native/chart_renderer/evaluate.py \
+python tests/tools/evaluate_native_chart_renderer.py \
+  --legacy-root /tmp/metrotherapy-legacy-checkout \
   --binary native/chart_renderer/target/release/metro-chart-renderer \
   --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
   --font-bold /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
   --output /tmp/metro-chart-evaluation --samples 8
 ```
 
-The evaluator invokes the actual existing six chart owners with synthetic
+Use an isolated checkout of main c8eccb9cfcff99a58e15b5eb2a9b99e96379ffa2 for --legacy-root. The evaluator invokes the actual previous six chart owners with synthetic
 ratings and a disposable SQLite database, captures the actual plotted
 coordinates, missing points, axes, ticks and labels from their matplotlib
 figures, and uses these for the candidate. Both output PNGs are verified
@@ -51,22 +50,35 @@ This is not pixel-identical and not a production acceptance.
 
 ## Remaining migration gate
 
-- Replace rendering *within* the existing owners in `services/charts.py`,
+- [Implemented in draft] Replace rendering *within* the existing owners in `services/charts.py`,
   `services/admin_tariffs.py`, and `services/messenger/progress_charts.py`,
   keeping cache identities, permissions, period filtering, state and
   messenger contracts. Derive JSON from their real data without depending
   on Matplotlib; this evaluator's figure extraction is only a comparison.
-- Preserve explicit operator plotting in `dashboard/sla_dashboard.py` and
-  `dashboard/sla_retention_money.py` including histogram and interactive
-  inspection, or migrate those through their existing CLI boundary.
-- Migrate prewarm and runtime paths; preserve immutable build and rollback.
+- [Implemented in draft] Preserve explicit operator plotting in `dashboard/sla_dashboard.py` and
+  `dashboard/sla_retention_money.py` including histogram and local browser PNG inspection through the existing CLI boundary.
+- [Bot prewarm and immutable build integrated in draft] Preserve rollback and verify release on exact platform.
   Build a SHA-bound renderer for supported Linux and Windows CI and the
   production artifact, pin licensed fonts and verify their Cyrillic glyphs.
 - Validate missing data, long histories, narrow screens, cache reuse,
   corrupt images, concurrent renders, timeout and missing binary; no
   silent fallback to a second production renderer.
-- Run Rust tests and supply-chain audit, exact Python regression suite,
+- Run Rust tests and supply-chain audit (release gate invokes pinned RustSec cargo-audit), exact Python regression suite,
   release hygiene, PostgreSQL, actual Telegram/VK/MAX delivery acceptance,
   and compare cold/warm latency, RSS under realistic load, and PNG size.
-- Remove Matplotlib and Pillow only after all imports and dependency locks
+- Remove Matplotlib and Pillow only after all runtime imports and dependency locks
   are migrated and audited. No security scan exception or gate bypass.
+
+## Local migration validation (2026-12-22)
+
+- Clean Python 3.12 environment without Pillow, Matplotlib, or NumPy: 2,365
+  tests passed; measured combined coverage 73.54%, branch coverage 65.33%.
+- Both Rust validation tests passed; the hermetic regression, deep user
+  journey, strict validation, lint, dependency lock, and release hygiene
+  checks passed. Python runtime lock audit reported no known vulnerabilities.
+- RustSec cargo-audit 0.23.0 scanned 46 locked crates: no known
+  vulnerabilities; one maintenance warning, RUSTSEC-2026-0192
+  (ttf-parser 0.25.1 is unmaintained). The parser receives only bundled,
+  SHA-verified fonts, never uploaded images or fonts. Follow upstream for
+  a maintained successor. CI still audits the lock without advisory ignores.
+- The production and physical messenger delivery gates are not waived.

@@ -172,15 +172,15 @@ async def prewarm_audio_cache(bot: Bot) -> None:
         _mark_done(fingerprint)
 
 
-async def prewarm_matplotlib_cache() -> None:
-    """Warm Matplotlib font cache outside the immutable release tree."""
+async def prewarm_chart_renderer() -> None:
+    """Validate the immutable native renderer without customer data."""
     try:
-        from services.charts import _ensure_mpl
+        from services.chart_renderer import ChartRenderError, check_renderer
     except (ImportError, OSError):
-        logging.getLogger(__name__).exception("prewarm_matplotlib_cache: import failed")
+        logging.getLogger(__name__).exception("prewarm_chart_renderer: import failed")
         return
     try:
-        await asyncio.to_thread(_ensure_mpl)
-        log.info("matplotlib cache prewarmed")
-    except OSError:
-        logging.getLogger(__name__).exception("prewarm_matplotlib_cache failed")
+        await asyncio.to_thread(check_renderer)
+        log.info("native chart renderer ready")
+    except (OSError, ChartRenderError):
+        logging.getLogger(__name__).exception("prewarm_chart_renderer failed")

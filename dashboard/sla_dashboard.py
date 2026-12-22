@@ -190,20 +190,48 @@ def _error_report(metric: str, code: str) -> dict[str, Any]:
     }
 
 
+def _histogram_chart(metric: str, values: Sequence[float], threshold_ms: float):
+    from services.chart_renderer import Axis, Chart, Series, Tick, DEFAULT_BLUE, RED, automatic_axis
+
+    if not values:
+        return None
+    p95, p99 = percentile(values, 95), percentile(values, 99)
+    low, high = min(values), max(values)
+    if low == high:
+        low, high = low - 0.5, high + 0.5
+    count = min(50, max(1, len(values)))
+    width = (high - low) / count
+    bins = [0] * count
+    for value in values:
+        bins[min(count-1, max(0, int((value-low)/width)))] += 1
+    x_axis = automatic_axis("Задержка (мс)", [low, high, threshold_ms])
+    y_axis = automatic_axis("Количество", list(map(float, bins)), include_zero=True, integers=True)
+    return Chart(
+        1280, 720, f"{metric} p95={p95:.0f}ms p99={p99:.0f}ms", x_axis.label,
+        x_axis.min, x_axis.max, tuple(Tick(x, f"{x:g}") for x in x_axis.ticks),
+        Axis(y_axis.label, y_axis.min, y_axis.max, y_axis.ticks), None,
+        (Series("Количество", DEFAULT_BLUE, "bar",
+                tuple((low+(i+0.5)*width, float(value)) for i, value in enumerate(bins)),
+                bar_width=width),
+         Series(f"Порог {threshold_ms:g} мс", RED, "line",
+                ((threshold_ms, y_axis.min), (threshold_ms, y_axis.max))))
+    )
+
+
 def _plot_data(metric: str, values: Sequence[float], threshold_ms: float) -> None:
-    import matplotlib.pyplot as plt
+    from dashboard.native_plots import show_charts
+    from services.chart_renderer import ChartRenderError
 
     if not values:
         logger.info("No data for %s", metric)
         return
-    p95_value = percentile(values, 95)
-    p99_value = percentile(values, 99)
-    p95 = 0.0 if p95_value is None else p95_value
-    p99 = 0.0 if p99_value is None else p99_value
-    plt.hist(values, bins=min(50, max(1, len(values))))
-    plt.axvline(threshold_ms, color="red")
-    plt.title(f"{metric} p95={p95:.0f}ms p99={p99:.0f}ms")
-    plt.show()
+    try:
+        chart = _histogram_chart(metric, values, threshold_ms)
+        show_charts([chart])
+    except (ChartRenderError, OSError):
+        raise SlaDashboardError("plot_failed") from None
+    except (ArithmeticError, ValueError):
+        raise SlaDashboardError("plot_failed") from None
 
 
 def show(metric: str) -> None:
@@ -255,11 +283,15 @@ def main(argv: list[str] | None = None) -> int:
             report = _error_report(metric, exc.code)
         reports.append(report)
         if args.plot and report.get("ok") is True:
-            _plot_data(
-                str(report["metric"]),
-                list(report.get("values") or []),
-                float(report["threshold_ms"]),
-            )
+            try:
+                _plot_data(
+                    str(report["metric"]),
+                    list(report.get("values") or []),
+                    float(report["threshold_ms"]),
+                )
+            except SlaDashboardError as exc:
+                report["ok"] = False
+                report["error_code"] = exc.code
 
     public_reports = [_public_report(report) for report in reports]
     payload: dict[str, Any] = {
