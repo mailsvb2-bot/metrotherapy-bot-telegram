@@ -254,8 +254,11 @@ def record_measured_start_safe(user_id: int | None, *, platform: str, payload: s
     try:
         if user_id and redeem_measurement_ticket(int(user_id), platform=platform, token=payload):
             return True
-    except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
-        # Attribution is optional; failed measurement never blocks the menu.
+    except (sqlite3.Error, OSError):
+        # A local attribution-store outage must not block the menu.
+        pass
+    except (RuntimeError, TypeError, ValueError):
+        # Missing migration or invalid receipt: never count it as consent.
         pass
     if user_id:
         log_runtime_event(int(user_id), event_type="funnel_start_command", payload={"platform": platform}, source=platform)

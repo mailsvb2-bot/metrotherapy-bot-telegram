@@ -293,3 +293,34 @@ def test_strict_receipt_never_silently_uses_legacy_schema(monkeypatch):
     with db() as conn:
         with pytest.raises(RuntimeError, match="event_receipt_schema_unavailable"):
             events.log_runtime_event(98217771,event_type="funnel_start_command",conn=conn,strict=True)
+
+
+@pytest.mark.parametrize("failure", [OSError("test database outage"), ValueError("invalid test receipt")])
+def test_unavailable_measurement_never_blocks_entry_or_logs_raw_ticket(monkeypatch, failure):
+    def fail(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(growth, "redeem_measurement_ticket", fail)
+    user = 98217781
+    raw = "acq_" + "Z" * 32
+    assert growth.record_measured_start_safe(user, platform="telegram", payload=raw)
+    with db() as conn:
+        row=conn.execute("SELECT meta,correlation_id FROM events WHERE user_id=? AND name='funnel_start_command'", (user,)).fetchone()
+        assert row is not None and json.loads(row[0])=={"platform":"telegram"} and not row[1]
+
+
+@pytest.mark.parametrize("failure_class", ["storage","invalid"])
+def test_strict_event_storage_errors_propagate_and_legacy_events_fail_open(monkeypatch, failure_class):
+    import sqlite3
+    from services import events
+
+    class BrokenConnection:
+        def execute(self, *args, **kwargs):
+            if failure_class=="storage":
+                raise sqlite3.OperationalError("isolated storage failure")
+            raise ValueError("isolated invalid event")
+
+    monkeypatch.setattr(events,"_EVENTS_COLS_CACHE", {"user_id","name","meta","created_at","event_type","source","payload","timestamp_utc","decision_id","correlation_id"})
+    error=sqlite3.OperationalError if failure_class=="storage" else ValueError
+    with pytest.raises(error):
+        events.log_runtime_event(98217782,event_type="funnel_start_command",conn=BrokenConnection(),strict=True)
+    events.log_runtime_event(98217782,event_type="funnel_start_command",conn=BrokenConnection())
