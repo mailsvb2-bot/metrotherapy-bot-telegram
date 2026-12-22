@@ -101,3 +101,31 @@ to that actor. Stop stage promptly if a foreign update is queued or the lease
 expires. Restore production and verify its original SHA and health. Do not
 drop pending updates, alter production callback registration permanently, or
 assert the live device matrix passed on the strength of a partial trial.
+
+
+### VK callback readiness before the user opens a chat
+
+Run the existing `scripts/vk_provider_audit.py` with the candidate's private
+environment. This is a read-only provider check, not a notification or a
+configuration change. The audit inspects callback registration even when the
+local confirmation code is stale. If the expected URL is missing but the
+provider has one HTTPS server on `/webhooks/vk` using the matching secret,
+it reports that server's numeric ID, status, event flags and code/secret
+match as safe fields. A duplicate/ambiguous registration is an error, not
+a server chosen arbitrarily. No provider-supplied URLs or secrets are
+printed in the public deployment result.
+
+A callback server marked `failed` cannot be accepted just because local
+HTTP confirmation succeeds. An operator must verify the server's URL and
+confirmation in the provider cabinet; then send a new actual message and
+observe the candidate reply. Never interpret a synthetic confirmation POST
+as proof that VK accepted its registration or delivered a `message_new`.
+Only change the provider's registration under separate operator approval,
+and never during restoration of the previous release.
+
+Automated rollback must keep the original service's own deploy lock until
+its immutable running-process SHA and HTTP probe are both verified. In an
+`ERR`-trapped shell, use `systemctl show -p ActiveState --value` to inspect
+an expected inactive service; `systemctl is-active` returns nonzero for
+inactive and can unintentionally run a rollback trap inside a command
+substitution. Independent maximum runtime and timer remain mandatory.

@@ -188,3 +188,57 @@ def test_provider_audit_results_publish_without_moving_production_checkout() -> 
     assert "git -C \"$APP_DIR\" rebase --keep-empty origin/main" not in source
     assert "commit --allow-empty" not in source
     assert 'publish_result_commit "$audit_message"' in source
+
+
+def test_old_failed_callback_and_stale_confirmation_reported_together_without_secrets(monkeypatch):
+    _configure(monkeypatch)
+    calls = []
+
+    def fake_call(token, version, method, params):
+        calls.append(method)
+        payload, code = _success_call(token, version, method, params)
+        if method == "groups.getCallbackConfirmationCode":
+            payload = {"response": {"code": "provider-new-confirmation"}}
+        elif method == "groups.getCallbackServers":
+            server = payload["response"]["items"][0]
+            server.update(url="https://old.example.test/webhooks/vk", status="failed")
+            payload["response"]["items"].append({"id": 88, "url": "", "status": "unconfigured"})
+        return payload, code
+
+    monkeypatch.setattr(vk_provider_audit, "_api_call", fake_call)
+    message, code = vk_provider_audit.run()
+    assert code == 7 and "WEBHOOK_NOT_REGISTERED" in message
+    for proof in ("server_id=77", "server=failed", "confirmation=mismatch", "secret=match", "message_new=1", "message_event=1"):
+        assert proof in message
+    assert calls[-1] == "groups.getCallbackSettings"
+    for private in ("old.example.test", "provider-new-confirmation", "callback-secret", "vk-secret-token"):
+        assert private not in message
+
+
+def test_vk_audit_never_selects_one_of_two_matching_servers(monkeypatch):
+    _configure(monkeypatch)
+    calls = []
+    def fake_call(token, version, method, params):
+        calls.append(method)
+        payload, code = _success_call(token, version, method, params)
+        if method == "groups.getCallbackServers":
+            payload["response"]["items"].append({**payload["response"]["items"][0], "id":88})
+        return payload, code
+    monkeypatch.setattr(vk_provider_audit, "_api_call", fake_call)
+    message, code = vk_provider_audit.run()
+    assert code == 7 and "MULTIPLE_MATCHING_SERVERS" in message
+    assert "groups.getCallbackSettings" not in calls
+
+
+def test_vk_audit_external_error_and_unrecognized_status_are_not_printed(monkeypatch):
+    _configure(monkeypatch)
+    assert vk_provider_audit._safe_error({"error": "callback-secret"}) == "VK_API_ERROR"
+    def fake_call(token, version, method, params):
+        payload, code = _success_call(token, version, method, params)
+        if method == "groups.getCallbackServers":
+            payload["response"]["items"][0]["status"] = "vk-secret-token"
+        return payload, code
+    monkeypatch.setattr(vk_provider_audit, "_api_call", fake_call)
+    message, code = vk_provider_audit.run()
+    assert code == 8 and "SERVER_UNKNOWN" in message
+    assert "vk-secret-token" not in message
