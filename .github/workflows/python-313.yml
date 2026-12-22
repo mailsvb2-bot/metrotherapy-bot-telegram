@@ -43,5 +43,8 @@ jobs:
             app.py \
             main.py
 
+      - name: Build and verify native chart renderer
+        run: python scripts/build_chart_renderer.py --bootstrap
+
       - name: Smoke no polling
         run: python scripts/smoke.py

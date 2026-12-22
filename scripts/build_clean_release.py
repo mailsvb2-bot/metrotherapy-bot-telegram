@@ -48,6 +48,8 @@ EXCLUDED_TOP_LEVEL_FILES = {".DS_Store", "Thumbs.db", ".coverage"}
 def _should_skip(path: Path, project_root: Path) -> bool:
     rel = path.relative_to(project_root)
     parts = rel.parts
+    if parts[:3] == ("native", "chart_renderer", "target"):
+        return True
     if any(part in EXCLUDED_DIR_NAMES for part in parts):
         return True
     if path.name in EXCLUDED_FILE_NAMES or path.name in EXCLUDED_TOP_LEVEL_FILES:
