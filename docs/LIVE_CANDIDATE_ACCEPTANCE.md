@@ -21,7 +21,7 @@ Read-only preflight on the server, from the exact candidate checkout, using its 
 
 ```sh
 PID=$(systemctl show metrotherapy.service -p MainPID --value)
-python -m scripts.check_live_candidate_isolation --production-pid "$PID" \
+python -m scripts.check_candidate_isolation --production-pid "$PID" \
   --candidate-env /etc/metrotherapy-candidate/stage.env \
   --candidate-root /var/lib/metrotherapy-candidate
 ```

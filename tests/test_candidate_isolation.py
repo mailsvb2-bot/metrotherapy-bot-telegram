@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.check_live_candidate_isolation import IsolationError, _parse_candidate, validate_isolation
+from scripts.check_candidate_isolation import IsolationError, _parse_candidate, validate_isolation
 
 
 @pytest.fixture
