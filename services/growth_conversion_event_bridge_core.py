@@ -13,7 +13,7 @@ _EVENT_TO_CONVERSION = {
 # Campaign labels used for internal aggregate analysis. Neither event details,
 # advertising click identifiers nor free-form start payloads belong in the outbox.
 _LOCAL_ATTRIBUTION_KEYS = frozenset({
-    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content", "measurement_scope",
+    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content", "measurement_scope", "measurement_receipt",
 })
 
 
@@ -42,9 +42,12 @@ def trusted_start_attribution(meta: Any, *, source: Any, correlation_id: Any) ->
     """Only the canonical one-shot receipt can mark local consent as verified."""
     data = parse_event_meta(meta)
     result = {key: value for key, value in data.items() if key in _LOCAL_ATTRIBUTION_KEYS}
-    if (source not in {"telegram", "vk", "max"} or
+    result.pop("measurement_receipt", None)
+    if (source not in {"telegram", "vk", "max"} or result.get("measurement_scope") != "first_party_link_v2" or
         not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str(correlation_id or ""))):
         result.pop("measurement_scope", None)
+    else:
+        result["measurement_receipt"] = str(correlation_id)
     return result
 
 

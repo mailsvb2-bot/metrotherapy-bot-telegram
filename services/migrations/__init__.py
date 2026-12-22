@@ -23,6 +23,7 @@ from services.migrations.messenger_media_assets_v6 import apply as _apply_messen
 from services.migrations.messenger_media_assets_mtime_double_v7 import apply as _apply_messenger_media_assets_mtime_double_v7
 from services.migrations.user_delivery_preferences_v6 import apply as _apply_delivery_preferences_v6
 from services.migrations.admin_ad_links_v1 import apply as _apply_admin_ad_links_v1
+from services.migrations.growth_measurement_cohort_v1 import apply as _apply_growth_measurement_cohort_v1
 from services.migrations.growth_measurement_ticket_v1 import apply as _apply_growth_measurement_ticket_v1
 from services.migrations.growth_conversion_outbox_v1 import apply as _apply_growth_conversion_outbox_v1
 from services.migrations.growth_conversion_bridge_state_v2 import apply as _apply_growth_conversion_bridge_state_v2
@@ -73,6 +74,7 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_admin_ad_links_v1(conn)
     _apply_growth_conversion_outbox_v1(conn)
     _apply_growth_measurement_ticket_v1(conn)
+    _apply_growth_measurement_cohort_v1(conn)
     _apply_growth_conversion_bridge_state_v2(conn)
     _apply_growth_apply_gateway_v3(conn)
     _apply_growth_apply_review_confirmations_v4(conn)

@@ -163,3 +163,22 @@ def test_growth_action_inbox_format_is_read_only():
     assert "не меняют бюджеты" in inbox_text
     assert "manual_review_required" in card_text
     assert "autopilot_can_apply_now=False" in card_text
+
+
+def test_optimization_cards_require_mature_same_receipt_campaign_evidence():
+    weak = {"campaign":"landing", "creative":"first", "platform":"vk",
+            "mature_choices":20, "mature_starts":3, "mature_paid":0}
+    strong = {"campaign":"good", "creative":"second", "platform":"telegram",
+              "mature_choices":20, "mature_starts":10, "mature_paid":3}
+    recent = {**strong, "campaign":"too_recent", "mature_choices":0, "mature_starts":0, "mature_paid":0}
+    snapshot = {"funnel":{"paid_users":100}, "payments":{"revenue_minor":200000},
+                "ad_links":{"links":3}, "verified_acquisition":{"complete":True,"items":[weak,strong,recent]}}
+    cards = diagnose_growth_snapshot(snapshot)
+    assert any(c["kind"] == "verified_entry_drop" and "landing" in c["title"] for c in cards)
+    assert any(c["kind"] == "verified_cost_review" and "good" in c["title"] for c in cards)
+    assert not any("too_recent" in c["title"] or c["kind"] == "scale_candidate" or c["autopilot_can_apply_now"] for c in cards)
+    snapshot["verified_acquisition"]["complete"] = False
+    assert not any(c["kind"].startswith("verified_") for c in diagnose_growth_snapshot(snapshot))
+    snapshot["verified_acquisition"]["complete"] = True
+    snapshot["access_alerts"] = {"count":1}
+    assert not any(c["kind"].startswith("verified_") or c["kind"]=="observed_payments" for c in diagnose_growth_snapshot(snapshot))

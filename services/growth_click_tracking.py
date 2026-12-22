@@ -205,12 +205,13 @@ def issue_measurement_ticket(payload: str, *, platform: str, now_epoch: int | No
             "INSERT INTO growth_measurement_tickets(token_hash,platform,attribution_json,expires_at) VALUES(?,?,?,?)",
             (_ticket_hash(token), platform, json.dumps(meta, ensure_ascii=False), now + _TICKET_TTL_SECONDS),
         )
+        receipt = "growth-measurement:" + _ticket_hash(token)
         log_runtime_event(0, event_type="ad_click_redirect",
                           payload={**meta, "click_event": "ad_click_redirect", "redirect_target": "messenger_choice"},
-                          source="growth_redirect", conn=conn, strict=True)
+                          source="growth_redirect", correlation_id=receipt, conn=conn, strict=True)
         log_runtime_event(0, event_type="messenger_choice",
                           payload={**meta, "messenger": platform, "choice_event": "messenger_choice"},
-                          source="growth_redirect", conn=conn, strict=True)
+                          source="growth_redirect", correlation_id=receipt, conn=conn, strict=True)
     return token
 
 

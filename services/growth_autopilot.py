@@ -20,7 +20,12 @@ from services.growth_autopilot_core import (
     pct,
     safe_int,
 )
-from services.growth_creative_diagnostics import build_creative_diagnostics, format_creative_diagnostics
+from services.growth_creative_diagnostics import (
+    build_creative_diagnostics,
+    build_verified_acquisition_cohorts,
+    format_creative_diagnostics,
+    format_verified_acquisition_cohorts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +179,37 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
     except (sqlite3.Error, OSError, TypeError):
         log.debug("creative event rows unavailable", exc_info=True)
         return []
+
+
+def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
+    """Exact bounded acquisition receipts from the existing event and conversion owners."""
+    start = _period_start(period)
+    params = ("growth-measurement:%", start or "")
+    sql = """
+        WITH choices AS (
+          SELECT id,correlation_id,meta,created_at FROM events e
+           WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
+             AND e.correlation_id LIKE ? AND e.created_at>=?
+           ORDER BY id DESC LIMIT 2001
+        )
+        SELECT c.correlation_id,c.meta,c.created_at,
+           EXISTS(SELECT 1 FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid
+        FROM choices c ORDER BY c.id DESC
+    """
+    try:
+        with db() as conn:
+            rows = _rows(conn.execute(sql, params).fetchall())
+        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now())
+    except (sqlite3.Error, OSError, TypeError):
+        log.debug("verified acquisition receipts unavailable", exc_info=True)
+        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
 
 
 def _demo_counts(period: str) -> dict[str, int]:
@@ -344,6 +380,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
+    acquisition = _verified_acquisition_snapshot(period)
     access_alert_rows = _safe_access_alerts(period)
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
@@ -364,7 +401,10 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "tariff_open_users": tariff_open,
         "payment_started_users": pay_click,
         "paid_users": paid,
-        "click_to_start_pct": pct(start_users, ad_clicks),
+        # All starts include organic and returning users, unlike the ad-click
+        # counter. Only the same-receipt cohort supports an acquisition rate.
+        "click_to_start_pct": None,
+        "verified_choice_to_start_pct": pct(acquisition["starts"], acquisition["choices"]) if acquisition["complete"] else None,
         "start_to_demo_pct": pct(demo_sent, start_users),
         "demo_to_ack_pct": pct(demo_ack, demo_sent),
         "ack_to_tariff_pct": pct(tariff_open, demo_ack),
@@ -381,6 +421,9 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "gaps": data_gaps(ad_links=ad_links, payments=payments, funnel=funnel),
     }
 
+    if not acquisition["complete"] or not acquisition["choices"]:
+        quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
+        quality["confidence"] = "low" if not acquisition["complete"] else "medium" if quality["confidence"] == "high" else quality["confidence"]
     snapshot = {
         "ok": True,
         "period": period,
@@ -389,6 +432,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "data_quality": quality,
         "ad_links": ad_links,
         "creative_diagnostics": creative_diagnostics,
+        "verified_acquisition": acquisition,
         "funnel": funnel,
         "payments": payments,
         "access_alerts": {"count": len(access_alert_rows), "rows": access_alert_rows[:5]},
@@ -403,13 +447,19 @@ def build_growth_autopilot_report(period: str = "today") -> str:
     snapshot = build_growth_autopilot_snapshot(period)
     base = format_growth_autopilot_report(snapshot)
     creative_lines = format_creative_diagnostics(dict(snapshot.get("creative_diagnostics") or {}))
-    return base + "\n\n" + "\n".join(creative_lines)
+    return base + "\n\n" + "\n".join(creative_lines) + "\n\n" + "\n".join(
+        format_verified_acquisition_cohorts(dict(snapshot.get("verified_acquisition") or {})))
+
+
+def build_growth_action_inbox_view(period: str = "today") -> tuple[str, list[dict[str, Any]]]:
+    snapshot = build_growth_autopilot_snapshot(period)
+    cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
+    text = format_growth_action_inbox(cards, period=str(snapshot.get("period") or normalize_period(period)))
+    return text, cards[:10]
 
 
 def build_growth_action_inbox_report(period: str = "today") -> str:
-    snapshot = build_growth_autopilot_snapshot(period)
-    cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
-    return format_growth_action_inbox(cards, period=str(snapshot.get("period") or normalize_period(period)))
+    return build_growth_action_inbox_view(period)[0]
 
 
 def build_growth_action_card_report(period: str = "today", card_id: str | None = None) -> str:

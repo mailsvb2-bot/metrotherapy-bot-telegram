@@ -803,6 +803,7 @@ async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, m
     edit = AsyncMock()
     answer = AsyncMock()
     monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", edit)
     monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
     monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручная оценка: 999 ₽")
 
@@ -1278,6 +1279,7 @@ async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zer
     monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {"no_threshold": "", "bad_threshold": "-1"}.get(kind, "1000"))
     edit = AsyncMock()
     monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", edit)
     monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручной расход 999 ₽")
 
     def report(url, *, json, **_):

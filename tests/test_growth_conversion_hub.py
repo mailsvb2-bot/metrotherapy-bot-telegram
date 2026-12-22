@@ -8,6 +8,7 @@ import pytest
 from services import growth_conversion_hub
 from services.growth_conversion_hub_core import build_dry_run_conversion
 from services.migrations.growth_conversion_outbox_v1 import apply as apply_growth_conversion_outbox_v1
+from services.migrations.growth_measurement_cohort_v1 import apply as apply_measurement_cohort
 from services.migrations.growth_measurement_ticket_v1 import apply as apply_measurement_ticket
 from services.payments.reconciliation import ReconciliationResult
 
@@ -38,6 +39,7 @@ def _prepare(path: Path) -> None:
     with _fake_db(path) as conn:
         apply_growth_conversion_outbox_v1(conn)
         apply_measurement_ticket(conn)
+        apply_measurement_cohort(conn)
 
 
 def test_dry_run_conversion_core_hard_locks_dispatch():

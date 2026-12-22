@@ -10,7 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
-from handlers.admin_inline_common import AdminCtx, safe_edit
+from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_report
 from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION
 
 _PERIODS = {"today", "week", "month", "all"}
@@ -97,10 +97,10 @@ def _report_builder() -> Callable[[str], str]:
     return build_growth_autopilot_report
 
 
-def _inbox_builder() -> Callable[[str], str]:
-    from services.growth_autopilot import build_growth_action_inbox_report
+def _inbox_builder() -> Callable[[str], tuple[str, list[dict[str, Any]]]]:
+    from services.growth_autopilot import build_growth_action_inbox_view
 
-    return build_growth_action_inbox_report
+    return build_growth_action_inbox_view
 
 
 def _card_builder() -> Callable[[str, str | None], str]:
@@ -195,9 +195,13 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _inbox_kb(active: str) -> InlineKeyboardMarkup:
+def _inbox_kb(active: str, cards: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="inbox")
-    rows.append([InlineKeyboardButton(text="🔎 Открыть первую карточку", callback_data=f"admin:growth:autopilot:action:ga:1:{active}")])
+    for card in cards[:10]:
+        rows.append([InlineKeyboardButton(
+            text=f"{card['idx']}. {str(card['title'])[:52]}",
+            callback_data=f"admin:growth:autopilot:action:{card['view_id']}:{active}",
+        )])
     rows.extend(_growth_nav(active)[1:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -696,18 +700,18 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
 
     if data.startswith("admin:growth:autopilot:inbox"):
-        text = await asyncio.to_thread(_inbox_builder(), period)
-        await safe_edit(cb, text, reply_markup=_inbox_kb(period))
+        text, cards = await asyncio.to_thread(_inbox_builder(), period)
+        await safe_edit_report(cb, text, reply_markup=_inbox_kb(period, cards))
         return True
 
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
-        await safe_edit(cb, text, reply_markup=_card_kb(period))
+        await safe_edit_report(cb, text, reply_markup=_card_kb(period))
         return True
 
     if data.startswith("admin:growth:autopilot:conversions"):
         text = await asyncio.to_thread(_conversion_builder(), period)
-        await safe_edit(cb, text, reply_markup=_conversion_kb(period))
+        await safe_edit_report(cb, text, reply_markup=_conversion_kb(period))
         return True
 
     if data.startswith("admin:growth:autopilot:apply:req:"):
@@ -812,5 +816,5 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
 
     text = await asyncio.to_thread(_report_builder(), period)
-    await safe_edit(cb, text, reply_markup=_kb(period))
+    await safe_edit_report(cb, text, reply_markup=_kb(period))
     return True

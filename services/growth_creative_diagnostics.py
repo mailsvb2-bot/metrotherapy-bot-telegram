@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from services.growth_autopilot_core import fmt_pct, money_rub_from_minor, parse_ad_spend_to_minor, pct, safe_int
@@ -133,7 +135,7 @@ def build_creative_diagnostics(*, ad_links: dict[str, Any], event_rows: list[dic
 def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
     items = list(summary.get("items") or [])
     lines = [
-        "🎨 Креативы / кампании",
+        "🎨 Креативы / кампании (общие счётчики, не когортная конверсия)",
         f"— отслеживаемых связок: {safe_int(summary.get('tracked_creatives'))}",
         f"— событий без source/campaign/creative: {safe_int(summary.get('unattributed_events'))}",
     ]
@@ -156,7 +158,77 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
         cpp = safe_int(item.get("cost_per_payment_minor_low_confidence"))
         if cpc or cpp:
             lines.append(
-                f"   Расход: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}; "
+                f"   Оценка по ручной разметке. Расход: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}; "
                 f"CPC≈{money_rub_from_minor(cpc)}; CPP≈{money_rub_from_minor(cpp)}"
             )
+    return lines
+
+def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime) -> dict[str, Any]:
+    """Reduce only one-shot consent receipts, never merge unrelated users or campaigns.
+
+    The receipt is deliberately removed at this boundary; admin reports receive
+    aggregate counters and campaign labels, not journey/user identifiers.
+    """
+    fields = ("choices", "starts", "demo_ack", "tariff_open", "paid")
+    buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    seen: set[str] = set()
+    for row in rows:
+        meta = _meta_from_row(row)
+        receipt = str(row.get("correlation_id") or "")
+        if meta.get("measurement_scope") != "first_party_link_v2" or not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", receipt):
+            complete = False
+            continue
+        if receipt in seen:
+            complete = False
+            continue
+        seen.add(receipt)
+        platform = str(meta.get("messenger") or "")
+        if platform not in {"telegram", "vk", "max"}:
+            complete = False
+            continue
+        key = tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,)
+        bucket = buckets.setdefault(key, {**dict(zip((*_ATTR_KEYS, "platform"), key, strict=True)),
+                                         **dict.fromkeys(fields, 0), **{"mature_"+f:0 for f in fields}})
+        try:
+            created = datetime.fromisoformat(str(row.get("created_at") or ""))
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            age = now-created
+        except ValueError:
+            complete = False
+            continue
+        if age < timedelta(0):
+            complete = False
+            continue
+        flags = {field: bool(row.get(field)) for field in fields[1:]}
+        if not flags["starts"] and any(flags.values()):
+            # A user could have erased the entry while an older bridge row
+            # was in-flight; incomplete proof cannot justify optimization.
+            complete = False
+            flags = dict.fromkeys(fields[1:], False)
+        flags["choices"] = True
+        for field in fields:
+            bucket[field] += int(flags[field])
+            if age >= timedelta(hours=24):
+                bucket["mature_"+field] += int(flags[field])
+    items = sorted(buckets.values(), key=lambda b: (-b["mature_choices"], -b["choices"], b["campaign"], b["creative"], b["platform"]))
+    return {"complete": complete, "items": items, **{field: sum(row[field] for row in items) for field in fields},
+            "mature_choices": sum(row["mature_choices"] for row in items)}
+
+
+def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
+    lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)",
+             f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
+             f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}."]
+    if not summary.get("complete"):
+        lines.append("Доказательства неполны или объём превышает безопасный предел. Не использовать для оптимизации.")
+        return lines
+    if not summary.get("items"):
+        lines.append("Нет подтверждённых переходов с такой разметкой. Отсутствие данных не означает нулевую эффективность.")
+        return lines
+    for item in summary["items"][:limit]:
+        lines.append(f"• {item['campaign']} / {item['creative']} / {item['platform']}: "
+                     f"выбор {item['choices']}, вход {item['starts']}, демо {item['demo_ack']}, "
+                     f"тарифы {item['tariff_open']}, оплата {item['paid']}; старше 24 ч: {item['mature_choices']}.")
+    lines.append("Счёт ведётся на один подтверждённый переход; расход и ROMI требуют отдельной сверки в рекламном кабинете.")
     return lines
