@@ -51,6 +51,21 @@ permission to disable the gate or to mark the release healthy.
    Once the required live evidence is green, the ordinary immutable deployment
    can pass this additional pre-switch gate.
 
+## Retry the same tested release
+
+If the original webhook was received before the required checks finished,
+wait for the exact material main SHA's two Windows and four physical-device
+jobs. After candidate acceptance, dispatch **Production deploy recovery**
+on main with `expected_release_sha` equal to that tested material SHA.
+The workflow resolves any same-tree deploy audit tail, verifies all six
+required jobs using the existing release gate and signs only that SHA.
+The server independently checks the evidence again before its ordinary
+immutable switch. This does not create another main commit or require new
+device runs just to retry the same source. A changed main release, invalid
+SHA, or missing/failed live evidence blocks the retry. A queued webhook is
+not proof of a successful deployment; confirm the running process SHA and
+live messenger behavior afterwards.
+
 ## Important limitations
 
 These existing live workflows use the configured **live chat URLs**. A green

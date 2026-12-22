@@ -128,6 +128,17 @@ def _github_json(path: str) -> dict[str, Any]:
     return result
 
 
+def verify_current_main_tip(sha: str, fetch: Any = _github_json) -> None:
+    """A recovery request must not be sent from a superseded main event."""
+    if SHA_RE.fullmatch(sha) is None or sha == "0" * 40:
+        raise LiveReleaseBlocked("invalid_release_sha")
+    ref = fetch(f"/repos/{REPO}/git/ref/heads/main")
+    obj = ref.get("object")
+    if (ref.get("ref") != "refs/heads/main" or not isinstance(obj, dict)
+            or obj.get("type") != "commit" or obj.get("sha") != sha):
+        raise LiveReleaseBlocked("recovery_main_advanced")
+
+
 def _required_steps(workflow: str, job_name: str) -> tuple[str, ...]:
     if workflow == "live-messenger-e2e.yml":
         os_caption = job_name.split(" / ")[1].removesuffix(" x64")
@@ -237,6 +248,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--resolve-source-dir", type=Path)
+    parser.add_argument("--expected-main-tip", help="For a recovery dispatch, reject a superseded main event")
     args = parser.parse_args()
     if args.resolve_source_dir is not None:
         try:
@@ -247,8 +259,13 @@ def main() -> int:
         return 0
     try:
         verified = evaluate(args.sha)
+        if args.expected_main_tip is not None:
+            verify_current_main_tip(args.expected_main_tip)
     except LiveReleaseBlocked as exc:
         print(f"MANDATORY_LIVE_E2E_BLOCKED reason={exc}", file=sys.stderr)
+        if str(exc) == "recovery_main_advanced":
+            print("Main advanced during release recovery; reselect the exact material SHA.", file=sys.stderr)
+            return 1
         print(
             "Required: real Windows 10/11 authenticated Telegram/VK/MAX audio "
             "journeys and physical Android/iOS device E2E on this exact commit. "

@@ -5,23 +5,60 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      expected_release_sha:
+        description: Exact material main release SHA whose mandatory live evidence is green
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
   statuses: write
 
 jobs:
   recover:
-    if: contains(github.event.head_commit.message, '[recover-production-deploy]')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[recover-production-deploy]'))
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
+      - name: Checkout exact main history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release identity and mandatory live evidence
+        id: release
+        env:
+          MAIN_TIP: ${{ github.sha }}
+          EXPECTED_RELEASE_SHA: ${{ inputs.expected_release_sha }}
+          METRO_GITHUB_READ_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [ "$(git rev-parse HEAD)" != "$MAIN_TIP" ]; then
+            echo "Recovery checkout does not match the main event SHA" >&2
+            exit 4
+          fi
+          candidate="$(python scripts/e2e_release_gate.py --sha "$MAIN_TIP" --resolve-source-dir .)"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$candidate" != "$EXPECTED_RELEASE_SHA" ]; then
+            echo "Requested release is not the material main SHA; no recovery queued" >&2
+            exit 4
+          fi
+          # The production worker independently re-verifies exact live evidence.
+          # A new empty commit must not become the proof identity on retry.
+          printf 'sha=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          python scripts/e2e_release_gate.py --sha "$candidate" --expected-main-tip "$MAIN_TIP"
+
       - name: Queue signed production main deploy
         id: recover
         env:
           DEPLOY_WEBHOOK_SECRET: ${{ secrets.METRO_DEPLOY_WEBHOOK_SECRET }}
           DEPLOY_ENDPOINT: https://metrotherapy-bot.metrotherapy.ru/github-deploy
-          TRIGGER_SHA: ${{ github.sha }}
+          TRIGGER_SHA: ${{ steps.release.outputs.sha }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -69,13 +106,14 @@ jobs:
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         env:
           RECOVERY_OUTCOME: ${{ steps.recover.outcome }}
+          RECOVERY_SHA: ${{ steps.release.outputs.sha }}
         with:
           script: |
             const ok = process.env.RECOVERY_OUTCOME === 'success';
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              sha: context.sha,
+              sha: process.env.RECOVERY_SHA || context.sha,
               state: ok ? 'success' : 'failure',
               context: 'ops/production-deploy-recovery',
               description: ok

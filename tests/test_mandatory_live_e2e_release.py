@@ -345,3 +345,132 @@ def test_green_job_still_requires_completed_device_journey(run_id: int, defect: 
 
     with pytest.raises(module.LiveReleaseBlocked, match="workflow_not_green"):
         module.evaluate(SHA, fetch=fetch)
+
+
+@pytest.mark.parametrize(
+    "mode", ("ready", "wrong_release", "wrong_checkout", "pending_windows", "pending_mobile",
+             "skipped_mobile", "main_advanced"),
+)
+def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(tmp_path: Path, mode: str) -> None:
+    import hashlib
+    import hmac
+    import json
+    import os
+    import sys
+
+    import yaml
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    release = _commit(repo, "VK fixed", data="vk")
+    audit = _commit(repo, "[deploy-failure-result] waiting for devices")
+    workflow = yaml.load(
+        (ROOT / ".github" / "workflows" / "production-deploy-recovery.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["expected_release_sha"]["required"] == "true"
+    job = workflow["jobs"]["recover"]
+    assert "github.ref == 'refs/heads/main'" in job["if"]
+    assert job["steps"][0]["with"]["fetch-depth"] == "0"
+    assert job["steps"][0]["with"]["persist-credentials"] == "false"
+    select, queue = job["steps"][1:3]
+    assert select["id"] == "release" and queue["id"] == "recover"
+    assert queue["env"]["TRIGGER_SHA"] == "${{ steps.release.outputs.sha }}"
+    assert "if" not in queue  # default: only run after successful preceding steps
+
+    # Execute the real workflow selection shell and real gate CLI. Replace only
+    # the GitHub HTTP transport with exact, independent-run fixtures.
+    module = _module()
+    fixture = _fixture_fetch(module)
+    responses = {}
+    for workflow_name, run_id in (("live-messenger-e2e.yml", 97), ("mobile-device-live-e2e.yml", 98)):
+        path = f"/repos/{module.REPO}/actions/workflows/{workflow_name}/runs"
+        record = fixture(path)
+        record["workflow_runs"][0]["head_sha"] = release
+        if ((mode == "pending_mobile" and run_id == 98)
+                or (mode == "pending_windows" and run_id == 97)):
+            record["workflow_runs"][0].update(status="queued", conclusion=None)
+        responses[path] = record
+        path = f"/repos/{module.REPO}/actions/runs/{run_id}/jobs"
+        record = fixture(path)
+        for row in record["jobs"]:
+            row["head_sha"] = release
+        if mode == "skipped_mobile" and run_id == 98:
+            record["jobs"][-1]["conclusion"] = "skipped"
+        responses[path] = record
+    responses[f"/repos/{module.REPO}/git/ref/heads/main"] = {
+        "ref": "refs/heads/main",
+        "object": {"type": "commit", "sha": "c" * 40 if mode == "main_advanced" else audit},
+    }
+
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "e2e_release_gate.py").write_text(
+        "import io, json, os, runpy, urllib.parse, urllib.request\n"
+        "def mock(request, timeout):\n"
+        "    url = urllib.parse.urlsplit(request.full_url)\n"
+        "    assert url.netloc == 'api.github.com'\n"
+        "    if '/actions/workflows/' in url.path:\n"
+        "        assert urllib.parse.parse_qs(url.query)['head_sha'] == [os.environ['FIXTURE_RELEASE']]\n"
+        "    return io.BytesIO(json.dumps(json.loads(os.environ['FIXTURE_RESPONSES'])[url.path]).encode())\n"
+        "urllib.request.urlopen = mock\n"
+        f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "gh-output"
+    env = os.environ | {
+        "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_OUTPUT": str(output),
+        "MAIN_TIP": "d" * 40 if mode == "wrong_checkout" else audit,
+        "EXPECTED_RELEASE_SHA": audit if mode == "wrong_release" else release,
+        "FIXTURE_RESPONSES": json.dumps(responses),
+        "FIXTURE_RELEASE": release,
+    }
+    selected = subprocess.run(
+        ["/usr/bin/bash", "-c", select["run"]], cwd=repo, env=env,
+        text=True, capture_output=True, check=False, timeout=15,
+    )
+    if mode != "ready":
+        assert selected.returncode != 0
+        if mode == "pending_mobile":
+            assert "workflow_pending:mobile-device-live-e2e.yml" in selected.stderr
+        elif mode == "pending_windows":
+            assert "workflow_pending:live-messenger-e2e.yml" in selected.stderr
+        elif mode == "skipped_mobile":
+            assert "real_job_not_green:mobile-device-live-e2e.yml" in selected.stderr
+        elif mode == "main_advanced":
+            assert "recovery_main_advanced" in selected.stderr
+        else:
+            assert not output.exists()
+        return
+
+    assert selected.returncode == 0, selected.stderr
+    assert output.read_text(encoding="utf-8") == f"sha={release}\n"
+    assert "MANDATORY_LIVE_E2E_OK" in selected.stdout
+    # Execute the actual signed queue step with a local curl recording stub:
+    # no external connection or production state change.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "curl.json"
+    stub = bin_dir / "curl"
+    stub.write_text(
+        f"#!/usr/bin/env python\nimport json,sys\n"
+        f"with open({str(log)!r}, 'w') as f: json.dump(sys.argv[1:],f)\n"
+        "print('deploy queued')\n", encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    post = subprocess.run(
+        ["/usr/bin/bash", "-c", queue["run"]], cwd=repo,
+        env=env | {"PATH": str(bin_dir) + os.pathsep + env["PATH"],
+                   "TRIGGER_SHA": release, "DEPLOY_WEBHOOK_SECRET": "local-test-secret",
+                   "DEPLOY_ENDPOINT": "https://example.test/no-network"},
+        check=False, capture_output=True, text=True, timeout=15,
+    )
+    assert post.returncode == 0, post.stderr
+    args = json.loads(log.read_text(encoding="utf-8"))
+    payload = args[args.index("--data") + 1]
+    assert json.loads(payload) == {"ref": "refs/heads/main", "after": release}
+    signature = hmac.new(b"local-test-secret", payload.encode(), hashlib.sha256).hexdigest()
+    assert f"X-Hub-Signature-256: sha256={signature}" in args
+    assert _git(repo, "rev-parse", "HEAD") == audit

@@ -73,7 +73,9 @@ def test_recovery_workflow_reads_the_allowed_actions_secret_name() -> None:
 def test_recovery_workflow_signs_the_same_trigger_bound_payload_it_posts() -> None:
     text = RECOVERY_WORKFLOW.read_text(encoding="utf-8")
 
-    assert "TRIGGER_SHA: ${{ github.sha }}" in text
+    assert "MAIN_TIP: ${{ github.sha }}" in text
+    assert "TRIGGER_SHA: ${{ steps.release.outputs.sha }}" in text
+    assert "METRO_GITHUB_READ_TOKEN: ${{ github.token }}" in text
     assert r'\"after\":\"%s\"' in text
     assert '"$TRIGGER_SHA"' in text
     assert 'PAYLOAD="$payload" SECRET="$DEPLOY_WEBHOOK_SECRET"' in text
