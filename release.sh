@@ -89,6 +89,9 @@ echo "▶ Cleaning caches, bytecode, logs and local DB artifacts..."
 clean_artifacts
 assert_clean_tree
 
+echo "▶ Building native chart renderer..."
+python scripts/build_chart_renderer.py --bootstrap
+
 echo "▶ Running strict validator (prod)..."
 export APP_ENV=prod
 export VALIDATOR_RELEASE_MODE=1

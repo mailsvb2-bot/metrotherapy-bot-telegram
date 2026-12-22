@@ -271,33 +271,33 @@ async def test_prewarm_full_catalog_failure_still_processes_demo(
 
 
 @pytest.mark.asyncio
-async def test_prewarm_matplotlib_success_and_runtime_failure(
+async def test_prewarm_chart_renderer_success_and_runtime_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import services.charts as charts
+    import services.chart_renderer as charts
 
     calls: list[str] = []
-    monkeypatch.setattr(charts, "_ensure_mpl", lambda: calls.append("ok"))
+    monkeypatch.setattr(charts, "check_renderer", lambda: calls.append("ok"))
 
     async def direct_to_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return func(*args, **kwargs)
 
     monkeypatch.setattr(prewarm.asyncio, "to_thread", direct_to_thread)
-    await prewarm.prewarm_matplotlib_cache()
+    await prewarm.prewarm_chart_renderer()
     assert calls == ["ok"]
 
-    monkeypatch.setattr(charts, "_ensure_mpl", lambda: (_ for _ in ()).throw(OSError("mpl")))
-    await prewarm.prewarm_matplotlib_cache()
+    monkeypatch.setattr(charts, "check_renderer", lambda: (_ for _ in ()).throw(OSError("mpl")))
+    await prewarm.prewarm_chart_renderer()
 
 
 @pytest.mark.asyncio
-async def test_prewarm_matplotlib_import_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_prewarm_chart_renderer_import_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     original_import = builtins.__import__
 
     def import_hook(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "services.charts":
+        if name == "services.chart_renderer":
             raise ImportError("charts unavailable")
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", import_hook)
-    await prewarm.prewarm_matplotlib_cache()
+    await prewarm.prewarm_chart_renderer()

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import io
 import logging
 import os
 import re
+from pathlib import Path
 
-from PIL import Image, UnidentifiedImageError
+from services.chart_renderer import AdImageValidationError, validate_ad_image
 
 from services.visual_creative_gateway import (
     VisualCreativeBrief,
@@ -90,22 +90,30 @@ def read_metrotherapy_ad_image(*, job_id: str, staff_id: int) -> bytes:
     except VisualCreativeGatewayError as exc:
         raise ValueError("Изображение недоступно в вашей студии креативов.") from exc
     try:
-        with path.open("rb") as stream:
-            data = stream.read(6 * 1024 * 1024 + 1)
-        if len(data) > 6 * 1024 * 1024:
-            raise ValueError("Изображение больше 6 МБ.")
-        with Image.open(io.BytesIO(data), formats=["PNG", "JPEG"]) as image:
-            if min(image.size) < 450 or max(image.size) > 5000 or getattr(image, "n_frames", 1) != 1:
-                raise ValueError("Нужен один кадр JPEG или PNG: от 450 до 5000 пикселей по каждой стороне.")
-            image.verify()
-        return data
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
-        raise ValueError("Нужно неповреждённое изображение JPEG или PNG.") from exc
+        return _validated_ad_image(path)
     finally:
         try:
             path.unlink(missing_ok=True)
         except OSError:
             log.warning("Unable to remove temporary ad image")
+
+
+def _validated_ad_image(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(6 * 1024 * 1024 + 1)
+        validate_ad_image(data)
+        return data
+    except AdImageValidationError as exc:
+        reason = str(exc)
+        messages = {
+            "too_large": "Изображение больше 6 МБ.",
+            "dimensions": "Нужен один кадр JPEG или PNG: от 450 до 5000 пикселей по каждой стороне.",
+            "validator_unavailable": "Проверка изображения временно недоступна. Повторите позже.",
+        }
+        raise ValueError(messages.get(reason, "Нужно неповреждённое изображение JPEG или PNG.")) from exc
+    except OSError as exc:
+        raise ValueError("Нужно неповреждённое изображение JPEG или PNG.") from exc
 
 
 __all__ = [

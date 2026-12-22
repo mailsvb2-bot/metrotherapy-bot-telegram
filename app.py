@@ -3,19 +3,10 @@ import asyncio
 import os
 from pathlib import Path
 
-# Matplotlib: keep cache inside project to avoid repeated heavy font scans
-_MPLCFG = (Path(__file__).resolve().parent / "data" / "mplcache").resolve()
-os.environ.setdefault("MPLCONFIGDIR", str(_MPLCFG))
-
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramConflictError, TelegramNetworkError
 from core.logging import setup_logging
 setup_logging()
-
-# Silence noisy matplotlib internals; real errors are still logged via exception handlers
-logging.getLogger('matplotlib').setLevel(logging.WARNING)
-logging.getLogger('matplotlib.font_manager').setLevel(logging.WARNING)
-logging.getLogger('matplotlib.category').setLevel(logging.WARNING)
 
 from core.shutdown import ShutdownStep, run_shutdown_steps
 from core.task_manager import TaskManager
@@ -118,7 +109,7 @@ from services.schema import init_db
 from services.validator import validate_all
 from services.validators.prod import validate_prod_guardrails
 from services.scheduler import start_scheduler
-from services.prewarm import prewarm_audio_cache, prewarm_matplotlib_cache
+from services.prewarm import prewarm_audio_cache, prewarm_chart_renderer
 from services.scheduler import stop_scheduler
 from services.db_writer import start_db_writer, stop_db_writer
 from services.bg import bind_task_manager
@@ -219,9 +210,9 @@ async def create_application():
                 log.exception("Prewarm audio cache failed")
 
             try:
-                await prewarm_matplotlib_cache()
+                await prewarm_chart_renderer()
             except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError):  # validator: allow-wide-except
-                log.exception("Prewarm matplotlib cache failed")
+                log.exception("Prewarm native chart renderer failed")
         except BaseException:  # validator: allow-wide-except
             await _rollback_partial_startup(
                 webhook_runtime=webhook_runtime,
