@@ -81,13 +81,19 @@ def _verify_running_release(cwd: Path, runtime: Path) -> None:
     try:
         if (generation.parent != recovery or not re.fullmatch(r"generation-[A-Za-z0-9._-]+", generation.name)
                 or not current.is_symlink() or current.lstat().st_uid != 0
-                or current.resolve(strict=True) != cwd
                 or not all(_root_owned_sealed(path) for path in (runtime, recovery, generation, cwd, cwd / ".release.json"))):
             raise ValueError("untrusted recovery generation")
+        try:
+            current_target = current.resolve(strict=True)
+        except RuntimeError as exc:
+            # Python 3.12 Path.resolve may raise RuntimeError for a symlink loop.
+            raise ValueError("recovery link cannot be resolved") from exc
+        if current_target != cwd:
+            raise ValueError("untrusted recovery target")
         active = resolve_link(current, required=True)
         if active is None or active.sha != identity or Path(active.path) != cwd:
             raise ValueError("recovery identity mismatch")
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError) as exc:
         raise IsolationError("PID is not running a canonical immutable Metrotherapy release") from exc
 
 

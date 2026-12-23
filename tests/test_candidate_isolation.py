@@ -137,7 +137,7 @@ def test_only_one_verified_admin_is_eligible_for_same_bot_trial():
             select_actor(invalid)
 
 
-@pytest.mark.parametrize("kind", ["valid", "stale", "outside", "wrong-generation", "mutated", "wrong-sha", "writable", "symlink-marker", "unowned"])
+@pytest.mark.parametrize("kind", ["valid", "stale", "outside", "wrong-generation", "mutated", "wrong-sha", "writable", "symlink-marker", "unowned", "current-loop", "current-missing"])
 def test_recovery_generation_requires_running_current_and_full_release_proof(tmp_path, monkeypatch, kind):
     import hashlib
     import json
@@ -165,7 +165,9 @@ def test_recovery_generation_requires_running_current_and_full_release_proof(tmp
     marker.chmod(0o444)
     runtime.mkdir(exist_ok=True)
     current = runtime / "current"
-    current.symlink_to(tmp_path if kind == "stale" else release)
+    current.symlink_to(current if kind == "current-loop" else tmp_path if kind == "stale" else release)
+    if kind == "current-missing":
+        current.unlink()
     # Simulate root ownership in non-root CI; actual file layout, permission
     # bits, marker, link and full release digest are exercised by the owner.
     original_lstat = Path.lstat
