@@ -1,4 +1,15 @@
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+// Native Telegram callback screens and VK/MAX text screens intentionally use
+// distinct copy. Desktop and native-phone acceptance share the exact headings.
+const menuExpectations=JSON.parse(readFileSync(new URL('./public-menu-expectations.json', import.meta.url), 'utf8'));
+
+export function publicMenuFragments(platform, action) {
+  const fragments=menuExpectations[platform]?.[action];
+  if (!Array.isArray(fragments) || !fragments.length || fragments.some(x=>typeof x!=='string'||!x.trim())) throw new Error('PUBLIC_MENU_PROOF_MISSING');
+  return [...fragments];
+}
 
 export function expectedCandidateSha(config, env = process.env) {
   const expected = env.METRO_LIVE_EXPECTED_SHA;

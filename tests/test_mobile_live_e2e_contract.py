@@ -129,3 +129,26 @@ def test_harmony_can_use_native_command_driver_instead_of_android_emulation() ->
 def test_mobile_device_python_files_parse() -> None:
     for path in (PREFLIGHT, JOURNEY, SUMMARY):
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def test_native_menu_proof_uses_shared_specific_headings(monkeypatch) -> None:
+    from scripts import mobile_live_journey as journey
+
+    results = {}
+    monkeypatch.setattr(journey, "_reset", lambda *args: None)
+
+    def capture(_driver, _messenger, platform, _labels, action, fragments):
+        results[platform, action] = fragments
+
+    monkeypatch.setattr(journey, "_action", capture)
+    for platform in journey.MESSENGERS:
+        journey._safe_public_journey(object(), {}, platform)
+    assert results["telegram", "settings"] == ("Мои настройки Метротерапии",)
+    assert results["telegram", "progress"] == ("Анализ моего состояния",)
+    assert "Выберите пакет практик" in results["telegram", "pay"]
+    assert results["telegram", "gift"] == ("Подарить подписку — пакет практик",)
+    for platform in ("vk", "max"):
+        assert results[platform, "settings"] == ("Настройки канала",)
+        assert results[platform, "progress"] == ("Мой прогресс и анализ состояния",)
+        assert results[platform, "pay"] == ("Тарифы Метротерапии",)
+        assert results[platform, "gift"] == ("Подарить Метротерапию",)

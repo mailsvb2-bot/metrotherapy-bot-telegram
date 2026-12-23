@@ -22,6 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Direct root CLI validation may be invoked from the sealed candidate itself.
+# Prevent its project import below from changing the tree it is about to hash.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))

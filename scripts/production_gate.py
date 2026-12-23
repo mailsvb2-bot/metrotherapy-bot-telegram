@@ -124,6 +124,9 @@ def main() -> int:
     parser.add_argument("--ready-url", default=os.getenv("READINESS_URL", "http://127.0.0.1:8082/readyz"))
     args = parser.parse_args()
     gate_env = _merged_env(args.env_file)
+    # The sealed venv deliberately contains no third-party bytecode. Root-run
+    # acceptance probes must not mutate it, even if an old env file sets 0.
+    gate_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     if not _restore_target_configured(gate_env):
         raise SystemExit("PRODUCTION_GATE_FAILED restore target is required")

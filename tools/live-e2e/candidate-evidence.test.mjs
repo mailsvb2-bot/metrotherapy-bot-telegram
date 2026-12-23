@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { candidateChallenge, expectedCandidateSha, candidateSeedPlan } from './candidate-evidence.mjs';
+import { candidateChallenge, expectedCandidateSha, candidateSeedPlan, publicMenuFragments } from './candidate-evidence.mjs';
 const sha = 'a'.repeat(40);
 const fixture = {environment:'isolated-candidate',release_sha:sha};
 const env = {METRO_LIVE_EXPECTED_SHA:sha,METRO_LIVE_TARGETS:'stage.json',METRO_LIVE_PROFILE_ROOT:'stage-profiles',METRO_LIVE_EXERCISE_AUDIO:'1'};
@@ -27,4 +27,19 @@ test('candidate seeding cannot default to production bot links and records exact
   }
   assert.equal(candidateSeedPlan({}), null);
   assert.throws(()=>candidateSeedPlan({...env, METRO_LIVE_TARGETS:''}));
+});
+
+test('native Telegram and text-channel public menu proof require their actual specific headings',()=>{
+  assert.deepEqual(publicMenuFragments('telegram','settings'),['Мои настройки Метротерапии']);
+  assert.deepEqual(publicMenuFragments('telegram','progress'),['Анализ моего состояния']);
+  assert.ok(publicMenuFragments('telegram','pay').includes('Выберите пакет практик'));
+  assert.deepEqual(publicMenuFragments('telegram','gift'),['Подарить подписку — пакет практик']);
+  for(const platform of ['vk','max']){
+    assert.deepEqual(publicMenuFragments(platform,'settings'),['Настройки канала']);
+    assert.deepEqual(publicMenuFragments(platform,'progress'),['Мой прогресс и анализ состояния']);
+    assert.deepEqual(publicMenuFragments(platform,'pay'),['Тарифы Метротерапии']);
+    assert.deepEqual(publicMenuFragments(platform,'gift'),['Подарить Метротерапию']);
+  }
+  assert.throws(()=>publicMenuFragments('unknown','settings'));
+  assert.throws(()=>publicMenuFragments('telegram','unknown'));
 });

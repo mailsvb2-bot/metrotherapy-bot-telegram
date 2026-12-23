@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +35,26 @@ def _release(root: Path, sha: str, *, payload: str) -> Path:
         encoding="utf-8",
     )
     return release
+
+
+def test_root_cli_validation_does_not_create_bytecode_in_sealed_tree(tmp_path) -> None:
+    release = _release(tmp_path, "9" * 40, payload="sealed")
+    root = Path(__file__).resolve().parents[1]
+    for directory, name in (("scripts", "immutable_release.py"), ("services", "audio_asset_integrity.py")):
+        target = release / directory
+        target.mkdir()
+        shutil.copyfile(root / directory / name, target / name)
+    marker = json.loads((release / ".release.json").read_text())
+    marker["tree_sha256"] = immutable_release.release_tree_sha256(release)
+    (release / ".release.json").write_text(json.dumps(marker))
+    env = os.environ.copy()
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    result = subprocess.run([sys.executable, str(release / "scripts/immutable_release.py"), "validate", str(release)],
+                            cwd=release, env=env, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert not list(release.rglob("*.pyc"))
+    assert immutable_release.validate_release(release).tree_sha256 == marker["tree_sha256"]
 
 
 def test_switch_and_rollback_use_only_atomic_links(tmp_path: Path) -> None:

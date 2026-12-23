@@ -33,6 +33,29 @@ def test_production_gate_restore_target_reads_env_file(tmp_path, monkeypatch) ->
     assert not production_gate._restore_target_configured({})
 
 
+def test_production_gate_children_do_not_mutate_sealed_dependency_tree(tmp_path, monkeypatch) -> None:
+    # Exercise the actual child launcher against a writable synthetic dependency
+    # tree (root can write through mode bits in production). No DB or network.
+    dependency = tmp_path / "sealed_dependency.py"
+    dependency.write_text("VALUE = 17\n", encoding="utf-8")
+    env_file = tmp_path / "metrotherapy.env"
+    env_file.write_text("RESTORE_DATABASE_URL=fixture\nPYTHONDONTWRITEBYTECODE=0\n", encoding="utf-8")
+    monkeypatch.setattr(production_gate, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["production_gate.py", "--env-file", str(env_file)])
+    calls = []
+    real_run = production_gate._run
+
+    def isolated_run(cmd, *, env):
+        calls.append(cmd)
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+        real_run([sys.executable, "-c", "import sealed_dependency; assert sealed_dependency.VALUE == 17"], env=env)
+
+    monkeypatch.setattr(production_gate, "_run", isolated_run)
+    assert production_gate.main() == 0
+    assert len(calls) == 7
+    assert not list(tmp_path.rglob("*.pyc"))
+
+
 def test_payment_reconciliation_import_has_no_messenger_package_cycle() -> None:
     env = os.environ.copy()
     env.setdefault("LOAD_DOTENV", "0")

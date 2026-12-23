@@ -10,10 +10,16 @@ import argparse
 import json
 import os
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any
+
+# An operator can use the sealed candidate venv to read production identity.
+# Never import dependencies with bytecode writes enabled in that venv.
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 
 from scripts.check_candidate_isolation import IsolationError, _process_environment, validate_isolation
 

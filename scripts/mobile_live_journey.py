@@ -19,12 +19,12 @@ from typing import Any
 MESSENGERS = ("telegram", "vk", "max")
 
 SAFE_ACTIONS = (
-    (("🧠 Настройки", "Настройки"), "settings", ("Настройки канала", "Настройки")),
+    (("🧠 Настройки", "Настройки"), "settings", ()),
     (("📣 Посоветовать", "Посоветовать"), "share", ("Поделиться", "Куда хотите", "Посоветовать")),
-    (("📈 Мой прогресс", "Мой прогресс"), "progress", ("прогресс", "Прогресс")),
+    (("📈 Мой прогресс", "Мой прогресс"), "progress", ()),
     (("🌤 Погода", "Погода"), "weather", ("Погода",)),
-    (("💳 Тарифы", "Тарифы"), "pay", ("Тарифы Метротерапии", "Тарифы")),
-    (("🎁 Подарить", "Подарить"), "gift", ("Подарить Метротерапию", "кому")),
+    (("💳 Тарифы", "Тарифы"), "pay", ()),
+    (("🎁 Подарить", "Подарить"), "gift", ()),
     (("🔐 Полный маршрут", "Полный маршрут"), "full", ("Полный маршрут",)),
 )
 
@@ -393,7 +393,13 @@ def _action(
 
 def _safe_public_journey(driver: Appium, messenger: dict[str, Any], platform_name: str) -> None:
     _reset(driver, messenger, platform_name)
+    expectations = json.loads((Path(__file__).resolve().parents[1] / "tools" / "live-e2e" / "public-menu-expectations.json").read_text(encoding="utf-8"))
     for labels, fallback, expected in SAFE_ACTIONS:
+        if not expected:
+            fragments = expectations.get(platform_name, {}).get(fallback)
+            if not isinstance(fragments, list) or not fragments or any(not isinstance(item, str) or not item.strip() for item in fragments):
+                raise RuntimeError("PUBLIC_MENU_PROOF_MISSING")
+            expected = tuple(fragments)
         _action(driver, messenger, platform_name, labels, fallback, expected)
         _reset(driver, messenger, platform_name)
 

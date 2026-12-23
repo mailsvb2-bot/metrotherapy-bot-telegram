@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, expect, test } from '@playwright/test';
-import { candidateChallenge, expectedCandidateSha } from '../candidate-evidence.mjs';
+import { candidateChallenge, expectedCandidateSha, publicMenuFragments } from '../candidate-evidence.mjs';
 import { playbackConfig, newAudioAttachment, proveAudioPlayback } from '../playback-evidence.mjs';
 
 const LIVE_HOME = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
@@ -134,25 +134,25 @@ async function resetToMenu(page) {
   await waitForNewFragment(page, before, ['Главное меню', 'Метротерап', 'бесплатная практика']);
 }
 
-async function runSafePublicJourney(page) {
+async function runSafePublicJourney(page, platform) {
   await resetToMenu(page);
 
-  await action(page, ['🧠 Настройки', 'Настройки'], 'settings', ['Настройки канала']);
+  await action(page, ['🧠 Настройки', 'Настройки'], 'settings', publicMenuFragments(platform, 'settings'));
   await resetToMenu(page);
 
   await action(page, ['📣 Посоветовать', 'Посоветовать'], 'share', ['Поделиться', 'Куда хотите', 'Посоветовать']);
   await resetToMenu(page);
 
-  await action(page, ['📈 Мой прогресс', 'Мой прогресс'], 'progress', ['прогресс', 'Прогресс']);
+  await action(page, ['📈 Мой прогресс', 'Мой прогресс'], 'progress', publicMenuFragments(platform, 'progress'));
   await resetToMenu(page);
 
   await action(page, ['🌤 Погода', 'Погода'], 'weather', ['Погода']);
   await resetToMenu(page);
 
-  await action(page, ['💳 Тарифы', 'Тарифы'], 'pay', ['Тарифы Метротерапии']);
+  await action(page, ['💳 Тарифы', 'Тарифы'], 'pay', publicMenuFragments(platform, 'pay'));
   await resetToMenu(page);
 
-  await action(page, ['🎁 Подарить', 'Подарить'], 'gift', ['Подарить Метротерапию', 'кому']);
+  await action(page, ['🎁 Подарить', 'Подарить'], 'gift', publicMenuFragments(platform, 'gift'));
   await resetToMenu(page);
 
   await action(page, ['🔐 Полный маршрут', 'Полный маршрут'], 'full', ['Полный маршрут']);
@@ -291,7 +291,7 @@ for (const platform of ['telegram', 'vk', 'max']) {
       }
       await composer(page);
       if (candidate) await proveCandidateChat(page, candidate);
-      await runSafePublicJourney(page);
+      await runSafePublicJourney(page, platform);
       if (EXERCISE_AUDIO) await runAudioJourney(page, platform, targets[platform]);
       if (candidate) {
         await proveCandidateChat(page, candidate);
