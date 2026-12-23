@@ -273,3 +273,26 @@ def test_same_numeric_id_is_separate_when_non_telegram_arrives_first(tmp_path, m
     assert vk.user_id >= (1 << 62)
     assert telegram.user_id == 888
     assert telegram.user_id != vk.user_id
+
+
+def test_bridge_compare_and_set_loser_cannot_replace_the_actual_consumer(tmp_path, monkeypatch):
+    modules = _fresh_modules(tmp_path, monkeypatch)
+    bridge = modules["services.messenger.bridge"]
+    token = bridge.issue_bridge_token(10001, target_platform="vk")
+    resolve = bridge._resolve_bridge_token_in_conn
+
+    def resolution_before_competitor_update(conn, raw):
+        resolved = resolve(conn, raw)
+        # A second request won after the original request read the token
+        # but before its conditional UPDATE. Model that deterministic DB order.
+        conn.execute(
+            "UPDATE user_channel_bridge_tokens SET used_at=?,used_platform=?,used_external_user_id=? WHERE token=?",
+            ("2026-12-23T00:00:00+00:00", "vk", "actual-winner", raw),
+        )
+        return resolved
+
+    monkeypatch.setattr(bridge, "_resolve_bridge_token_in_conn", resolution_before_competitor_update)
+    assert bridge.consume_bridge_token(token, platform="vk", external_user_id="late-loser") is None
+    with bridge.db() as conn:
+        row = conn.execute("SELECT used_external_user_id FROM user_channel_bridge_tokens WHERE token=?", (token,)).fetchone()
+    assert row["used_external_user_id"] == "actual-winner"

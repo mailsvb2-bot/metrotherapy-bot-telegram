@@ -88,6 +88,10 @@ SCENARIO_TESTS = (
     "tests/test_messenger_button_parity.py",
     "tests/test_messenger_deep_button_parity.py",
     "tests/test_cross_messenger_score_scales.py",
+    # Scheduling, retry, current route and genuine pre/audio/post confirmation.
+    "tests/test_demo_schedule_candidate_and_delivery.py",
+    "tests/test_native_demo_scheduling_journey.py",
+    "tests/test_menu_entrypoints_phase7.py",
     # Telegram Stars purchase, gift, premium and refund paths.
     "tests/test_telegram_stars_payments.py",
     "tests/test_telegram_stars_premium.py",

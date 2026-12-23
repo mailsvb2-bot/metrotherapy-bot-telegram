@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 import sqlite3
@@ -11,11 +12,12 @@ from zoneinfo import ZoneInfo
 from aiogram import Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 
 from config.settings import settings
 from core.callback_utils import safe_answer_callback
 from keyboards.inline import kb_back_main, kb_demo_kind, kb_main_async
+from services.demo_scheduling import describe_demo_schedule
 from services.db import db
 from services.events import log_event
 from services.jobs import add_job, cancel_jobs
@@ -212,7 +214,14 @@ async def cb_demo_menu(cb: CallbackQuery):
         "🌙 Вечер / домой — снять напряжение и завершить день спокойнее.\n\n"
         "После выбора я попрошу указать удобное время отправки."
     )
-    await safe_edit(message, text, reply_markup=kb_demo_kind(), parse_mode=None)
+    schedule, resume_kind = await asyncio.to_thread(describe_demo_schedule, user_id)
+    markup = copy.deepcopy(kb_demo_kind())
+    if schedule:
+        text += "\n\n" + schedule
+    if resume_kind:
+        markup.inline_keyboard.insert(-1, [InlineKeyboardButton(
+            text="▶️ Начать сейчас в Telegram", callback_data=f"demo:other:{resume_kind}")])
+    await safe_edit(message, text, reply_markup=markup, parse_mode=None)
 
 
 @router.callback_query(lambda c: c.data in ("back_main", "back"))

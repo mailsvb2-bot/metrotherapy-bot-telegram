@@ -40,7 +40,7 @@ def test_engine_sync_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(engine_module, "demo_sent_kinds", lambda uid: ["work", str(uid)])
     monkeypatch.setattr(engine_module, "can_repeat_demo_for_user", lambda uid: uid == 7)
     assert engine_module._demo_send_state_sync(7) == ({"work", "7"}, True)
-    monkeypatch.setattr(engine_module, "create_session", lambda *args, **kwargs: 15)
+    monkeypatch.setattr(engine_module, "get_or_create_demo_session", lambda *args, **kwargs: 15)
     assert engine_module._create_demo_session_sync(2, kind="work", day="2026-07-20") == 15
     assert engine_module._create_demo_session_sync(2, kind="other", day="2026-07-20") == 15
 

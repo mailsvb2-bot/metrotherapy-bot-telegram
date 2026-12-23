@@ -3,6 +3,7 @@ name: User Scenario Matrix
 on:
   push:
     branches: [main]
+    paths: ["**"]  # Every material change; no same-tree deployment-audit work.
   pull_request:
   workflow_dispatch:
 

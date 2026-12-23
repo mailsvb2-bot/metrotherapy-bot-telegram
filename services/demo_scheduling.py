@@ -5,6 +5,8 @@ the existing engine executes them. No provider send happens at selection time.
 """
 from __future__ import annotations
 
+import logging
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,8 +14,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from config.settings import settings
 from core.candidate_access import CandidateDemoScope, candidate_demo_scope, exclusive_candidate_enabled
 from services.delivery_preferences import get_user_timezone
+from services.demo_analytics import demo_sent_kinds
+from services.demo_policy import can_receive_demo_kind
 from services.events import log_event
-from services.jobs import replace_demo_schedule
+from services.jobs import latest_demo_job_status, replace_demo_schedule
 from services.pending import clear_pending, peek_pending, set_pending
 
 UTC = ZoneInfo("UTC")
@@ -90,6 +94,43 @@ def schedule_demo(
     if remind_utc is not None:
         text += "И мягко напомню за 5 минут до отправки.\n"
     return DemoScheduleResult(True, text)
+
+def describe_demo_schedule(user_id: int, *, now_utc: datetime | None = None) -> tuple[str, str | None]:
+    """Return user-safe status plus the route that may be explicitly resumed."""
+    now = now_utc or datetime.now(UTC)
+    try:
+        job = latest_demo_job_status(user_id, now_utc=now.isoformat())
+    except (sqlite3.Error, RuntimeError):
+        logging.getLogger(__name__).exception("Demo schedule read failed")
+        return "Не удалось проверить расписание. Попробуйте открыть меню позже.", None
+    if job is None:
+        return "", None
+    timezone_name, timezone = resolve_demo_timezone(user_id)
+    scheduled = datetime.fromisoformat(job.scheduled_at_utc).astimezone(timezone) if job.scheduled_at_utc else None
+    attempt = datetime.fromisoformat(job.next_attempt_at_utc).astimezone(timezone)
+    channel = {"telegram": "Telegram", "vk": "ВКонтакте", "max": "MAX"}[job.platform]
+    route = "Утро" if job.kind == "work" else "Вечер"
+    date_label = scheduled.strftime("%d.%m %H:%M") if scheduled else "исходное время не сохранено"
+    header = f"🕰 {route}: {date_label} ({timezone_name}), {channel}."
+    if job.state == "planned":
+        text = "Шкала состояния запланирована."
+    elif job.state == "retry":
+        text = f"Отправка пока не подтверждена. Следующая попытка с {attempt.strftime('%d.%m %H:%M')}."
+    elif job.state in {"due", "processing"}:
+        text = "Доставка ещё не подтверждена. Запрос ожидает обработки."
+    elif job.state == "failed":
+        text = "Не удалось выполнить запланированную отправку."
+    else:
+        text = "Запрос обработан. Если шкала не видна, начните практику повторно."
+    try:
+        can_resume = can_receive_demo_kind(user_id, job.kind, demo_sent_kinds(user_id))
+    except (sqlite3.Error, RuntimeError):
+        logging.getLogger(__name__).exception("Demo access read failed")
+        return f"{header}\n{text}\nНе удалось подтвердить возможность повторной отправки.", None
+    if not can_resume:
+        return f"{header}\nАудио этой бесплатной практики уже отправлялось. Повторная выдача не требуется.", None
+    return f"{header}\n{text}", job.kind
+
 
 def discard_native_demo_schedule_input(user_id: int, platform: str) -> None:
     pending = peek_pending(user_id)

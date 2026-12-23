@@ -66,3 +66,15 @@ def test_artifact_retention_remains_short() -> None:
         source = workflow.read_text(encoding="utf-8")
         for block in _upload_blocks(source):
             assert "retention-days: 3" in block
+
+
+def test_empty_deploy_audit_pushes_do_not_queue_linux_quality_but_every_material_change_does():
+    import yaml
+
+    for name in ("ci.yml", "critical-static.yml", "release-gate.yml", "user-scenario-matrix.yml"):
+        workflow = yaml.load((ROOT / ".github" / "workflows" / name).read_text(), Loader=yaml.BaseLoader)
+        triggers = workflow["on"]
+        assert triggers["push"]["paths"] == ["**"], name
+        assert "pull_request" in triggers and "workflow_dispatch" in triggers, name
+        assert triggers["push"].get("branches", ["main"]) == ["main"], name
+        assert "github.sha" in workflow["concurrency"]["group"], name
