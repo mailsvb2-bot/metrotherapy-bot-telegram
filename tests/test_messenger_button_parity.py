@@ -117,10 +117,12 @@ def test_vk_main_keyboard_does_not_leak_context_audio_controls():
 
 def test_demo_kind_labels_match_telegram_demo_kind_surface():
     expected = _telegram_demo_labels()
-    assert _vk_labels(vk_demo_kind_keyboard_json()) == expected
-    assert _max_button_texts(messenger_max_ui.demo_kind_attachment()) == expected[:-1] + [MAX_LEGACY_BACK_LABEL]
-    assert _vk_commands(vk_demo_kind_keyboard_json()) == ["demo_work", "demo_home", "start"]
-    assert _max_button_commands(messenger_max_ui.demo_kind_attachment()) == ["demo_work", "demo_home", "start"]
+    extra = ["🕰 Запланировать утро", "🕰 Запланировать вечер"]
+    assert _vk_labels(vk_demo_kind_keyboard_json()) == expected[:-1] + extra + expected[-1:]
+    assert _max_button_texts(messenger_max_ui.demo_kind_attachment()) == expected[:-1] + extra + [MAX_LEGACY_BACK_LABEL]
+    commands = ["demo_work", "demo_home", "demo_schedule_work", "demo_schedule_home", "start"]
+    assert _vk_commands(vk_demo_kind_keyboard_json()) == commands
+    assert _max_button_commands(messenger_max_ui.demo_kind_attachment()) == commands
 
 
 def test_score_scale_labels_match_platform_score_contracts():

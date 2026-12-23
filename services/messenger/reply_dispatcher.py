@@ -363,6 +363,7 @@ async def send_reply_bundle(
     external_user_id: str,
     canonical_user_id: int,
     replies: list[MessengerReply],
+    *, require_text_receipt: bool = False,
 ) -> None:
     registry = SenderRegistry(max=MaxBotSender(), vk=VkBotSender())
     sender = registry.get(platform)
@@ -401,6 +402,8 @@ async def send_reply_bundle(
                     if attachment is not None:
                         kwargs["attachments"] = [attachment]
             receipt = await sender.send_text(external_user_id, text, **_vk_kwargs(platform, kwargs, canonical_user_id, text=text))
+            if require_text_receipt and not _confirmed_text_receipt(platform, receipt):
+                raise MessengerTransportError("scheduled demo text receipt not confirmed", code="scheduled_demo_receipt_missing")
             if (reply.meta or {}).get("commercial_surface") == "package_checkout" and _confirmed_text_receipt(platform, receipt):
                 # Transport accepted the canonical tariff surface, not a payment.
                 # No recipient, price, URL or practice details enter telemetry.

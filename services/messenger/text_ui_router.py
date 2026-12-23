@@ -18,6 +18,7 @@ from services.messenger.text_ui import MessengerReply, package_tariff_reply
 from services.mood import create_session, get_session
 from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
 from services.practice_journey import start_or_resume_paid_practice
+from services.demo_scheduling import discard_native_demo_schedule_input
 from services.privacy_controls import erase_user_behavioral_data
 
 
@@ -445,6 +446,7 @@ def handle_incoming_text(
                             meta={"score": text.strip()},
                         )
                     ]
+            discard_native_demo_schedule_input(canonical_user_id, platform.strip().lower())
             return canonical_user_id, _demo_pre_score_replies(
                 canonical_user_id,
                 kind,
