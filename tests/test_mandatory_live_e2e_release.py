@@ -355,7 +355,10 @@ def test_green_job_still_requires_completed_device_journey(run_id: int, defect: 
 
 @pytest.mark.parametrize(
     "mode", ("ready", "wrong_release", "wrong_checkout", "pending_windows", "pending_mobile",
-             "skipped_mobile", "main_advanced"),
+             "skipped_mobile", "main_advanced", "auto_ready", "auto_pending_windows",
+             "auto_pending_mobile", "auto_skipped_mobile", "auto_stale", "auto_already_queued",
+             "auto_main_advanced", "auto_invalid_status", "auto_missing_live", "auto_bad_event_sha",
+             "auto_quality_pending", "auto_quality_red", "auto_quality_missing", "auto_quality_newer_red", "auto_quality_same_second_red"),
 )
 def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(tmp_path: Path, mode: str) -> None:
     import hashlib
@@ -383,7 +386,18 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
     select, queue = job["steps"][1:3]
     assert select["id"] == "release" and queue["id"] == "recover"
     assert queue["env"]["TRIGGER_SHA"] == "${{ steps.release.outputs.sha }}"
-    assert "if" not in queue  # default: only run after successful preceding steps
+    assert queue["if"] == "steps.release.outputs.ready == 'true'"
+    assert workflow["on"]["workflow_run"]["types"] == ["completed"]
+    assert workflow["on"]["workflow_run"]["branches"] == ["main"]
+    assert set(workflow["on"]["workflow_run"]["workflows"]) == {"Live Messenger E2E", "Mobile Device Live E2E",
+        "CI", "Pre-deploy Release Gate", "Critical Static Surface", "User Scenario Matrix"}
+    for guard in ("workflow_run.event == 'push'", "head_branch == 'main'",
+                  "head_repository.full_name == github.repository", "conclusion == 'success'"):
+        assert guard in job["if"]
+    assert job["concurrency"]["cancel-in-progress"] == "false"
+    assert "github.event_name != 'workflow_run'" in workflow["jobs"]["unblock-audit-queue"]["if"]
+    auto = mode.startswith("auto_")
+    scenario = mode.removeprefix("auto_")
 
     # Execute the real workflow selection shell and real gate CLI. Replace only
     # the GitHub HTTP transport with exact, independent-run fixtures.
@@ -394,20 +408,48 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
         path = f"/repos/{module.REPO}/actions/workflows/{workflow_name}/runs"
         record = fixture(path)
         record["workflow_runs"][0]["head_sha"] = release
-        if ((mode == "pending_mobile" and run_id == 98)
-                or (mode == "pending_windows" and run_id == 97)):
+        if ((scenario == "pending_mobile" and run_id == 98)
+                or (scenario == "pending_windows" and run_id == 97)):
             record["workflow_runs"][0].update(status="queued", conclusion=None)
+        if scenario == "missing_live" and run_id == 98:
+            record["workflow_runs"] = []
         responses[path] = record
         path = f"/repos/{module.REPO}/actions/runs/{run_id}/jobs"
         record = fixture(path)
         for row in record["jobs"]:
             row["head_sha"] = release
-        if mode == "skipped_mobile" and run_id == 98:
+        if scenario == "skipped_mobile" and run_id == 98:
             record["jobs"][-1]["conclusion"] = "skipped"
         responses[path] = record
+    for i, workflow_name in enumerate(module.QUALITY_WORKFLOWS, 200):
+        path = f"/repos/{module.REPO}/actions/workflows/{workflow_name}/runs"
+        record = {"id": i, "head_sha": release, "event": "push", "head_branch": "main",
+                  "head_repository": {"full_name": module.REPO},
+                  "path": f".github/workflows/{workflow_name}", "created_at": "2026-12-20T12:00:00Z",
+                  "run_attempt": 1, "status": "completed", "conclusion": "success"}
+        runs = [record]
+        if workflow_name == "ci.yml":
+            if scenario == "quality_pending":
+                record.update(status="queued", conclusion=None)
+            elif scenario == "quality_red":
+                record["conclusion"] = "failure"
+            elif scenario == "quality_missing":
+                runs = []
+            elif scenario == "quality_newer_red":
+                runs.append(dict(record, id=299, run_attempt=2, conclusion="failure"))
+            elif scenario == "quality_same_second_red":
+                record["run_attempt"] = 3
+                runs.append(dict(record, id=299, run_attempt=1, conclusion="failure"))
+        responses[path] = {"workflow_runs": runs}
     responses[f"/repos/{module.REPO}/git/ref/heads/main"] = {
         "ref": "refs/heads/main",
-        "object": {"type": "commit", "sha": "c" * 40 if mode == "main_advanced" else audit},
+        "object": {"type": "commit", "sha": "c" * 40 if scenario == "main_advanced" else audit},
+    }
+
+    responses[f"/repos/{module.REPO}/commits/{release}/status"] = {
+        "sha": audit if scenario == "invalid_status" else release,
+        "statuses": [{"context": "ops/production-deploy-recovery", "state": "success"}]
+        if scenario == "already_queued" else [],
     }
 
     (repo / "scripts").mkdir()
@@ -426,7 +468,8 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
     output = tmp_path / "gh-output"
     env = os.environ | {
         "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
-        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_EVENT_NAME": "workflow_run" if auto else "workflow_dispatch",
+        "COMPLETED_SHA": "untrusted" if scenario == "bad_event_sha" else audit if scenario == "stale" else release,
         "GITHUB_OUTPUT": str(output),
         "MAIN_TIP": "d" * 40 if mode == "wrong_checkout" else audit,
         "EXPECTED_RELEASE_SHA": audit if mode == "wrong_release" else release,
@@ -437,22 +480,42 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
         ["/usr/bin/bash", "-c", select["run"]], cwd=repo, env=env,
         text=True, capture_output=True, check=False, timeout=15,
     )
-    if mode != "ready":
+    if auto and scenario in {"pending_windows", "pending_mobile", "stale", "already_queued", "main_advanced", "missing_live", "quality_pending", "quality_missing"}:
+        assert selected.returncode == 0
+        assert output.read_text(encoding="utf-8") == f"sha={release}\n", "deferred workflow must never set ready"
+        reason = {
+            "pending_windows": "workflow_pending:live-messenger-e2e.yml",
+            "pending_mobile": "workflow_pending:mobile-device-live-e2e.yml",
+            "stale": "superseded_or_audit_sha",
+            "already_queued": "already_queued",
+            "main_advanced": "recovery_main_advanced",
+            "missing_live": "no_exact_sha_live_run:mobile-device-live-e2e.yml",
+            "quality_pending": "workflow_pending:ci.yml",
+            "quality_missing": "no_exact_sha_quality_run:ci.yml",
+        }[scenario]
+        assert f"MANDATORY_LIVE_E2E_DEFERRED reason={reason}" in selected.stdout
+        return
+    if scenario != "ready":
         assert selected.returncode != 0
-        if mode == "pending_mobile":
+        assert not output.exists() or "ready=true" not in output.read_text(encoding="utf-8")
+        if scenario == "pending_mobile":
             assert "workflow_pending:mobile-device-live-e2e.yml" in selected.stderr
-        elif mode == "pending_windows":
+        elif scenario == "pending_windows":
             assert "workflow_pending:live-messenger-e2e.yml" in selected.stderr
-        elif mode == "skipped_mobile":
+        elif scenario == "skipped_mobile":
             assert "real_job_not_green:mobile-device-live-e2e.yml" in selected.stderr
-        elif mode == "main_advanced":
+        elif scenario == "main_advanced":
             assert "recovery_main_advanced" in selected.stderr
-        else:
-            assert not output.exists()
+        elif scenario == "invalid_status":
+            assert "invalid_recovery_status" in selected.stderr
+        elif scenario == "bad_event_sha":
+            assert "invalid_release_sha" in selected.stderr
+        elif scenario in {"quality_red", "quality_newer_red", "quality_same_second_red"}:
+            assert "workflow_not_green:ci.yml" in selected.stderr
         return
 
     assert selected.returncode == 0, selected.stderr
-    assert output.read_text(encoding="utf-8") == f"sha={release}\n"
+    assert output.read_text(encoding="utf-8") == f"sha={release}\nready=true\n"
     assert "MANDATORY_LIVE_E2E_OK" in selected.stdout
     # Execute the actual signed queue step with a local curl recording stub:
     # no external connection or production state change.

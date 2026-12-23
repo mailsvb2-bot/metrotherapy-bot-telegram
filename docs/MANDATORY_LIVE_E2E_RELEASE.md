@@ -54,11 +54,19 @@ permission to disable the gate or to mark the release healthy.
 ## Retry the same tested release
 
 If the original webhook was received before the required checks finished,
-wait for the exact material main SHA's two Windows and four physical-device
-jobs. After candidate acceptance, dispatch **Production deploy recovery**
-on main with `expected_release_sha` equal to that tested material SHA.
-The workflow resolves any same-tree deploy audit tail, verifies all six
-required jobs using the existing release gate and signs only that SHA.
+the successful completion of a trusted same-repository push-to-main
+workflow wakes **Production deploy recovery**. It resolves the exact
+material main SHA (including same-tree deploy audit tails) and waits for
+the two Windows and four physical-device jobs, CI, Pre-deploy Release
+Gate, Critical Static Surface and User Scenario Matrix to be green on
+that SHA. A pending, stale, audit-only or duplicate completion is a
+neutral deferral, never permission to deploy. Only the exact accepted
+SHA is signed and queued. A prior successful recovery queue request
+for that SHA suppresses duplicate automatic requests.
+
+If a previously queued deployment fails, operators can still explicitly
+dispatch **Production deploy recovery** from main with
+`expected_release_sha` equal to the exact accepted material SHA.
 The server independently checks the evidence again before its ordinary
 immutable switch. This does not create another main commit or require new
 device runs just to retry the same source. A changed main release, invalid
