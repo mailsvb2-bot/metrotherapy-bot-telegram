@@ -163,7 +163,8 @@ def _two_phone_config():
         "messengers": {
             name: {"device_udid": udid, "capabilities": {
                 "platformName": "Android", "appium:automationName": "UiAutomator2",
-                "appium:udid": udid,
+                "appium:udid": udid, "appium:noReset": True,
+                "appium:appPackage": {"telegram": "org.telegram.messenger", "vk": "com.vkontakte.android", "max": "ru.oneme.app"}[name],
             }}
             for name, udid in (("telegram", "phone-a"), ("vk", "phone-a"), ("max", "phone-b"))
         },
@@ -208,15 +209,17 @@ def test_preflight_probes_every_distinct_declared_phone(monkeypatch, capsys):
     import sys
     from scripts import mobile_live_preflight as preflight
     config = _two_phone_config()
-    probes = []
+    probes, installed = [], []
     monkeypatch.setattr(sys, "argv", ["preflight", "--target", "android-phone"])
     monkeypatch.setattr(preflight, "_load_config", lambda _: (Path("phone.json"), config))
     monkeypatch.setattr(preflight, "_probe_appium", lambda _: None)
     monkeypatch.setattr(preflight, "_probe_adb", probes.append)
+    monkeypatch.setattr(preflight, "_probe_installed_android_app", lambda udid, package: installed.append((udid, package)))
     monkeypatch.setattr(preflight, "playback_config", lambda _: None)
     monkeypatch.setattr(preflight, "_validate_checks", lambda *_: None)
     assert preflight.main() == 0
     assert probes == ["phone-a", "phone-b"]
+    assert installed == [("phone-a", "org.telegram.messenger"), ("phone-a", "com.vkontakte.android"), ("phone-b", "ru.oneme.app")]
     assert "physical_devices=2" in capsys.readouterr().out
 
 
@@ -296,3 +299,37 @@ def test_appium_echoed_request_is_not_actual_physical_identity(monkeypatch):
     with pytest.raises(RuntimeError, match="intended physical"):
         driver.start({"appium:udid": "phone-a"}, expected_android_udid="phone-a")
     assert not driver.session_id
+
+
+def test_connected_android_without_input_permission_is_not_ready(monkeypatch):
+    import pytest
+    from scripts import mobile_live_preflight as preflight
+    monkeypatch.setattr(preflight.shutil, "which", lambda _: "adb.exe")
+    calls = []
+    def run(*args):
+        calls.append(args)
+        if args == ("adb", "devices"):
+            return "phone-a\tdevice\n"
+        if args[-1] == "ro.kernel.qemu":
+            return "0"
+        raise RuntimeError("command failed")
+    monkeypatch.setattr(preflight, "_run", run)
+    with pytest.raises(RuntimeError, match="rejects UI input"):
+        preflight._probe_adb("phone-a")
+    assert calls[-1] == ("adb", "-s", "phone-a", "shell", "input", "keyevent", "KEYCODE_UNKNOWN")
+
+
+def test_android_preflight_rejects_missing_installed_app_and_destructive_capabilities(monkeypatch):
+    import pytest
+    from scripts import mobile_live_preflight as preflight
+    from scripts.mobile_live_journey import android_app_package
+    caps = {"appium:appPackage": "org.telegram.messenger", "appium:noReset": True}
+    assert android_app_package(caps) == "org.telegram.messenger"
+    for unsafe in ({"appium:noReset": False}, {"appium:fullReset": True}, {"appium:app": "test.apk"}, {"appPackage": "ru.oneme.app"}):
+        with pytest.raises(RuntimeError):
+            android_app_package({**caps, **unsafe})
+    monkeypatch.setattr(preflight, "_run", lambda *_: "")
+    with pytest.raises(RuntimeError, match="not installed"):
+        preflight._probe_installed_android_app("phone-a", "org.telegram.messenger")
+    monkeypatch.setattr(preflight, "_run", lambda *_: "package:/data/app/base.apk\n")
+    preflight._probe_installed_android_app("phone-a", "org.telegram.messenger")

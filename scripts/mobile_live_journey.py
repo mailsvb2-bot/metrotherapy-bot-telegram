@@ -45,6 +45,22 @@ def _load_config(target: str) -> dict[str, Any]:
     return data
 
 
+def android_app_package(capabilities: dict[str, Any]) -> str:
+    """Use an installed, authenticated messenger; never reset or install it during acceptance."""
+    def supplied(key: str) -> Any:
+        plain, qualified = capabilities.get(key), capabilities.get("appium:" + key)
+        if key in capabilities and "appium:" + key in capabilities and plain != qualified:
+            raise RuntimeError("Android Appium capability aliases conflict")
+        return qualified if "appium:" + key in capabilities else plain
+
+    package = supplied("appPackage")
+    if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
+        raise RuntimeError("Android acceptance requires an explicit installed appPackage")
+    if supplied("noReset") is not True or supplied("fullReset") not in (None, False) or supplied("app") is not None:
+        raise RuntimeError("Android acceptance requires noReset=true and must not install or reset messenger apps")
+    return package
+
+
 def appium_device_assignments(config: dict[str, Any]) -> dict[str, str]:
     """Bind every messenger to a declared physical device, not Appium's default."""
     default = config.get("device_udid")
@@ -62,8 +78,10 @@ def appium_device_assignments(config: dict[str, Any]) -> dict[str, str]:
             raise RuntimeError(f"{name} requires a physical device_udid")
         if not isinstance(capabilities, dict) or not capabilities:
             raise RuntimeError(f"{name} requires non-empty Appium capabilities")
-        if android and str(capabilities.get("platformName", "")).casefold() != "android":
-            raise RuntimeError(f"{name} requires Android Appium capabilities")
+        if android:
+            if str(capabilities.get("platformName", "")).casefold() != "android":
+                raise RuntimeError(f"{name} requires Android Appium capabilities")
+            android_app_package(capabilities)
         for key in ("udid", "appium:udid"):
             if key in capabilities and capabilities[key] != udid:
                 raise RuntimeError(f"{name} Appium capability does not match declared physical device")

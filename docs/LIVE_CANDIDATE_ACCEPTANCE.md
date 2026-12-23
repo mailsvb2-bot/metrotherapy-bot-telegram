@@ -172,7 +172,12 @@ and run the two real jobs serially. The two workflows use
 `C:\metrotherapy-candidate-e2e\android-phone.json`. Both files must name
 the exact same tested main material SHA; the actual nonce responses bind
 the running bot to that SHA. Configure the files and isolated backend before
-allowing jobs to start. Rerun the original exact main push job if it fails.
+allowing jobs to start. On the connected Windows runner, first run
+`python scripts/mobile_live_preflight.py --target android-phone` against the
+real local configuration, outside the maintenance lease: the installed
+messengers must retain authenticated state, and each physical phone must
+allow Android UI input. If that check fails, leave production running and
+resolve the device capability before requesting the temporary switch. Rerun the original exact main push job if it fails.
 Do not start a longer maintenance trial than its independently enforced lease.
 If the two jobs cannot fit in one lease, stop/restore production and use a
 new separately authorized lease for the same SHA for the other job. The

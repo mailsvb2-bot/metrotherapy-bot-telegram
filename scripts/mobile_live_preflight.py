@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.mobile_live_journey import appium_device_assignments, assigned_device_checks, playback_config
+    from scripts.mobile_live_journey import android_app_package, appium_device_assignments, assigned_device_checks, playback_config
 except ModuleNotFoundError:  # direct script invocation on a runner
-    from mobile_live_journey import appium_device_assignments, assigned_device_checks, playback_config  # type: ignore[no-redef]
+    from mobile_live_journey import android_app_package, appium_device_assignments, assigned_device_checks, playback_config  # type: ignore[no-redef]
 
 
 TARGETS: dict[str, dict[str, Any]] = {
@@ -171,6 +171,24 @@ def _probe_adb(udid: str) -> None:
     qemu = _run("adb", "-s", udid, "shell", "getprop", "ro.kernel.qemu").strip()
     if qemu == "1":
         raise RuntimeError("Android emulator is not accepted as canonical live-device evidence")
+    # ADB state=device and Appium /status do not prove permitted UI input.
+    # KEYCODE_UNKNOWN has no app action; Android still enforces the real
+    # input-injection permission. Fail before starting a maintenance lease.
+    try:
+        result = _run("adb", "-s", udid, "shell", "input", "keyevent", "KEYCODE_UNKNOWN")
+    except RuntimeError as exc:
+        raise RuntimeError("Android device rejects UI input; verify USB debugging security settings before candidate testing") from exc
+    if "SecurityException" in result or "INJECT_EVENTS" in result:
+        raise RuntimeError("Android device rejects UI input; verify USB debugging security settings before candidate testing")
+
+
+def _probe_installed_android_app(udid: str, package: str) -> None:
+    try:
+        result = _run("adb", "-s", udid, "shell", "pm", "path", package)
+    except RuntimeError as exc:
+        raise RuntimeError("configured Android messenger is not installed on its assigned physical device") from exc
+    if not any(row.startswith("package:") for row in result.splitlines()):
+        raise RuntimeError("configured Android messenger is not installed on its assigned physical device")
 
 
 def _probe_hdc(udid: str) -> None:
@@ -280,6 +298,8 @@ def main() -> int:
                 raise RuntimeError(f"{name} requires non-empty Appium capabilities")
             playback_config(data["messengers"][name])
             assigned_device_checks(data, name, assignments[name])
+            if target in ("android-phone", "android-tablet"):
+                _probe_installed_android_app(assignments[name], android_app_package(capabilities))
     elif driver == "command":
         command = data.get("journey_command")
         if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
