@@ -24,7 +24,7 @@ from services.growth_apply_gateway import (
     require_campaign_operator,
     search_preparation_regions,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+from services.growth_yandex_campaigns import PRECISE_SEARCH_PROFILE, CampaignUnconfirmed, bounded_int, targeting_profile_summary
 from services.practice_package_prices import public_practice_packages
 
 PREFIX = "admin:growth:autopilot:prep"
@@ -95,7 +95,7 @@ def _read_bid(text: str, cap: int) -> int:
 
 
 def _draft_fields(flow: dict[str, Any]) -> dict[str, Any]:
-    return {key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text")}
+    return {key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text", "targeting_profile") if key in flow}
 
 
 async def _show_review(
@@ -114,11 +114,14 @@ async def _show_review(
         f"{'РСЯ · максимум за клик' if candidate.get('placement') == 'network' else 'Ставка'}: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Ключевая фраза: {shown['keyword']}", f"Заголовок: {shown['ad_title']}", f"Текст: {shown['ad_text']}",
         f"Ссылка: {candidate['landing_url']}",
+        *([targeting_profile_summary(shown)] if candidate.get("placement") != "network" else []),
         *(["Посадочная страница предлагает добровольный учёт перехода. Данные не отправляются в рекламный кабинет."]
           if "/pay/r/ad_" in candidate["landing_url"] else []),
         "Заявка не отправляет объявление на модерацию.",
     )), parse_mode=None, reply_markup=_markup([
         [_button("Подать заявку", f"send:{revision}:{token}")],
+        *([[_button("Оставить настройки Директа" if shown.get("targeting_profile") else "Настроить точный Поиск",
+                    f"target:{revision}:{token}")]] if candidate.get("placement") != "network" else []),
         *([[_button("Добавить цену пакета", f"price:{revision}:{token}")]]
           if not any(k in shown for k in ("ad_title_template", "ad_text_template")) else []),
         [_button("Переписать вручную", f"manual:{token}")],
@@ -222,6 +225,17 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         elif len(args) == 2 and action in {"idea0", "idea1"} and flow["step"] == "ideas":
             idea = flow["ideas"][int(action[-1])]
             await _show_review(message, state, {**flow, **{key: idea[key] for key in ("keyword", "title", "text")}})
+        elif (len(args) == 3 and action == "target" and flow["step"] == "review"
+              and args[1] == flow.get("review_revision")):
+            if flow["candidate"].get("placement") == "network":
+                raise ValueError("Профиль Поиска недоступен для РСЯ.")
+            changed = dict(flow)
+            if changed.get("targeting_profile"):
+                changed.pop("targeting_profile")
+            else:
+                changed["targeting_profile"] = PRECISE_SEARCH_PROFILE
+            await _show_review(message, state, changed)
+            await safe_answer_callback(cb)
         elif (len(args) == 3 and action == "price" and flow["step"] == "review"
               and args[1] == flow.get("review_revision")):
             if any(k in flow["reviewed_copy"] for k in ("ad_title_template", "ad_text_template")):
