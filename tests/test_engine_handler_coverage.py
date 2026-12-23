@@ -38,13 +38,14 @@ async def test_demo_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
 
     monkeypatch.setattr(engine_module, "_demo_send_state_sync", lambda uid: (set(), False))
     monkeypatch.setattr(engine_module, "pick_demo_file", lambda kind: None)
-    await engine._demo_send(bot, 1, {"kind": "work"})
+    with pytest.raises(ValueError, match="demo_audio_unavailable"):
+        await engine._demo_send(bot, 1, {"kind": "work"})
     assert "не найден" in bot.messages[-1][1]
 
     audio = tmp_path / "demo.mp3"
     audio.write_bytes(b"x")
     monkeypatch.setattr(engine_module, "pick_demo_file", lambda kind: audio)
-    monkeypatch.setattr(engine_module, "today_tz", lambda: date(2026, 7, 20))
+    monkeypatch.setattr(engine_module, "today_tz", lambda *_args: date(2026, 7, 20))
     monkeypatch.setattr(engine_module, "_create_demo_session_sync", lambda *args, **kwargs: 9)
     monkeypatch.setattr(engine_module, "kb_mood_scale", lambda sid, stage: (sid, stage))
     await engine._demo_send(bot, 1, {"kind": "home"})

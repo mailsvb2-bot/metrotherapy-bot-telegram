@@ -75,7 +75,8 @@ async def demo_send_other(cb: CallbackQuery):
         return await message.answer("Не удалось подтвердить отправку. Прежнее расписание не изменено.")
     log_event(user_id, "demo_cross_requested", {"kind": kind})
 
-    await message.answer("✅ Хорошо. Сейчас пришлю шкалу состояния, затем второй ресурсный демо-транс.")
+    demo_label = "второй ресурсный демо-транс" if sent else "демо-транс"
+    await message.answer(f"✅ Хорошо. Отправка запланирована на сейчас. После шкалы состояния пришлю {demo_label}.")
 
 
 @router.callback_query(F.data.startswith("demo:ack:"))

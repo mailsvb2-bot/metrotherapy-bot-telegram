@@ -17,6 +17,7 @@ _ALLOWED_ACTION_TYPES = frozenset({
     "campaign_resume",
     "creative_rotate",
     "creative_attach",
+    "creative_upload_video",
 })
 
 _ALLOWED_STATUSES = frozenset({
@@ -85,7 +86,28 @@ def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
         clean_key = _clean(key, limit=64)
         if not clean_key:
             continue
-        if isinstance(raw, bool):
+        if clean_key in {"rendered_image", "rendered_video"}:
+            # The existing approval record owns only a bounded copy of this
+            # artifact's receipt. Do not stringify it or accept arbitrary objects.
+            if not isinstance(raw, dict):
+                raise ValueError(f"invalid_{clean_key}")
+            limits = {"pack_id": 128, "format_id": 16, "mime_type": 40, "sha256": 64}
+            image: dict[str, Any] = {}
+            for field, max_len in limits.items():
+                item = raw.get(field)
+                if not isinstance(item, str) or not item or len(item) > max_len:
+                    raise ValueError(f"invalid_{clean_key}")
+                image[field] = item
+            price = raw.get("price")
+            if price is not None:
+                if not isinstance(price, dict) or not isinstance(price.get("concept"), str) or not isinstance(price.get("body"), str):
+                    raise ValueError(f"invalid_{clean_key}_price")
+                if len(price["concept"]) > 1200 or len(price["body"]) > 500:
+                    raise ValueError(f"invalid_{clean_key}_price")
+                out[clean_key] = {**image, "price": {"concept": price["concept"], "body": price["body"]}}
+            else:
+                out[clean_key] = image
+        elif isinstance(raw, bool):
             out[clean_key] = raw
         elif isinstance(raw, int):
             out[clean_key] = raw
@@ -153,7 +175,7 @@ def evaluate_apply_policy(
         violations.append("campaign_launch_disabled")
     elif normalized_type in {"campaign_create", "ad_draft_prepare"} and not policy.allow_campaign_create:
         violations.append("campaign_create_disabled")
-    elif normalized_type in {"creative_rotate", "creative_attach"} and not policy.allow_creative_rotate:
+    elif normalized_type in {"creative_rotate", "creative_attach", "creative_upload_video"} and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
 
     risk = _clean(normalized_payload.get("risk"), limit=16).lower() or "high"

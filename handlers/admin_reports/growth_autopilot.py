@@ -271,6 +271,8 @@ def _request_text(preview: dict[str, Any]) -> str:
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
         *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
+        *([_rendered_image_label(payload["rendered_image"])] if payload.get("rendered_image") else []),
+        *([_rendered_image_label(payload["rendered_video"])] if payload.get("rendered_video") else []),
         *([f"Готовое видео Директа: {payload['video_id']}"] if payload.get("video_id") else []),
         *([f"Видеорасширение Директа: #{payload['video_creative_id']}"] if payload.get("video_creative_id") else []),
         *([f"Кабинет: {payload.get('account')}",
@@ -278,6 +280,9 @@ def _request_text(preview: dict[str, Any]) -> str:
           if payload.get("intent") == "direct_campaign_weekly_v2" else []),
     ])
 
+
+def _rendered_image_label(image: dict[str, Any]) -> str:
+    return f"Готовый макет студии: {image['pack_id']} · {image['format_id']}"
 
 def _prepared_ad_summary(payload: dict[str, Any]) -> str:
     image = payload.get("image_hash")
@@ -419,13 +424,19 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 target += "\n" + _prepared_ad_summary(view["ad_draft"])
             if view["creative_job_id"]:
                 target += f", креатив {view['creative_job_id']}"
+            if view.get("rendered_image"):
+                target += "\n" + _rendered_image_label(view["rendered_image"])
+            if view.get("rendered_video"):
+                target += "\n" + _rendered_image_label(view["rendered_video"])
             if view.get("video_id"):
                 target += f", видео {view['video_id']}"
             await safe_edit(
                 cb, f"Директ, кабинет {view['account']}, {target}\n"
                     f"Действие: {view['action']}\n"
                     f"Недельный бюджет (коп.): {view['previous_weekly_minor'] or '—'} → {view['weekly_budget_minor'] or '—'}\n\n"
-                    "Подтверждение отправит запрос в Директ. После одобрения Директом показы могут начаться автоматически и привести к расходам.",
+                    + ("Это только загрузка видео, не прикрепление, модерация или запуск показов."
+                       if view["action"] == "creative_upload_video" else
+                       "Подтверждение отправит запрос в Директ. После одобрения Директом показы могут начаться автоматически и привести к расходам."),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="Подтвердить действие в Директе",
                                           callback_data=f"admin:growth:autopilot:apply:go:{request_id}:{nonce}")],
@@ -453,6 +464,10 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             if result.get("ad_draft_ready"):
                 detail = (f"Группа #{result['group_id']}, фраза и объявление #{result['ad_id']} сохранены. "
                           "Модерация и показы не запускались.")
+            if result.get("video_uploaded"):
+                detail = "Видео готово в Директе. Теперь выберите «Прикрепить готовое видео» для отдельной заявки. Показы не запущены."
+            elif result.get("video_upload_status") == "ERROR":
+                detail = "Директ сообщил об ошибке обработки видео. Прикрепление невозможно."
             if result.get("video_attached"):
                 detail = (f"Видео прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены. "
                           f"{DIRECT_VIDEO_SEARCH_NOTE}")
@@ -460,7 +475,22 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
                 detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
             if result.get("draft"):
                 detail = f"Создан выключенный черновик #{result['campaign_id']}. Объявления не опубликованы."
-            await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
+            upload_keyboard = None
+            if result.get("video_upload"):
+                rows = []
+                if result.get("video_uploaded"):
+                    rows.append([InlineKeyboardButton(text="Прикрепить готовое видео",
+                        callback_data=f"admin:growth:autopilot:video:pick:{result['campaign_id']}")])
+                elif result["status"] == "unknown":
+                    rows.append([InlineKeyboardButton(text="Сверить обработку видео",
+                        callback_data=f"admin:growth:autopilot:apply:recheck:{request_id}")])
+                rows.append([InlineKeyboardButton(text="К управлению рекламой",
+                            callback_data="admin:growth:autopilot:campaigns")])
+                upload_keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+            if upload_keyboard is None:
+                await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
+            else:
+                await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}", reply_markup=upload_keyboard)
     except (ValueError, PermissionError) as exc:
         await _alert_failure(cb, exc)
     except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
@@ -569,6 +599,60 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     return True
 
 
+_TARIFF_REVIEW = "admin:growth:autopilot:tariff_review"
+_TARIFF_REVIEW_BACK = "admin:growth:autopilot:campaigns"
+
+
+async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, campaign_tariff_review
+
+    if not _private_callback(cb):
+        await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+        return True
+    raw = data.removeprefix(_TARIFF_REVIEW + ":")
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 4:
+        await safe_answer_callback(cb, "Выберите страницу проверки.", show_alert=True)
+        return True
+    offset = int(raw)
+    buttons = [[InlineKeyboardButton(text="К управлению рекламой", callback_data=_TARIFF_REVIEW_BACK)]]
+    try:
+        results, more = await asyncio.to_thread(campaign_tariff_review, actor=ctx.uid, offset=offset)
+    except PermissionError as exc:
+        await safe_answer_callback(cb, str(exc), show_alert=True)
+        return True
+    except (ValueError, sqlite3.Error, GrowthApplyGatewayUnavailable):
+        await safe_edit(cb, "Проверка записей о ценах недоступна. Актуальность рекламы не подтверждена.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        return True
+    lines = ["🏷 Проверка цен в рекламе", "",
+             "Только история подтверждённых действий. Не проверяет текущие показы в кабинете.",
+             "Старые материалы могут быть уже заменены. Сверьте их перед новыми показами.", ""]
+    for row in results:
+        label = f"Кампания #{row['campaign_id']}: "
+        if row["stale_copy"] or row["stale_image"] or row.get("stale_video"):
+            video = f", видео: {row['stale_video']}" if row.get("stale_video") else ""
+            label += (f"⚠️ нужна сверка (текст: {row['stale_copy']}, изображение: {row['stale_image']}{video}).")
+        elif row["recorded"]:
+            label += "в сохранённых проверках цены актуальны."
+        else:
+            label += "связь с тарифом не подтверждена."
+        lines.append(label)
+    if not results:
+        lines.append("Нет кампаний на этой странице.")
+    lines.extend(["", "При старой цене: проверьте кампанию, при необходимости остановите показы и подготовьте новый черновик."])
+    nav = []
+    if offset:
+        nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"{_TARIFF_REVIEW}:{offset - 8}"))
+    if more:
+        nav.append(InlineKeyboardButton(text="Далее →", callback_data=f"{_TARIFF_REVIEW}:{offset + 8}"))
+    if nav:
+        buttons.insert(0, nav)
+    if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
+        buttons.insert(0, [_pause_campaign_button()])
+    await safe_edit(cb, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    return True
+
+
 def _pause_campaign_button() -> InlineKeyboardButton:
     return InlineKeyboardButton(text="Заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")
 
@@ -584,6 +668,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
         await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
         return True
+    if data.startswith(_TARIFF_REVIEW + ":"):
+        return await _show_tariff_review(cb, ctx, data)
     if data.startswith(_DIRECT_REPORT + ":"):
         return await _show_direct_report(cb, ctx, data)
     if data.startswith("admin:growth:autopilot:apply:recheck:"):
@@ -610,6 +696,12 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             elif evidence.get("ad_draft_ready"):
                 subject = (f"выключенный черновик объявления #{evidence['ad_id']} в группе #{evidence['group_id']} найден. "
                            "Сверка не отправляет черновик на модерацию.")
+                if evidence.get("price_recheck_required"):
+                    subject += " Подтвердить актуальную цену не удалось. Подготовьте новый черновик перед модерацией."
+            elif evidence.get("video_uploaded"):
+                subject = "видео готово. Выберите «Прикрепить готовое видео» для отдельной заявки."
+            elif evidence.get("video_upload_status") == "ERROR":
+                subject = "ошибка обработки видео; прикрепление невозможно."
             elif evidence.get("video_attached"):
                 subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}. {DIRECT_VIDEO_SEARCH_NOTE}"
             elif evidence.get("image_attached"):
@@ -623,9 +715,13 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                            "Фактические показы этой сверкой не подтверждены.")
             else:
                 subject = f"кампания #{evidence['campaign_id']} остановлена.{detail}"
+            markup = _kb(period)
+            if evidence.get("video_uploaded"):
+                markup.inline_keyboard.insert(0, [InlineKeyboardButton(text="Прикрепить готовое видео",
+                    callback_data=f"admin:growth:autopilot:video:pick:{evidence['campaign_id']}")])
             await safe_edit(
                 cb, f"Директ подтвердил: {subject} Это сверка текущего состояния. Повторное действие не отправлялось.",
-                reply_markup=_kb(period),
+                reply_markup=markup,
             )
         return True
     if data.startswith("admin:growth:autopilot:draft:"):
@@ -679,13 +775,18 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
                     text=label, callback_data=f"admin:growth:autopilot:{action_key}:list:0",
                 )])
+        if ctx.is_superadmin or any(campaign_action_permission(action) in (ctx.allowed_perms or set())
+                                    for action in ("campaign_launch", "campaign_resume", "creative_attach", "campaign_pause")):
+            keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                text="🏷 Проверка цен в рекламе", callback_data=f"{_TARIFF_REVIEW}:0",
+            )])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
             if (
-                row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
+                (row.get("execution_status") == "unknown" or row.get("video_upload_reconciliation")) and row["target_platform"] == "yandex_direct"
                 and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
                      or row.get("attachment_reconciliation") or row.get("draft_reconciliation")
-                     or row.get("prepared_ad_reconciliation")
+                     or row.get("prepared_ad_reconciliation") or row.get("video_upload_reconciliation")
                      or (ctx.is_superadmin and row.get("owner_draft_lookup")))
                 and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
             ):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from config.settings import settings
-from core.time_utils import today_tz, utcnow_iso
+from core.time_utils import today_tz
 from services.db import db
 from services.delivery_preferences import get_user_timezone
 from services.demo_analytics import demo_sent_kinds
@@ -15,8 +15,8 @@ from services.messenger.entrypoints import register_user_entry
 from services.messenger.release_probe import candidate_probe_payload, candidate_probe_response
 from services.messenger import text_ui as legacy_text_ui
 from services.messenger.text_ui import MessengerReply, package_tariff_reply
-from services.mood import create_session, get_session
-from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
+from services.mood import get_or_create_demo_session, get_session
+from services.mood_text_flow import find_pending_post_session_id
 from services.practice_journey import start_or_resume_paid_practice
 from services.demo_scheduling import discard_native_demo_schedule_input
 from services.privacy_controls import erase_user_behavioral_data
@@ -123,39 +123,6 @@ def _user_day(user_id: int) -> str:
     return today_tz(timezone_name).isoformat()
 
 
-def _existing_unsent_demo_session(user_id: int, kind: str) -> int | None:
-    cutoff = implicit_mood_context_cutoff_iso()
-    with db() as conn:
-        row = conn.execute(
-            """
-            SELECT id
-            FROM mood_sessions
-            WHERE user_id=? AND kind=? AND source='demo'
-              AND COALESCE(audio_sent,0)=0
-              AND post_score IS NULL
-              AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
-            ORDER BY id DESC
-            LIMIT 1
-            """.strip(),
-            (int(user_id), str(kind), cutoff),
-        ).fetchone()
-    if row is None:
-        return None
-    session_id = int(row["id"])
-    with db() as conn:
-        conn.execute(
-            """
-            UPDATE mood_sessions
-            SET updated_at_utc=?
-            WHERE id=? AND user_id=? AND kind=? AND source='demo'
-              AND COALESCE(audio_sent,0)=0
-              AND post_score IS NULL
-            """.strip(),
-            (utcnow_iso(), session_id, int(user_id), str(kind)),
-        )
-    return session_id
-
-
 def _pending_demo_post_session(user_id: int, kind: str) -> int | None:
     with db() as conn:
         row = conn.execute(
@@ -172,23 +139,6 @@ def _pending_demo_post_session(user_id: int, kind: str) -> int | None:
             (int(user_id), str(kind)),
         ).fetchone()
     return int(row["id"]) if row else None
-
-
-def _get_or_create_demo_session(user_id: int, kind: str) -> int:
-    existing = _existing_unsent_demo_session(int(user_id), kind)
-    if existing is not None:
-        return existing
-    return int(
-        create_session(
-            int(user_id),
-            kind=kind,
-            source="demo",
-            day=_user_day(int(user_id)),
-            slot="demo",
-            scheduled_at=None,
-            anchor_id=None,
-        )
-    )
 
 
 def _register(
@@ -253,7 +203,7 @@ def _demo_pre_score_replies(
             package_tariff_reply(int(user_id), platform=platform, external_user_id=external_user_id),
         ]
 
-    session_id = _get_or_create_demo_session(int(user_id), kind)
+    session_id = get_or_create_demo_session(int(user_id), kind=kind, day=_user_day(int(user_id)))
     title = (
         "утренней бесплатной практики / дороги"
         if kind == "work"

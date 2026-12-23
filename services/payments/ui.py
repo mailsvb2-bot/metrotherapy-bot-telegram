@@ -6,12 +6,14 @@ from services.gift_claims import create_gift_checkout_token
 from services.payments.checkout_intent import add_checkout_intent_to_url
 from services.payments.public_url import payment_public_base_url
 from services.payments.stars_links import stars_amount_label, stars_topup_url
-from services.practice_token_contract import (
+from services.practice_package_prices import (
+    current_price,
     package_by_id,
+    price_snapshot,
     public_practice_packages,
-    telegram_stars_enabled,
     telegram_stars_price,
 )
+from services.practice_token_contract import telegram_stars_enabled
 from services.practice_tokens import payment_url
 
 try:
@@ -42,6 +44,7 @@ def _practice_payment_url(
     user_id: int | None,
     platform: str,
     package_id: str,
+    price_rub: int,
     gift_token: str | None = None,
 ) -> str:
     raw_url = payment_url(
@@ -59,14 +62,16 @@ def _practice_payment_url(
         kind="tokens",
         source=platform,
         gift_token=gift_token,
+        amount_minor=price_rub * 100,
     )
 
 
 def _telegram_package_rows(*, gift: bool) -> list[list[InlineKeyboardButton]]:
     rows: list[list[InlineKeyboardButton]] = []
     action = "gift_methods" if gift else "methods"
+    prices = price_snapshot()
     for package in public_practice_packages():
-        stars = _stars_label(telegram_stars_price(package.package_id))
+        stars = _stars_label(current_price(package.package_id, prices=prices).xtr)
         rows.append([
             InlineKeyboardButton(
                 text=f"📦 {package.title} — {stars}",
@@ -206,6 +211,7 @@ def _external_package_rows(
                     user_id=user_id,
                     platform=platform,
                     package_id=package.package_id,
+                    price_rub=package.price_rub,
                     gift_token=gift_token,
                 ),
             )

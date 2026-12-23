@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from config.settings import settings
 from core.time_utils import utc_now
@@ -241,6 +241,7 @@ def grant_referral_reward(
     provider: str,
     provider_payment_id: str,
     source: str = "referral",
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> RewardGrantResult | None:
     referred_id = int(referred_user_id)
     if referred_id <= 0:
@@ -261,6 +262,8 @@ def grant_referral_reward(
 
     with db() as conn:
         with tx(conn):
+            if payment_guard is not None:
+                payment_guard(conn)
             _lock_wallet(conn, referrer_id)
             referral = conn.execute(
                 "SELECT referrer_id FROM referrals WHERE referred_id=? LIMIT 1",
@@ -337,6 +340,7 @@ def grant_referral_reward_for_payment(
     package_tokens: int,
     provider: str,
     provider_payment_id: str,
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> RewardGrantResult | None:
     return grant_referral_reward(
         referred_user_id=int(referred_user_id),
@@ -344,4 +348,5 @@ def grant_referral_reward_for_payment(
         provider=str(provider or "payment"),
         provider_payment_id=str(provider_payment_id or ""),
         source="paid_referral",
+        payment_guard=payment_guard,
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -24,6 +25,7 @@ from runtime import messenger_vk_sender
 from runtime.messenger_webhooks import _register_vk_routes
 from services.accounts.audio_progress import get_audio_state, mark_audio_completed, mark_audio_sent
 from services.accounts.identity import ensure_account, resolve_account_for_identity
+from services.admin_growth_ops import read_payment_evidence_in_conn
 from services.db import db
 from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
@@ -40,13 +42,16 @@ from services.payments.telegram_stars import (
 )
 from services.payments.telegram_stars_refunds import (
     cancel_prepared_stars_refund,
+    complete_stars_refund,
+    mark_stars_refund_provider_succeeded,
     prepare_stars_refund,
     preview_stars_refund,
 )
 from services.payments.yookassa_quotes import (
     QUOTE_VERSION, CheckoutQuote, bind_checkout_payment, reserve_checkout_quote,
 )
-from services.practice_token_contract import package_by_id, telegram_stars_price
+from services.practice_package_prices import change_price, current_price
+from services.practice_token_contract import package_by_id, telegram_stars_price, telegram_stars_pricing_mode
 from services.practice_tokens import get_wallet, grant_tokens, grant_tokens_for_payment
 from services.schema import init_db
 
@@ -247,6 +252,12 @@ def _exercise_wide_messenger_account() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge consumed twice")
 
 
+def _growth_money() -> dict[str, Any]:
+    with db() as conn:
+        money, _ = read_payment_evidence_in_conn(conn, start=None)
+    return money
+
+
 def _exercise_payment_and_refund() -> tuple[int, str]:
     suffix = uuid.uuid4().hex
     user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
@@ -255,6 +266,7 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
     package = package_by_id(package_id)
     payload = build_stars_payload(buyer_user_id=user_id, package_id=package_id)
     amount = telegram_stars_price(package_id)
+    before_money = _growth_money()
 
     first = record_successful_stars_payment(
         user_id=user_id,
@@ -284,7 +296,73 @@ def _exercise_payment_and_refund() -> tuple[int, str]:
     cancel_prepared_stars_refund(charge_id, error="ci_provider_not_called")
     if get_wallet(user_id).available_tokens != package.tokens:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund hold rollback contract")
+    after_money = _growth_money()
+    if (after_money["stars_units"] - before_money["stars_units"] != amount
+            or after_money["revenue_minor"] != before_money["revenue_minor"]
+            or after_money["payments"] - before_money["payments"] != 1
+            or after_money["fulfillment_review_count"] != before_money["fulfillment_review_count"]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Growth Stars denomination/fulfillment evidence")
+    reference = "xtr:" + hashlib.sha256(charge_id.encode("utf-8")).hexdigest()
+    with db() as conn:
+        conversions = conn.execute(
+            """SELECT conversion_type, currency, amount_minor, dispatch_allowed, target_provider
+               FROM growth_conversion_outbox WHERE source_platform='telegram_stars' AND external_event_id=?""",
+            (reference,),
+        ).fetchall()
+    if (len(conversions) != 1 or conversions[0]["conversion_type"] != "payment_success"
+            or conversions[0]["currency"] != "XTR" or int(conversions[0]["amount_minor"]) != amount
+            or conversions[0]["dispatch_allowed"] or conversions[0]["target_provider"] != "none"):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Stars conversion idempotency and isolation")
+    print("POSTGRES_CI_GROWTH_STARS_EVIDENCE_OK")
     return user_id, charge_id
+
+
+def _exercise_concurrent_refunded_payment_replay() -> None:
+    user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    charge_id = f"postgres-ci-refund-replay-{uuid.uuid4().hex}"
+    package_id = "practice_start_7"
+    payload = build_stars_payload(buyer_user_id=user_id, package_id=package_id)
+    amount = telegram_stars_price(package_id)
+
+    def pay():
+        return record_successful_stars_payment(
+            user_id=user_id, payload=payload, total_amount=amount,
+            currency="XTR", telegram_charge_id=charge_id,
+        )
+
+    pay()
+    prepare_stars_refund(charge_id, requested_by=user_id)
+    # This is synthetic provider evidence on the disposable CI database,
+    # never an actual refund call.
+    mark_stars_refund_provider_succeeded(charge_id)
+    barrier = Barrier(4)
+
+    def run(index: int) -> str:
+        barrier.wait()
+        if index == 0:
+            return complete_stars_refund(charge_id).status
+        return pay().refund_status
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        dispositions = list(pool.map(run, range(4)))
+    if dispositions[0] != "completed" or any(s not in {"provider_refunded", "completed"} for s in dispositions[1:]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay disposition")
+    if pay().refund_status != "completed" or get_wallet(user_id).available_tokens != 0:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay wallet")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT provider_status,processing_status FROM payments WHERE telegram_charge_id=?", (charge_id,)
+        ).fetchone()
+    if row["provider_status"] != "refunded" or row["processing_status"] != "refunded":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund state reverted by duplicate payment")
+    with db() as conn:
+        conversion_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM growth_conversion_outbox WHERE source_platform='telegram_stars' AND external_event_id=?",
+            ("xtr:" + hashlib.sha256(charge_id.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+    if int(conversion_count["n"]) != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment replay changed gross conversion count")
+    print("POSTGRES_CI_REFUNDED_STARS_REPLAY_OK")
 
 
 def _exercise_concurrent_payment_grant() -> None:
@@ -494,6 +572,39 @@ def _exercise_atomic_demo_schedule() -> None:
             conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type IN ('demo_send','demo_reminder')", (uid,))
 
 
+def _exercise_shared_demo_session_and_status() -> None:
+    from services.jobs import claim_due_jobs, latest_demo_job_status, mark_done, replace_demo_schedule, reschedule
+    from services.mood import get_or_create_demo_session, mark_audio_sent
+
+    uid = 9_200_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    due, retry = "2099-12-24T11:00:00+00:00", "2099-12-24T11:01:00+00:00"
+    try:
+        # Distinct connections against actual PostgreSQL; no bot transport.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(lambda _: get_or_create_demo_session(uid, kind="work", day="2099-12-24"), range(24)))
+        assert len(set(ids)) == 1, "concurrent native/Telegram PRE must reuse one canonical session"
+        assert get_or_create_demo_session(uid, kind="home", day="2099-12-24") != ids[0]
+        mark_audio_sent(ids[0])
+        assert get_or_create_demo_session(uid, kind="work", day="2099-12-24") != ids[0]
+        assert replace_demo_schedule(uid, due, {"kind": "work", "platform": "max"})
+        status = latest_demo_job_status(uid, now_utc="2099-12-24T10:59:00+00:00")
+        assert status and status.state == "planned" and status.platform == "max"
+        jobs = claim_due_jobs(due, demo_user_id=uid, demo_window=(due, "2099-12-24T11:02:00+00:00"))
+        assert len(jobs) == 1
+        assert reschedule(jobs[0], retry, last_error="fixture timeout")
+        status = latest_demo_job_status(uid, now_utc=due)
+        assert status and status.state == "retry" and status.scheduled_at_utc == due and status.next_attempt_at_utc == retry
+        jobs = claim_due_jobs(retry, demo_user_id=uid, demo_window=(due, "2099-12-24T11:02:00+00:00"))
+        assert len(jobs) == 1 and mark_done(jobs[0].id, jobs[0].lock_token)
+        status = latest_demo_job_status(uid, now_utc=retry)
+        assert status and status.state == "processed"
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM idempotency WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM mood_sessions WHERE user_id=?", (uid,))
+
+
 def _exercise_candidate_demo_claim_scope() -> None:
     from services.jobs import add_job, claim_due_jobs
 
@@ -572,11 +683,40 @@ def _exercise_yookassa_checkout_quote() -> None:
     if not bind_checkout_payment(quote, provider_obj):
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED checkout binding")
     event = {"event": "payment.succeeded", "object": provider_obj}
+    before_money = _growth_money()
     if not all(record_yookassa_webhook(event).side_effects_done for _ in range(2)):
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment did not reconcile")
     if get_wallet(user_id).available_tokens != package.tokens:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment not credited exactly once")
+    after_money = _growth_money()
+    if (after_money["revenue_minor"] - before_money["revenue_minor"] != quote.amount_minor
+            or after_money["stars_units"] != before_money["stars_units"]
+            or after_money["payments"] - before_money["payments"] != 1
+            or after_money["fulfillment_review_count"] != before_money["fulfillment_review_count"]):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED Growth YooKassa denomination/fulfillment evidence")
+    print("POSTGRES_CI_GROWTH_YOOKASSA_EVIDENCE_OK")
     print("POSTGRES_CI_YOOKASSA_CHECKOUT_QUOTE_OK")
+
+
+def _exercise_concurrent_catalog_edit() -> None:
+    if telegram_stars_pricing_mode() != "explicit":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED explicit Stars required for catalog edit scenario")
+    sku = "practice_start_7"
+    before = current_price(sku)
+    gate = Barrier(2)
+
+    def save(offset: int) -> bool:
+        gate.wait(timeout=10)
+        return change_price(sku, expected=before, rub=before.rub + offset, xtr=before.xtr, changed_by=8_000_000_001)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, (17, 18)))
+    after = current_price(sku)
+    if sum(results) != 1 or after.revision != before.revision + 1 or after.rub not in {before.rub + 17, before.rub + 18}:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED concurrent catalog edit")
+    if not change_price(sku, expected=after, rub=before.rub, xtr=before.xtr, changed_by=8_000_000_001):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED catalog reset for second CI run")
+    print("POSTGRES_CI_CATALOG_COMPARE_AND_SET_OK")
 
 
 def _exercise_direct_campaign_measurement() -> None:
@@ -620,13 +760,16 @@ def main() -> int:
     _exercise_wide_messenger_account()
     _, charge_id = _exercise_payment_and_refund()
     _assert_ledgers(charge_id)
+    _exercise_concurrent_refunded_payment_replay()
     _exercise_concurrent_payment_grant()
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
     _exercise_atomic_demo_schedule()
+    _exercise_shared_demo_session_and_status()
     _exercise_candidate_demo_claim_scope()
     _exercise_concurrent_media_cache_rejection()
     _exercise_yookassa_checkout_quote()
+    _exercise_concurrent_catalog_edit()
     _exercise_direct_campaign_measurement()
     print("POSTGRES_CI_SMOKE_OK")
     return 0

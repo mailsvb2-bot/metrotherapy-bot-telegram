@@ -111,6 +111,11 @@ async def admin_gate(cb: CallbackQuery, state: FSMContext):
         )
         return
 
+    from handlers.admin_tariffs import package_prices
+
+    if not (data == package_prices.PREFIX or data.startswith(package_prices.PREFIX + ":")):
+        await package_prices.clear_price_session(state)
+
     if await admin_nav_back(cb, state, ctx):
         await safe_answer_callback(cb)
         return
@@ -178,6 +183,27 @@ async def admin_campaign_draft_input(msg: Message, state: FSMContext) -> None:
     from handlers.admin_campaign_draft import handle_text
 
     await handle_text(msg, state)
+
+
+@router.message(AdminManageState.waiting_public_package_prices)
+async def admin_public_package_price_input(msg: Message, state: FSMContext) -> None:
+    from handlers.admin_tariffs import package_prices
+
+    ctx = await _admin_ctx_from_message(msg)
+    if (
+        ctx is None
+        or not (ctx.is_superadmin or ROLE_ADMIN in ctx.roles)
+        or not admin_callback_allowed(
+            callback_data=package_prices.PREFIX,
+            roles=ctx.roles,
+            is_superadmin=ctx.is_superadmin,
+            allowed_perms=ctx.allowed_perms,
+        )
+    ):
+        await package_prices.clear_price_session(state)
+        await msg.answer("Доступ к тарифам отозван или не назначен.")
+        return
+    await package_prices.handle_text(msg, state)
 
 
 @router.message(AdminManageState.waiting_tariffs_text)

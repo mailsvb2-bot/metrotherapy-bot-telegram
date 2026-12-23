@@ -292,6 +292,7 @@ _POLICIES = (
     _policy("user_roles", ("user_id",), "retain", "authorization assignment"),
     _policy("admin_permissions", ("admin_id", "updated_by"), "retain", "authorization audit"),
     _policy("plan_price_history", ("changed_by",), "retain", "pricing audit"),
+    _policy("practice_package_price_history", ("changed_by",), "retain", "public package pricing audit"),
     _policy("funnel_copies", ("created_by",), "retain", "administrative content authorship"),
 )
 

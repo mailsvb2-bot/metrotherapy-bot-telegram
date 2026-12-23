@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import urllib.parse
+from typing import Any, Callable
 
 from services.practice_token_contract import daily_practice_cost, normalize_delivery_mode
 from services.practice_tokens_access import (
@@ -53,6 +54,7 @@ def grant_tokens_for_payment(
     user_id: int,
     package_id: str,
     source: str = "webhook",
+    payment_guard: Callable[[Any], None] | None = None,
 ) -> tuple[bool, PracticeWallet, int | None]:
     """Grant a paid package and close its referral side effect idempotently.
 
@@ -70,6 +72,7 @@ def grant_tokens_for_payment(
         user_id=uid,
         package_id=package_id,
         source=source,
+        **({"payment_guard": payment_guard} if payment_guard is not None else {}),
     )
     normalized_provider = str(provider or "").strip().lower()
     if uid > 0 and normalized_provider in {"yookassa", "telegram_stars"}:
@@ -81,6 +84,7 @@ def grant_tokens_for_payment(
             package_tokens=int(package.tokens),
             provider=normalized_provider,
             provider_payment_id=str(provider_payment_id or ""),
+            **({"payment_guard": payment_guard} if payment_guard is not None else {}),
         )
     return result
 
@@ -150,17 +154,26 @@ def render_packages_text(
         "",
         "Выберите пакет:",
     ]
-    for package in get_active_packages():
+    from services.payments.checkout_intent import add_checkout_intent_to_url
+    from services.practice_package_prices import public_practice_packages
+
+    for package in public_practice_packages():
         lines.append("")
         lines.append(f"{package.title} — {_price_label(package.price_rub)}")
         lines.append(package.description)
         lines.append(
-            payment_url(
-                base_url,
-                user_id=int(user_id),
-                platform=platform,
-                external_user_id=external_user_id,
+            add_checkout_intent_to_url(
+                payment_url(
+                    base_url,
+                    user_id=int(user_id),
+                    platform=platform,
+                    external_user_id=external_user_id,
+                    package_id=package.package_id,
+                ),
+                user_id=(external_user_id or "").strip() or int(user_id),
+                source=platform,
                 package_id=package.package_id,
+                amount_minor=package.price_rub * 100,
             )
         )
     lines.extend([

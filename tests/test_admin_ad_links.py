@@ -5,6 +5,7 @@ from pathlib import Path
 
 from services import admin_ad_links
 from services.migrations.admin_ad_links_v1 import apply as apply_admin_ad_links_v1
+from services.migrations.admin_ad_links_provider_scope_v2 import apply as apply_admin_ad_links_v2
 
 
 class _DbCtx:
@@ -32,6 +33,7 @@ def _fake_db(path: Path):
 def _prepare_ad_links_db(path: Path) -> None:
     with _fake_db(path) as conn:
         apply_admin_ad_links_v1(conn)
+        apply_admin_ad_links_v2(conn)
 
 
 def test_build_start_payload_never_exceeds_telegram_limit():
@@ -132,8 +134,9 @@ def test_ad_links_report_is_plain_admin_text(tmp_path, monkeypatch):
 
 
 def test_acquisition_sources_cover_owned_and_partner_channels():
-    assert set(admin_ad_links._ALLOWED_SOURCES) == {
+    assert set(admin_ad_links.ad_link_sources()) == {
         "telegram_ads",
+        "yandex_direct",
         "telegram_post",
         "vk_post",
         "max_post",
@@ -141,3 +144,48 @@ def test_acquisition_sources_cover_owned_and_partner_channels():
         "website",
         "partner",
     }
+
+
+def test_direct_link_uses_existing_registered_entry_and_not_telegram_ads(tmp_path, monkeypatch):
+    path = tmp_path / "direct_adlink.db"
+    monkeypatch.setattr(admin_ad_links, "db", lambda: _fake_db(path))
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    _prepare_ad_links_db(path)
+    item = admin_ad_links.create_ad_link("yandex_direct")
+    assert item["source"] == "yandex_direct"
+    assert item["source_label"] == "Яндекс Директ"
+    assert item["tracking_url"] == "https://metrotherapy.ru/pay/r/ad_1"
+    assert admin_ad_links.resolve_ad_link_payload(item["payload"])["source"] == "yandex_direct"
+
+
+def test_direct_scope_migration_preserves_manual_links_and_rejects_bad_binding(tmp_path, monkeypatch):
+    import pytest
+
+    path = tmp_path / "historical_direct.db"
+    monkeypatch.setattr(admin_ad_links, "db", lambda: _fake_db(path))
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    with _fake_db(path) as conn:
+        apply_admin_ad_links_v1(conn)
+    old = admin_ad_links.create_ad_link("yandex_direct", campaign="existing", creative="post")
+    with _fake_db(path) as conn:
+        apply_admin_ad_links_v2(conn)
+        apply_admin_ad_links_v2(conn)
+    assert admin_ad_links.manual_tracking_link(old["payload"])["utm_campaign"] == "existing"
+    with pytest.raises(ValueError, match="scope"):
+        admin_ad_links.direct_campaign_link("foreign/account", 20, create=True)
+    assert admin_ad_links.manual_tracking_link("src_yandex_direct") is None
+    scoped = admin_ad_links.direct_campaign_link("account", 20, create=True)
+    assert scoped["payload"] != old["payload"]
+    assert admin_ad_links.manual_tracking_link(scoped["payload"]) is None
+    assert {row["source_label"] for row in admin_ad_links.list_ad_links()} == {
+        "Яндекс Директ", "Яндекс Директ (кампания)"
+    }
+    with _fake_db(path) as conn:
+        conn.execute("UPDATE admin_ad_links SET creative='foreign' WHERE start_payload=?", (scoped["payload"],))
+    with pytest.raises(ValueError, match="campaign link"):
+        admin_ad_links.direct_campaign_link("account", 20)
+    with _fake_db(path) as conn:
+        conn.execute("UPDATE admin_ad_links SET creative='campaign', start_payload='wrong' WHERE start_payload=?", (scoped["payload"],))
+    with pytest.raises(ValueError, match="campaign payload"):
+        admin_ad_links.direct_campaign_link("account", 20)
+    assert admin_ad_links.manual_tracking_link(old["payload"])["utm_campaign"] == "existing"

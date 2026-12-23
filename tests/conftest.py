@@ -61,7 +61,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolated_default_database():
+def _isolated_default_database(monkeypatch):
     """Give every test a fresh canonical database snapshot.
 
     Application services open independent connections, so transaction rollback
@@ -72,6 +72,11 @@ def _isolated_default_database():
 
     for suffix in ("", "-wal", "-shm"):
         Path(f"{TEST_DB_PATH}{suffix}").unlink(missing_ok=True)
+    from services.db import core as db_core
+
+    # Some integration tests reload DB configuration for a separate file.
+    # Copying the snapshot is insufficient if the next test still targets that file.
+    monkeypatch.setattr(db_core, "DB_PATH", TEST_DB_PATH)
     shutil.copy2(SCHEMA_TEMPLATE_PATH, TEST_DB_PATH)
     yield
 

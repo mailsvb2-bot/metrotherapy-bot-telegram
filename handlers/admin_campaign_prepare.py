@@ -19,11 +19,13 @@ from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable,
     create_campaign_change,
     list_preparation_campaigns,
+    preview_ad_draft_copy,
     preview_ad_preparation,
     require_campaign_operator,
     search_preparation_regions,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int, validate_ad_draft
+from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+from services.practice_package_prices import public_practice_packages
 
 PREFIX = "admin:growth:autopilot:prep"
 _KEY = "admin_campaign_preparation"
@@ -34,7 +36,7 @@ _PROMPTS = {
     "bid": "Ответьте ставкой в рублях, например 25 или 25,50.",
     "keyword": "Ответьте одной ключевой фразой (до семи слов, без операторов).",
     "title": "Ответьте заголовком объявления, до 56 символов.",
-    "text": "Ответьте текстом объявления, до 81 символа.",
+    "text": "Ответьте текстом объявления, до 81 символа. Цену пакета можно добавить на предпросмотре.",
 }
 
 
@@ -92,24 +94,34 @@ def _read_bid(text: str, cap: int) -> int:
     return minor
 
 
-async def _show_review(message: Message, state: FSMContext, flow: dict[str, Any]) -> None:
+def _draft_fields(flow: dict[str, Any]) -> dict[str, Any]:
+    return {key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text")}
+
+
+async def _show_review(
+    message: Message, state: FSMContext, flow: dict[str, Any], *, refreshed: bool = False,
+) -> None:
     candidate = flow["candidate"]
     token = flow["token"]
     revision = token_hex(4)
-    await state.update_data({_KEY: {**flow, "step": "review", "reply_to": None, "review_revision": revision}})
+    shown = await asyncio.to_thread(preview_ad_draft_copy, **_draft_fields(flow))
+    await state.update_data({_KEY: {**flow, "step": "review", "reply_to": None,
+                                    "review_revision": revision, "reviewed_copy": shown}})
     await message.answer("\n".join((
+        *(["Цена изменилась. Проверьте новый текст и подтвердите ещё раз."] if refreshed else []),
         f"Кампания: {candidate['campaign_name'] or candidate['campaign_id']}",
         f"Регион: {flow['region_label']}",
         f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
-        f"Ключевая фраза: {flow['keyword']}", f"Заголовок: {flow['title']}", f"Текст: {flow['text']}",
+        f"Ключевая фраза: {shown['keyword']}", f"Заголовок: {shown['ad_title']}", f"Текст: {shown['ad_text']}",
         f"Ссылка: {candidate['landing_url']}",
         *(["Посадочная страница предлагает добровольный учёт перехода. Данные не отправляются в рекламный кабинет."]
           if "/pay/r/ad_" in candidate["landing_url"] else []),
         "Заявка не отправляет объявление на модерацию.",
     )), parse_mode=None, reply_markup=_markup([
         [_button("Подать заявку", f"send:{revision}:{token}")],
-        *([[_button("Переписать вручную", f"manual:{token}")]]
-          if flow.get("ideas") or flow.get("using_draft_idea") else []),
+        *([[_button("Добавить цену пакета", f"price:{revision}:{token}")]]
+          if not any(k in shown for k in ("ad_title_template", "ad_text_template")) else []),
+        [_button("Переписать вручную", f"manual:{token}")],
     ], token))
 
 
@@ -158,6 +170,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         flow = await _flow(state)
         if not flow or len(args) not in {2, 3} or args[-1] != flow["token"]:
             raise ValueError("Форма устарела. Снова выберите кампанию.")
+        token = flow["token"]
         if len(args) == 2 and action == "cancel":
             await _end(state)
             await safe_edit(cb, "Форма закрыта. Заявка не создана.", reply_markup=_markup([]))
@@ -176,7 +189,6 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
                 **flow, "using_draft_idea": True, **{key: idea[key] for key in ("keyword", "title", "text")},
             })
         elif len(args) == 2 and action == "ideas" and flow["step"] == "copy":
-            token = flow["token"]
             await state.update_data({_KEY: {**flow, "step": "ideas_loading"}})
             await safe_answer_callback(cb, "Подбираю два варианта объявления.")
             ideas = await asyncio.to_thread(suggest_direct_ads)
@@ -203,13 +215,43 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         elif len(args) == 2 and action in {"idea0", "idea1"} and flow["step"] == "ideas":
             idea = flow["ideas"][int(action[-1])]
             await _show_review(message, state, {**flow, **{key: idea[key] for key in ("keyword", "title", "text")}})
+        elif (len(args) == 3 and action == "price" and flow["step"] == "review"
+              and args[1] == flow.get("review_revision")):
+            if any(k in flow["reviewed_copy"] for k in ("ad_title_template", "ad_text_template")):
+                raise ValueError("Цена уже связана с пакетом. Измените текст вручную.")
+            packages = await asyncio.to_thread(public_practice_packages)
+            revision = token_hex(4)
+            await state.update_data({_KEY: {**flow, "step": "price_pick", "review_revision": revision,
+                                            "price_packages": [p.package_id for p in packages]}})
+            await safe_edit(cb, "Выберите публичный пакет. В текст подставится его актуальная цена в рублях.",
+                            reply_markup=_markup([
+                                *[[_button(f"{p.title} · {p.price_rub} ₽", f"p{i}:{revision}:{token}")]
+                                  for i, p in enumerate(packages)],
+                                [_button("Назад к объявлению", f"pback:{revision}:{token}")],
+                            ], token))
+        elif (len(args) == 3 and flow["step"] == "price_pick" and args[1] == flow.get("review_revision")):
+            if action == "pback":
+                await safe_answer_callback(cb)
+                await _show_review(message, state, flow)
+            elif re.fullmatch(r"p[0-9]{1,2}", action) and int(action[1:]) < len(flow["price_packages"]):
+                package_id = flow["price_packages"][int(action[1:])]
+                updated = {**flow, "text": f"{flow['text']} · [[price:{package_id}:rub]]"}
+                await _show_review(message, state, updated)
+                await safe_answer_callback(cb)
+            else:
+                raise ValueError("Выберите пакет из текущего списка.")
         elif (len(args) == 3 and action == "send" and flow["step"] == "review"
               and args[1] == flow.get("review_revision")):
             candidate = flow["candidate"]
+            draft = _draft_fields(flow)
+            if await asyncio.to_thread(preview_ad_draft_copy, **draft) != flow.get("reviewed_copy"):
+                await safe_answer_callback(cb)
+                await _show_review(message, state, flow, refreshed=True)
+                return True
             row = await asyncio.to_thread(
                 create_campaign_change, action=_ACTION, campaign_id=candidate["campaign_id"], actor=ctx.uid,
                 weekly_budget_minor=candidate["weekly_budget_minor"], reviewed_preparation=candidate,
-                ad_draft={key: flow[key] for key in ("region_id", "bid_minor", "keyword", "title", "text")},
+                ad_draft=draft, reviewed_copy=flow["reviewed_copy"],
                 submission_id=f"ui-prepare:{flow['token']}",
             )
             if (await _flow(state)).get("token") == flow["token"]:
@@ -255,7 +297,8 @@ async def handle_text(message: Message, state: FSMContext) -> None:
                                  reply_markup=_copy_choice(token, has_draft_idea=bool(flow.get("draft_idea"))))
         elif step in {"keyword", "title", "text"}:
             values = {**flow, step: text}
-            validate_ad_draft(
+            await asyncio.to_thread(
+                preview_ad_draft_copy,
                 region_id=flow["region_id"], bid_minor=flow["bid_minor"],
                 keyword=values.get("keyword", "пример"), title=values.get("title", "Заголовок"),
                 text=values.get("text", "Описание"),

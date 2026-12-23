@@ -539,6 +539,15 @@ async def _successful_payment(message: Message):
         await _answer_stars_manual_recovery(message)
         return
 
+    refund_status = getattr(result, "refund_status", "")
+    if refund_status:
+        text = (
+            "Этот платёж Telegram Stars уже возвращён. Повторного начисления не было."
+            if refund_status == "completed" else
+            "По этому платежу оформляется возврат. Повторного начисления не будет."
+        )
+        await message.answer(text, reply_markup=kb_after_paid())
+        return
     if result.duplicate:
         if result.gift_token:
             code = result.gift_token.removeprefix("gift_")

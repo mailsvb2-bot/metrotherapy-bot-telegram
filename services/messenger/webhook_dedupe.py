@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
 from typing import Any
 
 from core.time_utils import utc_now
@@ -44,13 +45,29 @@ def _lock_event(conn: Any, *, platform: str, event_key: str) -> None:
         )
 
 
-def claim_inbound_event(
+class InboundClaim(StrEnum):
+    ACQUIRED = "acquired"
+    IN_FLIGHT = "in_flight"
+    FINAL = "final"
+
+
+@dataclass(frozen=True)
+class InboundClaimResult:
+    state: InboundClaim
+    attempt: int = 0
+
+
+class InboundClaimRetired(RuntimeError):
+    """The request lost ownership before its durable reply committed."""
+
+
+def try_claim_inbound_event(
     platform: str,
     event_key: str | None,
     payload: dict[str, Any],
     *,
     stale_after_sec: int = 120,
-) -> bool:
+) -> InboundClaimResult:
     """Claim one provider event for processing.
 
     Completed and dead-lettered events are permanent duplicates. Failed events
@@ -88,15 +105,15 @@ def claim_inbound_event(
                     """.strip(),
                     (norm, key, now_iso, payload_hash, now_iso),
                 )
-                return True
+                return InboundClaimResult(InboundClaim.ACQUIRED, 1)
 
             status = str(_row_value(row, "status", 0) or "completed").strip().lower()
             updated_at = str(_row_value(row, "updated_at", 1) or "")
             attempts = int(_row_value(row, "attempts", 2) or 0)
             if status in {"completed", "dead_letter"}:
-                return False
+                return InboundClaimResult(InboundClaim.FINAL)
             if status == "processing" and updated_at and updated_at > stale_before:
-                return False
+                return InboundClaimResult(InboundClaim.IN_FLIGHT)
 
             conn.execute(
                 """
@@ -106,7 +123,18 @@ def claim_inbound_event(
                 """.strip(),
                 (attempts + 1, now_iso, payload_hash, norm, key),
             )
-            return True
+            return InboundClaimResult(InboundClaim.ACQUIRED, attempts + 1)
+
+
+def claim_inbound_event(
+    platform: str,
+    event_key: str | None,
+    payload: dict[str, Any],
+    *,
+    stale_after_sec: int = 120,
+) -> bool:
+    """Compatibility for callers needing only the acquisition result."""
+    return try_claim_inbound_event(platform, event_key, payload, stale_after_sec=stale_after_sec).state == InboundClaim.ACQUIRED
 
 
 def record_inbound_failure(
@@ -207,19 +235,19 @@ def complete_inbound_event(platform: str, event_key: str | None, payload: dict[s
             )
 
 
-def fail_inbound_event(platform: str, event_key: str | None, payload: dict[str, Any], error: str) -> None:
+def fail_inbound_event(
+    platform: str, event_key: str | None, payload: dict[str, Any], error: str, *, attempt: int | None = None,
+) -> None:
     key = _event_key(event_key, payload)
     norm = normalize_platform(platform)
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
             conn.execute(
-                """
-                UPDATE messenger_webhook_events
-                SET status='failed', updated_at=?, last_error=?
-                WHERE platform=? AND event_key=?
-                """.strip(),
-                (now, str(error or "")[:500], norm, key),
+                "UPDATE messenger_webhook_events SET status='failed', updated_at=?, last_error=? "
+                "WHERE platform=? AND event_key=? AND status='processing' "
+                "AND (CAST(? AS INTEGER) IS NULL OR attempts=?)",
+                (now, str(error or "")[:500], norm, key, attempt, attempt),
             )
 
 

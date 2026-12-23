@@ -20,7 +20,8 @@ from services.payments.verified_reconciliation import (
     yookassa_webhook_http_status,
 )
 from services.payments.yookassa_checkout import YooKassaCheckoutError, create_yookassa_confirmation_url
-from services.practice_token_contract import PracticePackage, package_by_id
+from services.practice_package_prices import package_by_id
+from services.practice_token_contract import PracticePackage, package_by_id as catalog_package
 
 log = logging.getLogger(__name__)
 
@@ -142,7 +143,7 @@ def _package_error_response(package_id: str) -> web.Response | None:
             content_type="text/plain",
         )
     try:
-        package_by_id(package_id)
+        catalog_package(package_id)
     except ValueError:
         return web.Response(
             status=400,
@@ -194,6 +195,18 @@ def _checkout_intent_error_response(
             package_id,
             exc,
         )
+        if str(exc) == "checkout_intent_amount_minor_mismatch":
+            # Never refresh or redirect to a new invoice from the old URL.
+            # The buyer must pick the package again at the displayed new price.
+            origin = "Вернитесь в раздел «Тарифы» в боте" if source in {"vk", "max", "vkontakte"} else (
+                "Вернитесь на страницу выбора пакета"
+            )
+            return web.Response(
+                status=409,
+                text=f"Цена пакета изменилась. Платёж не создан. {origin} и выберите пакет заново.",
+                content_type="text/plain",
+                headers={"Cache-Control": "no-store"},
+            )
         return web.Response(
             status=403,
             text="Invalid or expired checkout intent. Error code: CHECKOUT_INTENT_INVALID",
@@ -235,7 +248,7 @@ async def pay_yookassa_web(request: web.Request) -> web.Response:
         package_error = _package_error_response(package_id)
         if package_error is not None:
             return package_error
-        package = package_by_id(package_id)
+        package = await asyncio.to_thread(package_by_id, package_id)
         amount_minor = int(package.price_rub) * 100
         intent_error = _checkout_intent_error_response(
             intent=intent,

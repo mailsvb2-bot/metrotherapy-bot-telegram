@@ -282,9 +282,40 @@ def download_render_asset(
         raise gateway.VisualCreativeGatewayError("visual_gateway_render_materialization_failed") from exc
 
 
+def download_bound_asset(
+    reference: dict[str, Any], *, scope_id: str, source_job_id: str, output_dir: str, kind: str,
+) -> Path:
+    """Read the exact preview asset again; do not generate or re-render."""
+    if kind not in {"image", "video"}:
+        raise gateway.VisualCreativeGatewayError("visual_gateway_invalid_render_asset")
+    format_id = reference.get("format_id")
+    if not isinstance(format_id, str) or format_id not in _RENDER_FORMATS:
+        raise gateway.VisualCreativeGatewayError("visual_gateway_invalid_render_format")
+    width, height = _RENDER_DIMENSIONS[format_id]
+    pack = _render_pack(
+        {"id": reference.get("pack_id"), "scope_id": scope_id, "source_job_id": source_job_id,
+         "status": "succeeded", "assets": [{
+             "format_id": format_id, "kind": kind, "width": width, "height": height,
+             "mime_type": reference.get("mime_type"), "sha256": reference.get("sha256"), "asset_ready": True,
+         }]},
+        expected_scope_id=scope_id, expected_source_job_id=source_job_id,
+        expected_formats=(format_id,), expected_kind=kind,
+    )
+    return download_render_asset(pack, format_id, output_dir=output_dir)
+
+
+def download_bound_image(
+    reference: dict[str, Any], *, scope_id: str, source_job_id: str, output_dir: str,
+) -> Path:
+    return download_bound_asset(reference, scope_id=scope_id, source_job_id=source_job_id,
+                                output_dir=output_dir, kind="image")
+
+
 __all__ = [
     "VisualRenderAsset",
     "VisualRenderPack",
+    "download_bound_image",
+    "download_bound_asset",
     "download_render_asset",
     "render_visual_pack",
 ]

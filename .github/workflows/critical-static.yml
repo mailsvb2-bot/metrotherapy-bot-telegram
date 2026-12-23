@@ -2,6 +2,7 @@ name: Critical Static Surface
 
 on:
   push:
+    paths: ["**"]  # Every material change; no same-tree deployment-audit work.
   pull_request:
   workflow_dispatch:
 

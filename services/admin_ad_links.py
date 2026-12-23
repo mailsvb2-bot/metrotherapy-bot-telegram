@@ -12,6 +12,7 @@ from services.db import db
 
 _ALLOWED_SOURCES = {
     "telegram_ads": "Telegram Ads",
+    "yandex_direct": "Яндекс Директ",
     "telegram_post": "Пост в Telegram",
     "vk_post": "Пост во ВКонтакте",
     "max_post": "Пост в MAX",
@@ -21,6 +22,10 @@ _ALLOWED_SOURCES = {
 }
 _TELEGRAM_START_MAX_LEN = 64
 _SHORT_PAYLOAD_RE = re.compile(r"^ad_(\d+)$")
+
+
+def ad_link_sources() -> dict[str, str]:
+    return dict(_ALLOWED_SOURCES)
 
 
 def _utc_now() -> datetime:
@@ -218,7 +223,7 @@ def direct_campaign_link(account: str, campaign_id: int, *, create: bool = False
     # Account login must not appear in public URLs or acquisition events.
     scope = hashlib.sha256(f"yandex_direct:{account}:{campaign_id}".encode()).hexdigest()
     campaign = f"direct_{campaign_id}_{scope[:12]}"
-    # Reserved source: arbitrary staff-created marketing links cannot impersonate this mapping.
+    # Manual labels can match; only this exact provider_scope can establish the binding.
     origin = growth_measurement_origin()
     if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru", origin):
         return None
@@ -247,12 +252,26 @@ def direct_campaign_link(account: str, campaign_id: int, *, create: bool = False
                 "created_at": item["created_at"], "tracking_url": build_click_tracking_url(payload, base_url=origin)}
 
 
+def manual_tracking_link(payload: str) -> dict[str, str] | None:
+    match = re.fullmatch(r"ad_([1-9][0-9]{0,17})", payload)
+    if not match:
+        return None
+    with db() as conn:
+        item = _rowdict(conn.execute(
+            "SELECT provider_scope,start_payload FROM admin_ad_links WHERE id=?",
+            (int(match[1]),),
+        ).fetchone())
+        if not item or item["provider_scope"] or item["start_payload"] != payload:
+            return None
+        return resolve_ad_link_payload(payload, conn=conn)
+
+
 def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
     with db() as conn:
         try:
             rows = conn.execute(
                 """
-                SELECT id, source, campaign, creative, ad_spend, start_payload, url, created_at
+                SELECT id, source, campaign, creative, ad_spend, start_payload, url, created_at, provider_scope
                 FROM admin_ad_links
                 ORDER BY id DESC
                 LIMIT ?
@@ -265,7 +284,7 @@ def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
     for row in rows or []:
         item = _rowdict(row)
         if item:
-            item["source_label"] = "Яндекс Директ (кампания)" if item.get("source") == "yandex_direct" else _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
+            item["source_label"] = "Яндекс Директ (кампания)" if item.pop("provider_scope", "") else _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
             out.append(_attach_tracking_url(item))
     return out
 

@@ -94,9 +94,19 @@ def validate_ad_draft(
 
 def direct_landing_url() -> str:
     url = os.getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
-    if (not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/[A-Za-z0-9/_-]{0,160}", url)
-            or "/pay/r/" in url):
+    if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/[A-Za-z0-9/_-]{0,160}", url):
         raise CampaignBlocked("Укажите разрешённую HTTPS-страницу Метротерапии для объявления.")
+    if "/pay/r/" in url:
+        from services.admin_ad_links import build_click_tracking_url, manual_tracking_link
+        import sqlite3
+
+        match = re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/pay/r/(ad_[1-9][0-9]{0,17})", url)
+        try:
+            manual = match and manual_tracking_link(match[1])
+        except (sqlite3.Error, OSError):
+            manual = None
+        if not manual or not match or build_click_tracking_url(match[1]) != url:
+            raise CampaignBlocked("Нужна зарегистрированная ручная ссылка или точная привязка кампании.")
     return url
 
 
@@ -248,7 +258,7 @@ class YandexCampaigns:
             raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
         return cap
 
-    def _measurement_link(self, campaign_id: int, *, create: bool = False) -> dict[str, Any] | None:
+    def registered_measurement_link(self, campaign_id: int, *, create: bool = False) -> dict[str, Any] | None:
         from urllib.parse import urlsplit
         from services.admin_ad_links import direct_campaign_link, growth_measurement_origin
         import sqlite3
@@ -272,7 +282,7 @@ class YandexCampaigns:
         landing = direct_landing_url()
         if os.getenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "").lower() not in {"1", "true"}:
             return landing
-        link = self._measurement_link(campaign_id, create=create)
+        link = self.registered_measurement_link(campaign_id, create=create)
         if not link:
             raise CampaignBlocked("Не настроена подтверждённая HTTPS-ссылка для учёта переходов кампании.")
         return str(link["tracking_url"])
@@ -280,14 +290,14 @@ class YandexCampaigns:
     def _require_campaign_landing(self, campaign_id: int, actual: Any) -> str:
         if actual == direct_landing_url():
             return actual
-        link = self._measurement_link(campaign_id)
+        link = self.registered_measurement_link(campaign_id)
         if link and actual == link["tracking_url"]:
             return str(actual)
         raise CampaignBlocked("Страница объявления не соответствует кампании или кабинету.")
 
     def observed_measurement_link(self, campaign_id: int) -> dict[str, Any] | None:
         """Read only: a copied/manual label or foreign campaign cannot prove the binding."""
-        link = self._measurement_link(campaign_id)
+        link = self.registered_measurement_link(campaign_id)
         if not link:
             return None
         ad = self._single_ad(campaign_id, None, with_copy=True)
@@ -417,6 +427,16 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Однозначный черновик не найден. Повторного создания не будет.")
         authorize()
         return {**self.reconcile_created_draft(request_id, candidates[0], payload), "found_by": "draft_marker"}
+
+    def report_landing_url(self, campaign_id: int) -> str:
+        """Read the exact current link of a single accepted responsive ad."""
+        self.require_target(campaign_id)
+        ad = self._single_ad(campaign_id, None, with_copy=True)
+        creative = ad.get("ResponsiveAd")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "ACCEPTED"
+                or not isinstance(creative, dict) or not isinstance(creative.get("Href"), str)):
+            raise CampaignUnconfirmed("Посадочная ссылка объявления не подтверждена.")
+        return creative["Href"]
 
     def results(self, campaign_id: int, since: date, until: date) -> dict[str, int | str]:
         campaign = self.read(campaign_id)
@@ -726,8 +746,20 @@ class YandexCampaigns:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
         if not observe_submitted:
             require_direct_moderation_placement(approved_video_creative_id)
-        title = self._single_copy(creative.get("Titles"), "Title")
-        text = self._single_copy(creative.get("Texts"), "Text")
+        copy = self._campaign_ad_copy(creative)
+        title, text = copy["ad_title"], copy["ad_text"]
+        snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
+                                     keyword=phrase.get("Keyword"), title=title, text=text)
+        if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
+            raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
+        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
+                "landing_url": creative["Href"], "image_hash": copy["image_hash"],
+                **({"moderation": ad["Status"]} if observe_submitted else {}),
+                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+
+    def _campaign_ad_copy(self, creative: dict[str, Any]) -> dict[str, str]:
+        if "AdImages" not in creative:
+            raise CampaignBlocked("Изображение объявления не подтверждено.")
         images = creative["AdImages"]
         image_hash = ""
         if images is not None:
@@ -738,14 +770,18 @@ class YandexCampaigns:
                 image_hash = rows[0].get("ImageHash")
                 if not isinstance(image_hash, str) or not re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", image_hash):
                     raise CampaignBlocked("Идентификатор изображения не подтверждён.")
-        snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
-                                     keyword=phrase.get("Keyword"), title=title, text=text)
-        if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
-            raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
-        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
-                "landing_url": creative["Href"], "image_hash": image_hash or "none",
-                **({"moderation": ad["Status"]} if observe_submitted else {}),
-                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+        return {"ad_title": self._single_copy(creative.get("Titles"), "Title"),
+                "ad_text": self._single_copy(creative.get("Texts"), "Text"), "image_hash": image_hash or "none"}
+
+    def resumable_advertised_copy(self, campaign_id: int, ad_id: int) -> dict[str, str]:
+        self.require_target(campaign_id)
+        ad = self._single_ad(campaign_id, ad_id, with_copy=True)
+        creative = ad.get("ResponsiveAd")
+        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("Status") != "ACCEPTED"
+                or not isinstance(creative, dict)):
+            raise CampaignBlocked("Согласованное объявление не подтверждено перед возобновлением.")
+        landing = self._require_campaign_landing(campaign_id, creative.get("Href"))
+        return {**self._campaign_ad_copy(creative), "landing_url": landing}
 
     def reconcile_moderation(self, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         ad_id, cap = bounded_int(payload.get("ad_id")), bounded_int(payload.get("weekly_budget_minor"))
@@ -920,12 +956,69 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ не подтвердил номер созданного объекта.")
         return value
 
-    def require_ready_video(self, video_id: str) -> None:
+    def read_video_status(self, video_id: str) -> str:
+        video_id = normalized_video_id(video_id)
         row = self._one_provider_row(self._call("get", {
             "SelectionCriteria": {"Ids": [video_id]}, "FieldNames": ["Id", "Status"], "Page": {"Limit": 1},
         }, endpoint=_VIDEOS_ENDPOINT), "AdVideos")
-        if row.get("Id") != video_id or row.get("Status") != "READY":
+        status = row.get("Status")
+        if row.get("Id") != video_id or status not in {"READY", "ERROR", "CONVERTING", "NEW"}:
             raise CampaignBlocked("Директ не подтвердил готовность этого видео в кабинете.")
+        return str(status)
+
+    def require_ready_video(self, video_id: str) -> None:
+        if self.read_video_status(video_id) != "READY":
+            raise CampaignBlocked("Директ не подтвердил готовность этого видео в кабинете.")
+
+    def upload_draft_video(
+        self, campaign_id: int, ad_id: int, video: bytes, *, authorize: Callable[[], None],
+        record_upload: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        """Upload only. A later, separate approved attachment may use its ID."""
+        from services.metrotherapy_visual_creatives import DIRECT_VIDEO_MAX_BYTES
+
+        if not video or len(video) > DIRECT_VIDEO_MAX_BYTES:
+            raise CampaignBlocked("Видео превышает допустимый размер.")
+        self._read_video_draft(campaign_id, ad_id, [])
+        identity = sha256(video).hexdigest()
+        authorize()
+        # Official AdVideos.add accepts exactly one base64 binary with Name.
+        result = self._one_provider_row(self._call("add", {"AdVideos": [{
+            "VideoData": base64.b64encode(video).decode("ascii"),
+            "Name": f"metro-{identity[:24]}.mp4",
+        }]}, endpoint=_VIDEOS_ENDPOINT), "AddResults")
+        if result.get("Errors") and not result.get("Id"):
+            raise CampaignBlocked("Директ отклонил загрузку видео.")
+        try:
+            video_id = normalized_video_id(result.get("Id"))
+        except CampaignBlocked as exc:
+            raise CampaignUnconfirmed("Директ не подтвердил ID загруженного видео. Повтора не будет.") from exc
+        if result.get("Errors"):
+            raise CampaignUnconfirmed("Директ вернул противоречивый результат загрузки. Повтора не будет.")
+        observation = {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
+                       "creative_sha256": identity, "video_upload": True}
+        # Record the actual returned ID before another network operation.
+        # If interrupted, the same claim can only be read back, never repeated.
+        try:
+            record_upload(observation)
+            return self.reconcile_uploaded_video(campaign_id, ad_id, video_id, identity)
+        except CampaignReadbackUnconfirmed:
+            raise
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            raise CampaignReadbackUnconfirmed(
+                "Видео поставлено в очередь Директа; проверьте его состояние. Повторной загрузки не будет.",
+                **observation,
+            ) from exc
+
+    def reconcile_uploaded_video(self, campaign_id: int, ad_id: int, video_id: str, identity: str) -> dict[str, Any]:
+        self.require_target(campaign_id)
+        status = self.read_video_status(video_id)
+        observation = {"campaign_id": campaign_id, "ad_id": ad_id, "video_id": video_id,
+                       "creative_sha256": identity, "video_upload_status": status, "video_upload": True}
+        if status in {"NEW", "CONVERTING"}:
+            raise CampaignReadbackUnconfirmed("Видео ещё обрабатывается Директом. Повторной загрузки не будет.",
+                                              **observation)
+        return {**observation, "video_uploaded": status == "READY", "observed_only": True}
 
     @staticmethod
     def _video_extensions(creative: Any) -> list[int]:

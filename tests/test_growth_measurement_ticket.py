@@ -403,6 +403,30 @@ def test_direct_measurement_link_is_idempotent_and_manual_source_cannot_imperson
     other = direct_campaign_link("other-cabinet", 876, create=True)
     assert other and other["payload"] != link["payload"]
     manual = create_ad_link("yandex_direct", campaign=link["campaign"], creative=link["creative"])
-    assert manual["source"] != "yandex_direct" and manual["payload"] != link["payload"]
+    assert manual["payload"] != link["payload"]
+    assert direct_campaign_link("same-cabinet", 876) == link
     monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://unrelated.example")
     assert direct_campaign_link("same-cabinet", 876) is None
+
+def test_bound_cohort_query_does_not_count_or_scan_unrelated_receipts(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services.admin_ad_links import direct_campaign_link
+    from services.growth_autopilot import _verified_acquisition_snapshot
+    from services.events import log_runtime_event
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    link = direct_campaign_link("limit-fixture", 123, create=True)
+    foreign = direct_campaign_link("limit-fixture", 124, create=True)
+    assert link and foreign
+    assert growth.issue_measurement_ticket(link["payload"], platform="vk")
+    with db() as conn:
+        for i in range(2001):
+            log_runtime_event(0, event_type="messenger_choice", source="growth_redirect",
+                correlation_id=f"growth-measurement:{i+100000:064x}",
+                payload={**foreign, "messenger":"vk", "measurement_scope":"first_party_link_v2"}, conn=conn, strict=True)
+    now = datetime.now(timezone.utc)
+    global_summary = _verified_acquisition_snapshot("all")
+    assert not global_summary["complete"]
+    selected = _verified_acquisition_snapshot("all", start_utc=now-timedelta(hours=1),
+                                              end_utc=now+timedelta(hours=1), link=link)
+    assert selected["complete"] and selected["choices"] == 1

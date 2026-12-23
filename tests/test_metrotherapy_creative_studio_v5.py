@@ -165,19 +165,14 @@ def test_variant_identity_binds_render_and_brand_spec():
 
 
 def test_price_change_renders_a_new_pack_without_generating_a_new_visual(monkeypatch):
-    from dataclasses import replace
-    import services.practice_token_contract as catalog
+    from services.practice_package_prices import change_price, current_price
 
-    package = catalog.package_by_id("practice_start_7")
+    package_id = "practice_start_7"
     monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
     monkeypatch.delenv("TELEGRAM_STARS_PRICE_PRACTICE_START_7", raising=False)
     concept = "Тихий вечер. Пакет за [[price:practice_start_7:rub]] или [[price:practice_start_7:xtr]]"
     old = studio.build_metrotherapy_studio_variants(concept)[0]
-    updated = replace(package, price_rub=3199, price_xtr=1900)
-    lookup = catalog.package_by_id
-    monkeypatch.setattr(catalog, "package_by_id", lambda code: updated if code == package.package_id else lookup(code))
-    from services import practice_price_copy
-    monkeypatch.setattr(practice_price_copy, "package_by_id", catalog.package_by_id)
+    assert change_price(package_id, expected=current_price(package_id), rub=3199, xtr=1900, changed_by=101)
     new = studio.build_metrotherapy_studio_variants(concept)[0]
     assert "2499 ₽ или 1500 XTR" in old.composition["body"]
     assert "3199 ₽ или 1900 XTR" in new.composition["body"]
@@ -210,8 +205,8 @@ def test_hidden_or_malformed_price_references_are_rejected_before_rendering():
 def test_funnel_copy_reads_current_package_price_without_rewriting_stored_template(monkeypatch, tmp_path):
     import sqlite3
     from contextlib import contextmanager
-    from dataclasses import replace
-    from services import funnel_copies, practice_price_copy, practice_token_contract
+    from services import funnel_copies
+    from services.practice_package_prices import change_price, current_price
 
     path = tmp_path / "copy.db"
     with sqlite3.connect(path) as conn:
@@ -224,9 +219,10 @@ def test_funnel_copy_reads_current_package_price_without_rewriting_stored_templa
     monkeypatch.setattr(funnel_copies, "db", connection)
     template = "Стартовый пакет — [[price:practice_start_7:rub]]."
     funnel_copies.upsert_copy("offer", "A", template, created_by=7)
-    package = practice_token_contract.package_by_id("practice_start_7")
-    assert funnel_copies.get_active_copy("offer", "A") == f"Стартовый пакет — {package.price_rub} ₽."
-    monkeypatch.setattr(practice_price_copy, "package_by_id", lambda _: replace(package, price_rub=3199))
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    price = current_price("practice_start_7")
+    assert funnel_copies.get_active_copy("offer", "A") == f"Стартовый пакет — {price.rub} ₽."
+    assert change_price("practice_start_7", expected=price, rub=3199, xtr=price.xtr, changed_by=7)
     assert funnel_copies.get_active_copy("offer", "A") == "Стартовый пакет — 3199 ₽."
     assert funnel_copies.list_latest("offer")[0]["preview"] == template
     funnel_copies.upsert_copy("offer", "A", "Устаревший пакет [[price:practice_5:wrong]].", created_by=7)

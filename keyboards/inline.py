@@ -122,6 +122,7 @@ def kb_staff_menu(
 def kb_admin_ad_links() -> InlineKeyboardMarkup:
     return _kb([
         [InlineKeyboardButton(text="➕ Telegram Ads", callback_data="admin:adlinks:create:telegram_ads")],
+        [InlineKeyboardButton(text="➕ Яндекс Директ", callback_data="admin:adlinks:create:yandex_direct")],
         [InlineKeyboardButton(text="➕ Пост в Telegram", callback_data="admin:adlinks:create:telegram_post")],
         [InlineKeyboardButton(text="➕ Пост во ВКонтакте", callback_data="admin:adlinks:create:vk_post")],
         [InlineKeyboardButton(text="➕ Пост в MAX", callback_data="admin:adlinks:create:max_post")],

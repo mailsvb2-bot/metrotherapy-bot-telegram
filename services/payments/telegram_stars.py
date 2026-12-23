@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from aiogram.types import LabeledPrice, Message
@@ -17,11 +19,11 @@ from services.gift_claims import (
     mark_gift_paid,
     normalize_gift_token,
 )
+from services.practice_package_prices import telegram_stars_price
 from services.practice_token_contract import (
     PracticePackage,
     package_by_id,
     telegram_stars_enabled,
-    telegram_stars_price,
 )
 from services.practice_tokens import grant_tokens_for_payment
 from services.premium_entitlements import grant_premium_entitlements_for_payment
@@ -58,6 +60,7 @@ class StarsPaymentResult:
     wallet_balance: int | None = None
     premium_outbox_created: int = 0
     consultation_request_created: bool = False
+    refund_status: str = ""
 
 
 def _utc_iso() -> str:
@@ -285,6 +288,44 @@ def _payment_row(charge_id: str) -> dict[str, Any]:
     }
 
 
+def lock_stars_payment_transition(conn: Any, charge_id: str) -> tuple[str, str]:
+    """Serialize payment validation and refund admission on the existing payment row.
+
+    Read the refund state in a separate statement after acquiring the row lock:
+    PostgreSQL READ COMMITTED then sees a concurrent completed refund.
+    SQLite already serializes writes in the transaction.
+    """
+    conn.execute(
+        "UPDATE payments SET processing_status=processing_status WHERE telegram_charge_id=?",
+        (charge_id,),
+    )
+    row = conn.execute(
+        """
+        SELECT p.provider_status, p.processing_status, r.status AS refund_status
+        FROM payments p LEFT JOIN telegram_stars_refunds r ON r.telegram_charge_id=p.telegram_charge_id
+        WHERE p.telegram_charge_id=?
+        """.strip(),
+        (charge_id,),
+    ).fetchone()
+    if row is None:
+        raise StarsPaymentError("stars_payment_fact_missing")
+    provider, processing, refund = (row["provider_status"], row["processing_status"], row["refund_status"])
+    if provider == "refunded" or processing == "refunded":
+        return "completed", str(processing or "")
+    refund_state = str(refund or "")
+    return (refund_state if refund_state in {"preparing", "prepared", "provider_refunded", "completed"} else ""), str(processing or "")
+
+
+def _require_stars_grant(conn: Any, *, charge_id: str) -> None:
+    refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+    if refund_state:
+        raise StarsPaymentError("stars_refund_in_progress")
+
+
+def _refund_replay_result(status: str) -> StarsPaymentResult:
+    return StarsPaymentResult(completed=False, duplicate=True, package_id="", refund_status=status)
+
+
 def _record_received_payment_fact(
     *,
     user_id: int,
@@ -293,7 +334,7 @@ def _record_received_payment_fact(
     payload: str,
     amount: int,
     currency: str,
-) -> None:
+) -> str:
     """Persist Telegram's successful-payment fact before business validation.
 
     Telegram has already charged the buyer when this function is reached. Even
@@ -342,6 +383,8 @@ def _record_received_payment_fact(
                 ),
             )
 
+            refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+
     row = _payment_row(charge_id)
     if not row:
         raise StarsPaymentError("stars_payment_fact_missing")
@@ -354,6 +397,8 @@ def _record_received_payment_fact(
     if str(row.get("currency") or "").upper() != normalized_currency:
         raise StarsPaymentError("stars_payment_currency_conflict")
 
+    return refund_state
+
 
 def _record_validated_payment_fact(
     *,
@@ -362,7 +407,7 @@ def _record_validated_payment_fact(
     provider_charge_id: str,
     payload: str,
     amount: int,
-) -> None:
+) -> str:
     now = _utc_iso()
     raw = json.dumps(
         {
@@ -377,6 +422,9 @@ def _record_validated_payment_fact(
     )
     with db() as conn:
         with tx(conn):
+            refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+            if refund_state:
+                return refund_state
             conn.execute(
                 """
                 UPDATE payments
@@ -403,11 +451,16 @@ def _record_validated_payment_fact(
     if str(row.get("currency") or "").upper() != STARS_CURRENCY:
         raise StarsPaymentError("stars_payment_currency_conflict")
 
+    return ""
+
 
 def _mark_payment_done(charge_id: str) -> None:
     now = _utc_iso()
     with db() as conn:
         with tx(conn):
+            refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+            if refund_state:
+                raise StarsPaymentError("stars_refund_in_progress")
             conn.execute(
                 """
                 UPDATE payments
@@ -422,10 +475,13 @@ def _mark_payment_done(charge_id: str) -> None:
             )
 
 
-def _mark_payment_error(charge_id: str, exc: BaseException) -> None:
+def _mark_payment_error(charge_id: str, exc: BaseException) -> str:
     message = f"{type(exc).__name__}:{str(exc)}"[:500]
     with db() as conn:
         with tx(conn):
+            refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+            if refund_state:
+                return refund_state
             conn.execute(
                 """
                 UPDATE payments
@@ -434,6 +490,34 @@ def _mark_payment_error(charge_id: str, exc: BaseException) -> None:
                 """.strip(),
                 (message, message, charge_id),
             )
+
+    return ""
+
+
+def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
+    """Record a local, gross fulfilled purchase, never a provider dispatch."""
+    try:
+        from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    except ImportError:
+        return
+    # The canonical outbox retains user_id for privacy deletion; it needs
+    # only a deterministic opaque purchase reference, not the charge token
+    # or the invoice payload (which may contain a private gift link).
+    reference = hashlib.sha256(charge_id.encode("utf-8")).hexdigest()
+    record_payment_conversion_dry_run_safe(
+        source_platform=STARS_PROVIDER,
+        source_event="payment.succeeded",
+        external_event_id=f"xtr:{reference}",
+        user_id=order.buyer_user_id,
+        amount_minor=order.amount_xtr,
+        currency=STARS_CURRENCY,
+        gift=order.is_gift,
+        payload={
+            "package_id": order.package_id,
+            "provider_status": "succeeded",
+            "gift_token_present": order.is_gift,
+        },
+    )
 
 
 def record_successful_stars_payment(
@@ -455,7 +539,7 @@ def record_successful_stars_payment(
     except (TypeError, ValueError) as exc:
         raise StarsPaymentError("stars_amount_invalid") from exc
 
-    _record_received_payment_fact(
+    refund_state = _record_received_payment_fact(
         user_id=int(user_id),
         charge_id=charge_id,
         provider_charge_id=normalized_provider_charge,
@@ -463,6 +547,8 @@ def record_successful_stars_payment(
         amount=normalized_amount,
         currency=str(currency or ""),
     )
+    if refund_state:
+        return _refund_replay_result(refund_state)
     try:
         order = validate_stars_order(
             payload=normalized_payload,
@@ -472,18 +558,27 @@ def record_successful_stars_payment(
             pre_checkout=False,
         )
     except ValueError as exc:
-        _mark_payment_error(charge_id, exc)
+        refund_state = _mark_payment_error(charge_id, exc)
+        if refund_state:
+            return _refund_replay_result(refund_state)
         raise StarsPaymentError("stars_successful_payment_validation_failed") from exc
 
-    _record_validated_payment_fact(
+    refund_state = _record_validated_payment_fact(
         order=order,
         charge_id=charge_id,
         provider_charge_id=normalized_provider_charge,
         payload=normalized_payload,
         amount=normalized_amount,
     )
+    if refund_state:
+        return _refund_replay_result(refund_state)
     existing = _payment_row(charge_id)
+    if existing.get("processing_status") == "refunded":
+        return _refund_replay_result("completed")
     if existing.get("side_effects_done_at_utc"):
+        # A previous optional analytics write may have failed. Replay the
+        # exact business fact through the same idempotent conversion owner.
+        _record_completed_conversion(order, charge_id)
         return StarsPaymentResult(
             completed=True,
             duplicate=True,
@@ -491,6 +586,7 @@ def record_successful_stars_payment(
             gift_token=order.gift_token,
         )
 
+    guard = partial(_require_stars_grant, charge_id=charge_id)
     try:
         if order.is_gift:
             mark_gift_paid(
@@ -500,6 +596,7 @@ def record_successful_stars_payment(
                 provider=STARS_PROVIDER,
                 provider_payment_id=charge_id,
                 source_platform="telegram",
+                payment_guard=guard,
             )
             wallet_balance = None
             premium_outbox = 0
@@ -511,6 +608,7 @@ def record_successful_stars_payment(
                 user_id=order.buyer_user_id,
                 package_id=order.package_id,
                 source="telegram_successful_payment",
+                payment_guard=guard,
             )
             premium = grant_premium_entitlements_for_payment(
                 provider=STARS_PROVIDER,
@@ -519,16 +617,20 @@ def record_successful_stars_payment(
                 package_id=order.package_id,
                 source="telegram_successful_payment",
                 fallback_platform="telegram",
+                payment_guard=guard,
             )
             wallet_balance = int(wallet.available_tokens)
             premium_outbox = int(premium.outbox_created)
             consultation_created = bool(premium.consultation_request_created)
         _mark_payment_done(charge_id)
     except (RuntimeError, ValueError, sqlite3.Error) as exc:
-        _mark_payment_error(charge_id, exc)
+        refund_state = _mark_payment_error(charge_id, exc)
+        if refund_state:
+            return _refund_replay_result(refund_state)
         log.exception("Telegram Stars post-payment processing failed: charge_id=%s", charge_id)
         raise StarsPaymentError("stars_post_payment_processing_failed") from exc
 
+    _record_completed_conversion(order, charge_id)
     log_event(
         order.buyer_user_id,
         "telegram_stars_paid",

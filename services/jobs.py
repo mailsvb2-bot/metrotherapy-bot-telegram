@@ -283,6 +283,93 @@ def replace_demo_schedule(user_id: int, run_at_utc: str, payload: dict, *, remin
     return True
 
 
+@dataclass(frozen=True)
+class DemoJobStatus:
+    kind: str
+    platform: str
+    scheduled_at_utc: str | None
+    next_attempt_at_utc: str
+    state: str
+
+
+def latest_demo_job_status(user_id: int, *, now_utc: str) -> DemoJobStatus | None:
+    """Read the actual queue, not the optimistic schedule event.
+
+    Retry timestamps change; the original instant remains in the canonical
+    job key. A completed retry from an older runtime may retain last_error,
+    so prefer the existing exact completion marker when classifying it.
+    """
+    now_utc = normalize_utc_iso(now_utc)
+    uid = int(user_id)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT j.payload,j.run_at_utc,j.job_key,j.done_at,j.locked_at,j.retries,j.last_error,
+                      i.key AS completed_key
+               FROM jobs j LEFT JOIN idempotency i
+                 ON i.user_id=j.user_id AND i.key=('job:demo_send:' || j.job_key)
+               WHERE j.user_id=? AND j.job_type='demo_send'
+               ORDER BY CASE WHEN j.done_at IS NULL THEN 0 ELSE 1 END,j.id DESC LIMIT 1""",
+            (uid,),
+        ).fetchone()
+    if row is None:
+        return None
+    # Validate persisted data at each boundary; do not suppress unrelated
+    # programming errors or allow unhashable JSON fields to escape the menu.
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except (TypeError, ValueError):
+        log.warning("Invalid demo schedule payload for account %s", uid)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    kind, platform = payload.get("kind"), payload.get("platform", "telegram")
+    if kind not in ("work", "home") or platform not in ("telegram", "vk", "max"):
+        return None
+    try:
+        next_attempt = normalize_utc_iso(row["run_at_utc"])
+        retries = int(row["retries"] or 0)
+    except (TypeError, ValueError, OverflowError):
+        log.warning("Invalid demo schedule time or retry count for account %s", uid)
+        return None
+    key_parts = str(row["job_key"] or "").split(":")
+    # No fabricated original time for legacy keys with no encoded instant.
+    scheduled = next_attempt if retries == 0 else None
+    if key_parts[:3] == ["j", "demo_send", str(uid)] and len(key_parts) == 5:
+        try:
+            scheduled = datetime.fromtimestamp(int(key_parts[3]), tz=datetime.fromisoformat(next_attempt).tzinfo).isoformat()
+        except (ValueError, OverflowError, OSError):
+            log.warning("Invalid original demo schedule timestamp for account %s", uid)
+            return None
+    if row["done_at"] is not None:
+        state = "processed" if row["completed_key"] or not row["last_error"] else "failed"
+    elif row["locked_at"] is not None:
+        state = "processing"
+    elif retries > 0:
+        state = "retry"
+    else:
+        state = "planned" if next_attempt > now_utc else "due"
+    return DemoJobStatus(kind, platform, scheduled, next_attempt, state)
+
+
+def demo_queue_counts(*, now_utc: str, since_utc: str) -> dict[str, int]:
+    """Admin counters sourced from the same durable scheduler, without PII."""
+    now_utc, since_utc = normalize_utc_iso(now_utc), normalize_utc_iso(since_utc)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT
+              SUM(CASE WHEN j.done_at IS NULL AND j.run_at_utc>? AND COALESCE(j.retries,0)=0 THEN 1 ELSE 0 END) AS planned,
+              SUM(CASE WHEN j.done_at IS NULL AND j.run_at_utc<=? THEN 1 ELSE 0 END) AS due,
+              SUM(CASE WHEN j.done_at IS NULL AND COALESCE(j.retries,0)>0 THEN 1 ELSE 0 END) AS retrying,
+              SUM(CASE WHEN j.done_at>=? AND j.last_error IS NOT NULL AND i.key IS NULL THEN 1 ELSE 0 END) AS failed,
+              SUM(CASE WHEN j.done_at>=? AND (j.last_error IS NULL OR i.key IS NOT NULL) THEN 1 ELSE 0 END) AS processed
+               FROM jobs j LEFT JOIN idempotency i
+                 ON i.user_id=j.user_id AND i.key=('job:demo_send:' || j.job_key)
+               WHERE j.job_type='demo_send' AND (j.done_at IS NULL OR j.done_at>=?)""",
+            (now_utc, now_utc, since_utc, since_utc, since_utc),
+        ).fetchone()
+    return {key: int(row[key] or 0) for key in ("planned", "due", "retrying", "failed", "processed")}
+
+
 def cancel_jobs(user_id: int, job_types: list[str] | None = None, prefix: str | None = None) -> None:
     user_id = int(user_id)
     if not job_types and not prefix:
@@ -461,7 +548,7 @@ def mark_done(job_id: int, lock_token: str, *, last_error: str | None = None) ->
             cur = conn.execute(
                 """
                 UPDATE jobs
-                SET done_at=?, locked_at=NULL, lock_token=NULL, last_error=COALESCE(?, last_error)
+                SET done_at=?, locked_at=NULL, lock_token=NULL, last_error=?
                 WHERE id=? AND lock_token=? AND done_at IS NULL
                 """.strip(),
                 (utc_now_iso(), last_error, int(job_id), str(lock_token)),

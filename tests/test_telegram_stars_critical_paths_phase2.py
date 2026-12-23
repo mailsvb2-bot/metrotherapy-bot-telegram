@@ -259,7 +259,8 @@ def test_payment_row_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_record_received_payment_conflicts(
     monkeypatch: pytest.MonkeyPatch, row: dict[str, Any], reason: str
 ) -> None:
-    conn = Conn()
+    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
+    conn = Conn([None, None, state if row else None])
     monkeypatch.setattr(stars, "db", lambda: DbContext(conn))
     monkeypatch.setattr(stars, "tx", no_tx)
     monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
@@ -276,7 +277,8 @@ def test_record_received_payment_conflicts(
 
 
 def test_record_received_validated_done_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    conn = Conn()
+    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
+    conn = Conn([None, None, state, None, state, None, None, state, None, None, state, None])
     monkeypatch.setattr(stars, "db", lambda: DbContext(conn))
     monkeypatch.setattr(stars, "tx", no_tx)
     monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
@@ -313,7 +315,8 @@ def test_record_received_validated_done_and_error(monkeypatch: pytest.MonkeyPatc
 def test_record_validated_payment_conflicts(
     monkeypatch: pytest.MonkeyPatch, row: dict[str, Any], reason: str
 ) -> None:
-    monkeypatch.setattr(stars, "db", lambda: DbContext(Conn()))
+    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
+    monkeypatch.setattr(stars, "db", lambda: DbContext(Conn([None, state if row else None])))
     monkeypatch.setattr(stars, "tx", no_tx)
     monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
     monkeypatch.setattr(stars, "_payment_row", lambda _charge: row)

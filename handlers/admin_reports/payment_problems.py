@@ -12,21 +12,24 @@ from services.payments.reconciliation import payment_problem_summary
 
 def _rub(amount_minor: int | None, currency: str | None) -> str:
     try:
-        amount = int(amount_minor or 0) / 100
+        units = int(amount_minor or 0)
     except (TypeError, ValueError):
-        amount = 0
-    return f"{amount:.2f} {currency or 'RUB'}"
+        units = 0
+    if str(currency or "").upper() == "XTR":
+        return f"{units} XTR"
+    if str(currency or "").upper() == "RUB":
+        return f"{units / 100:.2f} RUB"
+    return f"{units} {currency or 'неизвестная валюта'} (единиц провайдера)"
 
 
 def _format(rows: list[dict], missing_access: list[dict] | None = None) -> str:
-    missing_access = missing_access or []
     access_text = format_access_alerts(missing_access)
     if not rows:
         return (
             "✅ Проблем с оплатами от платёжного провайдера сейчас не видно.\n\n"
             + access_text
             + "\n\nЯ проверяю платежи, которые пришли от платёжного провайдера, но требуют внимания: "
-            "отмена, ожидание подтверждения, отсутствие пользователя, успешная оплата без активного доступа или другая пометка."
+            "отмена, ожидание подтверждения, отсутствие пользователя, успешная оплата без подтверждения выполнения покупки или другая пометка."
         )
 
     lines = [

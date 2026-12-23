@@ -10,7 +10,8 @@ import urllib.error
 import urllib.request
 import uuid
 
-from services.practice_token_contract import PracticePackage, package_by_id
+from services.practice_package_prices import package_by_id
+from services.practice_token_contract import PracticePackage
 from services.payments.receipt_contract import validate_receipt_contract
 from services.payments.yookassa_quotes import (
     QUOTE_VERSION, CheckoutQuote, bind_checkout_payment, gift_token_digest, reserve_checkout_quote,

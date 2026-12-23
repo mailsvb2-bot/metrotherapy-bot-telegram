@@ -181,26 +181,27 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
         return []
 
 
-def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
-                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Exact bounded acquisition receipts from the existing event and conversion owners."""
-    start = start_utc.isoformat() if start_utc else _period_start(period)
-    clauses = ["e.correlation_id LIKE ?", "e.created_at>=?"]
-    params: list[Any] = ["growth-measurement:%", start or ""]
-    if end_utc is not None:
-        clauses.append("e.created_at<?")
-        params.append(end_utc.isoformat())
-    if link is not None:
-        # Receipt creation has one canonical JSON serializer; the reducer
-        # subsequently checks every exact field (not a label or substring).
-        clauses.append("e.meta LIKE ? ESCAPE '!'")
-        params.append('%"payload": "' + str(link["payload"]).replace("_", "!_") + '"%')
-    where = " AND ".join(clauses)
-    sql = f"""
+def _verified_acquisition_window(*, start: str | None, end: str | None = None,
+                                 tracking_payload: str | None = None,
+                                 attribution: dict[str, str] | None = None) -> dict[str, Any]:
+    """Exact bounded acquisition receipts from the existing event and conversion owners.
+
+    A campaign label is not a link identity.  Only the registered short
+    payload stored in the consent receipt may identify an individual link.
+    """
+    from services.growth_conversion_event_bridge_core import parse_event_meta
+
+    # Match the complete JSON string value before the bounded scan, not a
+    # substring of another ad id. The canonical reducer verifies the actual
+    # payload, source, campaign and creative. JSON formatting is immaterial.
+    quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
+    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
+    sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
            WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
-             AND {where}
+             AND e.correlation_id LIKE ? AND e.created_at>=? AND (?='' OR e.created_at<?)
+             AND (?='' OR e.meta LIKE ? ESCAPE '!')
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
@@ -217,10 +218,40 @@ def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = 
     try:
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
-        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now(), link=link)
+        complete = len(rows) <= 2000
+        selected = rows[:2000]
+        if tracking_payload is not None:
+            exact = []
+            for row in selected:
+                meta = parse_event_meta(row.get("meta"))
+                if not meta:
+                    complete = False
+                    continue
+                if meta.get("payload") != tracking_payload:
+                    continue
+                exact.append(row)
+            selected = exact
+            if not attribution:
+                complete = False
+            link = {**(attribution or {}), "payload": tracking_payload}
+            if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
+                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+        else:
+            link = None
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+
+
+
+def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _verified_acquisition_window(
+        start=start_utc.isoformat() if start_utc else _period_start(period),
+        end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
+        attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
+    )
 
 
 def _demo_counts(period: str) -> dict[str, int]:
@@ -236,57 +267,16 @@ def _demo_counts(period: str) -> dict[str, int]:
     }
 
 
-def _payment_summary(period: str) -> dict[str, Any]:
-    start = _period_start(period)
+def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from services.admin_growth_ops import read_payment_evidence_in_conn
+
     try:
         with db() as conn:
-            cols = _table_columns(conn, "payments")
-            if not cols:
-                return {
-                    "payments": 0,
-                    "paid_users": 0,
-                    "revenue_minor": 0,
-                    "currency": "RUB",
-                    "status_source": "missing_table",
-                }
-
-            status_col = "provider_status" if "provider_status" in cols else ("status" if "status" in cols else "")
-            amount_col = "amount" if "amount" in cols else ("amount_minor" if "amount_minor" in cols else "")
-            created_col = "created_at" if "created_at" in cols else ("paid_at" if "paid_at" in cols else "")
-            currency_col = "currency" if "currency" in cols else ""
-            user_expr = "user_id" if "user_id" in cols else "NULL"
-
-            conditions: list[str] = []
-            params: list[Any] = []
-            if status_col:
-                conditions.append(f"COALESCE({status_col}, 'succeeded') IN ('succeeded','paid','success','captured')")
-            if start and created_col:
-                conditions.append(f"COALESCE({created_col}, '') >= ?")
-                params.append(start)
-            where = "WHERE " + " AND ".join(conditions) if conditions else ""
-
-            amount_expr = f"COALESCE({amount_col}, 0)" if amount_col else "0"
-            currency_expr = f"COALESCE(MAX({currency_col}), 'RUB')" if currency_col else "'RUB'"
-            row = conn.execute(
-                "SELECT "
-                "COUNT(*) AS payments, "
-                f"COUNT(DISTINCT {user_expr}) AS paid_users, "
-                f"SUM({amount_expr}) AS revenue_minor, "
-                f"{currency_expr} AS currency "
-                f"FROM payments {where}",
-                tuple(params),
-            ).fetchone()
-            data = _rowdict(row) or {}
-            return {
-                "payments": safe_int(data.get("payments")),
-                "paid_users": safe_int(data.get("paid_users")),
-                "revenue_minor": safe_int(data.get("revenue_minor")),
-                "currency": str(data.get("currency") or "RUB"),
-                "status_source": status_col or "none",
-            }
-    except (sqlite3.Error, OSError, TypeError):
-        log.debug("payment summary failed", exc_info=True)
-        return {"payments": 0, "paid_users": 0, "revenue_minor": 0, "currency": "RUB", "status_source": "error"}
+            return read_payment_evidence_in_conn(conn, start=_period_start(period))
+    except (sqlite3.Error, OSError):
+        log.warning("growth payment evidence unavailable", exc_info=True)
+        return {"payments": 0, "paid_users": 0, "revenue_minor": 0,
+                "status_source": "error", "evidence_available": False}, []
 
 
 def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
@@ -330,27 +320,6 @@ def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
     }
 
 
-def _safe_access_alerts(period: str, *, limit: int = 20) -> list[dict[str, Any]]:
-    start = _period_start(period)
-    period_clause = "AND COALESCE(p.created_at, '') >= ?" if start else ""
-    params: tuple[Any, ...] = (start, int(limit)) if start else (int(limit),)
-    return _fetch_rows(
-        f"""
-        SELECT p.id, p.user_id, p.amount, p.currency, p.created_at, p.provider_status,
-               u.username, u.first_name,
-               s.status AS subscription_status, s.scope, s.plan_type
-        FROM payments p
-        LEFT JOIN users u ON u.user_id = p.user_id
-        LEFT JOIN subscriptions s ON s.user_id = p.user_id AND COALESCE(s.status, '') = 'active'
-        WHERE COALESCE(p.provider_status, 'succeeded') IN ('succeeded', 'paid', 'captured')
-          AND s.user_id IS NULL
-          {period_clause}
-        ORDER BY p.id DESC
-        LIMIT ?
-        """.strip(),
-        params,
-    )
-
 
 def _safe_segments() -> dict[str, int]:
     try:
@@ -387,12 +356,11 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     period = normalize_period(period)
     events = _event_counts(period)
     demo = _demo_counts(period)
-    payments = _payment_summary(period)
+    payments, access_alert_rows = _payment_evidence(period)
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
     acquisition = _verified_acquisition_snapshot(period)
-    access_alert_rows = _safe_access_alerts(period)
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
 
@@ -446,7 +414,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "verified_acquisition": acquisition,
         "funnel": funnel,
         "payments": payments,
-        "access_alerts": {"count": len(access_alert_rows), "rows": access_alert_rows[:5]},
+        "access_alerts": {"count": safe_int(payments.get("fulfillment_review_count")), "rows": access_alert_rows[:5], "available": payments.get("evidence_available")},
         "segments": segments,
         "funnel2": funnel2,
     }
@@ -594,6 +562,89 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
 
 
 
+def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_id: int,
+                          periods: tuple[tuple[Any, Any], ...]) -> list[str]:
+    """Compare exact consented link cohorts, never imply provider-attributed sales."""
+    import re
+    from datetime import time
+    from os import getenv
+    from zoneinfo import ZoneInfo
+    from services.admin_ad_links import build_click_tracking_url, manual_tracking_link, resolve_ad_link_payload
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    bound = cabinet.registered_measurement_link(campaign_id)
+    configured = bound["tracking_url"] if bound else getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    match = re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/pay/r/(ad_[1-9][0-9]{0,17})", configured)
+    if not match:
+        return ["Для сопоставления переходов нужна собственная зарегистрированная ссылка /pay/r/ad_…."]
+    payload = match[1]
+
+    def read_attribution() -> dict[str, str] | None:
+        # Legacy manual links remain usable, but they cannot borrow the
+        # exact account/campaign scope of a registered provider link.
+        try:
+            if bound:
+                if cabinet.registered_measurement_link(campaign_id) != bound:
+                    raise CampaignBlocked("Привязка кампании изменилась во время проверки.")
+            elif not manual_tracking_link(payload):
+                return None
+            return resolve_ad_link_payload(payload)
+        except (OSError, sqlite3.Error):
+            return None
+        except RuntimeError as exc:
+            raise CampaignBlocked("Реестр рекламных ссылок недоступен. Откройте отчёт заново.") from exc
+
+    attribution = read_attribution()
+    _check_report_scope(staff_id, owner, cabinet)
+    if not attribution or build_click_tracking_url(payload) != configured:
+        return ["Посадочная ссылка не подтверждена в реестре Метротерапии. Переходы не сопоставлены."]
+    try:
+        observed = cabinet.report_landing_url(campaign_id)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        _check_report_scope(staff_id, owner, cabinet)
+        return ["Не удалось прочитать единственное принятое объявление. Переходы не сопоставлены."]
+    _check_report_scope(staff_id, owner, cabinet)
+    if observed != configured:
+        return ["Текущая ссылка объявления отличается от зарегистрированной. Переходы не сопоставлены."]
+    moscow = ZoneInfo("Europe/Moscow")
+    cohorts = []
+    for since, until in periods:
+        start = datetime.combine(since, time.min, tzinfo=moscow).astimezone(timezone.utc)
+        end = datetime.combine(until + timedelta(days=1), time.min, tzinfo=moscow).astimezone(timezone.utc)
+        if bound:
+            created = datetime.fromisoformat(bound["created_at"])
+            if created.tzinfo is None:
+                raise CampaignBlocked("Дата привязки ссылки не подтверждена.")
+            start = max(start, created)
+        cohorts.append(_verified_acquisition_window(start=start.isoformat(), end=end.isoformat(),
+                                                    tracking_payload=payload, attribution=attribution))
+    _check_report_scope(staff_id, owner, cabinet)
+    current_configured = (cabinet.registered_measurement_link(campaign_id) or {}).get("tracking_url") if bound else getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    if (current_configured != configured
+            or build_click_tracking_url(payload) != configured
+            or read_attribution() != attribution
+            or cabinet.report_landing_url(campaign_id) != configured):
+        raise CampaignBlocked("Посадочная ссылка изменилась во время проверки. Откройте отчёт заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    lines = ["", "Подтверждённые переходы по текущей посадочной ссылке (с согласием):"]
+    if not all(row["complete"] for row in cohorts):
+        return [*lines, "Данные неполны или превышен лимит проверки. Выводы о переходах не формируются."]
+    for label, row in zip(("Ранее", "Сейчас"), cohorts, strict=True):
+        lines.append(f"{label}: выбор мессенджера {row['choices']}, вход {row['starts']}, демо {row['demo_ack']}, "
+                     f"тарифы {row['tariff_open']}, переходы с оплатой {row['paid']} (по дате выбора).")
+    latest = cohorts[-1]
+    mature = [item for item in latest["items"] if item["mature_choices"]]
+    choices = sum(item["mature_choices"] for item in mature)
+    starts = sum(item["mature_starts"] for item in mature)
+    if choices >= 20 and starts * 100 < choices * 35:
+        lines.append("Сигнал: менее 35% зрелых переходов дошли до входа. Проверьте запуск мессенджеров, а не повышайте бюджет.")
+    elif not choices:
+        lines.append("Нет зрелых переходов. Отсутствие согласий не означает нулевую эффективность.")
+    lines.append("Это когорта ссылки, а не доказанная атрибуция кампании: ссылка может использоваться вне Директа "
+                 "и меняться со временем. Оплаты учитываются к моменту отчёта, а не как выручка периода. CAC и ROMI не рассчитаны.")
+    return lines
+
+
 def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, days: int) -> tuple[str, int | None]:
     """Two equal, completed Direct report periods; only a human-review proposal."""
     from zoneinfo import ZoneInfo
@@ -637,6 +688,8 @@ def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, da
     else:
         lines.append("Недостаточно сопоставимых данных или изменился статус кампании. Продолжайте наблюдение.")
     lines.append("Это сравнение кликов, не доказательство продаж или ROMI. Данные могут уточняться. Бюджет и показы не менялись.")
+    lines.extend(_provider_link_review(cabinet, staff_id=staff_id, owner=owner, campaign_id=campaign_id,
+                                       periods=((previous_since, previous_until), (since, until))))
     return "\n".join(lines), campaign_id if deterioration and current["state"] == "ON" else None
 
 
@@ -709,9 +762,9 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
         else:
             lines.append("По выбранным кампаниям порог не достигнут. Перед повышением расходов бот отдельно проверит весь кабинет.")
     elif raw_limit:
-        lines.append("Порог наблюдения задан некорректно.")
+        lines.append("Порог наблюдения задан некорректно. Запуск, возобновление и повышение расходов через бот заблокированы.")
     else:
-        lines.append("Порог наблюдения не настроен.")
+        lines.append("Порог наблюдения не настроен. Запуск, возобновление и повышение расходов через бот заблокированы.")
     if account_scope:
         lines.append("Сегодняшние расходы могут поступить с задержкой. Это не остаток бюджета и не автоостановка.")
     else:

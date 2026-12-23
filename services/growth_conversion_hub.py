@@ -351,6 +351,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         ).fetchall()
 
     counts: dict[str, int] = {}
+    payment_counts: dict[str, dict[str, int]] = {}
     consent_counts: dict[str, int] = {}
     messenger_counts: dict[str, dict[str, int]] = {}
     for row in count_rows:
@@ -358,6 +359,8 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         platform = str(row["source_platform"] if hasattr(row, "keys") else row[1])
         count = int((row["n"] if hasattr(row, "keys") else row[2]) or 0)
         counts[kind] = counts.get(kind, 0) + count
+        if kind in {"payment_success", "gift_paid"}:
+            payment_counts.setdefault(platform, {})[kind] = count
         consent_counts[kind] = consent_counts.get(kind, 0) + int((row["consent_n"] if hasattr(row, "keys") else row[3]) or 0)
         if kind in {"demo_ack", "tariff_open"}:
             messenger = platform if platform in {"telegram", "vk", "max"} else "unknown"
@@ -370,6 +373,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         "dispatch_allowed": False,
         "total": sum(counts.values()),
         "counts": counts,
+        "payment_counts_by_provider": payment_counts,
         "consent_counts": consent_counts,
         "messenger_counts": messenger_counts,
     }

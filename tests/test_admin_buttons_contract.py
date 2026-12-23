@@ -85,5 +85,5 @@ def test_role_admin_user_card_input_uses_canonical_admin_check():
 def test_ad_links_keyboard_exposes_owned_acquisition_sources():
     callbacks = set(_callbacks(kb_admin_ad_links()))
 
-    for source in ("telegram_post", "vk_post", "max_post", "email", "website", "partner"):
+    for source in ("yandex_direct", "telegram_post", "vk_post", "max_post", "email", "website", "partner"):
         assert f"admin:adlinks:create:{source}" in callbacks

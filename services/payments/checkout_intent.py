@@ -86,7 +86,7 @@ def _package_amount(package_id: str | None) -> tuple[int, str]:
     if not package:
         return 0, "RUB"
     try:
-        from services.practice_token_contract import package_by_id
+        from services.practice_package_prices import package_by_id
 
         return int(package_by_id(package).price_rub) * 100, "RUB"
     except (ImportError, ValueError):
@@ -98,8 +98,10 @@ def _canonical_amount(
     amount_minor: int | str | None,
     currency: str | None,
 ) -> tuple[int, str]:
-    derived_amount, derived_currency = _package_amount(package_id)
-    amount = derived_amount if amount_minor is None else int(amount_minor)
+    if amount_minor is None:
+        amount, derived_currency = _package_amount(package_id)
+    else:
+        amount, derived_currency = int(amount_minor), "RUB"
     if amount < 0:
         raise CheckoutIntentError("invalid_checkout_amount")
     return amount, _canonical_currency(currency or derived_currency)
