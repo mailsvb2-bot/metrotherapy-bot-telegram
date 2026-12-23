@@ -687,7 +687,7 @@ def create_campaign_change(
             payload.update({f"brief_{key}": idea[key] for key in _DRAFT_BRIEF_FIELDS})
         campaign_id = 0
     elif action == "ad_draft_prepare":
-        from services.growth_yandex_campaigns import direct_landing_url, validate_ad_draft
+        from services.growth_yandex_campaigns import validate_ad_draft
 
         cap = bounded_int(weekly_budget_minor)
         details = validate_ad_draft(**(ad_draft or {})) if ad_draft else None
@@ -698,7 +698,7 @@ def create_campaign_change(
             or adapter.preparation_candidate(campaign_id) != reviewed_preparation
         ):
             raise CampaignBlocked("Черновик, бюджет или страница изменились. Подготовьте заявку заново.")
-        payload.update(details, landing_url=direct_landing_url(), weekly_budget_minor=cap)
+        payload.update(details, landing_url=adapter.preparation_landing(campaign_id, create=True), weekly_budget_minor=cap)
     elif action == "creative_attach":
         from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
 
@@ -811,9 +811,7 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
         campaign_id = bounded_int(request["target_ref"])
         adapter.require_target(campaign_id)
         if action == "ad_draft_prepare":
-            from services.growth_yandex_campaigns import direct_landing_url
-
-            if payload.get("landing_url") != direct_landing_url():
+            if payload.get("landing_url") != adapter.preparation_landing(campaign_id):
                 raise CampaignBlocked("Страница объявления изменилась после согласования.")
     return adapter, campaign_id, payload
 

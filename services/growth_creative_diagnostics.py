@@ -163,7 +163,8 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
             )
     return lines
 
-def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime) -> dict[str, Any]:
+def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime,
+                                       link: dict[str, Any] | None = None) -> dict[str, Any]:
     """Reduce only one-shot consent receipts, never merge unrelated users or campaigns.
 
     The receipt is deliberately removed at this boundary; admin reports receive
@@ -174,6 +175,9 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
     seen: set[str] = set()
     for row in rows:
         meta = _meta_from_row(row)
+        if link is not None and any(meta.get(key) != link[key] for key in ("payload", "source", "campaign", "creative")):
+            complete = False
+            continue
         receipt = str(row.get("correlation_id") or "")
         if meta.get("measurement_scope") != "first_party_link_v2" or not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", receipt):
             complete = False

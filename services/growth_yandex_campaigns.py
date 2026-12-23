@@ -94,7 +94,8 @@ def validate_ad_draft(
 
 def direct_landing_url() -> str:
     url = os.getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
-    if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/[A-Za-z0-9/_-]{0,160}", url):
+    if (not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/[A-Za-z0-9/_-]{0,160}", url)
+            or "/pay/r/" in url):
         raise CampaignBlocked("Укажите разрешённую HTTPS-страницу Метротерапии для объявления.")
     return url
 
@@ -247,6 +248,54 @@ class YandexCampaigns:
             raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
         return cap
 
+    def _measurement_link(self, campaign_id: int, *, create: bool = False) -> dict[str, Any] | None:
+        from urllib.parse import urlsplit
+        from services.admin_ad_links import direct_campaign_link, growth_measurement_origin
+        import sqlite3
+
+        self.require_target(campaign_id)
+        if create and urlsplit(growth_measurement_origin()).netloc != urlsplit(direct_landing_url()).netloc:
+            return None
+        try:
+            link = direct_campaign_link(self.account, campaign_id, create=create)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if create:
+                raise CampaignBlocked("Не удалось создать подтверждённую ссылку кампании.") from exc
+            return None
+        if link and urlsplit(link["tracking_url"]).netloc != urlsplit(direct_landing_url()).netloc:
+            return None
+        return link
+
+    def preparation_landing(self, campaign_id: int, *, create: bool = False) -> str:
+        # Configuration is opt-in. The operator sees the exact link in the
+        # existing preparation/approval UI; never rewrite already served ads.
+        landing = direct_landing_url()
+        if os.getenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "").lower() not in {"1", "true"}:
+            return landing
+        link = self._measurement_link(campaign_id, create=create)
+        if not link:
+            raise CampaignBlocked("Не настроена подтверждённая HTTPS-ссылка для учёта переходов кампании.")
+        return str(link["tracking_url"])
+
+    def _require_campaign_landing(self, campaign_id: int, actual: Any) -> str:
+        if actual == direct_landing_url():
+            return actual
+        link = self._measurement_link(campaign_id)
+        if link and actual == link["tracking_url"]:
+            return str(actual)
+        raise CampaignBlocked("Страница объявления не соответствует кампании или кабинету.")
+
+    def observed_measurement_link(self, campaign_id: int) -> dict[str, Any] | None:
+        """Read only: a copied/manual label or foreign campaign cannot prove the binding."""
+        link = self._measurement_link(campaign_id)
+        if not link:
+            return None
+        ad = self._single_ad(campaign_id, None, with_copy=True)
+        creative = ad.get("ResponsiveAd")
+        if ad.get("Type") == "RESPONSIVE_AD" and isinstance(creative, dict) and creative.get("Href") == link["tracking_url"]:
+            return link
+        return None
+
     def preparation_candidate(self, campaign_id: int) -> dict[str, Any]:
         campaign = self.read(campaign_id)
         cap = self._preparation_budget(campaign)
@@ -254,7 +303,7 @@ class YandexCampaigns:
         name = campaign.get("Name")
         return {"account": self.account, "campaign_id": campaign_id, "weekly_budget_minor": cap,
                 "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "",
-                "landing_url": direct_landing_url()}
+                "landing_url": self.preparation_landing(campaign_id, create=True)}
 
     def _read_campaign(self, campaign_id: int, *, draft_fields: bool = False) -> dict[str, Any]:
         result = self._call("get", {
@@ -669,8 +718,9 @@ class YandexCampaigns:
                 or bid <= 0 or bid % _DIRECT_MINOR_RATIO or bid // _DIRECT_MINOR_RATIO > cap):
             raise CampaignBlocked("Не подтверждена единственная ключевая фраза и её ставка.")
         creative = ad.get("ResponsiveAd")
-        if not isinstance(creative, dict) or creative.get("Href") != direct_landing_url() or "AdImages" not in creative:
+        if not isinstance(creative, dict) or "AdImages" not in creative:
             raise CampaignBlocked("Страница или изображения объявления не подтверждены.")
+        self._require_campaign_landing(campaign_id, creative.get("Href"))
         expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
         if self._video_extensions(creative) != expected_videos:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
@@ -757,7 +807,7 @@ class YandexCampaigns:
                                      keyword=payload.get("keyword"), title=payload.get("ad_title"),
                                      text=payload.get("ad_text"))
         cap = bounded_int(payload.get("weekly_budget_minor"))
-        landing = direct_landing_url()
+        landing = self.preparation_landing(campaign_id)
         if landing != payload.get("landing_url") or prepared["bid_minor"] > cap:
             raise CampaignBlocked("Страница или согласованный лимит изменились.")
         group_name = f"Metro · заявка #{request_id}"
@@ -833,8 +883,9 @@ class YandexCampaigns:
     ) -> dict[str, Any]:
         cap = bounded_int(payload.get("weekly_budget_minor"))
         campaign = self.read(campaign_id)
-        if self._preparation_budget(campaign) != cap or payload.get("landing_url") != direct_landing_url():
+        if self._preparation_budget(campaign) != cap:
             raise CampaignBlocked("Кампания, бюджет или страница изменились после подготовки.")
+        self._require_campaign_landing(campaign_id, payload.get("landing_url"))
         # The group and keyword were already verified before Ads.add. Only
         # observe the single ad in that exact approved draft; never re-add it.
         if ad_id is None:

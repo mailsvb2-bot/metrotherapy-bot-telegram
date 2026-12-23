@@ -181,15 +181,26 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
         return []
 
 
-def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
+def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
     """Exact bounded acquisition receipts from the existing event and conversion owners."""
-    start = _period_start(period)
-    params = ("growth-measurement:%", start or "")
-    sql = """
+    start = start_utc.isoformat() if start_utc else _period_start(period)
+    clauses = ["e.correlation_id LIKE ?", "e.created_at>=?"]
+    params: list[Any] = ["growth-measurement:%", start or ""]
+    if end_utc is not None:
+        clauses.append("e.created_at<?")
+        params.append(end_utc.isoformat())
+    if link is not None:
+        # Receipt creation has one canonical JSON serializer; the reducer
+        # subsequently checks every exact field (not a label or substring).
+        clauses.append("e.meta LIKE ? ESCAPE '!'")
+        params.append('%"payload": "' + str(link["payload"]).replace("_", "!_") + '"%')
+    where = " AND ".join(clauses)
+    sql = f"""
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
            WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
-             AND e.correlation_id LIKE ? AND e.created_at>=?
+             AND {where}
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
@@ -206,7 +217,7 @@ def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
     try:
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
-        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now())
+        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now(), link=link)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
@@ -505,6 +516,42 @@ def _check_report_scope(staff_id: int, owner: bool, cabinet: Any) -> None:
         raise CampaignBlocked("Кабинет изменился во время проверки. Откройте отчёт заново.")
 
 
+def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any) -> list[str]:
+    """First-party opt-in receipts only; current ad binding is confirmed by provider readback."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    try:
+        link = cabinet.observed_measurement_link(campaign_id)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        link = None
+    if not link:
+        return ["Учёт переходов по ссылке этой кампании не подтверждён."]
+    zone = ZoneInfo("Europe/Moscow")
+    start = datetime.combine(since, datetime.min.time(), zone).astimezone(timezone.utc)
+    end = datetime.combine(until + timedelta(days=1), datetime.min.time(), zone).astimezone(timezone.utc)
+    try:
+        created = datetime.fromisoformat(link["created_at"])
+        if created.tzinfo is None:
+            raise ValueError
+        start = max(start, created)
+    except (TypeError, ValueError):
+        return ["Дата привязки ссылки не подтверждена; учёт не сопоставим с периодом."]
+    if start >= end:
+        return ["Ссылка этой кампании создана после выбранного периода."]
+    cohort = _verified_acquisition_snapshot("all", start_utc=start, end_utc=end, link=link)
+    if not cohort["complete"]:
+        return ["Учёт переходов по ссылке: доказательства неполны; не использовать для оптимизации."]
+    return [
+        f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",
+        f"Выбрали канал: {cohort['choices']}; вошли в бот: {cohort['starts']}; "
+        f"открыли тариф: {cohort['tariff_open']}; оплатили: {cohort['paid']}.",
+        "Это переходы с согласием, а не все клики Директа. Результаты входов учтены на момент отчёта. "
+        "Ссылка может быть переслана. Не подтверждает рекламный источник каждого платежа; "
+        "данные не передаются Директу.",
+    ]
+
+
 def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
     """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
     from zoneinfo import ZoneInfo
@@ -523,10 +570,12 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         campaign_id, = cabinet.allowed_ids
     report = cabinet.results(campaign_id, since, until)
     _check_report_scope(staff_id, scope, cabinet)
+    link_report = _provider_link_report(cabinet, campaign_id, since, until)
+    _check_report_scope(staff_id, scope, cabinet)
     if not report["row_count"]:
         return (f"Яндекс Директ · кампания #{campaign_id}\n"
                 f"Период (МСК): {since} — {until}\n"
-                "В отчёте нет строк. Расходы, показы и клики не подтверждены.")
+                "В отчёте нет строк. Расходы, показы и клики не подтверждены.\n" + "\n".join(link_report))
     spend_minor = int(report["spend_minor"])
     spend = f"{spend_minor // 100}.{spend_minor % 100:02d}"
     state = {"OFF": "выключена", "ON": "активна (это не подтверждает показы)",
@@ -540,6 +589,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         f"Расход по отчёту с НДС и с учётом абонемента: {spend} ₽",
         f"Показы: {report['impressions']}", f"Клики: {report['clicks']}",
         "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
+        "", *link_report,
     ))
 
 

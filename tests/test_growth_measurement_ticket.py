@@ -144,7 +144,8 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel", ["vk", "max"])
-async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypatch, channel):
+@pytest.mark.parametrize("direct_campaign", [False, True])
+async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypatch, channel, direct_campaign):
     from urllib.parse import parse_qs, urlparse
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -157,6 +158,8 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
     from services.messenger.links import settings
 
     account, external = (98217741, "98217742") if channel == "vk" else (98217743, "98217744")
+    if direct_campaign:
+        account, external = account + 100, str(int(external) + 100)
     baseline = conversion_hub_snapshot("all")["consent_counts"].get("tariff_open", 0)
     assert link_channel_to_account(account, channel, external, verified=True, link_source="hermetic_test") == account
     monkeypatch.setattr(settings, "VK_GROUP_ID", "123456")
@@ -184,10 +187,15 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
     messenger_webhooks._register_growth_routes(app)
     messenger_webhooks._register_vk_routes(app)
     messenger_webhooks._register_max_routes(app)
-    link = create_ad_link("telegram_ads", campaign="real_entry_" + channel, creative="one")
+    from services.admin_ad_links import direct_campaign_link
+    link = (direct_campaign_link("test-cabinet", 765 if channel == "vk" else 766, create=True) if direct_campaign
+            else create_ad_link("telegram_ads", campaign="real_entry_" + channel, creative="one"))
+    assert link
+    campaign = link["campaign"]
     path = f"/pay/r/{link['payload']}/{channel}"
 
     async def inbound(client, command, *, seq, receipt=""):
+        seq += 1000 if direct_campaign else 0
         if channel == "vk":
             msg = {"from_id": int(external), "peer_id": int(external), "id": seq, "text": command}
             if receipt:
@@ -229,15 +237,27 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
             "SELECT attribution_json,measurement_scope,dispatch_allowed FROM growth_conversion_outbox "
             "WHERE user_id=? AND conversion_type='tariff_open' ORDER BY id", (account,)).fetchall()]
         assert [r["measurement_scope"] for r in rows] == ["first_party_link_v2",""]
-        assert json.loads(rows[0]["attribution_json"])["campaign"] == "real_entry_" + channel
+        assert json.loads(rows[0]["attribution_json"])["campaign"] == campaign
         assert not json.loads(rows[1]["attribution_json"])
         assert all(r["dispatch_allowed"] == 0 and receipt not in r["attribution_json"] for r in rows)
     snapshot=conversion_hub_snapshot("all")
     assert snapshot["consent_counts"]["tariff_open"] == baseline + 1
     from services.growth_autopilot import build_growth_autopilot_snapshot
     cohort = next(c for c in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
-                  if c["campaign"] == "real_entry_" + channel)
+                  if c["campaign"] == campaign)
     assert (cohort["choices"], cohort["starts"], cohort["tariff_open"]) == (1, 1, 1)
+    if direct_campaign:
+        from datetime import datetime, timedelta, timezone
+        from services.growth_autopilot import _verified_acquisition_snapshot
+        now = datetime.now(timezone.utc)
+        different = direct_campaign_link("other-cabinet", 765 if channel == "vk" else 766, create=True)
+        assert different and different["payload"] != link["payload"]
+        assert growth.issue_measurement_ticket(different["payload"], platform=channel)
+        scoped = _verified_acquisition_snapshot("all", start_utc=now-timedelta(hours=1),
+                                               end_utc=now+timedelta(hours=1), link=link)
+        assert scoped["complete"]
+        assert (scoped["choices"], scoped["starts"], scoped["tariff_open"], scoped["paid"]) == (1, 1, 1, 0)
+        assert different["campaign"] not in str(scoped)
 
 
 @pytest.mark.asyncio
@@ -368,3 +388,21 @@ def test_verified_acquisition_cohort_is_a_single_receipt_not_an_aggregate_user_c
     report = build_growth_autopilot_report("all")
     assert token not in report and row["correlation_id"] not in report
     assert "Подтверждённые переходы" in report
+
+def test_direct_measurement_link_is_idempotent_and_manual_source_cannot_impersonate(monkeypatch):
+    from services.admin_ad_links import direct_campaign_link, resolve_ad_link_payload
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        links = list(executor.map(lambda _: direct_campaign_link("same-cabinet", 876, create=True), range(8)))
+    assert all(link == links[0] for link in links)
+    link = links[0]
+    assert link and link["source"] == "yandex_direct"
+    assert resolve_ad_link_payload(link["payload"])["source"] == "yandex_direct"
+    assert "same-cabinet" not in str(link)
+    assert direct_campaign_link("other-cabinet", 876) is None
+    other = direct_campaign_link("other-cabinet", 876, create=True)
+    assert other and other["payload"] != link["payload"]
+    manual = create_ad_link("yandex_direct", campaign=link["campaign"], creative=link["creative"])
+    assert manual["source"] != "yandex_direct" and manual["payload"] != link["payload"]
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://unrelated.example")
+    assert direct_campaign_link("same-cabinet", 876) is None
