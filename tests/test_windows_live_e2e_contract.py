@@ -43,6 +43,12 @@ def test_messenger_e2e_windows_10_is_required_windows_11_is_separate() -> None:
     assert "Get-CimInstance Win32_OperatingSystem" in source
     assert "[regex]::Escape($expected)" in source
     assert "PROCESSOR_ARCHITECTURE" in source
+    assert "METRO_LIVE_BROWSER_CHANNEL: 'chrome'" in source
+    assert "LIVE_BROWSER_READY channel=chrome version=" in source
+    assert "Installed Google Chrome required" in source
+    assert "METRO_LIVE_BROWSER_CHANNEL = 'chrome'" in (
+        ROOT / "docs" / "WINDOWS_LIVE_MESSENGER_E2E.md"
+    ).read_text(encoding="utf-8")
     assert "LIVE_MESSENGER_E2E_ENABLED" not in source
     assert "github.ref == 'refs/heads/main'" in source
     assert "persist-credentials: false" in source

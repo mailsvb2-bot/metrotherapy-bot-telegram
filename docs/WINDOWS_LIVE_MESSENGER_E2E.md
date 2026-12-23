@@ -37,7 +37,7 @@ to one runner if the phone is connected to that PC. Do not add the old
 live labels to that candidate runner. If the Windows build cannot run the
 current Actions runner, update it or use a compatible Windows 10 host.
 The required scripts use Windows PowerShell and CMD, Node, Python,
-Edge, ADB and Appium; the runner OS still must be Windows 10 x64.
+Google Chrome, ADB and Appium; the runner OS still must be Windows 10 x64.
 
 Use the same interactive runner account for separate stage profiles,
 Appium, and `C:\metrotherapy-candidate-e2e\live-targets.json` and
@@ -56,6 +56,7 @@ compatibility only. It must not be used to bind old labels to the candidate.
 Log into the PC as the dedicated candidate runner account. From the exact staged repository checkout, with test chats ready, run:
 
 ```powershell
+$env:METRO_LIVE_BROWSER_CHANNEL = 'chrome'
 $env:METRO_LIVE_HOME = 'C:\metrotherapy-candidate-e2e'
 $env:METRO_LIVE_PROFILE_ROOT = 'C:\metrotherapy-candidate-e2e\profiles'
 $env:METRO_LIVE_TARGETS = 'C:\metrotherapy-candidate-e2e\live-targets.json'

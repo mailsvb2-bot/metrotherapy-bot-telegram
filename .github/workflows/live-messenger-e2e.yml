@@ -45,7 +45,7 @@ jobs:
       METRO_LIVE_HOME: 'C:\metrotherapy-candidate-e2e'
       METRO_LIVE_PROFILE_ROOT: 'C:\metrotherapy-candidate-e2e\profiles'
       METRO_LIVE_TARGETS: 'C:\metrotherapy-candidate-e2e\live-targets.json'
-      METRO_LIVE_BROWSER_CHANNEL: 'msedge'
+      METRO_LIVE_BROWSER_CHANNEL: 'chrome'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       METRO_LIVE_OS: ${{ matrix.os_key }}
       METRO_LIVE_EXERCISE_AUDIO: '1'
@@ -63,6 +63,14 @@ jobs:
           $expected = '${{ matrix.os_caption }}'
           if ($os.Caption -notmatch [regex]::Escape($expected)) { throw "$expected required; got $($os.Caption)" }
           if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw "x64 required; got $env:PROCESSOR_ARCHITECTURE" }
+          $chromePaths = @(
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+          )
+          $chrome = $chromePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $chrome) { throw 'Installed Google Chrome required for this Windows 10 candidate runner' }
+          Write-Host "LIVE_BROWSER_READY channel=chrome version=$((Get-Item $chrome).VersionInfo.ProductVersion)"
           node --version
           npm --version
           if (-not (Test-Path $env:METRO_LIVE_TARGETS)) { throw 'live-targets.json missing; seed messenger auth first' }

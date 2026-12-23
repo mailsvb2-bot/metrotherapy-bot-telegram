@@ -45,6 +45,7 @@ Checkout exactly the staged SHA on the test PC and ensure `git rev-parse HEAD` m
 PowerShell, after bootstrapping existing client profiles and identifying the scoped selectors described in [Windows live E2E](WINDOWS_LIVE_MESSENGER_E2E.md) and [mobile live E2E](MOBILE_LIVE_DEVICE_E2E.md):
 
 ```powershell
+$env:METRO_LIVE_BROWSER_CHANNEL = 'chrome'
 $env:METRO_LIVE_EXPECTED_SHA = (git rev-parse HEAD).Trim()
 $env:METRO_LIVE_TARGETS = 'C:\metrotherapy-candidate-e2e\live-targets.json'
 $env:METRO_LIVE_PROFILE_ROOT = 'C:\metrotherapy-candidate-e2e\profiles'
