@@ -392,6 +392,9 @@ def test_webhook_exposes_only_secret_safe_deploy_observability() -> None:
     [
         ("workflow_cancelled:live-messenger-e2e.yml", True, "workflow_cancelled"),
         ("workflow_pending:mobile-device-live-e2e.yml", True, "workflow_pending"),
+        ("no_exact_sha_quality_run:ci.yml", True, "no_exact_sha_quality_run"),
+        ("quality_job_not_green:ci.yml:quality / py3.12 synthetic-secret", True, "quality_job_not_green"),
+        ("real_job_not_green:mobile-device-live-e2e.yml:required live fixture synthetic-secret", True, "real_job_not_green"),
         ("workflow_cancelled:unexpected.yml secret=synthetic-secret", True, "unknown"),
         (None, False, None),
     ],

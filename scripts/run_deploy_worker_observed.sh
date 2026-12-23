@@ -144,7 +144,7 @@ publish_deploy_failure_result() {
     gate_substage="unknown"
     gate_reason="unknown"
     local live_marker=""
-    live_marker="$(printf '%s\n' "$segment" | sed -nE 's/^MANDATORY_LIVE_E2E_BLOCKED reason=(no_exact_sha_live_run|workflow_pending|workflow_cancelled|workflow_not_green):(live-messenger-e2e|mobile-device-live-e2e)\.yml$/\1 \2/p' | tail -1)"
+    live_marker="$(printf '%s\n' "$segment" | sed -nE 's/^MANDATORY_LIVE_E2E_BLOCKED reason=(no_exact_sha_live_run|no_exact_sha_quality_run|workflow_pending|workflow_cancelled|workflow_not_green):(live-messenger-e2e|mobile-device-live-e2e|ci|release-gate|critical-static|user-scenario-matrix)\.yml$/\1 \2/p; s/^MANDATORY_LIVE_E2E_BLOCKED reason=(quality_job_not_green|real_job_not_green|missing_or_duplicate_real_job):(live-messenger-e2e|mobile-device-live-e2e|ci|release-gate|critical-static|user-scenario-matrix)\.yml:[^[:cntrl:]]{1,160}$/\1 \2/p' | tail -1)"
     if [ -n "$live_marker" ]; then
       gate_reason="${live_marker%% *}"
       gate_substage="${live_marker##* }"

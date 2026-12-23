@@ -41,8 +41,8 @@ _RESULT_SKIP_RE = re.compile(
 )
 _LIVE_GATE_FAILURE_RE = re.compile(
     r"^=== \[deploy-failure-result\] trigger=([0-9a-f]{12}) status=error "
-    r"stage=messenger_gate_blocked gate_substage=(live-messenger-e2e|mobile-device-live-e2e|unknown) "
-    r"gate_reason=(no_exact_sha_live_run|workflow_pending|workflow_cancelled|workflow_not_green|unknown) "
+    r"stage=messenger_gate_blocked gate_substage=(live-messenger-e2e|mobile-device-live-e2e|ci|release-gate|critical-static|user-scenario-matrix|unknown) "
+    r"gate_reason=(no_exact_sha_live_run|no_exact_sha_quality_run|workflow_pending|workflow_cancelled|workflow_not_green|quality_job_not_green|real_job_not_green|missing_or_duplicate_real_job|unknown) "
     r"code=([0-9]{1,3}) worker_code=[0-9]{1,3} ===$"
 )
 _WORKER_COMPLETED_RE = re.compile(
