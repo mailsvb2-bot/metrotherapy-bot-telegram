@@ -24,7 +24,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from config.settings import settings
 
 from services.db import get_db, mark_delivery_once, was_delivered
-from services.events import log_event
+from services.events import log_event, log_runtime_event
 from services.catalog import AudioCatalog
 from services.audio_guard import pick_demo_file
 from services.subscription import is_active as is_sub_active
@@ -279,7 +279,11 @@ class Engine:
 
         set_current_token(decision.token)
         try:
-            await handler(bot, job.user_id, payload)
+            from runtime.messenger_senders import provider_delivery_scope
+            # Generic job scope: provider retries use the same durable job ID.
+            # Job-specific dispatch stays exclusively in the registry.
+            with provider_delivery_scope(f'engine-job:{job.id}'):
+                await handler(bot, job.user_id, payload)
         finally:
             set_current_token(None)
 
@@ -411,6 +415,19 @@ class Engine:
             finally:
                 await release_lock("engine_tick")
 
+    async def _demo_job_text(self, bot: Bot, user_id: int, payload: dict, text: str, *,
+                             reply_markup=None, native_keyboard: str | None = None) -> None:
+        platform = payload.get("platform", "telegram")
+        if platform == "telegram":
+            await bot.send_message(user_id, text, **({"reply_markup": reply_markup} if reply_markup is not None else {}))
+            return
+        if platform not in {"vk", "max"}:
+            raise ValueError("invalid demo job messenger")
+        from services.messenger.scheduled_demo_delivery import deliver_native_demo_replies
+        from services.messenger.text_ui import MessengerReply
+        await deliver_native_demo_replies(user_id, platform, [MessengerReply(text=text, meta={
+            "vk_keyboard": native_keyboard} if native_keyboard else {})])
+
     async def _demo_reminder(self, bot: Bot, user_id: int, payload: dict):
         kind = _funnel_kind(payload.get("kind"), default="work")
         text = (
@@ -420,8 +437,8 @@ class Engine:
             "Не включайте практику за рулём или при управлении механизмами. "
             "Дождитесь безопасной остановки или слушайте как пассажир."
         )
-        await bot.send_message(user_id, text)
-        await asyncio.to_thread(log_event, user_id, "demo_reminder_sent", {"kind": kind})
+        await self._demo_job_text(bot, user_id, payload, text)
+        await asyncio.to_thread(log_event, user_id, "demo_reminder_sent", {"kind": kind, "platform": payload.get("platform", "telegram")})
 
     async def _demo_send(self, bot: Bot, user_id: int, payload: dict):
         kind = (payload.get("kind") or "work").strip()
@@ -431,21 +448,21 @@ class Engine:
 
         # Лимит бесплатных демо: максимум 2 (work + home). Дальше предлагаем пакет практик.
         if not admin_demo_bypass and "work" in sent and "home" in sent:
-            await bot.send_message(
-                user_id,
+            await self._demo_job_text(
+                bot, user_id, payload,
                 "✅ Вы уже получили оба ресурсных демо-транса.\n\nЕсли хотите продолжить — выберите пакет практик.",
-                reply_markup=self._kb_after_demo(kind, allow_other=False),
+                reply_markup=self._kb_after_demo(kind, allow_other=False), native_keyboard='main',
             )
             await asyncio.to_thread(log_event, user_id, "demo_send_skipped", {"reason": "both_sent", "kind": kind})
             return
 
         # Если такой kind уже отправляли — не пересылаем бесконечно.
         if not admin_demo_bypass and kind in sent:
-            await bot.send_message(
-                user_id,
+            await self._demo_job_text(
+                bot, user_id, payload,
                 "✅ Этот демо-транс уже был отправлен Вам ранее.\n\n"
                 "Вы можете послушать второй ресурсный демо-транс или выбрать пакет практик.",
-                reply_markup=self._kb_after_demo(other, allow_other=(other not in sent)),
+                reply_markup=self._kb_after_demo(other, allow_other=(other not in sent)), native_keyboard='demo_kind',
             )
             await asyncio.to_thread(log_event, user_id, "demo_send_skipped", {"reason": "kind_already_sent", "kind": kind})
             return
@@ -453,11 +470,27 @@ class Engine:
 
         if not file_path or not file_path.exists():
             await asyncio.to_thread(log_event, user_id, "demo_missing_file", {"kind": kind, "path": str(file_path) if file_path else None})
-            await bot.send_message(
-                user_id,
+            await self._demo_job_text(
+                bot, user_id, payload,
                 "⚠️ Демо временно недоступно: аудиофайл не найден. Пожалуйста, сообщите администратору."
             )
             return
+        if payload.get("platform") in {"vk", "max"}:
+            # Immediate and scheduled native demos go through exactly the same
+            # reusable pre-score session and reply path. On a network retry a
+            # fresh session must not replace the first prompt's session ID.
+            from services.messenger.scheduled_demo_delivery import deliver_native_demo_replies
+            from services.messenger.text_ui_router import _demo_pre_score_replies
+            platform = str(payload["platform"])
+            replies = await asyncio.to_thread(_demo_pre_score_replies, int(user_id), kind,
+                                               platform=platform, external_user_id=None)
+            await deliver_native_demo_replies(user_id, platform, replies)
+            if any((reply.meta or {}).get("stage") == "pre" for reply in replies):
+                await asyncio.to_thread(log_runtime_event, user_id, event_type="demo_pre_prompt_sent",
+                                        source=platform, payload={"kind": kind})
+            return
+        if payload.get("platform", "telegram") != "telegram":
+            raise ValueError("invalid demo job messenger")
         # --- ЭТАП 2: мини-опрос до/после демо ---
         # Для демо используем локальный день проекта; ошибки тут не ожидаются.
         day = today_tz().isoformat()
@@ -468,6 +501,8 @@ class Engine:
             reply_markup=kb_mood_scale(sid, stage="pre"),
         )
 
+        await asyncio.to_thread(log_runtime_event, user_id, event_type="demo_pre_prompt_sent",
+                                source="telegram", payload={"kind": kind})
         # Аудио и последующие шаги отправим после клика по оценке (handlers/mood.py)
         return
 
