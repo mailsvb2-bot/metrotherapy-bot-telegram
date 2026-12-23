@@ -125,6 +125,33 @@ same_git_tree() {
   [ -n "$left_tree" ] && [ "$left_tree" = "$right_tree" ]
 }
 
+# Admission is read-only and precedes environment, runtime or immutable
+# recovery changes. The inner deployment repeats its exact-SHA live gate
+# before switching. A blocked candidate must not trigger repair, downgrade
+# or restart of a currently serving unrelated release.
+require_candidate_admission_before_recovery() (
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+  local candidate current_path current_sha code
+  candidate="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
+    --sha "$AFTER_SHA" --resolve-source-dir "$SOURCE_DIR")" || return "$?"
+  current_path="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
+  current_sha="$(basename "$current_path")"
+  if [ "$candidate" = "$current_sha" ]; then
+    return 0
+  fi
+  if /usr/bin/timeout --signal=TERM --kill-after=30s 120 \
+      "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$candidate"; then
+    return 0
+  else
+    code="$?"
+  fi
+  echo "IMMUTABLE_DEPLOY_FAILED command=mandatory live messenger and device evidence for $candidate code=$code" >&2
+  return "$code"
+)
+
 restore_runtime_after_failure() {
   local recovered_release=""
   if ! bash "$RECOVERY_SCRIPT" repair "$SOURCE_DIR"; then
@@ -178,6 +205,9 @@ if [ -n "$BOOTSTRAPPED_SHA" ] && [ "$BOOTSTRAPPED_SHA" != "$AFTER_SHA" ]; then
     exit 4
   fi
 fi
+
+echo "=== deploy pre-immutable stage=candidate_admission ==="
+require_candidate_admission_before_recovery
 
 # Repair mandatory non-secret payment flags before candidate validation. The
 # migrator is atomic, keeps an on-host backup, preserves unrelated env content,

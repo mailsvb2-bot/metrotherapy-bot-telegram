@@ -336,3 +336,87 @@ def test_local_branch_cleanup_does_not_fail_on_worktree_bound_branch(tmp_path: P
         text=True,
     ).split()
     assert branches == ["main"]
+
+
+def test_historical_recovery_builds_archived_python_contract_only(tmp_path: Path) -> None:
+    import os
+
+    builder = _text("scripts/build_immutable_release.sh")
+    start = builder.index("build_archived_chart_renderer() {")
+    end = builder.index("\n}\n", start) + len("\n}")
+    helper = builder[start:end]
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "services").mkdir()
+    (archive / "services/charts.py").write_text("# archived legacy chart owner\n")
+    (archive / "requirements.txt").write_text("matplotlib==3.8.4 \\\n    --hash=sha256:fixture\npillow==13.0.0 \\\n    --hash=sha256:fixture\n")
+    py = tmp_path / "fixture-python"
+    py.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALL_LOG\"\n")
+    py.chmod(0o755)
+    log = tmp_path / "calls"
+    env = {**os.environ, "BUILD_DIR": str(archive), "RELEASE_PYTHON": str(py),
+           "LOCK_FILE": "requirements.txt", "SHA": "a" * 40, "CALL_LOG": str(log)}
+
+    def build(mode):
+        return subprocess.run(["bash", "-c", helper + "\nbuild_archived_chart_renderer"],
+                              env={**env, "BUILD_MODE": mode}, text=True,
+                              capture_output=True, check=False, timeout=10)
+
+    legacy = build("--historical-recovery")
+    assert legacy.returncode == 0 and "HISTORICAL_CHART_CONTRACT" in legacy.stdout
+    assert not log.exists()
+    assert build("candidate").returncode != 0  # no opt-out for new releases
+    (archive / "scripts").mkdir()
+    (archive / "scripts/build_chart_renderer.py").touch()
+    assert build("--historical-recovery").returncode != 0  # partial migration
+    assert not log.exists()
+    (archive / "native/chart_renderer").mkdir(parents=True)
+    (archive / "native/chart_renderer/Cargo.toml").touch()
+    (archive / "services/chart_renderer.py").touch()
+    assert build("candidate").returncode == 0
+    assert build("--historical-recovery").returncode == 0
+    assert log.read_text().splitlines() == [f"{archive}/scripts/build_chart_renderer.py --bootstrap"] * 2
+
+
+def test_candidate_with_pending_gate_is_checked_before_production_repair(tmp_path: Path) -> None:
+    import os
+
+    wrapper = _text("deploy.sh")
+    start = wrapper.index("require_candidate_admission_before_recovery() (")
+    end = wrapper.index("\n)\n", start) + len("\n)")
+    helper = wrapper[start:end]
+    gate_call = wrapper.index("require_candidate_admission_before_recovery\n", end)
+    assert gate_call < wrapper.index('bash "$RECOVERY_SCRIPT" repair "$SOURCE_DIR"', gate_call)
+    assert gate_call < wrapper.index('bash "$WRITE_GUARD_SCRIPT" enforce', gate_call)
+    assert gate_call < wrapper.index('"$PAYMENT_GUARD_MIGRATOR" --env-file', gate_call)
+    current = tmp_path / "current"
+    prior = tmp_path / ("b" * 40)
+    prior.mkdir()
+    current.symlink_to(prior, target_is_directory=True)
+    token_file = tmp_path / "env"
+    token_file.write_text("METRO_GITHUB_READ_TOKEN=fixture-only\n")
+    py = tmp_path / "fixture-python"
+    py.write_text("#!/bin/sh\n"
+                  "test \"$METRO_GITHUB_READ_TOKEN\" = fixture-only || exit 9\n"
+                  "if [ \"$4\" = --resolve-source-dir ]; then printf '%s\\n' \"$CANDIDATE\"; exit 0; fi\n"
+                  "printf 'GATE_CALL=%s\\n' \"$3\" >> \"$CALL_LOG\"\n"
+                  "printf 'LIVE_E2E_GATE_FAILED workflow_pending live-messenger-e2e\\n' >&2\nexit 1\n")
+    py.chmod(0o755)
+    log = tmp_path / "gate-calls"
+    env = {**os.environ, "SOURCE_DIR": str(tmp_path), "ENV_FILE": str(token_file),
+           "SYSTEM_PYTHON": str(py), "CURRENT_LINK": str(current),
+           "AFTER_SHA": "a" * 40, "CANDIDATE": "c" * 40, "CALL_LOG": str(log)}
+
+    blocked = subprocess.run(["bash", "-ec", helper + "\nrequire_candidate_admission_before_recovery\n"
+                              "echo REPAIR_WOULD_HAVE_RUN"], env=env, text=True,
+                             capture_output=True, check=False, timeout=10)
+    assert blocked.returncode == 1
+    assert "workflow_pending" in blocked.stderr
+    assert "REPAIR_WOULD_HAVE_RUN" not in blocked.stdout
+    assert current.resolve() == prior
+    assert log.read_text().strip() == "GATE_CALL=" + "c" * 40
+    # Repair of the exact previously installed release isn't a new switch.
+    same = subprocess.run(["bash", "-ec", helper + "\nrequire_candidate_admission_before_recovery"],
+                          env={**env, "CANDIDATE": "b" * 40}, text=True,
+                          capture_output=True, check=False, timeout=10)
+    assert same.returncode == 0 and log.read_text().count("GATE_CALL") == 1
