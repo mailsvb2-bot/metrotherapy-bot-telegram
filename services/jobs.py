@@ -313,29 +313,42 @@ def latest_demo_job_status(user_id: int, *, now_utc: str) -> DemoJobStatus | Non
         ).fetchone()
     if row is None:
         return None
+    # Validate persisted data at each boundary; do not suppress unrelated
+    # programming errors or allow unhashable JSON fields to escape the menu.
     try:
         payload = json.loads(row["payload"] or "{}")
-        kind, platform = payload.get("kind"), payload.get("platform", "telegram")
-        if kind not in {"work", "home"} or platform not in {"telegram", "vk", "max"}:
-            return None
-        next_attempt = normalize_utc_iso(row["run_at_utc"])
-        key_parts = str(row["job_key"] or "").split(":")
-        # No fabricated original time for legacy keys with no encoded instant.
-        scheduled = next_attempt if int(row["retries"] or 0) == 0 else None
-        if key_parts[:3] == ["j", "demo_send", str(uid)] and len(key_parts) == 5:
-            scheduled = datetime.fromtimestamp(int(key_parts[3]), tz=datetime.fromisoformat(next_attempt).tzinfo).isoformat()
-        if row["done_at"] is not None:
-            state = "processed" if row["completed_key"] or not row["last_error"] else "failed"
-        elif row["locked_at"] is not None:
-            state = "processing"
-        elif int(row["retries"] or 0) > 0:
-            state = "retry"
-        else:
-            state = "planned" if next_attempt > now_utc else "due"
-        return DemoJobStatus(kind, platform, scheduled, next_attempt, state)
-    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
-        log.warning("Invalid demo schedule metadata for account %s", uid)
+    except (TypeError, ValueError):
+        log.warning("Invalid demo schedule payload for account %s", uid)
         return None
+    if not isinstance(payload, dict):
+        return None
+    kind, platform = payload.get("kind"), payload.get("platform", "telegram")
+    if kind not in ("work", "home") or platform not in ("telegram", "vk", "max"):
+        return None
+    try:
+        next_attempt = normalize_utc_iso(row["run_at_utc"])
+        retries = int(row["retries"] or 0)
+    except (TypeError, ValueError, OverflowError):
+        log.warning("Invalid demo schedule time or retry count for account %s", uid)
+        return None
+    key_parts = str(row["job_key"] or "").split(":")
+    # No fabricated original time for legacy keys with no encoded instant.
+    scheduled = next_attempt if retries == 0 else None
+    if key_parts[:3] == ["j", "demo_send", str(uid)] and len(key_parts) == 5:
+        try:
+            scheduled = datetime.fromtimestamp(int(key_parts[3]), tz=datetime.fromisoformat(next_attempt).tzinfo).isoformat()
+        except (ValueError, OverflowError, OSError):
+            log.warning("Invalid original demo schedule timestamp for account %s", uid)
+            return None
+    if row["done_at"] is not None:
+        state = "processed" if row["completed_key"] or not row["last_error"] else "failed"
+    elif row["locked_at"] is not None:
+        state = "processing"
+    elif retries > 0:
+        state = "retry"
+    else:
+        state = "planned" if next_attempt > now_utc else "due"
+    return DemoJobStatus(kind, platform, scheduled, next_attempt, state)
 
 
 def demo_queue_counts(*, now_utc: str, since_utc: str) -> dict[str, int]:

@@ -7,6 +7,12 @@ from core.time_utils import utc_now
 from services.db import db
 
 GROWTH_APPLY_REVIEW_PERMISSION = "admin:growth:apply:review"
+GROWTH_AD_LAUNCH_PERMISSION = "admin:growth:ads:launch"
+GROWTH_AD_CREATE_PERMISSION = "admin:growth:ads:create"
+GROWTH_AD_PAUSE_PERMISSION = "admin:growth:ads:pause"
+GROWTH_AD_RESUME_PERMISSION = "admin:growth:ads:resume"
+GROWTH_AD_CREATIVE_PERMISSION = "admin:growth:ads:creative"
+GROWTH_AD_BUDGET_PERMISSION = "admin:growth:ads:budget"
 SALES_DESK_PERMISSION = "admin:sales"
 SALES_WRITE_PERMISSION = "admin:sales:write"
 SALES_MESSAGE_PERMISSION = "admin:sales:message"
@@ -31,6 +37,12 @@ _SUPPORT_PERMISSIONS = {
 _MARKETING_PERMISSIONS = {
     "admin:growth:autopilot",
     GROWTH_APPLY_REVIEW_PERMISSION,
+    GROWTH_AD_LAUNCH_PERMISSION,
+    GROWTH_AD_CREATE_PERMISSION,
+    GROWTH_AD_PAUSE_PERMISSION,
+    GROWTH_AD_RESUME_PERMISSION,
+    GROWTH_AD_BUDGET_PERMISSION,
+    GROWTH_AD_CREATIVE_PERMISSION,
     SALES_DESK_PERMISSION,
     SALES_WRITE_PERMISSION,
     SALES_MESSAGE_PERMISSION,
@@ -71,6 +83,8 @@ def required_permission_for_callback(callback_data: str) -> str | None:
         return "admin:money:today"
     if data.startswith("admin:adlinks:create:"):
         return "admin:adlinks"
+    if data.startswith(VISUAL_CREATIVE_PERMISSION + ":image:"):
+        return VISUAL_CREATIVE_PERMISSION
     if data.startswith("admin:growth:autopilot:"):
         return "admin:growth:autopilot"
     if data.startswith("admin:sales:"):
@@ -237,6 +251,12 @@ PERMS: list[PermItem] = [
     PermItem("admin:growth:autopilot", "🤖 Growth Autopilot"),
     PermItem("admin:adlinks", "📣 Рекламные ссылки"),
     PermItem(GROWTH_APPLY_REVIEW_PERMISSION, "🛡 Review Growth Apply"),
+    PermItem(GROWTH_AD_LAUNCH_PERMISSION, "Реклама: запустить подготовленную кампанию"),
+    PermItem(GROWTH_AD_CREATE_PERMISSION, "Реклама: создать черновик кампании"),
+    PermItem(GROWTH_AD_PAUSE_PERMISSION, "Реклама: остановить кампанию"),
+    PermItem(GROWTH_AD_RESUME_PERMISSION, "Реклама: возобновить показы"),
+    PermItem(GROWTH_AD_CREATIVE_PERMISSION, "Реклама: прикрепить изображение к черновику"),
+    PermItem(GROWTH_AD_BUDGET_PERMISSION, "Реклама: изменить бюджет"),
     PermItem(SALES_DESK_PERMISSION, "🧑‍💼 Sales Desk (просмотр)"),
     PermItem(SALES_WRITE_PERMISSION, "✍️ Sales Desk (изменение)"),
     PermItem(SALES_MESSAGE_PERMISSION, "✉️ Sales Desk (сообщения)"),

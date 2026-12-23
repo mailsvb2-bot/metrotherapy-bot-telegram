@@ -38,7 +38,7 @@ def classify_messenger_action(value: str | None) -> str:
     if not raw:
         return "empty"
     lowered = raw.casefold()
-    if lowered.startswith(("/start ", "start ", "bridge_", "ref_", "gift_")):
+    if lowered.startswith(("/start ", "start ", "bridge_", "ref_", "gift_", "acq_")):
         return "start_payload"
     if lowered.startswith("/"):
         command = lowered.split(maxsplit=1)[0]

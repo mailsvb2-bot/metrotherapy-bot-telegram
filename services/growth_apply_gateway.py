@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import logging
+import re
+import sqlite3
 import os
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -59,6 +62,8 @@ def current_apply_policy() -> ApplyPolicy:
         max_abs_budget_delta_minor=max(0, _env_int("GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR")),
         max_budget_delta_pct=max(0.0, _env_float("GROWTH_APPLY_MAX_BUDGET_DELTA_PCT")),
         allow_pause_resume=_env_bool("GROWTH_APPLY_ALLOW_PAUSE_RESUME", False),
+        allow_campaign_launch=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", False),
+        allow_campaign_create=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", False),
         allow_creative_rotate=_env_bool("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", False),
         require_distinct_approver=_env_bool("GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER", True),
         kill_switch_enabled=_env_bool("GROWTH_APPLY_KILL_SWITCH", True),
@@ -300,6 +305,44 @@ def decide_apply_request(
     return updated_data
 
 
+def _created_draft_recovery_id(raw: str) -> int | None:
+    try:
+        observation = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    target = observation.get("created_campaign_id") if isinstance(observation, dict) else None
+    return target if type(target) is int and 0 < target < 10**18 else None
+
+
+def _draft_lookup_available(raw: str) -> bool:
+    observation = json.loads(raw)
+    flag = observation.get("draft_lookup") if isinstance(observation, dict) else None
+    return type(flag) is int and flag == 1
+
+
+def _prepared_ad_recovery_evidence(raw: str) -> dict[str, int]:
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        return {}
+    keys = ["prepared_group_id", "prepared_keyword_id"]
+    if "prepared_ad_id" in value:
+        keys.append("prepared_ad_id")
+    if any(type(value.get(key)) is not int or not 0 < value[key] < 10**18 for key in keys):
+        return {}
+    return {key: value[key] for key in keys}
+
+
+def _attachment_recovery_evidence(raw: str) -> dict[str, Any]:
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        return {}
+    if type(value.get("video_creative_id")) is int and value["video_creative_id"] > 0:
+        return value
+    if isinstance(value.get("image_hash"), str) and re.fullmatch(r"[A-Za-z0-9_=-]{1,128}", value["image_hash"]):
+        return value
+    return {}
+
+
 def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
     policy = current_apply_policy()
     with db() as conn:
@@ -318,6 +361,24 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
         counts = conn.execute(
             "SELECT status, COUNT(*) AS n FROM growth_apply_requests GROUP BY status"
         ).fetchall()
+        latest = [_rowdict(row) for row in rows]
+        if latest and table_exists(conn, "growth_apply_executions"):
+            marks = ",".join("?" for _ in latest)
+            attempts = conn.execute(
+                f"SELECT request_id, status, evidence_json FROM growth_apply_executions WHERE request_id IN ({marks})",
+                tuple(row["id"] for row in latest),
+            ).fetchall()
+            by_id = {row["request_id"]: _rowdict(row) for row in attempts}
+            for row in latest:
+                attempt = by_id.get(row["id"], {})
+                row["execution_status"] = attempt.get("status")
+                if row["execution_status"] == "unknown" and row["action_type"] == "creative_attach":
+                    row["attachment_reconciliation"] = bool(_attachment_recovery_evidence(attempt["evidence_json"]))
+                if row["execution_status"] == "unknown" and row["action_type"] == "campaign_create":
+                    row["draft_reconciliation"] = _created_draft_recovery_id(attempt["evidence_json"]) is not None
+                    row["owner_draft_lookup"] = _draft_lookup_available(attempt["evidence_json"])
+                if row["execution_status"] == "unknown" and row["action_type"] == "ad_draft_prepare":
+                    row["prepared_ad_reconciliation"] = bool(_prepared_ad_recovery_evidence(attempt["evidence_json"]))
     return {
         "ok": True,
         "mode": GATEWAY_MODE,
@@ -328,7 +389,7 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             str(_rowdict(row).get("status")): int(_rowdict(row).get("n") or 0)
             for row in counts
         },
-        "latest": [_rowdict(row) for row in rows],
+        "latest": latest,
     }
 
 
@@ -355,10 +416,695 @@ def build_apply_gateway_report() -> str:
         f"rejected: {int(counts.get('rejected') or 0)}",
         f"expired: {int(counts.get('expired') or 0)}",
         "",
-        "Approved означает только прохождение review. Исполняющего adapter в этом контуре нет.",
+        "Approved — только согласование. Исполнение запускается отдельно и проверяется по ответу кабинета.",
     ]
     for item in snapshot["latest"][:8]:
         lines.append(
             f"#{item.get('id')} {item.get('action_type')} / {item.get('target_platform')} / {item.get('status')}"
         )
     return "\n".join(lines)
+
+
+def _campaign_adapter():
+    from services.growth_yandex_campaigns import YandexCampaigns
+
+    return YandexCampaigns.from_env()
+
+
+def campaign_action_permission(action: str) -> str | None:
+    from services.admin_permissions import (
+        GROWTH_AD_BUDGET_PERMISSION,
+        GROWTH_AD_CREATE_PERMISSION,
+        GROWTH_AD_CREATIVE_PERMISSION,
+        GROWTH_AD_LAUNCH_PERMISSION,
+        GROWTH_AD_PAUSE_PERMISSION,
+        GROWTH_AD_RESUME_PERMISSION,
+    )
+
+    return {
+        "campaign_create": GROWTH_AD_CREATE_PERMISSION,
+        "ad_draft_prepare": GROWTH_AD_CREATE_PERMISSION,
+        "campaign_launch": GROWTH_AD_LAUNCH_PERMISSION,
+        "campaign_pause": GROWTH_AD_PAUSE_PERMISSION,
+        "campaign_resume": GROWTH_AD_RESUME_PERMISSION,
+        "budget_change": GROWTH_AD_BUDGET_PERMISSION,
+        "creative_attach": GROWTH_AD_CREATIVE_PERMISSION,
+    }.get(action)
+
+
+
+def require_campaign_operator(user_id: int, action: str) -> None:
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import has_explicit_allowed_perm
+
+    permission = campaign_action_permission(action)
+    if not permission or not (is_superadmin(user_id) or (
+        staff_roles(user_id) & {"admin", "marketing"}
+        and has_explicit_allowed_perm(user_id, permission)
+    )):
+        raise PermissionError("Нет права на это рекламное действие.")
+
+
+def _require_moderation_policy() -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    policy = current_apply_policy()
+    if policy.kill_switch_enabled or not policy.allow_campaign_launch:
+        raise CampaignBlocked("Отправка на модерацию отключена.")
+
+
+def _list_campaign_choices(offset: int) -> tuple[list[tuple[int, str]], bool]:
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise ValueError("Некорректная страница списка кампаний.")
+    return _campaign_adapter().campaign_choices(offset)
+
+
+def list_moderation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "campaign_launch")
+    _require_moderation_policy()
+    return _list_campaign_choices(offset)
+
+
+def list_preparation_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    require_campaign_operator(actor, "ad_draft_prepare")
+    return _list_campaign_choices(offset)
+
+
+def _require_campaign_control(actor: int, action: str) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    if action not in {"campaign_pause", "campaign_resume", "budget_change"}:
+        raise CampaignBlocked("Неизвестное действие кампании.")
+    require_campaign_operator(actor, action)
+    policy = current_apply_policy()
+    if policy.kill_switch_enabled:
+        raise CampaignBlocked("Управление рекламой через бота отключено.")
+    if action in {"campaign_pause", "campaign_resume"} and not policy.allow_pause_resume:
+        raise CampaignBlocked("Остановка и возобновление через бота отключены. Проверьте кабинет.")
+    if action == "budget_change" and (policy.max_abs_budget_delta_minor <= 0 or policy.max_budget_delta_pct <= 0):
+        raise CampaignBlocked("Изменения бюджета через бота отключены.")
+
+
+def list_campaign_control_choices(*, actor: int, action: str, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    _require_campaign_control(actor, action)
+    return _list_campaign_choices(offset)
+
+
+def preview_campaign_control(*, actor: int, action: str, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    _require_campaign_control(actor, action)
+    return _campaign_adapter().campaign_control_candidate(bounded_int(campaign_id), action)
+
+
+def search_preparation_regions(*, actor: int, query: str) -> list[tuple[int, str]]:
+    require_campaign_operator(actor, "ad_draft_prepare")
+    return _campaign_adapter().target_regions(query)
+
+
+def _verified_draft_idea(account: str, campaign_id: int) -> dict[str, Any] | None:
+    from services.ai_copywriter import validate_direct_ad_idea
+
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return None
+        rows = conn.execute(
+            """SELECT r.payload_json, e.evidence_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.target_key=? AND e.status='verified' AND r.status='approved'
+                 AND r.target_platform='yandex_direct' AND r.action_type='campaign_create' AND r.target_ref='0'
+               LIMIT 2""",
+            (f"yandex_direct:{account}:{campaign_id}",),
+        ).fetchall()
+    if len(rows) != 1:
+        return None
+    try:
+        payload, proof = json.loads(rows[0]["payload_json"]), json.loads(rows[0]["evidence_json"])
+        if (not isinstance(payload, dict) or not isinstance(proof, dict)
+                or payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != account
+                or type(proof.get("campaign_id")) is not int or proof["campaign_id"] != campaign_id
+                or proof.get("draft") is not True or proof.get("state") != "OFF"):
+            return None
+        return dict(validate_direct_ad_idea({
+            "name": payload.get("draft_name"), **{key: payload.get(f"brief_{key}") for key in _DRAFT_BRIEF_FIELDS},
+        }))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+_DRAFT_BRIEF_FIELDS = ("angle", "keyword", "title", "text")
+
+
+def preview_ad_preparation(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    require_campaign_operator(actor, "ad_draft_prepare")
+    adapter = _campaign_adapter()
+    target = bounded_int(campaign_id)
+    candidate = adapter.preparation_candidate(target)
+    idea = _verified_draft_idea(adapter.account, target)
+    return {**candidate, "draft_idea": idea} if idea else candidate
+
+
+def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int | None:
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return None
+        rows = conn.execute(
+            """SELECT e.evidence_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.target_key=? AND e.status='verified' AND r.action_type='creative_attach'
+                 AND r.target_platform='yandex_direct' AND r.status='approved'
+               ORDER BY e.finished_at DESC, e.request_id DESC LIMIT 100""",
+            (f"yandex_direct:{account}:{campaign_id}",),
+        ).fetchall()
+    for row in rows:
+        record = json.loads(row["evidence_json"])
+        if (isinstance(record, dict) and record.get("video_attached") is True
+                and record.get("campaign_id") == campaign_id and record.get("ad_id") == ad_id):
+            creative_id = record.get("video_creative_id")
+            if type(creative_id) is int and creative_id > 0:
+                return creative_id
+    return None
+
+
+def preview_moderation_candidate(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    require_campaign_operator(actor, "campaign_launch")
+    _require_moderation_policy()
+    adapter = _campaign_adapter()
+    return adapter.moderation_candidate(
+        bounded_int(campaign_id),
+        approved_video=lambda cid, ad_id: _approved_video_creative(adapter.account, cid, ad_id),
+    )
+
+
+def _require_creative_attachment(actor: int) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    require_campaign_operator(actor, "creative_attach")
+    policy = current_apply_policy()
+    if not policy.allow_creative_rotate or policy.kill_switch_enabled:
+        raise CampaignBlocked("Прикрепление креативов отключено.")
+
+
+def list_creative_attachment_campaigns(*, actor: int, offset: int) -> tuple[list[tuple[int, str]], bool]:
+    _require_creative_attachment(actor)
+    return _list_campaign_choices(offset)
+
+
+def preview_image_attachment(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    _require_creative_attachment(actor)
+    return _campaign_adapter().image_attachment_candidate(bounded_int(campaign_id))
+
+
+def preview_video_attachment(*, actor: int, campaign_id: int) -> dict[str, Any]:
+    from services.growth_yandex_campaigns import bounded_int
+
+    _require_creative_attachment(actor)
+    return _campaign_adapter().video_attachment_candidate(bounded_int(campaign_id))
+
+
+def video_catalog(*, actor: int) -> list[tuple[str, str]]:
+    """Named, operator-configured aliases. AdVideos.get requires supplied IDs."""
+    from services.growth_yandex_campaigns import CampaignBlocked, normalized_video_id
+
+    _require_creative_attachment(actor)
+    try:
+        entries = json.loads(os.getenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "") or "[]")
+        if not isinstance(entries, list) or len(entries) > 10:
+            raise ValueError
+        result: list[tuple[str, str]] = []
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                raise ValueError
+            label = " ".join(entry["name"].split())
+            video_id = normalized_video_id(entry.get("id"))
+            if not 1 <= len(label) <= 70 or any(video_id == old_id for old_id, _ in result):
+                raise ValueError
+            result.append((video_id, label))
+    except ValueError as exc:
+        raise CampaignBlocked("Список видео настроен неверно. Сообщите администратору.") from exc
+    return result
+
+
+def create_campaign_change(
+    *, action: str, campaign_id: int, actor: int,
+    previous_weekly_minor: int = 0, weekly_budget_minor: int = 0, submission_id: str = "",
+    ad_draft: dict[str, Any] | None = None,
+    draft_name: str = "", start_date: str = "", ad_id: int = 0, creative_job_id: str = "",
+    reviewed_moderation: dict[str, Any] | None = None, video_id: str | None = None,
+    reviewed_preparation: dict[str, Any] | None = None, reviewed_control: dict[str, Any] | None = None, reviewed_video: dict[str, Any] | None = None,
+    reviewed_image: dict[str, Any] | None = None, draft_idea: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record an immutable intent; never mutates the advertising provider."""
+    from uuid import uuid4
+
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    require_campaign_operator(actor, action)
+    if draft_idea is not None and action != "campaign_create":
+        raise CampaignBlocked("Идею можно сохранить только при создании черновика.")
+    adapter = _campaign_adapter()
+    if action != "campaign_create":
+        campaign_id = bounded_int(campaign_id)
+        adapter.require_target(campaign_id)
+    payload: dict[str, Any] = {
+        "intent": "direct_campaign_weekly_v2", "account": adapter.account, "risk": "high",
+        "submission": f"{actor}:{submission_id or uuid4().hex}",
+    }
+    if action == "campaign_create":
+        payload.update(adapter.validate_draft(draft_name, start_date, weekly_budget_minor))
+        if draft_idea is not None:
+            from services.ai_copywriter import validate_direct_ad_idea
+
+            idea = validate_direct_ad_idea(draft_idea)
+            if idea["name"] != payload["draft_name"]:
+                raise CampaignBlocked("Название изменилось после выбора идеи. Подготовьте черновик заново.")
+            payload.update({f"brief_{key}": idea[key] for key in _DRAFT_BRIEF_FIELDS})
+        campaign_id = 0
+    elif action == "ad_draft_prepare":
+        from services.growth_yandex_campaigns import validate_ad_draft
+
+        cap = bounded_int(weekly_budget_minor)
+        details = validate_ad_draft(**(ad_draft or {})) if ad_draft else None
+        if details is None or not details["bid_minor"] <= cap <= min(adapter.max_weekly_minor, 10**12):
+            raise CampaignBlocked("Ставка или недельный лимит вне разрешённого диапазона.")
+        if reviewed_preparation is not None and (
+            reviewed_preparation.get("weekly_budget_minor") != cap
+            or adapter.preparation_candidate(campaign_id) != reviewed_preparation
+        ):
+            raise CampaignBlocked("Черновик, бюджет или страница изменились. Подготовьте заявку заново.")
+        payload.update(details, landing_url=adapter.preparation_landing(campaign_id, create=True), weekly_budget_minor=cap)
+    elif action == "creative_attach":
+        from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
+
+        policy = current_apply_policy()
+        if not policy.allow_creative_rotate or policy.kill_switch_enabled:
+            raise CampaignBlocked("Прикрепление креативов отключено.")
+        payload["ad_id"] = bounded_int(ad_id)
+        if video_id is not None:
+            from services.growth_yandex_campaigns import normalized_video_id
+
+            if creative_job_id or reviewed_image is not None:
+                raise CampaignBlocked("Изображение и видео согласуются отдельными заявками.")
+            payload["video_id"] = normalized_video_id(video_id)
+            adapter.require_ready_video(payload["video_id"])
+            if reviewed_video is not None and (
+                reviewed_video.get("ad_id") != payload["ad_id"] or adapter.video_attachment_candidate(campaign_id) != reviewed_video
+            ):
+                raise CampaignBlocked("Черновик или кабинет изменились. Откройте проверку заново.")
+        else:
+            identity = sha256(read_metrotherapy_ad_image(job_id=creative_job_id, staff_id=actor)).hexdigest()
+            if reviewed_image is not None:
+                if reviewed_image.get("ad_id") != payload["ad_id"] or reviewed_image != {
+                    **adapter.image_attachment_candidate(campaign_id), "creative_sha256": identity,
+                }:
+                    raise CampaignBlocked("Черновик или изображение изменились. Откройте проверку заново.")
+                _require_creative_attachment(actor)
+            payload.update(creative_job_id=creative_job_id, creative_sha256=identity)
+    elif action != "campaign_pause":
+        before = bounded_int(previous_weekly_minor)
+        after = bounded_int(weekly_budget_minor)
+        if max(before, after) > 10**12 or after > adapter.max_weekly_minor:
+            raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
+        if (action in {"campaign_resume", "campaign_launch"} and before != after) or (action == "budget_change" and before == after):
+            raise CampaignBlocked("Суммы не соответствуют выбранному действию.")
+        payload.update(previous_weekly_minor=before, weekly_budget_minor=after,
+                       delta_minor=after - before, delta_pct=abs(after - before) * 100 / before)
+    if reviewed_control is not None:
+        _require_campaign_control(actor, action)
+        actual = adapter.campaign_control_candidate(campaign_id, action)
+        if reviewed_control != actual or actual.get("weekly_budget_minor") != payload.get("previous_weekly_minor"):
+            raise CampaignBlocked("Кампания, бюджет или кабинет изменились. Откройте проверку заново.")
+        evaluation = evaluate_apply_policy(action_type=action, payload=payload, requester_id=actor,
+                                           approver_id=None, policy=current_apply_policy())
+        if not evaluation["policy_passed"]:
+            raise CampaignBlocked("Действие или сумма превышает ограничения политики.")
+    if action == "campaign_launch":
+        _require_moderation_policy()
+        payload["ad_id"] = bounded_int(ad_id)
+        if reviewed_moderation is not None and (
+            reviewed_moderation.get("account") != adapter.account or reviewed_moderation.get("campaign_id") != campaign_id
+            or reviewed_moderation.get("ad_id") != payload["ad_id"] or reviewed_moderation.get("weekly_budget_minor") != after
+        ):
+            raise CampaignBlocked("Кабинет, объявление или лимит изменились. Откройте проверку заново.")
+        video_creative_id = _approved_video_creative(adapter.account, campaign_id, payload["ad_id"])
+        snapshot = adapter.moderation_snapshot(campaign_id, payload["ad_id"], after,
+                                               approved_video_creative_id=video_creative_id)
+        if reviewed_moderation is not None and reviewed_moderation.get("snapshot") != snapshot:
+            raise CampaignBlocked("Черновик изменился после предпросмотра. Откройте проверку заново.")
+        payload.update(snapshot)
+        payload["moderation_review"] = "bound_v1"
+    return create_apply_request(
+        action_type=action, target_platform="yandex_direct", target_ref=str(campaign_id),
+        payload=payload, requested_by=actor,
+    )
+
+
+def _authorized_campaign_execution(request: dict[str, Any], actor: int):
+    from services.growth_apply_review import can_review_growth_apply
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    action = str(request.get("action_type") or "")
+    require_campaign_operator(actor, action)
+    if (
+        not _env_bool("GROWTH_AD_EXECUTION_ENABLED", False)
+        or request.get("status") != "approved"
+        or request.get("decision_reason") != "telegram_two_step_approve"
+        or request.get("target_platform") != "yandex_direct"
+        or not request.get("expires_at")
+        or datetime.fromisoformat(request["expires_at"]) <= _utc_now()
+    ):
+        raise CampaignBlocked("Исполнение отключено, согласование отсутствует или истекло.")
+    reviewer = int(request.get("decided_by") or 0)
+    requester = int(request.get("requested_by") or 0)
+    if reviewer <= 0 or requester <= 0 or reviewer == requester or not can_review_growth_apply(reviewer):
+        raise CampaignBlocked("Нужно действующее согласование другого сотрудника.")
+    payload = json.loads(request["payload_json"])
+    if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_weekly_v2":
+        raise CampaignBlocked("Старая заявка не привязана к рекламному кабинету.")
+    if action == "campaign_launch" and payload.get("moderation_review") != "bound_v1":
+        raise CampaignBlocked("Старая заявка не содержит согласованного снимка объявления.")
+    # Revalidate the actual budget rather than trusting deltas from a record.
+    if action == "budget_change":
+        before = bounded_int(payload.get("previous_weekly_minor"))
+        after = bounded_int(payload.get("weekly_budget_minor"))
+        payload = {**payload, "delta_minor": after - before, "delta_pct": abs(after - before) * 100 / before}
+    if not evaluate_apply_policy(
+        action_type=action, payload=payload, requester_id=requester,
+        approver_id=reviewer, policy=current_apply_policy(),
+    )["policy_passed"]:
+        raise CampaignBlocked("Действующие ограничения не разрешают исполнение.")
+    adapter = _campaign_adapter()
+    if payload.get("account") != adapter.account:
+        raise CampaignBlocked("Рекламный кабинет изменился после согласования.")
+    if action == "campaign_create":
+        if request.get("target_ref") != "0":
+            raise CampaignBlocked("Черновик не может заменять существующую кампанию.")
+        adapter.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"))
+        campaign_id = 0
+    else:
+        campaign_id = bounded_int(request["target_ref"])
+        adapter.require_target(campaign_id)
+        if action == "ad_draft_prepare":
+            if payload.get("landing_url") != adapter.preparation_landing(campaign_id):
+                raise CampaignBlocked("Страница объявления изменилась после согласования.")
+    return adapter, campaign_id, payload
+
+
+def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]:
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        request = _rowdict(conn.execute(
+            "SELECT * FROM growth_apply_requests WHERE id=?", (request_id,),
+        ).fetchone())
+        if conn.execute(
+            "SELECT request_id FROM growth_apply_executions WHERE request_id=?", (request_id,),
+        ).fetchone():
+            raise ValueError("Заявка уже исполнялась. Проверьте статус в списке.")
+    if not request:
+        raise ValueError("Заявка не найдена.")
+    adapter, campaign_id, payload = _authorized_campaign_execution(request, actor)
+    return {"account": adapter.account, "campaign_id": campaign_id, "action": request["action_type"],
+            "previous_weekly_minor": payload.get("previous_weekly_minor"),
+            "weekly_budget_minor": payload.get("weekly_budget_minor"),
+            "draft_name": payload.get("draft_name"), "start_date": payload.get("start_date"),
+            "ad_id": payload.get("ad_id"), "creative_job_id": payload.get("creative_job_id"),
+            "video_id": payload.get("video_id"),
+            "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
+
+
+def _require_no_other_budget_execution(*, request_id: int, account: str) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    prefix = f"yandex_direct:{account}:"
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT r.action_type, r.payload_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.request_id<>? AND substr(e.target_key, 1, ?)=?
+                 AND e.status IN ('claimed', 'unknown')
+                 AND r.action_type IN ('campaign_launch', 'campaign_resume', 'budget_change')""",
+            (request_id, len(prefix), prefix),
+        ).fetchall()
+    for row in rows:
+        if row["action_type"] == "budget_change":
+            try:
+                payload = json.loads(row["payload_json"])
+                if (isinstance(payload, dict)
+                        and bounded_int(payload.get("weekly_budget_minor")) <= bounded_int(payload.get("previous_weekly_minor"))):
+                    continue
+            except (TypeError, ValueError):
+                pass  # An unreadable claim is not proof of a reduction.
+        raise CampaignBlocked("В кабинете уже есть неподтверждённое повышение расходов. Сначала завершите сверку.")
+
+
+def _check_monthly_spend_before_write(
+    action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str, *, request_id: int, campaign_id: int,
+) -> None:
+    """Optional account spend guard. It never replaces a provider-side hard limit."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, monthly_spend_envelope
+
+    if action not in {"campaign_launch", "campaign_resume", "budget_change"}:
+        return
+    budget = bounded_int(payload.get("weekly_budget_minor"))
+    if action == "budget_change" and budget <= bounded_int(payload.get("previous_weekly_minor")):
+        return
+    if not raw_threshold:
+        return
+    try:
+        threshold = bounded_int(raw_threshold)
+    except CampaignBlocked as exc:
+        raise CampaignBlocked("Некорректный месячный порог. Повышение расходов заблокировано.") from exc
+    # All operations already hold their existing durable campaign claim.
+    # Check before reading the provider: two different campaigns may not
+    # both spend the same headroom while their results are still uncertain.
+    _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
+    checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    # Read through today, rather than only the finished days shown in the reporting screen.
+    try:
+        recorded, expected, other_limits = adapter.monthly_spend_admission(campaign_id, checked_day.replace(day=1), checked_day)
+    except (CampaignBlocked, CampaignUnconfirmed) as exc:
+        raise CampaignBlocked("Месячный расход или лимиты кампаний Директа не подтверждены. Повышение расходов заблокировано.") from exc
+    if not expected or set(recorded) != set(expected):
+        raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
+    envelope = monthly_spend_envelope(today=checked_day, spent_minor=sum(recorded.values()),
+                                     net_weekly_minor=budget, other_net_weekly_minor=other_limits)
+    if envelope.required_minor > threshold:
+        raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
+    _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
+    if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
+        raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
+
+
+def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
+    """One explicit, durable attempt, separate from approval; never retry uncertain effects."""
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, CampaignReadbackUnconfirmed, bounded_int
+
+    with db() as conn:
+        ensure_schema(conn)
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        request = _rowdict(conn.execute(
+            "SELECT * FROM growth_apply_requests WHERE id=?", (request_id,),
+        ).fetchone())
+    if not request:
+        raise ValueError("Заявка не найдена.")
+    adapter, campaign_id, payload = _authorized_campaign_execution(request, actor)
+    target_key = f"yandex_direct:{adapter.account}:{campaign_id}"
+    with db() as conn, tx(conn):
+        claimed = conn.execute(
+            """INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
+               VALUES (?, ?, ?, 'claimed', ?) ON CONFLICT DO NOTHING""",
+            (request_id, actor, target_key, _utc_now().isoformat()),
+        )
+        if claimed.rowcount != 1:
+            raise CampaignBlocked("Заявка уже исполнялась или кампания ждёт сверки. Повтора не будет.")
+        _audit(conn, request_id=request_id, event_type="execution_claimed", actor_id=actor,
+               before_status="approved", after_status="approved", details={})
+
+    def authorize() -> None:
+        with db() as conn:
+            current = _rowdict(conn.execute("SELECT * FROM growth_apply_requests WHERE id=?", (request_id,)).fetchone())
+        if current != request:
+            raise CampaignBlocked("Данные заявки изменились. Нужно повторное согласование.")
+        fresh, bound_id, _ = _authorized_campaign_execution(current, actor)
+        if fresh != adapter or bound_id != campaign_id:
+            raise CampaignBlocked("Настройки рекламного кабинета изменились во время проверки.")
+
+    try:
+        # Even a read against the provider needs a current, explicitly initiated claim.
+        authorize()
+        if request["action_type"] == "ad_draft_prepare":
+            evidence = adapter.prepare_ad_draft(campaign_id, request_id, payload, authorize=authorize)
+        elif request["action_type"] == "creative_attach" and "video_id" in payload:
+            evidence = adapter.attach_draft_video(campaign_id, bounded_int(payload.get("ad_id")), payload["video_id"],
+                                                  authorize=authorize)
+        elif request["action_type"] == "creative_attach":
+            from services.metrotherapy_visual_creatives import read_metrotherapy_ad_image
+
+            try:
+                image = read_metrotherapy_ad_image(job_id=str(payload.get("creative_job_id") or ""),
+                                                  staff_id=int(request["requested_by"]))
+            except ValueError as exc:
+                raise CampaignBlocked(str(exc)) from exc
+            if sha256(image).hexdigest() != payload.get("creative_sha256"):
+                raise CampaignBlocked("Изображение изменилось после согласования. Нужна новая заявка.")
+            evidence = adapter.attach_draft_image(campaign_id, bounded_int(payload.get("ad_id")), image,
+                                                  authorize=authorize)
+        elif request["action_type"] == "campaign_create":
+            evidence = adapter.create_draft(request_id, payload, authorize=authorize)
+        else:
+            def authorize_provider_write() -> None:
+                authorize()
+                month_threshold = os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
+                _check_monthly_spend_before_write(
+                    request["action_type"], payload, adapter, month_threshold, request_id=request_id, campaign_id=campaign_id,
+                )
+                authorize()
+                if os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold:
+                    raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")
+
+            evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize_provider_write)
+        status = "verified"
+    except (CampaignBlocked, PermissionError) as exc:
+        status, evidence = "blocked", {"reason": str(exc)}
+    except CampaignReadbackUnconfirmed as exc:
+        status, evidence = "unknown", {"reason": str(exc), **exc.observation}
+    except CampaignUnconfirmed as exc:
+        status, evidence = "unknown", {"reason": str(exc)}
+    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+        log.exception("Campaign execution storage unavailable: request=%s", request_id)
+        status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
+
+    if (status == "verified" and request["action_type"] == "campaign_create"
+            and payload.get("brief_keyword")):
+        # A pending/unknown create still locks target 0. Only provider-confirmed
+        # creation binds this execution and its request to the actual campaign.
+        target_key = f"yandex_direct:{adapter.account}:{bounded_int(evidence['campaign_id'])}"
+    with db() as conn, tx(conn):
+        updated = conn.execute(
+            """UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?, target_key=?
+               WHERE request_id=? AND status='claimed' AND executor_id=?""",
+            (status, stable_json(evidence), _utc_now().isoformat(), target_key, request_id, actor),
+        )
+        if updated.rowcount != 1:
+            raise GrowthApplyGatewayUnavailable("Не подтверждена запись результата исполнения.")
+        _audit(conn, request_id=request_id, event_type=f"execution_{status}", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return {"status": status, **evidence}
+
+
+
+CAMPAIGN_STATE_RECONCILIATION_ACTIONS = frozenset({"campaign_pause", "campaign_resume", "budget_change", "campaign_launch"})
+
+
+def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
+    """Record a fresh, matching provider state without repeating an uncertain write."""
+    from services.admin import is_superadmin
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("Не применена миграция исполнения рекламы.")
+        row = _rowdict(conn.execute(
+            """SELECT r.action_type, r.target_platform, r.target_ref, r.payload_json,
+                      e.target_key, e.status, e.evidence_json
+               FROM growth_apply_requests r JOIN growth_apply_executions e ON e.request_id=r.id
+               WHERE r.id=?""",
+            (request_id,),
+        ).fetchone())
+    if row.get("status") != "unknown" or row.get("target_platform") != "yandex_direct":
+        raise CampaignBlocked("Заявка не ожидает сверки. Повторного исполнения не будет.")
+    action = row["action_type"]
+    require_campaign_operator(actor, action)
+    payload = json.loads(row["payload_json"])
+    attachment = _attachment_recovery_evidence(row["evidence_json"]) if action == "creative_attach" else {}
+    same_ad = bool(attachment) and attachment.get("ad_id") == payload.get("ad_id")
+    video_proof = (
+        same_ad and type(attachment.get("video_creative_id")) is int
+        and bool(payload.get("video_id")) and payload["video_id"] == attachment.get("video_id")
+    )
+    image_proof = (
+        same_ad and isinstance(attachment.get("image_hash"), str) and not payload.get("video_id")
+        and bool(payload.get("creative_job_id")) and bool(payload.get("creative_sha256"))
+        and payload["creative_sha256"] == attachment.get("creative_sha256")
+    )
+    prepared = _prepared_ad_recovery_evidence(row["evidence_json"]) if action == "ad_draft_prepare" else {}
+    created_id = _created_draft_recovery_id(row["evidence_json"]) if action == "campaign_create" else None
+    lookup = action == "campaign_create" and created_id is None and _draft_lookup_available(row["evidence_json"])
+    if lookup and not is_superadmin(actor):
+        raise PermissionError("Поиск черновика по заявке доступен только владельцу.")
+    if action not in CAMPAIGN_STATE_RECONCILIATION_ACTIONS and not (video_proof or image_proof or created_id or lookup or prepared):
+        raise CampaignBlocked("Для этой операции нужна ручная сверка в Директе.")
+    adapter = _campaign_adapter()
+    if action == "campaign_create":
+        if row["target_ref"] != "0":
+            raise CampaignBlocked("Заявка на создание не относится к существующей кампании.")
+        campaign_id = 0
+    else:
+        campaign_id = bounded_int(row["target_ref"])
+    if (
+        payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != adapter.account
+        or row["target_key"] != f"yandex_direct:{adapter.account}:{campaign_id}"
+    ):
+        raise CampaignBlocked("Кабинет или кампания не совпадают с заявкой.")
+    if created_id is not None:
+        evidence = adapter.reconcile_created_draft(request_id, created_id, payload)
+    elif lookup:
+        def authorize_lookup() -> None:
+            if not is_superadmin(actor):
+                raise PermissionError("Поиск черновика по заявке доступен только владельцу.")
+            if _campaign_adapter() != adapter:
+                raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
+
+        evidence = adapter.find_created_draft(request_id, payload, authorize=authorize_lookup)
+        created_id = bounded_int(evidence["campaign_id"])
+    elif prepared:
+        evidence = adapter.reconcile_prepared_ad(
+            campaign_id, payload, group_id=prepared["prepared_group_id"], keyword_id=prepared["prepared_keyword_id"],
+            ad_id=prepared.get("prepared_ad_id"),
+        )
+    elif video_proof:
+        evidence = adapter.reconcile_draft_video(
+            campaign_id, bounded_int(payload["ad_id"]), payload["video_id"], bounded_int(attachment["video_creative_id"]),
+        )
+    elif image_proof:
+        evidence = adapter.reconcile_draft_image(
+            campaign_id, bounded_int(payload["ad_id"]), attachment["image_hash"],
+        )
+    elif action == "campaign_launch":
+        if payload.get("moderation_review") != "bound_v1":
+            raise CampaignBlocked("Для этой заявки нет согласованной версии объявления.")
+        evidence = adapter.reconcile_moderation(campaign_id, payload)
+    else:
+        evidence = adapter.reconcile_campaign_state(
+            campaign_id,
+            resumed=action == "campaign_resume",
+            expected_weekly_minor=bounded_int(payload.get("weekly_budget_minor")) if action != "campaign_pause" else None,
+        )
+    require_campaign_operator(actor, action)
+    if lookup and not is_superadmin(actor):
+        raise PermissionError("Доступ владельца изменился во время сверки.")
+    if _campaign_adapter() != adapter:
+        raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
+    evidence["observed_at"] = _utc_now().isoformat()
+    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id and payload.get("brief_keyword")
+                  else row["target_key"])
+    with db() as conn, tx(conn):
+        updated = conn.execute(
+            """UPDATE growth_apply_executions SET status='verified', evidence_json=?, target_key=?
+               WHERE request_id=? AND status='unknown' AND evidence_json=? AND target_key=?""",
+            (stable_json(evidence), target_key, request_id, row["evidence_json"], row["target_key"]),
+        )
+        if updated.rowcount != 1:
+            raise CampaignUnconfirmed("Статус заявки уже изменился. Откройте список заново.")
+        _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return evidence

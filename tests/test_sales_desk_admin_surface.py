@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from keyboards.inline import kb_staff_menu
 from services.admin_permissions import (
     SALES_DESK_PERMISSION,
     SALES_MESSAGE_PERMISSION,
@@ -22,13 +23,15 @@ def _surface_text() -> str:
 
 
 def test_sales_desk_permissions_are_explicit_and_fail_closed() -> None:
-    admin = (ROOT / "handlers" / "admin_inline.py").read_text(encoding="utf-8")
     surface = _surface_text()
 
     assert SALES_DESK_PERMISSION == "admin:sales"
     assert SALES_WRITE_PERMISSION == "admin:sales:write"
     assert SALES_MESSAGE_PERMISSION == "admin:sales:message"
-    assert 'callback_data="admin:sales"' in admin
+    for permissions, expected in (({SALES_DESK_PERMISSION}, True), ({SALES_WRITE_PERMISSION}, False)):
+        menu = kb_staff_menu({"marketing"}, allowed_perms=permissions)
+        callbacks = {btn.callback_data for row in menu.inline_keyboard for btn in row}
+        assert (SALES_DESK_PERMISSION in callbacks) is expected
     assert "SALES_WRITE_PERMISSION in ctx.allowed_perms" in surface
     assert "SALES_MESSAGE_PERMISSION in ctx.allowed_perms" in surface
     assert "ctx.allowed_perms is not None" in surface

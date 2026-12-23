@@ -448,6 +448,19 @@ def test_demo_queue_status_tracks_lock_and_legacy_success_without_false_failure(
     with db() as conn:
         conn.execute("UPDATE jobs SET payload=? WHERE id=?", ("{}", job.id))
     assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
+    # Damaged historical queue rows cannot crash the listener menu or
+    # invent a time/provider. Exercise actual persisted SQLite metadata.
+    for payload in ("not-json", "[]", '{"kind":[]}', '{"kind":"work","platform":{}}'):
+        with db() as conn:
+            conn.execute("UPDATE jobs SET payload=? WHERE id=?", (payload, job.id))
+        assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
+    with db() as conn:
+        conn.execute("UPDATE jobs SET payload=?,job_key=? WHERE id=?",
+                     ('{"kind":"work"}', f"j:demo_send:{uid}:999999999999999999999:invalid", job.id))
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
+    with db() as conn:
+        conn.execute("UPDATE jobs SET run_at_utc=? WHERE id=?", ("bad-date", job.id))
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
     monkeypatch.setattr("services.demo_scheduling.latest_demo_job_status", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("fixture")))
     assert "Не удалось проверить расписание" in describe_demo_schedule(uid, now_utc=now)[0]
 

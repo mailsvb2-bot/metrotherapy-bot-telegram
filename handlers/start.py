@@ -10,8 +10,9 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from handlers.menu import send_main_menu
-from keyboards.inline import kb_demo_kind, kb_main
+from keyboards.inline import kb_demo_kind, kb_main_async
 from services.acquisition_attribution import start_attribution_meta
+from services.growth_click_tracking import record_measured_start_safe
 from services.events import log_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.entrypoints import register_user_entry
@@ -87,14 +88,14 @@ def _log_safe(user_id: int | None, event: str, payload: dict | None = None) -> N
         log.debug("funnel event skipped", exc_info=True)
 
 
-def _register_user_entry_safe(message: Message, payload: str) -> None:
+def _register_user_entry_safe(message: Message, payload: str) -> int | None:
     user = _message_user(message)
     if user is None:
         return
     user_id = user.id
     safe_extra = {"user_id": user_id, **_payload_log_meta(payload)}
     try:
-        register_user_entry(
+        registered = register_user_entry(
             user_id,
             platform="telegram",
             external_user_id=str(user_id),
@@ -103,10 +104,12 @@ def _register_user_entry_safe(message: Message, payload: str) -> None:
             first_name=user.first_name,
             start_payload=payload,
         )
+        return int(registered.user_id) if registered is not None else None
     except ValueError:
         log.exception("Bad start payload", extra=safe_extra)
     except (sqlite3.Error, RuntimeError, OSError, TypeError, AttributeError):
         log.exception("Failed to register start entry", extra=safe_extra)
+    return None
 
 
 def _claim_gift_safe(message: Message, token: str) -> str:
@@ -138,7 +141,7 @@ async def _open_main_menu_fail_open(message: Message, *, fallback_text: str = ST
         )
 
     try:
-        await message.answer(fallback_text, reply_markup=kb_main(user_id=_user_id(message)))
+        await message.answer(fallback_text, reply_markup=await kb_main_async(user_id=_user_id(message)))
     except TelegramAPIError:
         log.exception("Fallback /start answer failed", extra={"user_id": _user_id(message)})
         raise
@@ -171,7 +174,7 @@ async def start_cmd(message: Message):
     token = normalize_gift_token(payload)
     if is_gift_token(token):
         text = await asyncio.to_thread(_claim_gift_safe, message, token)
-        await message.answer(text, reply_markup=kb_main(user_id=_user_id(message)))
+        await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
         await _open_main_menu_fail_open(message)
         return
 
@@ -200,21 +203,25 @@ async def start_cmd(message: Message):
     # Distinguish outbound Telegram delay from optional registration/analytics
     # work; never put raw attribution tokens or user identifiers in perf logs.
     await _timed_start_stage("menu", _open_main_menu_fail_open(message))
-    await _timed_start_stage(
+    canonical_user_id = await _timed_start_stage(
         "entry_registration",
         asyncio.to_thread(_register_user_entry_safe, message, payload),
     )
-    await _timed_start_stage(
-        "funnel_log",
-        asyncio.to_thread(_log_safe, _user_id(message), "funnel_start_command", start_attribution_meta(payload)),
-    )
+    if payload.casefold().startswith("acq_"):
+        await _timed_start_stage("funnel_log", asyncio.to_thread(
+            record_measured_start_safe, canonical_user_id, platform="telegram", payload=payload))
+    else:
+        await _timed_start_stage(
+            "funnel_log",
+            asyncio.to_thread(_log_safe, canonical_user_id or _user_id(message), "funnel_start_command", start_attribution_meta(payload)),
+        )
 
 
 @router.message(lambda message: is_gift_token(normalize_gift_token(getattr(message, "text", ""))))
 async def claim_gift_text(message: Message):
     token = normalize_gift_token(message.text or "")
     text = await asyncio.to_thread(_claim_gift_safe, message, token)
-    await message.answer(text, reply_markup=kb_main(user_id=_user_id(message)))
+    await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
 
 
 @router.message(F.text.casefold().in_({"start", "/start", "старт", "начать", "начать заново", "меню", "menu"}))
@@ -263,7 +270,7 @@ async def progress_cmd(message: Message):
 @router.message(Command("help"))
 async def help_cmd(message: Message):
     await asyncio.to_thread(_log_safe, _user_id(message), "funnel_help_command", {})
-    await message.answer(HELP_TEXT, reply_markup=kb_main(user_id=_user_id(message)))
+    await message.answer(HELP_TEXT, reply_markup=await kb_main_async(user_id=_user_id(message)))
 
 
 @router.message(Command("site"))

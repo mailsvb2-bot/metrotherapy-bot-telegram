@@ -10,8 +10,10 @@ from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramBadRequest, TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from config.settings import settings
-from services.roles import ROLE_ADMIN, ROLE_SUPPORT, ROLE_MARKETING, user_roles
+from core.telegram_text import telegram_report_pages
+from services.admin import is_superadmin, staff_roles
+from services.admin_permissions import admin_callback_allowed
+from services.roles import ROLE_ADMIN, ROLE_SUPPORT, ROLE_MARKETING
 
 _ADMIN_SECTIONS: dict[str, str] = {
     "tariffs": "💳 Тарифы",
@@ -166,6 +168,20 @@ async def safe_edit(cb: CallbackQuery, text, reply_markup=None):
         logging.getLogger(__name__).exception("safe_edit fallback send failed")
 
 
+async def safe_edit_report(cb: CallbackQuery, text: str, reply_markup=None) -> None:
+    pages = telegram_report_pages(text)
+    message = _callback_message(cb)
+    if not pages or message is None:
+        return
+    await safe_edit(cb, pages[0], reply_markup=reply_markup)
+    for page in pages[1:]:
+        try:
+            await message.answer(page, parse_mode=None)
+        except (TelegramAPIError, asyncio.TimeoutError):
+            logging.getLogger(__name__).exception("Technical report continuation failed")
+            break
+
+
 async def safe_edit_admin(
     cb: CallbackQuery,
     state,
@@ -204,7 +220,7 @@ async def safe_edit_admin(
 
     view_text = text if isinstance(text, str) else str(text)
     view_kb = _kb_serialize(kb if isinstance(kb, InlineKeyboardMarkup) else None)
-    cur_view = {"text": view_text, "kb": view_kb}
+    cur_view = {"text": view_text, "kb": view_kb, "callback": "admin:menu" if reset_stack else cb.data}
     await state.update_data({_ADMIN_NAV_STACK_KEY: stack, _ADMIN_NAV_CURRENT_KEY: cur_view})
 
     message = _callback_message(cb)
@@ -226,7 +242,7 @@ async def safe_edit_admin(
         logging.getLogger(__name__).exception("safe_edit_admin fallback send failed")
 
 
-async def admin_nav_back(cb: CallbackQuery, state) -> bool:
+async def admin_nav_back(cb: CallbackQuery, state, ctx: AdminCtx) -> bool:
     """Handle admin:back navigation."""
     if (cb.data or "") != "admin:back":
         return False
@@ -243,8 +259,37 @@ async def admin_nav_back(cb: CallbackQuery, state) -> bool:
         return False
 
     prev = stack.pop()
+    route = prev.get("callback") if isinstance(prev, dict) else None
+
+    def allowed(callback: str) -> bool:
+        return admin_callback_allowed(
+            callback_data=callback,
+            roles=ctx.roles,
+            is_superadmin=ctx.is_superadmin,
+            allowed_perms=ctx.allowed_perms,
+        )
+
+    # Do not restore legacy snapshots without a trusted screen identifier.
+    # The home screen is always regenerated from current rights.
+    if not isinstance(route, str) or not route.startswith("admin:") or route in {
+        "admin:menu", "admin:back",
+    } or not allowed(route):
+        await safe_edit_admin(
+            cb, state, "🛠 Админ-панель\n\nВыберите доступный раздел:",
+            reply_markup=ctx.staff_kb, push=False, reset_stack=True,
+        )
+        return True
+
     text = str(prev.get("text", ""))
     kb = _kb_deserialize(prev.get("kb"))
+    if kb is not None:
+        rows = [
+            [button for button in row
+             if not (button.callback_data or "").startswith("admin:")
+             or allowed(button.callback_data or "")]
+            for row in kb.inline_keyboard
+        ]
+        kb.inline_keyboard = [row for row in rows if row]
 
     await state.update_data({_ADMIN_NAV_STACK_KEY: stack, _ADMIN_NAV_CURRENT_KEY: prev})
 
@@ -266,14 +311,10 @@ class AdminCtx:
     allowed_perms: set[str] | None
 
 
-def is_superadmin(uid: int) -> bool:
-    return uid in settings.admin_id_list
-
-
 def get_staff_roles(uid: int) -> set[str]:
     if is_superadmin(uid):
         return {ROLE_ADMIN, ROLE_SUPPORT, ROLE_MARKETING}
-    return set(user_roles(uid) or set())
+    return staff_roles(uid)
 
 
 def fmt_sec(x: int | None) -> str:

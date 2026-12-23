@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import os
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,10 +27,10 @@ from services.db.runtime import CONFIG, redacted_db_target
 from services.db.schema.readiness import required_readiness_tables, schema_readiness
 from services.growth_click_tracking import (
     build_click_redirect_target,
+    entry_payload_without_measurement,
+    has_registered_ad_payload,
     build_platform_redirect_target,
-    record_choice_landing,
-    record_click_redirect,
-    record_messenger_choice,
+    issue_measurement_ticket,
     render_messenger_choice_html,
 )
 from services.messenger.preflight import check_all_preflights
@@ -424,65 +425,60 @@ async def _ready(request: web.Request) -> web.Response:
     return _probe_response(request, payload, status)
 
 
-def _growth_request_meta(request: web.Request) -> dict[str, str]:
-    return {
-        'user_agent': request.headers.get('User-Agent', ''),
-        'referer': request.headers.get('Referer', ''),
-    }
-
-
-async def _record_growth_best_effort(func: Any, *args: Any, **kwargs: Any) -> None:
-    try:
-        await asyncio.to_thread(func, *args, **kwargs)
-    except (RuntimeError, OSError, TypeError, ValueError):
-        log.debug('growth click tracking skipped', exc_info=True)
+def _growth_redirect_headers() -> dict[str, str]:
+    return {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff"}
 
 
 async def growth_click_redirect(request: web.Request) -> web.Response:
-    payload = str(request.match_info.get('payload') or '')
-    target = build_click_redirect_target(payload)
-    if str(getattr(request, 'method', 'GET') or 'GET').upper() != 'HEAD':
-        await _record_growth_best_effort(
-            record_click_redirect,
-            payload,
-            request_meta=_growth_request_meta(request),
-        )
-    return web.HTTPFound(target)
+    payload = entry_payload_without_measurement(request.match_info.get("payload"))
+    raise web.HTTPFound(build_click_redirect_target(payload), headers=_growth_redirect_headers())
 
 
 async def growth_choice_landing(request: web.Request) -> web.Response:
-    payload = str(request.match_info.get('payload') or '')
-    if str(getattr(request, 'method', 'GET') or 'GET').upper() != 'HEAD':
-        await _record_growth_best_effort(
-            record_choice_landing,
-            payload,
-            request_meta=_growth_request_meta(request),
-        )
+    from services.admin_ad_links import growth_measurement_origin
+
+    payload = str(request.match_info.get("payload") or "")
+    measure = bool(growth_measurement_origin()) and await asyncio.to_thread(has_registered_ad_payload, payload)
     return web.Response(
-        text=render_messenger_choice_html(payload),
-        content_type='text/html',
-        headers={
-            'Cache-Control': 'no-store',
-            'Referrer-Policy': 'no-referrer',
-            'X-Content-Type-Options': 'nosniff',
-        },
+        text=render_messenger_choice_html(payload, allow_measurement=measure),
+        content_type="text/html",
+        headers={**_growth_redirect_headers(), "Content-Security-Policy": "frame-ancestors 'none'; form-action 'self'"},
     )
 
 
 async def growth_platform_redirect(request: web.Request) -> web.Response:
-    payload = str(request.match_info.get('payload') or '')
-    platform = str(request.match_info.get('platform') or '').strip().lower()
-    target = build_platform_redirect_target(payload, platform)
+    from services.admin_ad_links import growth_measurement_origin
+
+    payload = str(request.match_info.get("payload") or "")
+    platform = str(request.match_info.get("platform") or "").strip().lower()
+    target = build_platform_redirect_target(entry_payload_without_measurement(payload), platform)
     if not target:
-        raise web.HTTPNotFound(text='messenger unavailable')
-    if str(getattr(request, 'method', 'GET') or 'GET').upper() != 'HEAD':
-        await _record_growth_best_effort(
-            record_messenger_choice,
-            payload,
-            platform=platform,
-            request_meta=_growth_request_meta(request),
-        )
-    return web.HTTPFound(target)
+        raise web.HTTPNotFound(text="messenger unavailable")
+    if request.method != "POST":
+        raise web.HTTPFound(target, headers=_growth_redirect_headers())
+
+    origin = growth_measurement_origin()
+    if (not origin or request.headers.get("Origin") != origin
+            or request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+        raise web.HTTPForbidden(text="measurement origin not allowed", headers=_growth_redirect_headers())
+    if (request.content_type != "application/x-www-form-urlencoded" or request.content_length != 17
+            or await request.read() != b"measurement=allow"):
+        raise web.HTTPBadRequest(text="explicit measurement choice required", headers=_growth_redirect_headers())
+    if not await asyncio.to_thread(has_registered_ad_payload, payload):
+        raise web.HTTPSeeOther(target, headers=_growth_redirect_headers())
+
+    # A reusable public ad identifier is not proof of a visitor's consent.
+    # Issue a short-lived first-party capability only after the explicit POST.
+    try:
+        ticket = await asyncio.to_thread(issue_measurement_ticket, payload, platform=platform)
+    except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
+        ticket = ""
+    if ticket:
+        tracked = build_platform_redirect_target(ticket, platform)
+        if tracked:
+            raise web.HTTPSeeOther(tracked, headers=_growth_redirect_headers())
+    raise web.HTTPSeeOther(target, headers=_growth_redirect_headers())
 
 
 # Backward-compatible private aliases for existing internal callers/tests.

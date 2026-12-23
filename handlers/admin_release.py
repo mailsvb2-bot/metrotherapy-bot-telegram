@@ -1,24 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 
 from aiogram import Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
 
-from services.admin import is_platform_admin
+from core.telegram_text import telegram_report_pages
+from handlers.admin_inline_common import AdminCtx, safe_edit_report
+
+from services.admin_permissions import admin_callback_allowed
 from services.release_contract_report import format_runtime_contract_report
 from services.release_control_report import format_release_control_report
 
 router = Router()
-_MAX_MESSAGE_CHARS = 3900
-
-
-def _message_user_id(message: Message) -> int | None:
-    user = message.from_user
-    return user.id if user is not None else None
+_REPORT_ERRORS = (sqlite3.Error, RuntimeError, ValueError)
 
 
 async def _answer(message: Message, text: str) -> None:
@@ -28,42 +28,38 @@ async def _answer(message: Message, text: str) -> None:
         logging.getLogger(__name__).exception("admin release: failed to send message")
 
 
-async def _answer_chunks(message: Message, text: str) -> None:
-    if len(text) <= _MAX_MESSAGE_CHARS:
-        await _answer(message, text)
-        return
-    chunk: list[str] = []
-    size = 0
-    for line in text.splitlines():
-        line_size = len(line) + 1
-        if chunk and size + line_size > _MAX_MESSAGE_CHARS:
-            await _answer(message, "\n".join(chunk))
-            chunk = []
-            size = 0
-        chunk.append(line)
-        size += line_size
-    if chunk:
-        await _answer(message, "\n".join(chunk))
+def _format_release_report() -> str:
+    return format_release_control_report(limit=25) + "\n\n" + format_runtime_contract_report()
+
+
+async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
+    try:
+        text = await asyncio.to_thread(_format_release_report)
+    except _REPORT_ERRORS:
+        log.exception("admin release: report unavailable")
+        text = "🛑 Release/control отчёт недоступен."
+    await safe_edit_report(cb, text, reply_markup=ctx.staff_kb)
+    return True
 
 
 @router.message(Command("release", "release_gate"))
 async def release_control_cmd(message: Message) -> None:
-    user_id = _message_user_id(message)
-    if not is_platform_admin(user_id):
+    from handlers.admin_inline import _admin_ctx_from_message
+
+    ctx = await _admin_ctx_from_message(message)
+    if ctx is None or not admin_callback_allowed(
+        callback_data="admin:release:gate",
+        roles=ctx.roles,
+        is_superadmin=ctx.is_superadmin,
+        allowed_perms=ctx.allowed_perms,
+    ):
         await _answer(message, "Недоступно.")
         return
     try:
-        report = format_release_control_report(limit=25) + "\n\n" + format_runtime_contract_report()
-    except sqlite3.Error:
-        logging.getLogger(__name__).exception("admin release: database error")
-        await _answer(message, "🛑 Release/control отчёт недоступен: ошибка БД.")
+        report = await asyncio.to_thread(_format_release_report)
+    except _REPORT_ERRORS:
+        logging.getLogger(__name__).exception("admin release: report unavailable")
+        await _answer(message, "🛑 Release/control отчёт недоступен.")
         return
-    except RuntimeError:
-        logging.getLogger(__name__).exception("admin release: runtime error")
-        await _answer(message, "🛑 Release/control отчёт недоступен: runtime error.")
-        return
-    except ValueError:
-        logging.getLogger(__name__).exception("admin release: value error")
-        await _answer(message, "🛑 Release/control отчёт недоступен: value error.")
-        return
-    await _answer_chunks(message, report)
+    for page in telegram_report_pages(report):
+        await _answer(message, page)

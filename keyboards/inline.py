@@ -1,8 +1,10 @@
+import asyncio
 from functools import lru_cache
-from config.settings import ADMIN_IDS
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from services.roles import ROLE_ADMIN, ROLE_SUPPORT, ROLE_MARKETING
 from core.callbacks import ADMIN_TARIFFS
+from services.admin import is_staff
+from services.admin_permissions import SALES_DESK_PERMISSION, VISUAL_CREATIVE_PERMISSION, admin_callback_allowed
 
 
 def kb_menu_only() -> InlineKeyboardMarkup:
@@ -16,7 +18,6 @@ def _kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@lru_cache()
 def kb_main(user_id: int | None = None):
     rows = [
         [
@@ -36,11 +37,14 @@ def kb_main(user_id: int | None = None):
             InlineKeyboardButton(text="🌤 Погода", callback_data="weather:show"),
         ],
     ]
-    is_admin = bool(user_id) and (int(user_id) in set(ADMIN_IDS))
-    if is_admin:
+    if is_staff(user_id):
         rows.append([InlineKeyboardButton(text="🛠 Панель", callback_data="admin:menu")])
 
     return _kb(rows)
+
+
+async def kb_main_async(user_id: int | None = None) -> InlineKeyboardMarkup:
+    return await asyncio.to_thread(kb_main, user_id)
 
 
 @lru_cache()
@@ -60,13 +64,6 @@ def kb_staff_menu(
 
     rows = []
 
-    def _allow(perm: str) -> bool:
-        if is_superadmin:
-            return True
-        if allowed_perms is None:
-            return True
-        return perm in allowed_perms
-
     if ROLE_SUPPORT in roles or ROLE_ADMIN in roles or is_superadmin:
         rows += [
             [InlineKeyboardButton(text="📊 Демо (кратко)", callback_data="admin:demo:brief")],
@@ -78,12 +75,12 @@ def kb_staff_menu(
             [InlineKeyboardButton(text="⚠️ Проверить оплаты", callback_data="admin:payment:problems")],
         ]
 
-    if allowed_perms is not None and not is_superadmin:
-        rows = [r for r in rows if _allow(r[0].callback_data)]  # type: ignore[attr-defined]
-
     if ROLE_MARKETING in roles or ROLE_ADMIN in roles or is_superadmin:
         rows += [
             [InlineKeyboardButton(text="🤖 Growth Autopilot", callback_data="admin:growth:autopilot")],
+            [InlineKeyboardButton(text="📣 Управление рекламой", callback_data="admin:growth:autopilot:campaigns")],
+            [InlineKeyboardButton(text="🧑‍💼 Sales Desk", callback_data=SALES_DESK_PERMISSION)],
+            [InlineKeyboardButton(text="🎨 Visual Creative Engine", callback_data=VISUAL_CREATIVE_PERMISSION)],
             [InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")],
             [InlineKeyboardButton(text="📉 Путь до оплаты", callback_data="admin:funnel")],
             [InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")],
@@ -93,9 +90,6 @@ def kb_staff_menu(
             [InlineKeyboardButton(text="✍️ Подготовить тексты", callback_data="admin:copy:menu")],
             [InlineKeyboardButton(text="💡 Подсказка по ценам", callback_data="admin:ai:prices")],
         ]
-
-    if allowed_perms is not None and not is_superadmin:
-        rows = [r for r in rows if _allow(r[0].callback_data)]  # type: ignore[attr-defined]
 
     if ROLE_ADMIN in roles or is_superadmin:
         rows += [
@@ -112,9 +106,15 @@ def kb_staff_menu(
             rows.append([InlineKeyboardButton(text="👥 Роли команды", callback_data="admin:roles:menu")])
             rows.append([InlineKeyboardButton(text="🔐 Доступы админов", callback_data="admin:perms")])
 
-    if allowed_perms is not None and not is_superadmin:
-        rows = [r for r in rows if _allow(r[0].callback_data)]  # type: ignore[attr-defined]
-
+    rows = [
+        row for row in rows
+        if admin_callback_allowed(
+            callback_data=row[0].callback_data or "",
+            roles=roles,
+            is_superadmin=is_superadmin,
+            allowed_perms=allowed_perms,
+        )
+    ]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:main")])
     return _kb(rows)
 

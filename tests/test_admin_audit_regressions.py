@@ -7,7 +7,7 @@ import pytest
 
 from handlers import admin as admin_handler
 from handlers import admin_inline
-from handlers import menu as menu_handler
+from keyboards import inline
 
 
 @pytest.mark.asyncio
@@ -86,22 +86,25 @@ async def test_admin_grant_success_is_verified_before_confirmation(monkeypatch: 
     state.clear.assert_awaited_once()
 
 
-def test_delegated_staff_gets_panel_button_without_mutating_cached_menu(monkeypatch: pytest.MonkeyPatch) -> None:
-    base = SimpleNamespace(
-        inline_keyboard=[[SimpleNamespace(callback_data="demo", text="demo")]]
-    )
-    monkeypatch.setattr(menu_handler, "kb_main", lambda user_id: base)
-    monkeypatch.setattr(menu_handler, "is_staff", lambda user_id: True)
+def test_main_menu_uses_current_staff_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services import admin
 
-    result = menu_handler._main_menu_keyboard(42)
+    roles = set()
+    monkeypatch.setattr(admin, "is_superadmin", lambda _uid: False)
+    monkeypatch.setattr(admin, "_roles_for", lambda _uid: roles)
 
-    assert result is not base
-    assert any(
-        getattr(button, "callback_data", None) == "admin:menu"
-        for row in result.inline_keyboard
-        for button in row
-    )
-    assert len(base.inline_keyboard) == 1
+    def has_panel(keyboard):
+        return any(button.callback_data == "admin:menu"
+                   for row in keyboard.inline_keyboard for button in row)
+
+    assert not has_panel(inline.kb_main(42))
+    roles.add("analyst")
+    granted = inline.kb_main(42)
+    assert has_panel(granted)
+    assert not has_panel(inline.kb_main(None))
+    roles.clear()
+    assert not has_panel(inline.kb_main(42))
+    assert has_panel(granted)
 
 
 @pytest.mark.asyncio

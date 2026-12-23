@@ -3,12 +3,25 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from services.payments import yookassa_checkout
+
+
+def _mock_package_confirmation(payload: dict[str, Any]) -> Response:
+    metadata = payload["metadata"]
+    return Response(json.dumps({
+        # Independent checkouts have independent provider IDs even with a
+        # shared test database. Replaying a checkout keeps its original ID.
+        "id": f"test-provider-payment-{metadata['intent_id']}",
+        "metadata": metadata,
+        "amount": payload["amount"],
+        "confirmation": {"confirmation_url": "https://pay.example/ok"},
+    }))
 
 
 def clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,7 +175,8 @@ def test_checkout_credentials_success_and_metadata(monkeypatch: pytest.MonkeyPat
 
     def urlopen(request: Any, timeout: int) -> Response:
         captured.append((request, timeout))
-        return Response('{"confirmation":{"confirmation_url":"https://pay.example/ok"}}')
+        payload = json.loads(request.data)
+        return _mock_package_confirmation(payload)
 
     monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
     assert yookassa_checkout.create_yookassa_confirmation_url(
@@ -269,3 +283,26 @@ def test_checkout_invalid_gift_legacy_and_provider_failures(monkeypatch: pytest.
     )
     with pytest.raises(yookassa_checkout.YooKassaCheckoutError, match="confirmation_url"):
         yookassa_checkout.create_yookassa_confirmation_url(source="telegram", external_user_id="1")
+
+def test_yookassa_keeps_the_accepted_price_for_payment_and_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("YOOKASSA_SHOP_ID", "test-shop")
+    monkeypatch.setenv("YOOKASSA_SECRET_KEY", "test-secret")
+    original = yookassa_checkout.package_by_id("practice_start_7")
+    monkeypatch.setattr(yookassa_checkout, "package_by_id", lambda _: replace(original, price_rub=original.price_rub + 500))
+    captured = []
+    def urlopen(request: Any, timeout: int) -> Response:
+        payload = json.loads(request.data)
+        captured.append(payload)
+        return _mock_package_confirmation(payload)
+    monkeypatch.setattr(yookassa_checkout.urllib.request, "urlopen", urlopen)
+    assert yookassa_checkout.create_yookassa_confirmation_url(
+        source="vk", external_user_id="123", kind="tokens", package_id=original.package_id, quoted_package=original,
+    ) == "https://pay.example/ok"
+    assert captured[0]["amount"]["value"] == f"{original.price_rub}.00"
+    assert captured[0]["receipt"]["items"][0]["amount"]["value"] == captured[0]["amount"]["value"]
+    with pytest.raises(yookassa_checkout.YooKassaCheckoutError, match="quote package mismatch"):
+        yookassa_checkout.create_yookassa_confirmation_url(
+            source="vk", external_user_id="123", kind="tokens", package_id="practice_60", quoted_package=original,
+        )
+    assert len(captured) == 1

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import builtins
 import sqlite3
 from types import SimpleNamespace
@@ -145,7 +147,7 @@ async def test_open_main_menu_success_and_fallback(monkeypatch: pytest.MonkeyPat
         raise RuntimeError("menu failed")
 
     monkeypatch.setattr(start, "send_main_menu", menu_failure)
-    monkeypatch.setattr(start, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     fallback = FakeMessage(7)
     await start._open_main_menu_fail_open(fallback, fallback_text="fallback")
     assert fallback.answers == [("fallback", {"reply_markup": ("main", 7)})]
@@ -165,7 +167,7 @@ async def test_start_cmd_canonical_gift_token(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(start, "normalize_gift_token", lambda payload: payload.strip())
     monkeypatch.setattr(start, "is_gift_token", lambda token: token == "gift-token")
     monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: "claimed")
-    monkeypatch.setattr(start, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     opened: list[Any] = []
 
     async def open_menu(message: Any, **_kwargs: Any) -> None:
@@ -267,7 +269,7 @@ async def test_claim_gift_text_and_start_fallback(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(start.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(start, "normalize_gift_token", lambda text: text.strip())
     monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: "claimed text")
-    monkeypatch.setattr(start, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     message = FakeMessage(7, text=" gift-token ")
     await start.claim_gift_text(message)
     assert message.answers == [("claimed text", {"reply_markup": ("main", 7)})]
@@ -289,7 +291,7 @@ async def test_public_command_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[Any, ...]] = []
     monkeypatch.setattr(start, "_log_safe", lambda *args: events.append(args))
     monkeypatch.setattr(start, "kb_demo_kind", lambda: "demo-kb")
-    monkeypatch.setattr(start, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
 
     programs = FakeMessage(7)
     await start.programs_cmd(programs)

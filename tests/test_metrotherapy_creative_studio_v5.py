@@ -162,3 +162,72 @@ def test_variant_identity_binds_render_and_brand_spec():
     )[0]
     assert len({base.variant_id, changed_cta.variant_id, changed_format.variant_id, changed_brand.variant_id}) == 4
     assert base.experiment_id == changed_cta.experiment_id == changed_format.experiment_id == changed_brand.experiment_id
+
+
+def test_price_change_renders_a_new_pack_without_generating_a_new_visual(monkeypatch):
+    from dataclasses import replace
+    import services.practice_token_contract as catalog
+
+    package = catalog.package_by_id("practice_start_7")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.delenv("TELEGRAM_STARS_PRICE_PRACTICE_START_7", raising=False)
+    concept = "Тихий вечер. Пакет за [[price:practice_start_7:rub]] или [[price:practice_start_7:xtr]]"
+    old = studio.build_metrotherapy_studio_variants(concept)[0]
+    updated = replace(package, price_rub=3199, price_xtr=1900)
+    lookup = catalog.package_by_id
+    monkeypatch.setattr(catalog, "package_by_id", lambda code: updated if code == package.package_id else lookup(code))
+    from services import practice_price_copy
+    monkeypatch.setattr(practice_price_copy, "package_by_id", catalog.package_by_id)
+    new = studio.build_metrotherapy_studio_variants(concept)[0]
+    assert "2499 ₽ или 1500 XTR" in old.composition["body"]
+    assert "3199 ₽ или 1900 XTR" in new.composition["body"]
+    assert old.brief == new.brief and "3199" not in new.brief.prompt
+    assert old.generation_id == new.generation_id
+    assert old.variant_id != new.variant_id and old.experiment_id != new.experiment_id
+    generation_keys, render_keys = [], []
+    from types import SimpleNamespace
+    def submit(*_args, **kwargs):
+        generation_keys.append(kwargs["idempotency_key"])
+        return SimpleNamespace(status="succeeded", asset_ready=True)
+    def render(*_args, **kwargs):
+        render_keys.append(kwargs["idempotency_key"])
+        return None
+    monkeypatch.setattr(studio, "submit_visual", submit)
+    monkeypatch.setattr(studio, "render_visual_pack", render)
+    for variant in (old, new):
+        studio.submit_metrotherapy_studio_variant(variant, staff_user_id=101)
+    assert generation_keys[0] == generation_keys[1]
+    assert render_keys[0] != render_keys[1]
+
+
+def test_hidden_or_malformed_price_references_are_rejected_before_rendering():
+    for ref in ("[[price:practice_5:rub]]", "[[price:made_up:rub]]", "[[price:practice_start_7:usd]]",
+                "[[price:practice_start_7:rub"):
+        with pytest.raises(ValueError):
+            studio.build_metrotherapy_studio_variants("Тихий вечер " + ref)
+
+
+def test_funnel_copy_reads_current_package_price_without_rewriting_stored_template(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from services import funnel_copies, practice_price_copy, practice_token_contract
+
+    path = tmp_path / "copy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE funnel_copies (id INTEGER PRIMARY KEY, key TEXT, variant TEXT, text TEXT, created_by INTEGER, created_at TEXT, is_active INTEGER)")
+    @contextmanager
+    def connection():
+        with sqlite3.connect(path) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+    monkeypatch.setattr(funnel_copies, "db", connection)
+    template = "Стартовый пакет — [[price:practice_start_7:rub]]."
+    funnel_copies.upsert_copy("offer", "A", template, created_by=7)
+    package = practice_token_contract.package_by_id("practice_start_7")
+    assert funnel_copies.get_active_copy("offer", "A") == f"Стартовый пакет — {package.price_rub} ₽."
+    monkeypatch.setattr(practice_price_copy, "package_by_id", lambda _: replace(package, price_rub=3199))
+    assert funnel_copies.get_active_copy("offer", "A") == "Стартовый пакет — 3199 ₽."
+    assert funnel_copies.list_latest("offer")[0]["preview"] == template
+    funnel_copies.upsert_copy("offer", "A", "Устаревший пакет [[price:practice_5:wrong]].", created_by=7)
+    assert funnel_copies.get_active_copy("offer", "A") is None

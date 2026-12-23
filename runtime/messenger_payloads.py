@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from services.messenger.menu_contract import normalize_menu_command
@@ -302,7 +303,15 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     # Preserve bare 1/2 until the canonical flow chooses score vs demo menu.
     if text not in {"1", "2"}:
         text = normalise_messenger_text(text, allow_plain_score=_has_pending_score_context(safe_user_id))
+    # The VK 5.199 message schema supplies independent ref/ref_source
+    # fields. Do not replace the first real command (e.g. pay or demo) with
+    # attribution metadata; the ingress redeems it after identity resolution.
+    ref = str(message.get("ref") or "")
+    measurement_ref = ref if message.get("ref_source") == "metrotherapy" and (
+        ref == "acq_none" or re.fullmatch(r"acq_[A-Za-z0-9_-]{32}", ref)
+    ) else ""
     return {
+        **({"measurement_ref": measurement_ref} if measurement_ref else {}),
         "user_id": safe_user_id,
         "external_user_id": str(from_id),
         "username": None,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Iterator
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -141,7 +142,7 @@ class Pending:
 async def test_settings_input_timezone_quiet_and_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sc, "_to_thread", direct_to_thread)
     monkeypatch.setattr(sc, "kb_back_main", lambda: "back")
-    monkeypatch.setattr(sc, "kb_main", lambda **kwargs: kwargs)
+    monkeypatch.setattr(sc, "kb_main_async", AsyncMock(side_effect=lambda **kwargs: kwargs))
     monkeypatch.setattr(sc, "log_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(sc, "describe_delivery_preferences", lambda _uid: "prefs")
     monkeypatch.setattr(sc, "_prompt_after_time_set", lambda *_args: _async_none())

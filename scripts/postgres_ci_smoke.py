@@ -6,6 +6,7 @@ import os
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from typing import Any
@@ -28,7 +29,7 @@ from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
 from services.messenger import delivery_outbox
 from services.migrations.postgres_account_width_v1 import ACCOUNT_REFERENCES
-from services.payments.reconciliation import ReconciliationResult
+from services.payments.reconciliation import ReconciliationResult, record_yookassa_webhook
 from services.payments.retry_queue import (
     claim_due_payment_retries,
     enqueue_verified_payment_retry,
@@ -41,6 +42,9 @@ from services.payments.telegram_stars_refunds import (
     cancel_prepared_stars_refund,
     prepare_stars_refund,
     preview_stars_refund,
+)
+from services.payments.yookassa_quotes import (
+    QUOTE_VERSION, CheckoutQuote, bind_checkout_payment, reserve_checkout_quote,
 )
 from services.practice_token_contract import package_by_id, telegram_stars_price
 from services.practice_tokens import get_wallet, grant_tokens, grant_tokens_for_payment
@@ -568,6 +572,81 @@ def _exercise_concurrent_media_cache_rejection() -> None:
                 invalidate_media_token(platform, path, media_type="audio")
 
 
+def _exercise_yookassa_checkout_quote() -> None:
+    suffix = uuid.uuid4().hex
+    user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    package = package_by_id("practice_start_7")
+    # Deliberately differs from the old static catalog price.
+    quote = CheckoutQuote(suffix, user_id, package.package_id, (package.price_rub + 20) * 100, "RUB", "max", "")
+    bar = Barrier(2)
+
+    def reserve(candidate: CheckoutQuote) -> bool:
+        bar.wait(timeout=10)
+        return reserve_checkout_quote(candidate)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reserve, quote)
+        second = pool.submit(reserve, replace(quote, amount_minor=quote.amount_minor + 100))
+        won, other_won = first.result(timeout=15), second.result(timeout=15)
+    if won == other_won:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED checkout id reserved with incompatible prices")
+    if other_won:
+        quote = replace(quote, amount_minor=quote.amount_minor + 100)
+    provider_obj = {
+        "id": f"postgres-ci-yookassa-{suffix}",
+        "status": "succeeded",
+        "amount": {"currency": "RUB", "value": f"{quote.amount_minor // 100}.00"},
+        "metadata": {
+            "quote_version": QUOTE_VERSION, "intent_id": quote.intent_id, "kind": "tokens",
+            "user_id": str(user_id), "external_user_id": str(user_id),
+            "package_id": quote.package_id, "source": quote.source,
+        },
+    }
+    if not bind_checkout_payment(quote, provider_obj):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED checkout binding")
+    event = {"event": "payment.succeeded", "object": provider_obj}
+    if not all(record_yookassa_webhook(event).side_effects_done for _ in range(2)):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment did not reconcile")
+    if get_wallet(user_id).available_tokens != package.tokens:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED quoted payment not credited exactly once")
+    print("POSTGRES_CI_YOOKASSA_CHECKOUT_QUOTE_OK")
+
+
+def _exercise_direct_campaign_measurement() -> None:
+    from unittest.mock import patch
+    from services.admin_ad_links import direct_campaign_link
+    from services.growth_autopilot import _verified_acquisition_snapshot
+    from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+
+    account = f"ci-{uuid.uuid4().hex}"
+    campaign_id = 765
+    ready = Barrier(2)
+
+    def bind(_):
+        ready.wait(timeout=10)
+        return direct_campaign_link(account, campaign_id, create=True)
+
+    with patch.dict(os.environ, {"GROWTH_CLICK_BASE_URL": "https://metrotherapy.ru"}):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            links = list(pool.map(bind, range(2)))
+        link, duplicate = links
+        if not link or link != duplicate:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED duplicate Direct campaign binding")
+        foreign = direct_campaign_link(account+"-other", campaign_id, create=True)
+        if not foreign or foreign["payload"] == link["payload"]:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign Direct campaign binding")
+        ticket = issue_measurement_ticket(link["payload"], platform="vk")
+        user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+        if not ticket or not redeem_measurement_ticket(user_id, platform="vk", token=ticket):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED consented Direct entry")
+        if not issue_measurement_ticket(foreign["payload"], platform="vk"):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign receipt fixture")
+        cohort = _verified_acquisition_snapshot("all", link=link)
+        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["paid"]) != (1, 1, 0):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED exact Direct receipt cohort")
+    print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -581,6 +660,8 @@ def main() -> int:
     _exercise_shared_demo_session_and_status()
     _exercise_candidate_demo_claim_scope()
     _exercise_concurrent_media_cache_rejection()
+    _exercise_yookassa_checkout_quote()
+    _exercise_direct_campaign_measurement()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

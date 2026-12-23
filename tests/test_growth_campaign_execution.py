@@ -1,0 +1,2882 @@
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, Mock
+
+import pytest
+import requests
+
+from handlers import admin
+from handlers.admin_inline_common import AdminCtx
+from handlers.admin_reports import growth_autopilot
+from services import growth_apply_gateway as gateway
+from services import growth_apply_review as review
+from services import growth_yandex_campaigns as direct
+
+
+@pytest.fixture
+def test_provider(monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import contextmanager
+
+    from services.migrations.growth_apply_execution_v1 import apply as migrate_execution
+    from services.migrations.growth_apply_gateway_v3 import apply as migrate_requests
+    from services.migrations.growth_apply_review_confirmations_v4 import apply as migrate_review
+
+    path = tmp_path / "campaigns.db"
+
+    @contextmanager
+    def isolated_db():
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    with isolated_db() as conn:
+        migrate_requests(conn)
+        migrate_review(conn)
+        migrate_execution(conn)
+    monkeypatch.setattr(gateway, "db", isolated_db)
+    monkeypatch.setattr(review, "db", isolated_db)
+
+    state = {"Id": 765, "Type": "UNIFIED_CAMPAIGN", "Currency": "RUB", "State": "ON",
+             "Status": "ACCEPTED", "StatusPayment": "ALLOWED", "TimeZone": "Europe/Moscow",
+             "UnifiedCampaign": {"BiddingStrategy": {
+                 "Search": {"BiddingStrategyType": "HIGHEST_POSITION",
+                            "HighestPosition": {"WeeklySpendLimit": 500_000_000}},
+                 "Network": {"BiddingStrategyType": "SERVING_OFF"},
+             }, "PackageBiddingStrategy": None, "WeeklyBudgetRollover": 0}}
+    methods = []
+    for k, v in {
+        "GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
+        "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
+        "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
+        "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
+        "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr("services.admin.is_superadmin", lambda uid: uid == 3)
+    monkeypatch.setattr("services.admin.staff_roles", lambda uid: {"marketing"} if uid == 1 else set())
+    monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda uid, perm: uid == 1)
+    monkeypatch.setattr(review, "is_superadmin", lambda uid: uid == 2)
+
+    def simulate(url, *, json, **kwargs):
+        assert url == "https://api.direct.yandex.com/json/v501/campaigns"
+        assert not kwargs["allow_redirects"]
+        assert kwargs["headers"]["Client-Login"] == "test-agency"
+        method, params = json["method"], json["params"]
+        methods.append(method)
+        if method == "get":
+            assert params["SelectionCriteria"]["Ids"] == [765]
+            result = {"Campaigns": [dict(state)]}
+        else:
+            if method == "suspend":
+                state["State"] = "SUSPENDED"
+            elif method == "resume":
+                state["State"] = "ON"
+            elif method == "update":
+                state["UnifiedCampaign"].update(params["Campaigns"][0]["UnifiedCampaign"])
+            else:
+                pytest.fail(f"unexpected mutation {method}")
+            result = {f"{method.title()}Results": [{"Id": 765}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", simulate)
+    return state, methods
+
+
+def _approve(row):
+    prepare = review.prepare_review_confirmation(request_id=row["id"], decision="approve", admin_id=2)
+    return review.consume_review_confirmation(token=prepare["token"], admin_id=2)["request"]
+
+
+def test_same_message_is_deduplicated_but_later_intent_can_be_reviewed(test_provider):
+    _, calls = test_provider
+    def create(ref):
+        return gateway.create_campaign_change(action="campaign_pause", campaign_id=765,
+                                              actor=1, submission_id=ref)
+
+    assert create("50")["id"] == create("50")["id"]
+    assert create("50")["id"] != create("51")["id"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_command_review_preview_and_provider_proof_are_separate(test_provider, monkeypatch):
+    state, calls = test_provider
+    msg = SimpleNamespace(text="/ad_request pause 765", from_user=SimpleNamespace(id=1),
+                          message_id=5, chat=SimpleNamespace(type="private"), answer=AsyncMock())
+    await admin.ad_request_cmd(msg)
+    latest = gateway.apply_gateway_snapshot()["latest"][0]
+    assert latest["status"] == "pending_review"
+    assert calls == []
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert calls == []
+    assert _approve(latest)["status"] == "approved"
+    assert calls == []
+    preview = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert preview["campaign_id"] == 765 and preview["account"] == "test-agency"
+    assert calls == []
+    result = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert result == {"status": "verified", "state": "SUSPENDED", "campaign_id": 765, "changed": True}
+    assert state["State"] == "SUSPENDED"
+    assert calls == ["get", "suspend", "get"]
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    assert calls == ["get", "suspend", "get"]
+    assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+
+
+def test_resume_and_budget_check_absolute_bound_and_fresh_provider_state(test_provider):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    change = gateway.create_campaign_change(action="budget_change", campaign_id=765, actor=1,
+                                            previous_weekly_minor=50000, weekly_budget_minor=60000)
+    _approve(change)
+    assert gateway.execute_campaign_change(request_id=change["id"], actor=1)["status"] == "verified"
+    assert state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] == 600_000_000
+    resume = gateway.create_campaign_change(action="campaign_resume", campaign_id=765, actor=1,
+                                            previous_weekly_minor=60000, weekly_budget_minor=60000)
+    _approve(resume)
+    state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 900_000_000
+    assert gateway.execute_campaign_change(request_id=resume["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get", "update", "get", "get"]
+    assert state["State"] == "SUSPENDED"
+
+
+def test_revoking_action_or_kill_switch_during_read_prevents_write(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def change_permission(*args, **kwargs):
+        res = original(*args, **kwargs)
+        monkeypatch.setenv("GROWTH_APPLY_KILL_SWITCH", "true")
+        return res
+
+    monkeypatch.setattr(direct.requests, "post", change_permission)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get"]
+
+
+def test_unknown_response_blocks_repeating_same_campaign(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def lose_reply(*args, **kwargs):
+        res = original(*args, **kwargs)
+        if kwargs["json"]["method"] == "suspend":
+            raise requests.Timeout
+        return res
+
+    monkeypatch.setattr(direct.requests, "post", lose_reply)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    new = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=new["id"], actor=1)
+    assert calls == ["get", "suspend"]
+
+
+def test_dispatch_disabled_by_default_and_cannot_borrow_review_permission(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(PermissionError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=2)
+    monkeypatch.delenv("GROWTH_AD_EXECUTION_ENABLED")
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_rejects_confirmation_without_preview(monkeypatch):
+    cb = SimpleNamespace(message=Mock(), data="admin:growth:autopilot:apply:go:987:testtoken")
+    cb.message.chat.type = "private"
+    monkeypatch.setattr(growth_autopilot, "Message", Mock)
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    execute = Mock(side_effect=AssertionError("unexpected execution"))
+    monkeypatch.setattr(gateway, "execute_campaign_change", execute)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    await growth_autopilot.run(cb, SimpleNamespace(get_data=AsyncMock(return_value={})), ctx, None)
+    execute.assert_not_called()
+    assert "отсутствует" in answer.await_args.args[1]
+
+
+def test_provider_report_returns_real_contract_numbers_not_attribution_estimate(test_provider, monkeypatch):
+    from services.growth_autopilot import build_provider_campaign_report
+
+    _, calls = test_provider
+    original = direct.requests.post
+
+    def fake_report(url, **kwargs):
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        assert not kwargs["allow_redirects"]
+        params = kwargs["json"]["params"]
+        assert params["SelectionCriteria"]["Filter"][0]["Values"] == ["765"]
+        assert params["IncludeVAT"] == "YES"
+        assert params["IncludeSubscriptionDiscount"] == "YES" and "IncludeDiscount" not in params
+        calls.append("reports")
+        return SimpleNamespace(status_code=200,
+                               content=b"CampaignId\tImpressions\tClicks\tCost\n765\t42\t3\t12.34\n")
+
+    monkeypatch.setattr(direct.requests, "post", fake_report)
+    report = build_provider_campaign_report(campaign_id=765, staff_id=1)
+    assert "12.34 ₽" in report and "Клики: 3" in report and "есть принятые объявления" in report
+    assert calls == ["get", "reports"]
+
+
+def test_direct_report_separates_provider_cost_from_exact_consented_link(test_provider, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services import growth_autopilot as metrics
+    from services.admin_ad_links import direct_campaign_link
+    from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    link = direct_campaign_link("test-agency", 765, create=True)
+    foreign = direct_campaign_link("other-cabinet", 765, create=True)
+    assert link and foreign
+    for target, uid in [(link, 99870001), (foreign, 99870002)]:
+        token = issue_measurement_ticket(target["payload"], platform="vk")
+        assert redeem_measurement_ticket(uid, platform="vk", token=token)
+    monkeypatch.setattr(metrics, "_utc_now", lambda: datetime.now(timezone.utc)+timedelta(days=2))
+    original = direct.requests.post
+    href = link["tracking_url"]
+    requests_seen = []
+
+    def provider(url, **kwargs):
+        if url.endswith("/reports"):
+            return SimpleNamespace(status_code=200,
+                content=b"CampaignId\tImpressions\tClicks\tCost\n765\t42\t3\t12.34\n")
+        if url.endswith("/ads"):
+            assert kwargs["json"]["method"] == "get"
+            requests_seen.append("read_ad")
+            return SimpleNamespace(status_code=200, json=lambda: {"result":{"Ads":[{
+                "Id": 20, "CampaignId": 765, "Type": "RESPONSIVE_AD", "ResponsiveAd": {"Href": href}
+            }]}})
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    report = metrics.build_provider_campaign_report(staff_id=1,campaign_id=765)
+    assert "12.34 ₽" in report and "Клики: 3" in report
+    assert "Выбрали канал: 1; вошли в бот: 1" in report
+    assert "не все клики Директа" in report and "данные не передаются Директу" in report
+    assert link["payload"] not in report and foreign["payload"] not in report
+    href = foreign["tracking_url"]
+    stale = metrics.build_provider_campaign_report(staff_id=1,campaign_id=765)
+    assert "Учёт переходов по ссылке этой кампании не подтверждён" in stale
+    assert "Выбрали канал:" not in stale
+    assert requests_seen == ["read_ad", "read_ad"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days,begin,empty", [("1", "2026-12-19", False), ("30", "2026-11-20", True)])
+async def test_ad_results_command_uses_closed_moscow_dates_and_distinguishes_empty_reports(
+    test_provider, monkeypatch, days, begin, empty,
+):
+    from datetime import UTC, datetime
+
+    from handlers.admin import ad_results_cmd
+    from services import growth_autopilot as service
+
+    _, calls = test_provider
+    original = direct.requests.post
+    monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
+
+    def reply(url, **kwargs):
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        criteria = kwargs["json"]["params"]["SelectionCriteria"]
+        assert (criteria["DateFrom"], criteria["DateTo"]) == (begin, "2026-12-19")
+        calls.append("reports")
+        header = b"CampaignId\tImpressions\tClicks\tCost\n"
+        return SimpleNamespace(status_code=200, content=header if empty else header + b"765\t0\t0\t0.00\n")
+
+    monkeypatch.setattr(direct.requests, "post", reply)
+    message = SimpleNamespace(
+        text=f"/ad_results 765 {days}", from_user=SimpleNamespace(id=1),
+        chat=SimpleNamespace(type="private"), answer=AsyncMock(),
+    )
+    await ad_results_cmd(message)
+    shown = message.answer.await_args.args[0]
+    assert ("не подтверждены" in shown) is empty
+    assert ("0.00 ₽" in shown) is not empty
+    assert calls == ["get", "reports"]
+
+
+@pytest.mark.asyncio
+async def test_ad_results_rejects_bad_period_without_provider_call(test_provider):
+    from handlers.admin import ad_results_cmd
+
+    _, calls = test_provider
+    message = SimpleNamespace(
+        text="/ad_results 765 100", from_user=SimpleNamespace(id=1),
+        chat=SimpleNamespace(type="private"), answer=AsyncMock(),
+    )
+    await ad_results_cmd(message)
+    assert "1|7|30" in message.answer.await_args.args[0]
+    assert calls == []
+
+
+@pytest.mark.parametrize("data", [
+    b"CampaignId\tImpressions\tClicks\tCost\n766\t1\t1\t0.00\n",
+    b"CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t--\n",
+])
+def test_provider_report_rejects_foreign_or_missing_cost(test_provider, monkeypatch, data):
+    from services.growth_autopilot import build_provider_campaign_report
+
+    original = direct.requests.post
+    monkeypatch.setattr(direct.requests, "post", lambda url, **kwargs:
+                        SimpleNamespace(status_code=200, content=data)
+                        if url.endswith("/reports") else original(url, **kwargs))
+    with pytest.raises(direct.CampaignUnconfirmed):
+        build_provider_campaign_report(campaign_id=765, staff_id=1)
+
+
+def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, monkeypatch):
+    from datetime import date, timedelta
+
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    create = gateway.create_campaign_change(
+        action="campaign_create", campaign_id=0, actor=1, weekly_budget_minor=50000,
+        draft_name="Тестовый черновик", start_date=(date.today() + timedelta(days=2)).isoformat(),
+    )
+    _approve(create)
+    assert calls == []
+
+    def fixture(url, *, json, **_kwargs):
+        assert url.endswith("/campaigns")
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            item, = json["params"]["Campaigns"]
+            assert set(item) == {"Name", "StartDate", "TimeZone", "UnifiedCampaign"}
+            state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
+                         Status="DRAFT", StartDate=item["StartDate"], TimeZone=item["TimeZone"],
+                         UnifiedCampaign={**item["UnifiedCampaign"],
+                                                          "WeeklyBudgetRollover": None})
+            result = {"AddResults": [{"Id": 999}]}
+        else:
+            assert method == "get"
+            assert json["params"]["SelectionCriteria"]["Ids"] == [999]
+            result = {"Campaigns": [state]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    result = gateway.execute_campaign_change(request_id=create["id"], actor=1)
+    assert result["status"] == "verified" and result["draft"] and result["campaign_id"] == 999
+    assert calls == ["add", "get"]
+    with pytest.raises(ValueError):
+        gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+
+
+@pytest.mark.parametrize("drift", [
+    None, "second_ad", "headline", "region", "bid", "image", "video", "missing_video_field", "landing", "retargeting", "keyword_inventory",
+    "empty_copy", "invalid_bid", "foreign_ad_type", "invalid_image", "campaign_state", "legacy_approval",
+])
+def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_provider, monkeypatch, drift):
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    state.update(State="OFF", Status="DRAFT")
+    campaign_call = direct.requests.post
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    inventory = [ad]
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+
+    def fixture(url, *, json, **kwargs):
+        if url.endswith("/campaigns"):
+            return campaign_call(url, json=json, **kwargs)
+        if url.endswith("/keywords"):
+            assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"AdGroupIds": [25]}
+            calls.append("get keywords")
+            result = {"Keywords": [phrase] * (2 if drift == "keyword_inventory" and "change" in calls else 1)}
+        elif url.endswith("/adgroups"):
+            assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"CampaignIds": [765]}
+            calls.append("get groups")
+            result = {"AdGroups": [group]}
+        elif json["method"] == "get":
+            assert url.endswith("/ads")
+            assert json["params"]["SelectionCriteria"] == {"CampaignIds": [765]}
+            calls.append("get ads")
+            result = {"Ads": inventory}
+        else:
+            assert url.endswith("/ads")
+            assert json == {"method": "moderate", "params": {"SelectionCriteria": {"Ids": [27]}}}
+            calls.append("moderate")
+            ad["Status"] = "MODERATION"
+            result = {"ModerateResults": [{"Id": 27}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    first = _approve(gateway.create_campaign_change(
+        action="campaign_launch", campaign_id=765, actor=1, ad_id=27,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    preview = gateway.preview_campaign_execution(request_id=first["id"], actor=1)
+    assert preview["ad_draft"]["ad_title"] == "Метротерапия" and preview["ad_draft"]["bid_minor"] == 2500
+    preflight = ["get", "get ads", "get groups", "get keywords"]
+    assert calls == preflight, "submitting or approving the review must never write to Direct"
+
+    calls.append("change")
+    if drift == "second_ad":
+        inventory.append({"Id": 28, "CampaignId": 765, "Status": "DRAFT"})
+    elif drift == "headline":
+        copy["Titles"] = [{"Title": "Другой текст"}]
+    elif drift == "image":
+        copy["AdImages"] = {"Items": [{"ImageHash": "another-image"}]}
+    elif drift == "video":
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 312}]}
+    elif drift == "missing_video_field":
+        del copy["VideoExtensions"]
+    elif drift == "region":
+        group["RegionIds"] = [5]
+    elif drift == "bid":
+        phrase["Bid"] = 20_000_000
+    elif drift == "landing":
+        copy["Href"] = "https://metrotherapy.ru/different"
+    elif drift == "retargeting":
+        group["UnifiedAdGroup"]["OfferRetargeting"] = "YES"
+    elif drift == "empty_copy":
+        copy["Texts"] = []
+    elif drift == "invalid_bid":
+        phrase["Bid"] = 20_000_001
+    elif drift == "foreign_ad_type":
+        ad["Type"] = "TEXT_AD"
+    elif drift == "invalid_image":
+        copy["AdImages"] = {"Items": [{"ImageHash": "not valid!"}]}
+    elif drift == "campaign_state":
+        state["Status"] = "ACCEPTED"
+    elif drift == "legacy_approval":
+        import json
+        with gateway.db() as conn:
+            payload = json.loads(first["payload_json"])
+            del payload["moderation_review"]
+            conn.execute("UPDATE growth_apply_requests SET payload_json=? WHERE id=?", (json.dumps(payload), first["id"]))
+        with pytest.raises(direct.CampaignBlocked, match="Старая заявка"):
+            gateway.execute_campaign_change(request_id=first["id"], actor=1)
+        assert calls == [*preflight, "change"]
+        return
+    result = gateway.execute_campaign_change(request_id=first["id"], actor=1)
+    if drift is not None:
+        assert result["status"] == "blocked" and "moderate" not in calls
+    else:
+        assert result == {"status": "verified", "campaign_id": 765, "ad_id": 27,
+                          "moderation": "MODERATION", "changed": True}
+        assert calls == [*preflight, "change", *preflight, "moderate", "get ads"]
+
+
+def test_resume_blocks_rollover_and_legacy_budget_approval(test_provider):
+    import json
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    row = _approve(gateway.create_campaign_change(action="campaign_resume", campaign_id=765, actor=1,
+                                                previous_weekly_minor=50000, weekly_budget_minor=50000))
+    with gateway.db() as conn:
+        payload = json.loads(row["payload_json"])
+        payload["intent"] = "direct_campaign_v1"
+        conn.execute("UPDATE growth_apply_requests SET payload_json=? WHERE id=?", (json.dumps(payload), row["id"]))
+    with pytest.raises(direct.CampaignBlocked, match="Старая заявка"):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+    state["UnifiedCampaign"]["WeeklyBudgetRollover"] = 1000000
+    new = _approve(gateway.create_campaign_change(action="campaign_resume", campaign_id=765, actor=1,
+                                                previous_weekly_minor=50000, weekly_budget_minor=50000))
+    assert gateway.execute_campaign_change(request_id=new["id"], actor=1)["status"] == "blocked"
+    assert calls == ["get"]
+
+
+def test_review_or_provider_binding_changes_block_execution(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "can_review_growth_apply", lambda _uid: False)
+        with pytest.raises(direct.CampaignBlocked, match="согласование"):
+            gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "different-client")
+    with pytest.raises(direct.CampaignBlocked, match="кабинет изменился"):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+
+
+def test_http_ack_with_wrong_id_is_not_success(test_provider, monkeypatch):
+    _, calls = test_provider
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    original = direct.requests.post
+
+    def wrong_id(*args, **kwargs):
+        if kwargs["json"]["method"] == "suspend":
+            calls.append("wrong id")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"SuspendResults": [{"Id": 766}]}})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", wrong_id)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    assert calls == ["get", "wrong id"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_confirmation_cannot_write_from_old_message(monkeypatch):
+    action = "admin:growth:autopilot:apply:go:987:oldtoken"
+    message = Mock()
+    message.chat.type = "private"
+    message.message_id = 42
+    cb = SimpleNamespace(message=message, data=growth_autopilot._CAMPAIGN_CANCEL)
+    memory = {growth_autopilot._CAMPAIGN_EXECUTION_KEY: [1, 987, 42, "oldtoken", 10**12]}
+
+    async def patch_state(change):
+        memory.update(change)
+
+    state = SimpleNamespace(update_data=patch_state, get_data=AsyncMock(side_effect=lambda: dict(memory)))
+    monkeypatch.setattr(growth_autopilot, "Message", Mock)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", AsyncMock())
+    alert = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", alert)
+    execute = Mock(side_effect=AssertionError("cancelled confirmation must not write"))
+    monkeypatch.setattr(gateway, "execute_campaign_change", execute)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    await growth_autopilot.run(cb, state, ctx, None)
+    cb.data = action
+    await growth_autopilot.run(cb, state, ctx, None)
+    execute.assert_not_called()
+    assert "отсутствует" in alert.await_args.args[1]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_attachment", [False, True])
+async def test_creative_studio_attaches_only_approved_image_to_draft(test_provider, monkeypatch, tmp_path, lost_attachment):
+    import base64
+
+
+    from handlers import admin_visual_creatives as ui
+    from services import metrotherapy_visual_creatives as studio
+
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setattr(ui, "_can_use_visual_creatives", lambda uid: uid == 1)
+    job = SimpleNamespace(id="my-image", kind="image", status="succeeded", asset_ready=True)
+
+    def poll(*, job_id, scope_id):
+        assert (job_id, scope_id) == ("my-image", "staff:1")
+        return job
+
+    def materialize(item):
+        assert item is job
+        path = tmp_path / "creative.png"
+        path.write_bytes((Path(__file__).parent / "fixtures/native_chart/ad-480x600.png").read_bytes())
+        return path
+
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", poll)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", materialize)
+    ad = {"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF",
+          "Status": "DRAFT", "ResponsiveAd": {"AdImages": None}}
+    http = direct.requests.post
+
+    def provider(url, *, json, **args):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            assert method == "get"
+            return http(url, json=json, **args)
+        if url.endswith("/adimages"):
+            calls.append("upload")
+            item, = json["params"]["AdImages"]
+            assert method == "add" and base64.b64decode(item["ImageData"]).startswith(b"\x89PNG")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"AddResults": [{"AdImageHash": "img-abc"}]}})
+        assert url.endswith("/ads")
+        if method == "get":
+            calls.append("get ad")
+            result = {"Ads": [ad]}
+        else:
+            assert method == "update"
+            calls.append("update ad")
+            assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"AdImageHashes": {"Items": ["img-abc"]}}}]}
+            ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "img-abc"}]}
+            if lost_attachment:
+                raise direct.requests.Timeout("accepted but reply lost")
+            result = {"UpdateResults": [{"Id": 27}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    msg = SimpleNamespace(text="/creative_attach 765 27 my-image", from_user=SimpleNamespace(id=1),
+                          chat=SimpleNamespace(type="private"), message_id=1002, answer=AsyncMock())
+    await ui.creative_attach(msg)
+    latest = _approve(gateway.apply_gateway_snapshot()["latest"][0])
+    assert latest["action_type"] == "creative_attach" and calls == []
+    view = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert view["ad_id"] == 27 and view["creative_job_id"] == "my-image"
+    result = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    attempts = ["get", "get ad", "upload", "get", "get ad", "update ad"]
+    if lost_attachment:
+        assert result["status"] == "unknown" and calls == attempts
+        with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
+            gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+        assert calls == attempts
+        ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "wrong-img"}]}
+        with pytest.raises(direct.CampaignUnconfirmed):
+            gateway.reconcile_campaign_change(request_id=latest["id"], actor=1)
+        ad["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "img-abc"}]}
+        edit = AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={gateway.campaign_action_permission("creative_attach")})
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", message=msg)
+        await growth_autopilot.run(cb, None, ctx, None)
+        button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in buttons if b.text == f"Сверить в Директе #{latest['id']}")
+        cb.data = button.callback_data
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "изображение прикреплено" in edit.await_args.args[1]
+        assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+        assert calls == [*attempts, "get", "get ad", "get", "get ad"]
+    else:
+        assert result["status"] == "verified" and result["image_attached"]
+        assert calls == [*attempts, "get", "get ad"]
+    assert state["State"] == "OFF" and ad["Status"] == "DRAFT"
+    assert not (tmp_path / "creative.png").exists()
+
+
+@pytest.mark.parametrize("filename", ["ad-baseline.jpg", "ad-progressive.jpg", "ad-480x600.png", "ad-1080x1350.png"])
+def test_studio_image_validation_preserves_original_bytes_and_cleans_temp(monkeypatch, tmp_path, filename):
+    from services import metrotherapy_visual_creatives as studio
+
+    original = (Path(__file__).parent / "fixtures/native_chart" / filename).read_bytes()
+    path = tmp_path / filename
+    path.write_bytes(original)
+    job = SimpleNamespace(id="test-image", kind="image", status="succeeded", asset_ready=True)
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", lambda **_: job)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", lambda _: path)
+    assert studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1) == original
+    assert not path.exists()
+    path.write_bytes(original[:-12])
+    with pytest.raises(ValueError, match="неповреждённое"):
+        studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1)
+    assert not path.exists()
+
+
+def test_studio_image_validation_unavailable_is_fail_closed(monkeypatch, tmp_path):
+    from services import chart_renderer, metrotherapy_visual_creatives as studio
+
+    original = (Path(__file__).parent / "fixtures/native_chart/ad-480x600.png").read_bytes()
+    path = tmp_path / "creative.png"
+    path.write_bytes(original)
+    job = SimpleNamespace(id="test-image", kind="image", status="succeeded", asset_ready=True)
+    monkeypatch.setattr(studio, "poll_metrotherapy_visual", lambda **_: job)
+    monkeypatch.setattr(studio, "materialize_metrotherapy_visual", lambda _: path)
+    monkeypatch.setattr(chart_renderer, "_paths", lambda: (tmp_path / "missing", None, None))
+    with pytest.raises(ValueError, match="временно недоступна"):
+        studio.read_metrotherapy_ad_image(job_id="test-image", staff_id=1)
+    assert not path.exists()
+
+
+def test_creative_image_content_cannot_change_after_approval(test_provider, monkeypatch):
+    from services import metrotherapy_visual_creatives as studio
+
+    _, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    asset = Mock(side_effect=[b"original-image", b"unexpected-image"])
+    monkeypatch.setattr(studio, "read_metrotherapy_ad_image", asset)
+    row = _approve(gateway.create_campaign_change(
+        action="creative_attach", campaign_id=765, actor=1, ad_id=27, creative_job_id="test-image",
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "blocked"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ordinary", "ordinary_measured", "lost_reply", "measured_lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked"])
+async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
+    from handlers import admin_inline
+
+    lose_ad_reply = case not in {"ordinary", "ordinary_measured"}
+    measured = case in {"ordinary_measured", "measured_lost_reply"}
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    if measured:
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "true")
+        monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    stages = {"AdGroups": [], "Keywords": [], "Ads": []}
+    http = direct.requests.post
+
+    def provider(url, *, json, **args):
+        method, params = json["method"], json["params"]
+        if url.endswith("/campaigns"):
+            assert method == "get"
+            return http(url, json=json, **args)
+        resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[url.rsplit("/", 1)[-1]]
+        calls.append((resource, method))
+        if method == "get":
+            if (resource == "Ads" and case in {"lost_readback", "wrong_ad_id"}
+                    and calls.count(("Ads", "get")) == 1):
+                raise direct.requests.Timeout("accepted but first readback lost")
+            response = {resource: stages[resource]}
+        else:
+            assert method == "add"
+            item, = params[resource]
+            if resource == "AdGroups":
+                assert item["CampaignId"] == 765 and item["RegionIds"] == [47]
+                assert item["UnifiedAdGroup"] == {"OfferRetargeting": "NO"}
+                row = {**item, "Id": 18, "Type": "UNIFIED_AD_GROUP"}
+            elif resource == "Keywords":
+                assert item == {"AdGroupId": 18, "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+                row = {**item, "Id": 19, "Status": "DRAFT", "CampaignId": 765}
+            else:
+                from services.admin_ad_links import direct_campaign_link
+                link = direct_campaign_link("test-agency", 765) if measured else None
+                assert not measured or link
+                landing = link["tracking_url"] if link else "https://metrotherapy.ru/listen"
+                assert item == {"AdGroupId": 18, "ResponsiveAd": {
+                    "Titles": ["Метротерапия"], "Texts": ["Аудио для спокойного вечера"],
+                    "Href": landing,
+                }}
+                row = {"Id": 20, "CampaignId": 765, "AdGroupId": 18, "Type": "RESPONSIVE_AD",
+                       "State": "OFF", "Status": "DRAFT", "ResponsiveAd": {
+                           "Href": item["ResponsiveAd"]["Href"], "AdImages": None, "VideoExtensions": None, "Titles": [{"Title": "Метротерапия"}],
+                           "Texts": [{"Text": "Аудио для спокойного вечера"}],
+                       }}
+            stages[resource].append(row)
+            if resource == "Ads" and lose_ad_reply and case not in {"lost_readback", "wrong_ad_id"}:
+                raise direct.requests.Timeout("accepted but response lost")
+            response = {"AddResults": [{"Id": row["Id"]}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": response})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    msg = SimpleNamespace(
+        text="/ad_request prepare 765 47 50000 2500 аудио для отдыха | Метротерапия | Аудио для спокойного вечера",
+        from_user=SimpleNamespace(id=1), chat=SimpleNamespace(type="private"), message_id=70, answer=AsyncMock(),
+    )
+    await admin.ad_request_cmd(msg)
+    latest = _approve(gateway.apply_gateway_snapshot()["latest"][0])
+    assert latest["action_type"] == "ad_draft_prepare" and calls == []
+    view = gateway.preview_campaign_execution(request_id=latest["id"], actor=1)
+    assert view["ad_draft"]["ad_title"] == "Метротерапия" and view["ad_draft"]["region_id"] == 47
+    outcome = gateway.execute_campaign_change(request_id=latest["id"], actor=1)
+    if lose_ad_reply:
+        assert outcome["status"] == "unknown" and "группа #18" in outcome["reason"].lower()
+        dupe = gateway.create_campaign_change(
+            action="ad_draft_prepare", campaign_id=765, actor=1, weekly_budget_minor=50000,
+            ad_draft=dict(region_id=47, bid_minor=2500, keyword="аудио для отдыха",
+                          title="Метротерапия", text="Аудио для спокойного вечера"),
+        )
+        with pytest.raises(direct.CampaignBlocked, match="Повтора не будет"):
+            gateway.execute_campaign_change(request_id=_approve(dupe)["id"], actor=1)
+
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("ad_draft_prepare")})
+        monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+        edit, answer = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                             message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        await admin_inline.admin_gate(cb, AsyncMock())
+        recheck = f"admin:growth:autopilot:apply:recheck:{latest['id']}"
+        assert recheck in [b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        ad = stages["Ads"][0]
+        if case == "missing_ad":
+            stages["Ads"].clear()
+        elif case == "duplicate_ad":
+            stages["Ads"].append({**ad, "Id": 99})
+        elif case == "wrong_account":
+            monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "unrelated-cabinet")
+        elif case == "wrong_ad_id":
+            ad["Id"] = 21
+        elif case == "edited_copy":
+            ad["ResponsiveAd"]["Texts"] = [{"Text": "Другой текст"}]
+        elif case == "foreign_keyword":
+            stages["Keywords"][0]["Id"] = 98
+        elif case == "edited_budget":
+            state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] += 10000
+        elif case == "revoked":
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        start = len(calls)
+        cb.data = recheck
+        await admin_inline.admin_gate(cb, AsyncMock())
+        with gateway.db() as conn:
+            saved = conn.execute("SELECT status FROM growth_apply_executions WHERE request_id=?", (latest["id"],)).fetchone()
+        if case in {"lost_reply", "measured_lost_reply", "lost_readback"}:
+            assert saved["status"] == "verified"
+            assert "выключенный черновик объявления #20" in edit.await_args.args[1]
+            assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+            with pytest.raises(direct.CampaignBlocked):
+                gateway.reconcile_campaign_change(request_id=latest["id"], actor=1)
+        else:
+            assert saved["status"] == "unknown"
+            assert answer.await_args.kwargs["show_alert"] is True
+        assert all(method == "get" or method[1] == "get" for method in calls[start:])
+        if case in {"revoked", "wrong_account"}:
+            assert len(calls) == start
+    else:
+        assert outcome == {"status": "verified", "campaign_id": 765, "group_id": 18, "ad_id": 20,
+                           "ad_draft_ready": True, "changed": True}
+    assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
+        ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
+    assert state["State"] == "OFF" and all(ad["Status"] == "DRAFT" for ad in stages["Ads"])
+    if measured:
+        from services.admin_ad_links import direct_campaign_link
+        adapter = direct.YandexCampaigns.from_env()
+        link = direct_campaign_link("test-agency", 765)
+        assert adapter.observed_measurement_link(765) == link
+        assert adapter.moderation_snapshot(765, 20, 50000)["landing_url"] == link["tracking_url"]
+        # Switching off future tracked preparation preserves old exact links.
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "false")
+        assert adapter.moderation_snapshot(765, 20, 50000)["landing_url"] == link["tracking_url"]
+        foreign = direct_campaign_link("other-cabinet", 765, create=True)
+        stages["Ads"][0]["ResponsiveAd"]["Href"] = foreign["tracking_url"]
+        assert adapter.observed_measurement_link(765) is None
+        with pytest.raises(direct.CampaignBlocked, match="Страница объявления"):
+            adapter.moderation_snapshot(765, 20, 50000)
+        assert [x for x in calls if isinstance(x, tuple) and x[1] == "add"] == [
+            ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
+
+
+def test_ad_draft_declines_worldwide_targeting_and_landing_switch(test_provider, monkeypatch):
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    fields = dict(region_id=47, bid_minor=2500, keyword="аудиокурс", title="Метротерапия", text="Спокойный вечер")
+    with pytest.raises(direct.CampaignBlocked):
+        gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1, weekly_budget_minor=50000,
+                                       ad_draft={**fields, "region_id": "0"})
+    row = _approve(gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1,
+                                                 weekly_budget_minor=50000, ad_draft=fields))
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/other")
+    with pytest.raises(direct.CampaignBlocked, match="Страница объявления изменилась"):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["confirmed", "empty", "unavailable", "multiple", "invalid"])
+async def test_growth_report_opens_explicit_direct_cabinet_view(test_provider, monkeypatch, kind):
+    _, calls = test_provider
+    original = direct.requests.post
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручная оценка: 999 ₽")
+
+    def reports(url, **kwargs):
+        params = kwargs["json"]["params"]
+        if params.get("FieldNames") == ["Id", "Name"]:
+            calls.append("campaign_choices")
+            assert set(params["SelectionCriteria"]["Ids"]) == {765, 766}
+            return SimpleNamespace(status_code=200, json=lambda: {
+                "result": {"Campaigns": [{"Id": 766, "Name": "Демо"}, {"Id": 765, "Name": "Основная кампания"}]},
+            })
+        if not url.endswith("/reports"):
+            return original(url, **kwargs)
+        calls.append("reports")
+        assert kwargs["json"]["params"]["SelectionCriteria"]["Filter"][0]["Values"] == ["765"]
+        content = b"CampaignId\tImpressions\tClicks\tCost\n"
+        if kind == "confirmed":
+            content += b"765\t0\t0\t0.00\n"
+        return SimpleNamespace(status_code=202 if kind == "unavailable" else 200, content=content)
+
+    monkeypatch.setattr(direct.requests, "post", reports)
+    if kind == "multiple":
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    cb = SimpleNamespace(data="admin:growth:autopilot:report:today",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if "Фактические расходы" in b.text)
+    assert calls == []
+    cb.data = button.callback_data if kind != "invalid" else "admin:growth:autopilot:direct:100"
+    await growth_autopilot.run(cb, None, ctx, None)
+    if kind == "invalid":
+        assert "1, 7 или 30" in answer.await_args.args[1] and calls == []
+    else:
+        text = edit.await_args.args[1]
+        assert "999" not in text
+        expected = {"confirmed": "0.00 ₽", "empty": "не подтверждены",
+                    "unavailable": "ещё готовит", "multiple": "Выберите кампанию"}
+        assert expected[kind] in text
+        assert calls == (["campaign_choices"] if kind == "multiple" else ["get", "reports"])
+    if kind == "multiple":
+        chosen = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in row if "Основная кампания" in b.text)
+        cb.data = chosen.callback_data
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert calls == ["campaign_choices", "get", "reports"]
+        assert "кампания #765" in edit.await_args.args[1]
+        one_day = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in row if b.text == "1 дн.")
+        assert one_day.callback_data.endswith(":1:765")
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766")
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "не входит в список" in edit.await_args.args[1]
+        assert calls == ["campaign_choices", "get", "reports"]
+
+
+@pytest.mark.parametrize("kind", ["ordered", "foreign", "duplicate", "empty", "limit", "malformed"])
+def test_direct_chooser_bounds_provider_results(monkeypatch, kind):
+    adapter = direct.YandexCampaigns("test", "unused", frozenset(range(100, 112)), 1)
+    assert adapter.campaign_choices(16) == ([], False)
+    rows = [{"Id": 102, "Name": "   Основная   "}, {"Id": 101, "Name": "Резерв"}]
+    if kind == "foreign":
+        rows[1] = {"Id": 999, "Name": "Не из этого списка"}
+    elif kind == "duplicate":
+        rows[1] = rows[0]
+    elif kind == "empty":
+        rows = []
+    elif kind == "malformed":
+        rows[0] = None
+
+    def fake_call(self, method, params):
+        assert self is adapter and method == "get"
+        assert params["SelectionCriteria"]["Ids"] == list(range(100, 108))
+        return {"Campaigns": rows, **({"LimitedBy": 2} if kind == "limit" else {})}
+
+    monkeypatch.setattr(direct.YandexCampaigns, "_call", fake_call)
+    if kind in {"foreign", "duplicate", "limit", "malformed"}:
+        with pytest.raises(direct.CampaignUnconfirmed):
+            adapter.campaign_choices(0)
+    else:
+        expected = [] if kind == "empty" else [(101, "Резерв"), (102, "Основная")]
+        assert adapter.campaign_choices(0) == (expected, True)
+
+
+@pytest.mark.asyncio
+async def test_unknown_pause_can_be_reconciled_without_repeating_provider_write(test_provider, monkeypatch):
+    state, calls = test_provider
+    original = direct.requests.post
+
+    def lost_receipt(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "suspend":
+            raise requests.Timeout("mock: response lost after suspend")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", lost_receipt)
+    row = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    pending = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+        gateway.execute_campaign_change(request_id=pending["id"], actor=1)
+    assert calls == ["get", "suspend"]
+    with pytest.raises(PermissionError):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=777)
+    assert calls == ["get", "suspend"]
+    state["State"] = "ON"
+    with pytest.raises(direct.CampaignUnconfirmed, match="не подтвердил остановку"):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    state["State"] = "SUSPENDED"
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={gateway.campaign_action_permission("campaign_pause")})
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in buttons if b.text == f"Сверить в Директе #{row['id']}")
+    cb.data = button.callback_data
+    await growth_autopilot.run(cb, None, ctx, None)
+    assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+    with pytest.raises(direct.CampaignBlocked, match="не ожидает сверки"):
+        gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == ["get", "suspend", "get", "get"]
+
+    with gateway.db() as conn:
+        assert conn.execute(
+            "SELECT status FROM growth_apply_executions WHERE request_id=?", (row["id"],),
+        ).fetchone()["status"] == "verified"
+        assert conn.execute(
+            "SELECT COUNT(*) AS n FROM growth_apply_audit WHERE request_id=? AND event_type='execution_reconciled'",
+            (row["id"],),
+        ).fetchone()["n"] == 1
+
+
+def test_reconcile_budget_requires_exact_amount_and_account_binding(test_provider, monkeypatch):
+    state, calls = test_provider
+    original = direct.requests.post
+    state["State"] = "SUSPENDED"
+
+    def lost_receipt(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "update":
+            raise requests.Timeout("mock: response lost after budget update")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", lost_receipt)
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=55000,
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    with monkeypatch.context() as settings:
+        settings.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "a-different-account")
+        with pytest.raises(direct.CampaignBlocked, match="не совпадают"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == ["get", "update"]
+    with monkeypatch.context() as settings:
+        settings.setitem(state, "Currency", "USD")
+        with pytest.raises(direct.CampaignUnconfirmed, match="бюджет не подтверждён"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    result = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert result["weekly_budget_minor"] == 55000 and result["observed_only"] is True
+    assert calls == ["get", "update", "get", "get"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct:7", "apply:recheck:42"])
+async def test_direct_provider_data_never_shown_in_admin_group(test_provider, monkeypatch, route):
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=3, roles={"admin"}, staff_kb=None, is_superadmin=True, allowed_perms=None)
+    cb = SimpleNamespace(data=f"admin:growth:autopilot:{route}",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup")))
+    assert await growth_autopilot.run(cb, None, ctx, None)
+    assert "только в личном чате" in answer.await_args.args[1]
+    assert calls == []
+    edit.assert_not_awaited()
+
+
+def _find_button(mock, name):
+    return next(
+        button.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+        for button in row if button.text == name
+    )
+
+
+def _ad_ideas():
+    return [
+        {"name": "Пауза во время дня", "angle": "Предложить короткую паузу", "keyword": "аудио для перерыва",
+         "title": "Пауза в середине дня", "text": "Послушайте аудиопрактику в своём темпе"},
+        {"name": "Привычки в дороге", "angle": "Познакомить с практиками в поездке", "keyword": "аудио в дороге",
+         "title": "Пауза по дороге", "text": "Выберите аудио для спокойной поездки"},
+    ]
+
+
+@pytest.mark.parametrize("kind", [
+    "valid", "off", "no_reply", "wrong_type", "extra_key", "duplicate", "too_long",
+    "promises", "hidden_markup", "operators", "bad_json", "huge_output", "long_name",
+    "provider_error", "nested", "non_text",
+])
+def test_direct_ai_uses_canonical_client_and_rejects_unsuitable_output(monkeypatch, kind):
+    import json
+    from services import ai_copywriter as service
+
+    ideas = _ad_ideas()
+    if kind == "extra_key":
+        ideas[0]["weekly_budget_minor"] = 100000
+    elif kind == "duplicate":
+        ideas[1]["keyword"] = ideas[0]["keyword"].upper()
+    elif kind == "promises":
+        ideas[0]["text"] = "Гарантируем лечение"
+    elif kind == "hidden_markup":
+        ideas[0]["title"] += "\u202e"
+    elif kind == "too_long":
+        ideas[0]["text"] = "Очень длинное предложение. " * 4
+    elif kind == "long_name":
+        ideas[0]["name"] = "Длинное название " * 6
+    elif kind == "operators":
+        ideas[0]["keyword"] = "пауза -отдых"
+    elif kind == "wrong_type":
+        ideas[0]["keyword"] = None
+    raw = {
+        "no_reply": None, "bad_json": "не JSON", "huge_output": " " * 4001,
+        "nested": "[" * 1100 + "]" * 1100, "non_text": ideas,
+    }.get(kind, json.dumps(ideas))
+    client = SimpleNamespace(chat=Mock(return_value=raw, side_effect=AttributeError if kind == "provider_error" else None))
+    monkeypatch.setattr(service.OpenAIClient, "from_settings", lambda: None if kind == "off" else client)
+    assert service.suggest_direct_ads() == (ideas if kind == "valid" else [])
+    if kind == "valid":
+        prompt = client.chat.call_args.kwargs["messages"]
+        assert [item["role"] for item in prompt] == ["system", "user"]
+        assert "не применяются автоматически" in prompt[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["manual", "ai", "unavailable", "revoked"])
+async def test_ad_draft_button_creates_review_request_without_direct_write(test_provider, monkeypatch, kind):
+    import json
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_draft as form
+    from handlers import admin_inline
+
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_create")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="private")
+    sent = AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100, 105)])
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=chat, answer=sent))
+    await admin_inline.admin_gate(cb, state)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if b.text == "Новый черновик Директа")
+    cb.data = button.callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "названием" in sent.await_args.args[0]
+
+    async def reply(text, message_id):
+        await admin_inline.admin_campaign_draft_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await reply("Не ответ на форму", 99)
+    assert sent.await_count == 1
+    if kind == "manual":
+        await reply("Практики в декабре", 100)
+        expected = "Практики в декабре"
+    else:
+        def suggest():
+            if kind == "revoked":
+                monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+            return [] if kind == "unavailable" else _ad_ideas()
+        monkeypatch.setattr(form, "suggest_direct_ads", suggest)
+        cb.data = _find_button(edit, "ИИ: идеи кампаний")
+        await admin_inline.admin_gate(cb, state)
+        assert not calls and not gateway.apply_gateway_snapshot()["latest"]
+        if kind == "revoked":
+            assert "Привычки в дороге" not in edit.await_args.args[1] and "права" in edit.await_args.args[1]
+            return
+        if kind == "unavailable":
+            assert "не вернул" in edit.await_args.args[1]
+            await reply("Практики в декабре", 100)
+            expected = "Практики в декабре"
+        else:
+            assert "короткую паузу" in edit.await_args.args[1]
+            cb.data = _find_button(edit, "Взять идею 2")
+            await admin_inline.admin_gate(cb, state)
+            expected = "Привычки в дороге"
+    assert "в рублях" in sent.await_args.args[0]
+    await reply("-10", 101)
+    assert "положительная" in sent.await_args.args[0]
+    await reply("500,50", 102)
+    dates = sent.await_args.kwargs["reply_markup"].inline_keyboard
+    cb.data = dates[0][1].callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "500.50 ₽" in edit.await_args.args[1] and expected in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == []
+    cb.data = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert len(cb.data.encode()) <= 64
+    submit = cb.data
+    await admin_inline.admin_gate(cb, state)
+    assert "В Директ ничего не отправлено" in edit.await_args.args[1]
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    assert len(latest) == 1
+    assert latest[0]["action_type"] == "campaign_create" and latest[0]["status"] == "pending_review"
+    cb.data = submit
+    await admin_inline.admin_gate(cb, state)
+    assert "устарел" in answer.await_args.args[1]
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1 and calls == []
+    def read_payload(request):
+        with gateway.db() as conn:
+            row = conn.execute("SELECT payload_json FROM growth_apply_requests WHERE id=?", (request["id"],)).fetchone()
+        return json.loads(row["payload_json"])
+
+    if kind != "ai":
+        assert "brief_title" not in read_payload(latest[0])
+        return
+
+    from handlers import admin_campaign_prepare as preparation
+
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+
+    selected = _ad_ideas()[1]
+    creation = latest[0]
+    assert read_payload(creation)["brief_title"] == selected["title"]
+    assert gateway._verified_draft_idea("test-agency", 765) is None
+    _approve(creation)
+    observed = {}
+
+    def provider(url, *, json, **_kwargs):
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            assert url.endswith("/campaigns") and calls == ["add"]
+            item, = json["params"]["Campaigns"]
+            assert set(item) == {"Name", "StartDate", "TimeZone", "UnifiedCampaign"}
+            observed.update(item, Id=765, Type="UNIFIED_CAMPAIGN", State="OFF", Status="DRAFT", Currency="RUB")
+            observed["UnifiedCampaign"]["WeeklyBudgetRollover"] = None
+            result = {"AddResults": [{"Id": 765}]}
+        else:
+            assert method == "get"
+            if url.endswith("/campaigns"):
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                result = {"Campaigns": [observed]}
+            elif url.endswith("/adgroups"):
+                result = {"AdGroups": []}
+            else:
+                assert url.endswith("/dictionaries")
+                result = {"GeoRegions": [{"GeoRegionId": 47, "GeoRegionName": "Нижний Новгород", "ParentId": None}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    proof = gateway.execute_campaign_change(request_id=creation["id"], actor=1)
+    assert proof["draft"] is True and proof["state"] == "OFF" and calls == ["add", "get"]
+    assert gateway._verified_draft_idea("another-account", 765) is None
+    assert gateway._verified_draft_idea("test-agency", 766) is None
+    with pytest.raises(PermissionError):
+        gateway.preview_ad_preparation(actor=9, campaign_id=765)
+
+    # Start with a new FSM, as if the operator returned another day. Reuse
+    # only the chosen brief, no additional model call or provider write.
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    sent.side_effect = [SimpleNamespace(message_id=i) for i in range(200, 220)]
+    monkeypatch.setattr(preparation, "safe_edit", edit)
+    monkeypatch.setattr(preparation, "safe_answer_callback", answer)
+    model = Mock(side_effect=AssertionError("reusing the draft must not call AI"))
+    monkeypatch.setattr(preparation, "suggest_direct_ads", model)
+    cb.data = preparation.PREFIX + ":pick:765"
+    await admin_inline.admin_gate(cb, state)
+    assert selected["angle"] in edit.await_args.args[1]
+
+    async def prep_reply(text, message_id):
+        await admin_inline.admin_campaign_prepare_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await prep_reply("Нижний Новгород", 200)
+    cb.data = sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    await admin_inline.admin_gate(cb, state)
+    await prep_reply("25,50", 202)
+    cb.data = _find_button(sent, "Взять идею черновика")
+    assert len(cb.data.encode()) <= 64
+    await admin_inline.admin_gate(cb, state)
+    for key in ("keyword", "title", "text"):
+        assert selected[key] in sent.await_args.args[0]
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+    cb.data = _find_button(sent, "Подать заявку")
+    await admin_inline.admin_gate(cb, state)
+    prepared = gateway.apply_gateway_snapshot()["latest"][0]
+    details = read_payload(prepared)
+    assert (prepared["action_type"], prepared["status"], prepared["target_ref"]) == ("ad_draft_prepare", "pending_review", "765")
+    assert (details["keyword"], details["ad_title"], details["ad_text"]) == (
+        selected["keyword"], selected["title"], selected["text"],
+    )
+    assert details["bid_minor"] == 2550 and details["region_id"] == 47
+    assert calls.count("add") == 1 and {"add", "get"} == set(calls)
+    model.assert_not_called()
+
+
+
+@pytest.mark.asyncio
+async def test_draft_requires_current_right_private_chat_and_uncancelled_form(test_provider, monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_draft as form
+    from handlers.admin_inline_states import AdminManageState
+
+    _, calls = test_provider
+    edit = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="supergroup")
+    sent = AsyncMock(return_value=SimpleNamespace(message_id=100))
+    cb = SimpleNamespace(data=form.PREFIX + ":start", message=SimpleNamespace(chat=chat, answer=sent))
+    await form.run(cb, state, ctx)
+    assert "только в личном" in answer.await_args.args[1] and await state.get_state() is None
+
+    chat.type = "private"
+    await state.set_state(AdminManageState.waiting_sales_note)
+    await form.run(cb, state, ctx)
+    assert "другой ввод" in answer.await_args.args[1]
+    await state.set_state(None)
+    await form.run(cb, state, ctx)
+    cancel = _find_button(edit, "Отмена")
+    token = cancel.rsplit(":", 1)[-1]
+    cb.data = f"{form.PREFIX}:submit:{token}"
+    await form.run(cb, state, ctx)
+    assert "Сначала заполните" in answer.await_args.args[1]
+    cb.data = cancel
+    await form.run(cb, state, ctx)
+    assert await state.get_state() is None and "не создана" in edit.await_args.args[1]
+    cb.data = form.PREFIX + ":start"
+    await form.run(cb, state, ctx)
+    monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    await form.handle_text(SimpleNamespace(chat=chat, text="Практики", from_user=SimpleNamespace(id=1),
+                                          answer=sent, reply_to_message=SimpleNamespace(message_id=100)), state)
+    assert "Нет права" in sent.await_args.args[0]
+    assert await state.get_state() is None and calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["reached", "reached_no_perm", "partial_reached", "partial", "none", "first_day", "waiting", "foreign", "duplicates",
+                                  "currency", "missing_campaign", "zero", "no_threshold", "bad_threshold"])
+async def test_monthly_account_spend_via_admin_without_confusing_partial_and_zero(test_provider, monkeypatch, kind):
+    from datetime import datetime, timezone
+
+    found = []
+    first_day = datetime(2026, 12, 31, 21, tzinfo=timezone.utc)  # January 1 in Moscow
+    normal_day = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)  # December 20 in Moscow
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: first_day if kind == "first_day" else normal_day)
+    monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766,765")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {"no_threshold": "", "bad_threshold": "-1"}.get(kind, "1000"))
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", edit)
+    monkeypatch.setattr(growth_autopilot, "_report_builder", lambda: lambda _: "Ручной расход 999 ₽")
+
+    def report(url, *, json, **_):
+        if url.endswith("/campaigns"):
+            found.append("get")
+            assert json == {"method": "get", "params": {"SelectionCriteria": {"Ids": [765, 766]}, "FieldNames": ["Id", "Currency"]}}
+            campaigns = [{"Id": 765, "Currency": "RUB"}, {"Id": 766, "Currency": "RUB"}]
+            if kind == "currency":
+                campaigns[1]["Currency"] = "USD"
+            if kind == "missing_campaign":
+                campaigns.pop()
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": campaigns}})
+        found.append("report")
+        assert url.endswith("/reports")
+        assert json["params"]["SelectionCriteria"] == {
+            "DateFrom": "2026-12-01", "DateTo": "2026-12-19",
+            "Filter": [{"Field": "CampaignId", "Operator": "IN", "Values": ["765", "766"]}],
+        }
+        assert json["params"]["IncludeVAT"] == json["params"]["IncludeSubscriptionDiscount"] == "YES"
+        body = {
+            "partial": b"765\t1\t1\t2.00\n",
+            "partial_reached": b"765\t10\t1\t10.04\n",
+            "none": b"",
+            "foreign": b"999\t1\t1\t0.00\n",
+            "duplicates": b"765\t1\t1\t2.00\n765\t1\t1\t3.00\n",
+            "zero": b"765\t0\t0\t0.00\n766\t0\t0\t0.00\n",
+        }.get(kind, b"765\t10\t2\t9.01\n766\t8\t1\t1.03\n")
+        return SimpleNamespace(status_code=202 if kind == "waiting" else 200,
+                               content=b"CampaignId\tImpressions\tClicks\tCost\n" + body)
+
+    monkeypatch.setattr(direct.requests, "post", report)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False, allowed_perms=None if kind == "reached_no_perm" else {gateway.campaign_action_permission("campaign_pause")})
+    cb = SimpleNamespace(data="admin:growth:autopilot:report:today",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    button = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                  for b in row if "Расход с начала месяца" in b.text)
+    assert found == []
+    cb.data = button.callback_data
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    expected = {
+        "reached": "Подтверждённый расход достиг порога", "reached_no_perm": "достиг порога",
+        "partial_reached": "достиг порога", "partial": "нельзя определить", "none": "Расход не подтверждён",
+        "first_day": "ещё нет завершённых дней", "waiting": "ещё готовит", "foreign": "не подтверждены",
+        "duplicates": "не подтверждены", "currency": "подтвердить валюту", "missing_campaign": "Не подтверждён полный список",
+        "zero": "Расход по отчёту с НДС и с учётом абонемента: 0.00 ₽", "no_threshold": "Порог наблюдения не настроен",
+        "bad_threshold": "Порог наблюдения задан некорректно",
+    }
+    assert expected[kind].lower() in text.lower() and "999 ₽" not in text
+    assert found == ([] if kind == "first_day" else ["get"] if kind in {"currency", "missing_campaign"} else ["get", "report"])
+    controls = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    has_pause = any(b.text == "Заявка на остановку" for row in controls for b in row)
+    assert has_pause == (kind in {"reached", "partial_reached"})
+    assert not gateway.apply_gateway_snapshot()["latest"]
+    if kind == "reached":
+        assert "10.04 ₽" in text and "Это не весь кабинет" in text
+    elif kind == "partial":
+        assert "Только подтверждённая часть" in text and "2.00 ₽" in text and "1 из 2" in text
+    elif kind == "none":
+        assert ": 0.00 ₽" not in text
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor, scopes, reached", [(3, [765, 766], True), (1, [765], False)])
+async def test_monthly_threshold_shows_full_account_only_to_owner(test_provider, monkeypatch, actor, scopes, reached):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr("services.growth_autopilot._utc_now",
+                        lambda: datetime(2026, 12, 19, 21, tzinfo=timezone.utc))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "1000")
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    requests_seen = []
+
+    def provider(url, *, json, **_):
+        requests_seen.append(url.rsplit("/", 1)[-1])
+        selection = json["params"]["SelectionCriteria"]
+        if url.endswith("/campaigns"):
+            if actor == 3:
+                assert "ARCHIVED" in selection["States"] and "Ids" not in selection
+            else:
+                assert selection == {"Ids": [765]}
+            return SimpleNamespace(status_code=200,
+                                   json=lambda: {"result": {"Campaigns": [
+                                       {"Id": campaign, "Currency": "RUB"} for campaign in scopes]}})
+        assert url.endswith("/reports")
+        assert selection["DateTo"] == ("2026-12-20" if actor == 3 else "2026-12-19")
+        assert selection["Filter"][0]["Values"] == [str(campaign) for campaign in scopes]
+        report = b"CampaignId\tImpressions\tClicks\tCost\n765\t15\t1\t3.00\n"
+        if actor == 3:
+            report += b"766\t12\t3\t8.00\n"
+        return SimpleNamespace(status_code=200, content=report)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=actor, roles={"marketing"}, staff_kb=None, is_superadmin=actor == 3,
+                   allowed_perms={gateway.campaign_action_permission("campaign_pause")})
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT + ":month",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    report = edit.await_args.args[1]
+    assert ("11.00 ₽" in report and "Кабинет целиком" in report) == reached
+    assert ("3.00 ₽" in report and "Это не весь кабинет" in report) != reached
+    keyboard = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any("Заявка на остановку" == button.text for row in keyboard for button in row) == reached
+    assert requests_seen == ["campaigns", "reports"]
+    assert not gateway.apply_gateway_snapshot()["latest"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approved", "changed_copy", "changed_budget", "stale", "group", "revoked",
+                                  "different_account", "policy_off", "multiple_ads", "cancel", "unknown_callback",
+                                  "lost_reply", "lost_reply_changed"])
+async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_launch as launch, admin_inline
+
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "false" if kind == "policy_off" else "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    original = direct.requests.post
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+
+    def fixture(url, *, json, **kwargs):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            if json["params"]["FieldNames"] == ["Id", "Name"]:
+                calls.append("list")
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                return SimpleNamespace(status_code=200, json=lambda: {"result": {
+                    "Campaigns": [{"Id": 765, "Name": campaign["Name"]}],
+                }})
+            return original(url, json=json, **kwargs)
+        calls.append(method)
+        if url.endswith("/adgroups"):
+            assert method == "get"
+            data = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            assert method == "get"
+            data = {"Keywords": [phrase]}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            if kind.startswith("lost_reply"):
+                campaign["Status"] = "MODERATION"
+                if kind == "lost_reply_changed":
+                    copy["Texts"] = [{"Text": "Изменено в рекламном кабинете"}]
+                raise requests.Timeout("mock: moderation accepted but response lost")
+            data = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert method == "get" and url.endswith("/ads")
+            data = {"Ads": [ad, {**ad, "Id": 28}] if kind == "multiple_ads" else [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(launch, "safe_edit", edit)
+    monkeypatch.setattr(launch, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_launch")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private")))
+    await admin_inline.admin_gate(cb, state)
+    entry = next(b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                 for b in row if b.text == "Заявка на модерацию")
+    assert calls == []
+    cb.data = entry.callback_data if kind != "unknown_callback" else f"{launch.PREFIX}:unknown"
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"policy_off", "unknown_callback", "group"}:
+        assert calls == [] and answer.await_count == 1
+        return
+
+    target = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert "Метротерапия · декабрь" in target.text and calls == ["list"]
+    cb.data = target.callback_data
+    await admin_inline.admin_gate(cb, state)
+    if kind == "multiple_ads":
+        assert "ровно одно" in answer.await_args.args[1] and gateway.apply_gateway_snapshot()["latest"] == []
+        return
+    assert "500.00 ₽" in edit.await_args.args[1] and "Спокойный вечер" in edit.await_args.args[1]
+    assert "может начать показы" in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and "moderate" not in calls
+    markup = edit.await_args.kwargs["reply_markup"]
+    cb.data = next(b.callback_data for row in markup.inline_keyboard for b in row
+                   if b.text == ("Отмена" if kind == "cancel" else "Подать заявку"))
+    assert len(cb.data.encode()) <= 64
+    if kind == "changed_copy":
+        copy["Titles"] = [{"Title": "Другой текст"}]
+    elif kind == "changed_budget":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 550_000_000
+    elif kind == "stale":
+        monkeypatch.setattr(launch, "time", lambda: 10**12)
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "different_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-cabinet")
+
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    assert "moderate" not in calls
+    if kind == "cancel":
+        assert latest == [] and "отменена" in edit.await_args.args[1]
+    elif kind.startswith("lost_reply"):
+        request = _approve(latest[0])
+        assert gateway.execute_campaign_change(request_id=request["id"], actor=1)["status"] == "unknown"
+        with pytest.raises(direct.CampaignBlocked):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        if kind == "lost_reply_changed":
+            with pytest.raises(direct.CampaignUnconfirmed, match="не совпадает"):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "unknown"
+        else:
+            campaign["Status"], ad["Status"] = "DRAFT", "DRAFT"
+            with pytest.raises(direct.CampaignUnconfirmed):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            campaign["Status"], ad["Status"] = "ACCEPTED", "MODERATION"
+            with pytest.raises(direct.CampaignUnconfirmed):
+                gateway.reconcile_campaign_change(request_id=request["id"], actor=1)
+            campaign["Status"] = "MODERATION"
+            cb.data = "admin:growth:autopilot:campaigns"
+            await growth_autopilot.run(cb, None, ctx, None)
+            button = next(b for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                          for b in buttons if b.text == f"Сверить в Директе #{request['id']}")
+            cb.data = button.callback_data
+            await growth_autopilot.run(cb, None, ctx, None)
+            response = edit.await_args.args[1]
+            assert "объявление #27 на модерации" in response and "Повторное действие не отправлялось" in response
+            assert "Фактические показы не подтверждены" in response
+            assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "verified"
+        assert calls.count("moderate") == 1 and "resume" not in calls
+    elif kind != "approved":
+        assert latest == [] and answer.await_count == 1
+    else:
+        assert len(latest) == 1 and latest[0]["status"] == "pending_review"
+        request = latest[0]
+        with pytest.raises(direct.CampaignBlocked, match="согласование отсутствует"):
+            gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        _approve(request)
+        assert "moderate" not in calls
+        result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+        assert result["moderation"] == "MODERATION"
+        assert calls.count("moderate") == 1 and "resume" not in calls
+        await admin_inline.admin_gate(cb, state)
+        assert "устарела" in answer.await_args.args[1]
+
+
+@pytest.mark.parametrize("kind", ["approved", "pending_video", "foreign_video", "existing_video",
+                                  "lost_update_reply", "wrong_update", "changed_before_moderation"])
+def test_ready_video_attachment_and_moderation_share_review_gateway(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT")
+    original = direct.requests.post
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None,
+            "VideoExtensions": {"Items": [{"CreativeId": 123}]} if kind == "existing_video" else None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
+             "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+
+    def fixture(url, *, json, **kwargs):
+        method = json["method"]
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        calls.append(method + " " + url.rsplit("/", 1)[-1])
+        if url.endswith("/advideos"):
+            assert method == "get" and json["params"]["SelectionCriteria"]["Ids"] == ["ready-video"]
+            data = {"AdVideos": [{"Id": "foreign-video" if kind == "foreign_video" else "ready-video",
+                                   "Status": "CONVERTING" if kind == "pending_video" else "READY"}]}
+        elif url.endswith("/creatives"):
+            assert method == "add"
+            assert json["params"] == {"Creatives": [{"VideoExtensionCreative": {"VideoId": "ready-video"}}]}
+            data = {"AddResults": [{"Id": 311}]}
+        elif url.endswith("/adgroups"):
+            assert method == "get"
+            data = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            assert method == "get"
+            data = {"Keywords": [phrase]}
+        elif method == "update":
+            assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"VideoExtensionIds": {"Items": [311]}}}]}
+            copy["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
+            if kind == "lost_update_reply":
+                raise requests.Timeout("mock: response lost after video attachment")
+            data = {"UpdateResults": [{"Id": 29 if kind == "wrong_update" else 27}]}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            data = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert method == "get" and "VideoExtensions" in json["params"]["ResponsiveAdFieldNames"]
+            data = {"Ads": [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+
+    def request_video():
+        return gateway.create_campaign_change(
+            action="creative_attach", campaign_id=765, actor=1, ad_id=27, video_id="ready-video",
+        )
+
+    if kind in {"pending_video", "foreign_video"}:
+        with pytest.raises(direct.CampaignBlocked, match="готовность"):
+            request_video()
+        assert calls == ["get advideos"] and gateway.apply_gateway_snapshot()["latest"] == []
+        return
+    row = _approve(request_video())
+    assert calls == ["get advideos"]
+    assert gateway.preview_campaign_execution(request_id=row["id"], actor=1)["video_id"] == "ready-video"
+    evidence = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind == "existing_video":
+        assert evidence["status"] == "blocked" and "add creatives" not in calls
+        return
+    if kind in {"lost_update_reply", "wrong_update"}:
+        assert evidence["status"] == "unknown"
+        assert calls.count("update ads") == calls.count("add creatives") == 1
+        with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+            gateway.execute_campaign_change(request_id=row["id"], actor=1)
+        assert gateway.apply_gateway_snapshot()["latest"][0]["attachment_reconciliation"] is True
+        copy["VideoExtensions"] = None
+        with pytest.raises(direct.CampaignBlocked, match="не соответствует"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
+        reconciled = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+        assert reconciled["video_attached"] and reconciled["observed_only"]
+        assert calls.count("update ads") == calls.count("add creatives") == 1
+        return
+    assert evidence["status"] == "verified" and evidence["video_creative_id"] == 311
+    assert "moderate ads" not in calls
+    with pytest.raises(direct.CampaignBlocked, match="Поиск Директа не показывает"):
+        gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+    launch = dict(action="campaign_launch", campaign_id=765, actor=1, ad_id=27, weekly_budget_minor=50000,
+                  previous_weekly_minor=50000)
+    with pytest.raises(direct.CampaignBlocked, match="Поиск Директа не показывает"):
+        gateway.create_campaign_change(**launch)
+    assert all(r["action_type"] != "campaign_launch" for r in gateway.apply_gateway_snapshot()["latest"])
+
+    # Simulate a launch approval saved by the old UI. The execution owner
+    # must enforce the same restriction without trusting the old approval.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(direct, "require_direct_moderation_placement", lambda _: None)
+        submission = _approve(gateway.create_campaign_change(**launch))
+    if kind == "changed_before_moderation":
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 999}]}
+    outcome = gateway.execute_campaign_change(request_id=submission["id"], actor=1)
+    assert outcome["status"] == "blocked" and "moderate ads" not in calls and "resume" not in calls
+    assert ad["Status"] == "DRAFT" and campaign["State"] == "OFF"
+    if kind == "changed_before_moderation":
+        assert "не совпадает" in outcome["reason"]
+    else:
+        assert "Поиск Директа не показывает" in outcome["reason"]
+        # Historical moderation remains observable; a receipt is not a view.
+        import json
+        campaign["Status"] = ad["Status"] = "MODERATION"
+        readback = direct.YandexCampaigns.from_env().reconcile_moderation(765, json.loads(submission["payload_json"]))
+        assert readback["moderation"] == "MODERATION" and readback["observed_only"] is True
+        assert "moderate ads" not in calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["requested", "unready", "bad_args", "no_visual_right", "group"])
+async def test_video_request_is_private_and_never_mutates_from_command(test_provider, monkeypatch, kind):
+    from handlers import admin_visual_creatives
+
+    _, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    monkeypatch.setattr(admin_visual_creatives, "_can_use_visual_creatives", lambda uid: uid == 1 and kind != "no_visual_right")
+
+    def get_only(url, *, json, **_):
+        assert url.endswith("/advideos") and json["method"] == "get"
+        calls.append("get")
+        data = {"AdVideos": [{"Id": "ready-video", "Status": "NEW" if kind == "unready" else "READY"}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", get_only)
+    message = SimpleNamespace(
+        text="/creative_attach_video 765 27 ready-video" if kind != "bad_args" else "/creative_attach_video 765",
+        message_id=39, from_user=SimpleNamespace(id=1), answer=AsyncMock(),
+        chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
+    )
+    await admin_visual_creatives.creative_attach_video(message)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "requested":
+        assert "Объявление не менялось" in message.answer.await_args.args[0]
+        assert "Поиск Директа не показывает" in message.answer.await_args.args[0]
+        assert len(latest) == 1 and latest[0]["status"] == "pending_review"
+    elif kind == "group":
+        message.answer.assert_not_awaited()
+    else:
+        assert len(latest) == 0 and message.answer.await_count == 1
+    assert calls == (["get"] if kind in {"requested", "unready"} else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
+                                  "revoked", "private_only", "cancel", "different_account",
+                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit"])
+async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_prepare as form, admin_inline
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    original = direct.requests.post
+    groups = []
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "preparation request and review must never write to Direct"
+        if url.endswith("/campaigns"):
+            if json["params"]["FieldNames"] == ["Id", "Name"]:
+                calls.append("list")
+                assert json["params"]["SelectionCriteria"]["Ids"] == [765]
+                return SimpleNamespace(status_code=200, json=lambda: {"result": {
+                    "Campaigns": [{"Id": 765, "Name": campaign["Name"]}],
+                }})
+            return original(url, json=json, **kwargs)
+        if url.endswith("/adgroups"):
+            calls.append("groups")
+            assert json["params"]["SelectionCriteria"]["CampaignIds"] == [765]
+            result = {"AdGroups": groups}
+        else:
+            assert url.endswith("/dictionaries")
+            assert json["params"] == {"DictionaryNames": ["GeoRegions"]}
+            assert kwargs["headers"]["Accept-Language"] == "ru"
+            calls.append("regions")
+            result = {"GeoRegions": [
+                {"GeoRegionId": 11, "GeoRegionName": "Нижегородская область", "ParentId": None},
+                {"GeoRegionId": 47, "GeoRegionName": "Нижний Новгород", "ParentId": 11},
+                {"GeoRegionId": 999, "GeoRegionName": "Великий Новгород", "ParentId": None},
+            ]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("ad_draft_prepare")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx if uid == ctx.uid else None)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = SimpleNamespace(type="supergroup" if kind == "private_only" else "private")
+    sent = AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100, 130)])
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=chat, answer=sent))
+    await admin_inline.admin_gate(cb, state)
+    cb.data = next(b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                   for b in row if b.text == "Подготовить объявление")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "private_only":
+        assert "личном чате" in answer.await_args.args[1] and calls == []
+        return
+    cb.data = edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    await admin_inline.admin_gate(cb, state)
+    assert "названием региона" in sent.await_args.args[0]
+
+    async def reply(text, message_id):
+        await admin_inline.admin_campaign_prepare_input(
+            SimpleNamespace(chat=chat, text=text, from_user=SimpleNamespace(id=1), answer=sent,
+                            reply_to_message=SimpleNamespace(message_id=message_id)), state,
+        )
+
+    await reply("Нижний Новгород", 99)
+    assert "regions" not in calls
+    await reply("Неизвестный город" if kind == "no_region" else "Нижний Новгород", 100)
+    if kind == "no_region":
+        assert "Совпадений нет" in sent.await_args.args[0]
+        return
+    choices = sent.await_args.kwargs["reply_markup"].inline_keyboard
+    picked = next(b for row in choices for b in row if "Нижегородская область" in b.text)
+    cb.data = picked.callback_data
+    assert len(cb.data.encode()) <= 64
+    await admin_inline.admin_gate(cb, state)
+    if kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        await reply("25", 102)
+        assert "Нет права" in sent.await_args.args[0] and await state.get_state() is None
+        return
+    if kind == "invalid_bid":
+        await reply("500,01", 102)
+        assert "Ставка должна" in sent.await_args_list[-2].args[0]
+        await reply("25,50", 104)
+        counter = 105
+    else:
+        await reply("25,50", 102)
+        counter = 103
+    expected = "Спокойный вечер"
+    if kind.startswith("ai"):
+        import threading
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def suggest():
+            if kind == "ai_cancelled":
+                started.set()
+                assert cancelled.wait(5)
+            return [] if kind == "ai_unavailable" else _ad_ideas()
+
+        monkeypatch.setattr(form, "suggest_direct_ads", suggest)
+        cb.data = _find_button(sent, "ИИ: варианты объявления")
+        if kind == "ai_cancelled":
+            import asyncio
+            async def cancel_after_generation_starts():
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    cancel = SimpleNamespace(
+                        data=_find_button(sent, "Отмена"), from_user=cb.from_user, message=cb.message,
+                    )
+                    await admin_inline.admin_gate(cancel, state)
+                finally:
+                    cancelled.set()
+
+            await asyncio.gather(admin_inline.admin_gate(cb, state), cancel_after_generation_starts())
+            assert "закрыта" in edit.await_args.args[1] and await state.get_state() is None
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            return
+        await admin_inline.admin_gate(cb, state)
+        if kind == "ai_unavailable":
+            assert "не вернул" in edit.await_args.args[1]
+        else:
+            assert "короткую паузу" in edit.await_args.args[1]
+            cb.data = _find_button(edit, "Взять вариант 2")
+            await admin_inline.admin_gate(cb, state)
+            assert "Пауза по дороге" in sent.await_args.args[0]
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            expected = _ad_ideas()[1]["text"]
+    if kind not in {"ai", "ai_edit"}:
+        cb.data = _find_button(edit if kind == "ai_unavailable" else sent, "Ввести вручную")
+        await admin_inline.admin_gate(cb, state)
+        for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Спокойный вечер")):
+            await reply(text, counter + i + 1)
+    if kind == "ai_edit":
+        stale = _find_button(sent, "Подать заявку")
+        cb.data = _find_button(sent, "Переписать вручную")
+        await admin_inline.admin_gate(cb, state)
+        for i, text in enumerate(("аудио для отдыха", "Метротерапия", "Новый текст")):
+            await reply(text, counter + i + 2)
+        assert "Новый текст" in sent.await_args.args[0]
+        cb.data = stale
+        await admin_inline.admin_gate(cb, state)
+        assert not gateway.apply_gateway_snapshot()["latest"]
+        expected = "Новый текст"
+    assert "25.50 ₽" in sent.await_args.args[0] and "Нижний Новгород" in sent.await_args.args[0]
+    assert gateway.apply_gateway_snapshot()["latest"] == []
+    cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard
+                   for b in row if b.text == ("Отмена" if kind == "cancel" else "Подать заявку"))
+    if kind == "budget_drift":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 550_000_000
+    elif kind == "another_group":
+        groups.append({"Id": 50})
+    elif kind == "different_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "not-original")
+        # Expected different credentials but never a provider write.
+        def mock_changed(url, *, json, **kwargs):
+            kwargs["headers"]["Client-Login"] = "test-agency"
+            return fixture(url, json=json, **kwargs)
+        monkeypatch.setattr(direct.requests, "post", mock_changed)
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "cancel":
+        assert not latest and "закрыта" in edit.await_args.args[1]
+    elif kind in {"budget_drift", "another_group", "different_account"}:
+        assert not latest and answer.await_count == 1
+    else:
+        assert "Директ не изменялся" in edit.await_args.args[1]
+        assert len(latest) == 1 and latest[0]["action_type"] == "ad_draft_prepare" and latest[0]["status"] == "pending_review"
+        with gateway.db() as conn:
+            stored = conn.execute("SELECT payload_json FROM growth_apply_requests WHERE id=?", (latest[0]["id"],)).fetchone()
+        import json
+        payload = json.loads(stored["payload_json"])
+        assert (payload["region_id"], payload["bid_minor"], payload["weekly_budget_minor"]) == (47, 2550, 50000)
+        assert payload["ad_text"] == expected
+        await admin_inline.admin_gate(cb, state)
+        assert "устарела" in answer.await_args.args[1]
+
+
+@pytest.mark.parametrize("kind", ["within", "near", "incomplete", "empty", "unavailable", "invalid",
+                                  "changed_during_read", "midnight", "pause", "reduce", "increase", "single_week_only", "tax_shortfall"])
+def test_monthly_spend_guard_blocks_only_more_exposure(test_provider, monkeypatch, kind):
+    from datetime import date, datetime, timezone
+
+    campaign, calls = test_provider
+    action = {"pause": "campaign_pause", "reduce": "budget_change", "increase": "budget_change"}.get(kind, "campaign_resume")
+    campaign["State"] = "ON" if kind == "pause" else "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", {
+        "invalid": "invalid", "increase": "402600", "single_week_only": "100000",
+        "tax_shortfall": "200000",
+    }.get(kind, "366000"))
+    now = datetime(2026, 12, 19, 21, tzinfo=timezone.utc)
+    clock = [now]
+    monkeypatch.setattr(gateway, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(review, "_utc_now", lambda: clock[0])
+    observations = []
+
+    def spend(self, campaign_id, since, until):
+        assert campaign_id == 765
+        observations.append((since, until))
+        assert self.allowed_ids == frozenset({765})
+        if kind == "unavailable":
+            raise direct.CampaignUnconfirmed("mock report unavailable")
+        if kind == "changed_during_read":
+            monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "99000")
+        if kind == "midnight":
+            clock[0] = datetime(2026, 12, 20, 21, tzinfo=timezone.utc)
+        if kind in {"empty", "incomplete"}:
+            return {}, frozenset({765}), ()
+        return {765: 183001 if kind == "near" else 201300 if kind == "increase" else 183000}, frozenset({765}), ()
+
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", spend)
+    budget = {"reduce": 45000, "increase": 55000}.get(kind, 50000)
+    row = _approve(gateway.create_campaign_change(
+        action=action, campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=budget,
+    ))
+    assert observations == [] and calls == []
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind in {"pause", "reduce", "invalid"}:
+        assert observations == []
+    else:
+        assert observations == [(date(2026, 12, 1), date(2026, 12, 20))]
+    if kind in {"pause", "reduce", "within", "increase"}:
+        assert result["status"] == "verified"
+        assert calls == ["get", {"pause": "suspend", "reduce": "update", "increase": "update"}.get(kind, "resume"), "get"]
+    else:
+        assert result["status"] == "blocked" and calls == ["get"]
+        assert gateway.apply_gateway_snapshot()["latest"][0]["execution_status"] == "blocked"
+
+
+def test_monthly_guard_precedes_provider_moderation_write(test_provider, monkeypatch):
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "60000")
+    fake_snapshot = {"ad_title": "Метротерапия", "ad_text": "Спокойный вечер"}
+
+    def snapshot(*args, **kwargs):
+        return fake_snapshot.copy()
+
+    monkeypatch.setattr(direct.YandexCampaigns, "moderation_snapshot", snapshot)
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 10001}, frozenset({765}), ()))
+    state.update(State="OFF", Status="DRAFT")
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_launch", campaign_id=765, actor=1, ad_id=27, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "blocked" and "порога не хватает" in result["reason"]
+    assert calls == ["get"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["submit", "rename", "stopped", "revoked", "policy_off", "stale", "cancel", "group"])
+async def test_pause_button_uses_the_same_approval_and_never_stops_before_confirmation(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_controls as pause, admin_inline
+
+    campaign, calls = test_provider
+    campaign["Name"] = "Декабрь <выдача>"
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(pause, "safe_edit", edit)
+    monkeypatch.setattr(pause, "safe_answer_callback", answer)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_pause")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private")))
+
+    def button(label):
+        return next(b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = button("Заявка на остановку")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "group":
+        assert await state.get_data() == {} and calls == [] and answer.await_count == 1
+        return
+    cb.data = button("Декабрь")
+    await admin_inline.admin_gate(cb, state)
+    assert "Декабрь &lt;выдача&gt;" in edit.await_args.args[1] and "не остановится" in edit.await_args.args[1]
+    assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == ["get", "get"]
+    cb.data = button("Отмена" if kind == "cancel" else "Подать заявку")
+    assert len(cb.data.encode()) <= 64
+    if kind == "rename":
+        campaign["Name"] = "Другая кампания"
+    elif kind == "stopped":
+        campaign["State"] = "SUSPENDED"
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "policy_off":
+        monkeypatch.setenv("GROWTH_APPLY_ALLOW_PAUSE_RESUME", "false")
+    elif kind == "stale":
+        monkeypatch.setattr(pause, "time", lambda: 10**12)
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind != "submit":
+        assert not latest and "suspend" not in calls
+        assert answer.await_count == (0 if kind == "cancel" else 1)
+        return
+    row, = latest
+    assert row["action_type"] == "campaign_pause" and row["status"] == "pending_review"
+    assert calls == ["get", "get", "get"] and campaign["State"] == "ON"
+    await admin_inline.admin_gate(cb, state)
+    assert answer.await_count == 1
+    assert _approve(row)["status"] == "approved"
+    assert campaign["State"] == "ON" and "suspend" not in calls
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["state"] == "SUSPENDED"
+    assert calls[-3:] == ["get", "suspend", "get"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["resume", "budget", "drift", "resume_disallowed", "bad_reply",
+                                  "wrong_prompt", "oversize", "budget_policy_off", "resume_monthly_forbidden",
+                                  "revoked_input", "form_conflict", "above_cap_reduce"])
+async def test_stopped_campaign_controls_pin_budget_and_use_canonical_gateway(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_controls as controls, admin_inline
+    from handlers.admin_inline_states import AdminManageState
+
+    campaign, calls = test_provider
+    campaign.update(Name="Декабрь", State="SUSPENDED")
+    if kind == "above_cap_reduce":
+        monkeypatch.setenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "45000")
+    mode = "resume" if kind.startswith("resume") else "budget"
+    capability = "campaign_resume" if mode == "resume" else "budget_change"
+    edit, sent, alert = AsyncMock(), AsyncMock(return_value=SimpleNamespace(message_id=7)), AsyncMock()
+    monkeypatch.setattr(controls, "safe_edit", edit)
+    monkeypatch.setattr(controls, "safe_answer_callback", alert)
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission(capability)})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private"), answer=sent))
+
+    def button(mock, label):
+        return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = button(edit, "Заявка на возобновление" if mode == "resume" else "Изменить недельный бюджет")
+    if kind == "budget_policy_off":
+        monkeypatch.setenv("GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR", "0")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "budget_policy_off":
+        assert alert.await_count == 1 and not calls
+        return
+    cb.data = button(edit, "Декабрь")
+    if kind == "resume_disallowed":
+        campaign["StatusPayment"] = "DRAFT"
+    elif kind == "form_conflict":
+        await state.set_state(AdminManageState.waiting_campaign_prepare)
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"resume_disallowed", "form_conflict"}:
+        assert alert.await_count == 1 and calls == ["get", "get"] and not sent.await_count
+        return
+    if mode == "budget":
+        assert "500.00 ₽" in edit.await_args.args[1] and "Например" not in edit.await_args.args[1]
+        assert isinstance(sent.await_args.kwargs["reply_markup"], controls.ForceReply)
+        msg = SimpleNamespace(chat=cb.message.chat, from_user=cb.from_user, answer=sent,
+                              reply_to_message=SimpleNamespace(message_id=44 if kind == "wrong_prompt" else 7),
+                              text={"bad_reply": "сто рублей", "oversize": "800", "above_cap_reduce": "450"}.get(kind, "550,50"))
+        if kind == "revoked_input":
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+        await admin_inline.admin_campaign_budget_input(msg, state)
+        if kind in {"bad_reply", "wrong_prompt", "revoked_input"}:
+            assert gateway.apply_gateway_snapshot()["latest"] == [] and calls == ["get", "get"]
+            if kind == "bad_reply":
+                assert "сумму в рублях" in sent.await_args.args[0]
+            elif kind == "wrong_prompt":
+                assert sent.await_count == 1
+            else:
+                assert "Нет права" in sent.await_args.args[0] and await state.get_state() is None
+            return
+        assert {"oversize": "800.00 ₽", "above_cap_reduce": "450.00 ₽"}.get(kind, "550.50 ₽") in sent.await_args.args[0]
+    else:
+        assert "500.00 ₽" in edit.await_args.args[1] and "платные показы" in edit.await_args.args[1]
+    cb.data = button(sent if mode == "budget" else edit, "Подать заявку")
+    if kind == "drift":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
+    elif kind == "resume_monthly_forbidden":
+        monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "100000")
+        monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission", lambda *_, **_options: ({765: 99999}, frozenset({765}), ()))
+    await admin_inline.admin_gate(cb, state)
+    rows = gateway.apply_gateway_snapshot()["latest"]
+    assert calls == ["get", "get", "get"] and campaign["State"] == "SUSPENDED"
+    if kind in {"oversize", "drift"}:
+        assert not rows and alert.await_count == 1
+        return
+    row, = rows
+    assert row["action_type"] == capability and row["status"] == "pending_review"
+    _approve(row)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if kind == "resume_monthly_forbidden":
+        assert result["status"] == "blocked" and "resume" not in calls
+    elif mode == "resume":
+        assert result["status"] == "verified" and calls[-3:] == ["get", "resume", "get"]
+        assert result["state"] == "ON" and result["weekly_budget_minor"] == 50000
+    else:
+        assert result["status"] == "verified" and calls[-3:] == ["get", "update", "get"]
+        assert result["state"] == "SUSPENDED" and result["weekly_budget_minor"] == (45000 if kind == "above_cap_reduce" else 55050)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["observed", "state", "cap", "not_accepted", "not_paid", "foreign", "role_revoked"])
+async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    campaign["State"] = "SUSPENDED"
+    original = direct.requests.post
+
+    def fake(url, **kwargs):
+        reply = original(url, **kwargs)
+        if kwargs["json"]["method"] == "resume":
+            raise requests.Timeout("fixture: acknowledgement lost")
+        return reply
+
+    monkeypatch.setattr(direct.requests, "post", fake)
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    pending = _approve(gateway.create_campaign_change(action="campaign_pause", campaign_id=765, actor=1))
+    with pytest.raises(direct.CampaignBlocked, match="ждёт сверки"):
+        gateway.execute_campaign_change(request_id=pending["id"], actor=1)
+    if kind == "state":
+        campaign["State"] = "SUSPENDED"
+    if kind == "cap":
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 510_000_000
+    if kind == "not_accepted":
+        campaign["Status"] = "MODERATION"
+    if kind == "not_paid":
+        campaign["StatusPayment"] = "DISALLOWED"
+    if kind == "foreign":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "not-approved-account")
+    if kind == "role_revoked":
+        def revoke_on_read(*args, **kwargs):
+            res = fake(*args, **kwargs)
+            monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+            return res
+        monkeypatch.setattr(direct.requests, "post", revoke_on_read)
+    if kind == "observed":
+        edit = AsyncMock()
+        monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+        ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                       allowed_perms={gateway.campaign_action_permission("campaign_resume")})
+        cb = SimpleNamespace(data="admin:growth:autopilot:campaigns",
+                             message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+        await growth_autopilot.run(cb, None, ctx, None)
+        cb.data = next(b.callback_data for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard
+                       for b in buttons if b.text == f"Сверить в Директе #{row['id']}")
+        await growth_autopilot.run(cb, None, ctx, None)
+        assert "сейчас включена" in edit.await_args.args[1] and "показы этой сверкой не подтверждены" in edit.await_args.args[1]
+        assert "500.00 ₽" in edit.await_args.args[1] and "Повторное действие не отправлялось" in edit.await_args.args[1]
+        with pytest.raises(direct.CampaignBlocked, match="не ожидает сверки"):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    else:
+        expected = PermissionError if kind == "role_revoked" else direct.CampaignBlocked if kind == "foreign" else direct.CampaignUnconfirmed
+        with pytest.raises(expected):
+            gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert calls == (["get", "resume"] if kind == "foreign" else ["get", "resume", "get"])
+    with gateway.db() as conn:
+        recorded = conn.execute("SELECT status,evidence_json FROM growth_apply_executions WHERE request_id=?",
+                                (row["id"],)).fetchone()
+        assert recorded["status"] == ("verified" if kind == "observed" else "unknown")
+        if kind == "observed":
+            import json
+            proof = json.loads(recorded["evidence_json"])
+            assert proof["state"] == "ON" and proof["weekly_budget_minor"] == 50000 and proof["observed_only"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["catalog", "manual", "bad_id", "unready", "revoked", "stale_draft",
+                                  "catalog_changed", "duplicate_ids", "multiple_ads", "cancel", "group"])
+async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_provider, monkeypatch, kind):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_video as form, admin_inline
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метро <видео>")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    named = '[{"id":"ready-video","name":"Обложка <номер один>"}]'
+    monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON",
+                      named if kind != "duplicate_ids" else '[{"id":"x","name":"1"},{"id":"x","name":"2"}]')
+    original = direct.requests.post
+    ads = [{"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+            "ResponsiveAd": {"VideoExtensions": None}}]
+    if kind == "multiple_ads":
+        ads.append({**ads[0], "Id": 99})
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "an unapproved UI request must never mutate Direct"
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/ads"):
+            data = {"Ads": ads}
+        else:
+            assert url.endswith("/advideos") and json["params"]["SelectionCriteria"]["Ids"] == ["ready-video"]
+            data = {"AdVideos": [{"Id": "ready-video", "Status": "NEW" if kind == "unready" else "READY"}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": data})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    edit, sent, alert = AsyncMock(), AsyncMock(return_value=SimpleNamespace(message_id=7)), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
+                                                 answer=sent))
+
+    def control(mock, label):
+        return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in row if b.text.startswith(label))
+
+    await admin_inline.admin_gate(cb, state)
+    cb.data = control(edit, "Прикрепить готовое видео")
+    await admin_inline.admin_gate(cb, state)
+    if kind == "group":
+        assert not calls and alert.await_count == 1
+        return
+    cb.data = control(edit, "Метро")
+    await admin_inline.admin_gate(cb, state)
+    if kind in {"duplicate_ids", "multiple_ads"}:
+        assert alert.await_count == 1 and not gateway.apply_gateway_snapshot()["latest"]
+        return
+    if kind in {"manual", "bad_id"}:
+        cb.data = control(edit, "Ввести ID")
+        await admin_inline.admin_gate(cb, state)
+        msg = SimpleNamespace(chat=cb.message.chat, from_user=cb.from_user, answer=sent, text="ready-video",
+                              reply_to_message=SimpleNamespace(message_id=9))
+        await admin_inline.admin_campaign_video_input(msg, state)
+        assert sent.await_count == 1, "an unrelated message cannot become a video ID"
+        msg.reply_to_message.message_id = 7
+        if kind == "bad_id":
+            msg.text = "https://invalid.example/video"
+        await admin_inline.admin_campaign_video_input(msg, state)
+        if kind == "bad_id":
+            assert "Некорректный ID" in sent.await_args.args[0]
+            assert not gateway.apply_gateway_snapshot()["latest"]
+            return
+        assert "черновик объявления #27" in sent.await_args.args[0].lower()
+        assert "Поиск Директа не показывает" in sent.await_args.args[0]
+        cb.data = control(sent, "Подать заявку")
+    else:
+        cb.data = control(edit, "Обложка")
+        await admin_inline.admin_gate(cb, state)
+        assert "Метро &lt;видео&gt;" in edit.await_args.args[1] and "Обложка &lt;номер один&gt;" in edit.await_args.args[1]
+        cb.data = control(edit, "Отмена" if kind == "cancel" else "Подать заявку")
+    assert len(cb.data.encode()) <= 64
+    if kind == "stale_draft":
+        ads[0]["Id"] = 28
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "catalog_changed":
+        monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "[]")
+    await admin_inline.admin_gate(cb, state)
+    latest = gateway.apply_gateway_snapshot()["latest"]
+    if kind in {"manual", "catalog"}:
+        row, = latest
+        assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
+        assert "Объявление не менялось" in edit.await_args.args[1]
+        await admin_inline.admin_gate(cb, state)
+        assert alert.await_count == 1
+        assert calls == ["get", "get", "ads", "advideos", "get", "ads"]
+    else:
+        assert not latest
+        assert alert.await_count == (0 if kind == "cancel" else 1)
+
+
+@pytest.mark.parametrize("kind", [
+    "within", "extra_campaign_exceeds_threshold", "conversion_missing_cost", "partial_inventory",
+    "active_other", "active_other_fits", "moderating_other", "stopped_other", "unsupported_budget",
+    "foreign_time_zone", "unknown_time_zone", "unknown_claim",
+    "claim_during_report", "foreign_claim",
+])
+def test_monthly_guard_counts_full_account_before_any_write(test_provider, monkeypatch, kind):
+    campaign, calls = test_provider
+    campaign["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "765,766")
+    from datetime import datetime, timezone
+    monkeypatch.setattr(gateway, "_utc_now", lambda: datetime(2026, 12, 19, 21, tzinfo=timezone.utc))
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "732000" if kind == "active_other_fits" else "366000")
+    existing = direct.requests.post
+    inspected = {"inventory": 0, "reports": 0}
+    another = None
+    if kind in {"unknown_claim", "claim_during_report", "foreign_claim"}:
+        another = _approve(gateway.create_campaign_change(
+            action="campaign_resume", campaign_id=766, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+        ))
+
+    def insert_other_claim(status):
+        account = "other-agency" if kind == "foreign_claim" else "test-agency"
+        with gateway.db() as conn:
+            conn.execute(
+                """INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
+                   VALUES (?, 1, ?, ?, ?)""",
+                (another["id"], f"yandex_direct:{account}:766", status, gateway._utc_now().isoformat()),
+            )
+
+    if kind in {"unknown_claim", "foreign_claim"}:
+        insert_other_claim("unknown")
+
+    def simulate(url, *, json, **kwargs):
+        params = json["params"]
+        if url.endswith("/campaigns") and "States" in params.get("SelectionCriteria", {}):
+            inspected["inventory"] += 1
+            assert set(params["SelectionCriteria"]["States"]) >= {"CONVERTED", "ARCHIVED", "ON"}
+            assert set(params["FieldNames"]) >= {"Id", "Currency"}
+            other = {**campaign, "Id": 766, "State": "CONVERTED"}
+            if kind in {"active_other", "active_other_fits", "unsupported_budget", "foreign_time_zone", "unknown_time_zone"}:
+                other["State"] = "ON"
+            elif kind == "moderating_other":
+                other.update(State="OFF", Status="MODERATION")
+            elif kind == "stopped_other":
+                other["State"] = "SUSPENDED"
+            if kind == "unsupported_budget":
+                other["Type"] = "TEXT_CAMPAIGN"
+            if kind == "foreign_time_zone":
+                other["TimeZone"] = "Asia/Novosibirsk"
+            if kind == "unknown_time_zone":
+                other.pop("TimeZone", None)
+            result = {"Campaigns": [campaign.copy(), other]}
+            if kind == "partial_inventory":
+                result["LimitedBy"] = 2
+            return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+        if url.endswith("/reports"):
+            inspected["reports"] += 1
+            if kind == "claim_during_report":
+                insert_other_claim("claimed")
+            ids = params["SelectionCriteria"]["Filter"][0]["Values"]
+            assert ids in (["765"], ["765", "766"])
+            rows = "CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t1680.00\n"
+            if "766" in ids and kind != "conversion_missing_cost":
+                rows += "766\t1\t1\t" + ("150.01" if kind == "extra_campaign_exceeds_threshold" else "150.00") + "\n"
+            return SimpleNamespace(status_code=200, content=rows.encode())
+        return existing(url, json=json, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", simulate)
+    request = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1, previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=request["id"], actor=1)
+    permitted = kind in {"within", "active_other_fits", "stopped_other", "foreign_claim"}
+    assert result["status"] == ("verified" if permitted else "blocked")
+    if kind in {"active_other", "moderating_other"}:
+        assert "с учётом других кампаний" in result["reason"]
+    assert inspected == {"inventory": 0 if kind == "unknown_claim" else 1,
+                         "reports": 0 if kind in {"partial_inventory", "unsupported_budget", "foreign_time_zone", "unknown_time_zone", "unknown_claim"} else 1}
+    assert calls == (["get", "resume", "get"] if permitted else ["get"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["happy", "changed_image", "changed_draft", "has_image", "revoked", "stale", "cancel"])
+async def test_photo_button_creates_only_a_request_pending_review(test_provider, monkeypatch, tmp_path, kind):
+    from datetime import UTC, datetime
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from aiogram.types import Chat, Message
+    from handlers import admin_inline, admin_visual_creatives as form
+
+    campaign, calls = test_provider
+    campaign.update(State="OFF", Status="DRAFT", Name="Метро <фото>")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", "true")
+    original = direct.requests.post
+    ads = [{"Id": 27, "CampaignId": 765, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+            "ResponsiveAd": {"AdImages": None, "VideoExtensions": {"Items": [43]}}}]
+
+    def fixture(url, *, json, **kwargs):
+        assert json["method"] == "get", "the image form must not write to Direct"
+        if url.endswith("/campaigns"):
+            return original(url, json=json, **kwargs)
+        assert url.endswith("/ads")
+        calls.append("ads")
+        return SimpleNamespace(status_code=200, json=lambda: {"result": {"Ads": ads}})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    rendered = b"shown in studio"
+    captured = bytearray(rendered)
+    path = tmp_path / "creative.png"
+    path.write_bytes(rendered)
+    job = SimpleNamespace(id="j" * 128, status="succeeded", kind="image", asset_ready=True,
+                          provider="fixture", model="image")
+    monkeypatch.setattr(form, "_can_use_visual_creatives", lambda uid: uid == 1)
+    monkeypatch.setattr(form, "materialize_metrotherapy_visual", lambda _: path)
+    monkeypatch.setattr(form, "create_metrotherapy_visual", lambda **_: job)
+
+    def image_data(*, job_id, staff_id):
+        assert job_id == job.id and staff_id == 1
+        return bytes(captured)
+
+    monkeypatch.setattr("services.metrotherapy_visual_creatives.read_metrotherapy_ad_image", image_data)
+    edit, sent, alert = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form, "safe_edit", edit)
+    monkeypatch.setattr(form, "safe_answer_callback", alert)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={form.VISUAL_CREATIVE_PERMISSION, gateway.campaign_action_permission("creative_attach")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+    chat = Chat(id=1, type="private")
+    user = SimpleNamespace(id=1)
+    photo = SimpleNamespace(chat=chat, from_user=user, answer_photo=AsyncMock(), answer=sent,
+                            text="/creative_image Metro", message_id=6)
+    cb = SimpleNamespace(from_user=user, message=Message(message_id=7, chat=chat, date=datetime.now(UTC)))
+
+    def control(mock, label):
+        button = next(b for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
+                      for b in row if b.text.startswith(label))
+        assert len(button.callback_data.encode()) <= 64
+        assert job.id not in button.callback_data
+        return button.callback_data
+
+    await form.creative_image(photo, state)
+    assert photo.answer_photo.await_count == 1 and not path.exists()
+    cb.data = control(sent, "Выбрать черновик")
+    first = cb.data
+    await admin_inline.admin_gate(cb, state)
+    cb.data = control(edit, "Метро")
+    await admin_inline.admin_gate(cb, state)
+    assert "Метро &lt;фото&gt;" in edit.await_args.args[1] and "#27" in edit.await_args.args[1]
+    assert not gateway.apply_gateway_snapshot()["latest"]
+    cb.data = control(edit, "Отмена" if kind == "cancel" else "Подать заявку")
+    if kind == "changed_image":
+        captured.extend(b"changed")
+    elif kind == "changed_draft":
+        ads[0]["Id"] = 28
+    elif kind == "has_image":
+        ads[0]["ResponsiveAd"]["AdImages"] = {"Items": [{"ImageHash": "other"}]}
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    elif kind == "stale":
+        cb.data = first
+    await admin_inline.admin_gate(cb, state)
+    rows = gateway.apply_gateway_snapshot()["latest"]
+    if kind == "happy":
+        row, = rows
+        assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
+        assert "Изображение не отправлено" in edit.await_args.args[1]
+        await admin_inline.admin_gate(cb, state)
+        assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+        assert alert.await_args.kwargs["show_alert"] is True
+    else:
+        assert not rows
+        if kind != "cancel":
+            assert alert.await_args.kwargs["show_alert"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [
+    "match", "no_id", "lookup_match", "lookup_duplicate", "lookup_partial", "lookup_none", "lookup_wrong_name",
+    "lookup_revoked", "lookup_active", "wrong_id", "wrong_date", "wrong_budget", "wrong_account", "active", "revoked",
+])
+async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypatch, kind):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+    from handlers import admin_inline
+
+    state, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    lookup = kind.startswith("lookup_")
+    missing_id = kind == "no_id" or lookup
+    owner_allowed = True
+    monkeypatch.setattr("services.admin.is_superadmin", lambda uid: uid == 3 and owner_allowed)
+    selected = _ad_ideas()[0]
+    row = _approve(gateway.create_campaign_change(
+        action="campaign_create", campaign_id=0, actor=1, weekly_budget_minor=50000,
+        draft_name=selected["name"], draft_idea=selected, start_date=(date.today() + timedelta(days=2)).isoformat(),
+    ))
+
+    def fixture(url, *, json, **_kwargs):
+        nonlocal owner_allowed
+        assert url.endswith("/campaigns")
+        method = json["method"]
+        calls.append(method)
+        if method == "add":
+            assert calls.count("add") == 1, "readback must never repeat an uncertain add"
+            item, = json["params"]["Campaigns"]
+            state.update(Id=999, Name=item["Name"], Type="UNIFIED_CAMPAIGN", State="OFF",
+                         Status="DRAFT", StartDate=item["StartDate"], TimeZone=item["TimeZone"],
+                         UnifiedCampaign={**item["UnifiedCampaign"], "WeeklyBudgetRollover": None})
+            if missing_id:
+                raise requests.Timeout("add response lost")
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"AddResults": [{"Id": 999}]}})
+        assert method == "get"
+        criteria = json["params"]["SelectionCriteria"]
+        if "Ids" not in criteria:
+            assert lookup
+            assert criteria == {"Types": ["UNIFIED_CAMPAIGN"], "Statuses": ["DRAFT"], "States": ["OFF"]}
+            assert json["params"]["FieldNames"] == ["Id", "Name"]
+            partial = {"LimitedBy": 100} if kind == "lookup_partial" else {}
+            matches = [{"Id": 999, "Name": state["Name"]}]
+            if kind == "lookup_duplicate":
+                matches.append({"Id": 1000, "Name": state["Name"]})
+            elif kind == "lookup_none":
+                matches = [{"Id": 998, "Name": state["Name"] + " copied"}]
+            if kind == "lookup_revoked":
+                owner_allowed = False
+                monkeypatch.setattr("services.admin.staff_roles", lambda uid: {"marketing"})
+                monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: True)
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": matches, **partial}})
+        assert criteria["Ids"] == [999]
+        assert {"StartDate", "TimeZone"} <= set(json["params"]["FieldNames"])
+        if not missing_id and calls.count("get") == 1:
+            raise requests.Timeout("first read after add lost")
+        return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [state]}})
+
+    monkeypatch.setattr(direct.requests, "post", fixture)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "unknown"
+    assert gateway._verified_draft_idea("test-agency", 999) is None
+    if missing_id:
+        assert "created_campaign_id" not in result
+    else:
+        assert result["created_campaign_id"] == 999
+    with pytest.raises(ValueError):
+        gateway.execute_campaign_change(request_id=row["id"], actor=1)
+
+    uid = 3 if lookup else 1
+    ctx = AdminCtx(uid=uid, roles={"admin"} if lookup else {"marketing"}, staff_kb=None, is_superadmin=lookup,
+                   allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("campaign_create")})
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=uid),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await admin_inline.admin_gate(cb, AsyncMock())
+    buttons = [b.callback_data for buttons in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons]
+    recheck = f"admin:growth:autopilot:apply:recheck:{row['id']}"
+    assert (recheck in buttons) == (kind != "no_id")
+
+    if kind == "wrong_id":
+        state["Id"] = 998
+    elif kind == "wrong_date":
+        state["StartDate"] = "2024-01-01"
+    elif kind == "wrong_budget":
+        state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] += 10000
+    elif kind == "wrong_account":
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "some-other-account")
+    elif kind in {"active", "lookup_active"}:
+        state["State"] = "ON"
+    elif kind == "lookup_wrong_name":
+        original = state["Name"]
+        # The list can race a rename before the detailed, ID-bound read.
+        original_fixture = fixture
+
+        def renamed(url, *, json, **kwargs):
+            if "Ids" in json["params"]["SelectionCriteria"]:
+                state["Name"] = original + " renamed"
+            return original_fixture(url, json=json, **kwargs)
+
+        monkeypatch.setattr(direct.requests, "post", renamed)
+    elif kind == "revoked":
+        monkeypatch.setattr("services.admin_permissions.has_explicit_allowed_perm", lambda *_: False)
+    cb.data = recheck
+    await admin_inline.admin_gate(cb, AsyncMock())
+    latest = gateway.apply_gateway_snapshot()["latest"][0]
+    if kind in {"match", "lookup_match"}:
+        assert latest["execution_status"] == "verified"
+        assert gateway._verified_draft_idea("test-agency", 999) == selected
+        assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
+        assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        with pytest.raises(ValueError):
+            gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+        assert calls == ["add", "get", "get"]
+    else:
+        assert latest["execution_status"] == "unknown"
+        assert answer.await_count == 1
+        assert calls.count("add") == 1
+        expected_gets = {kind: 1 for kind in ("lookup_duplicate", "lookup_partial", "lookup_none", "lookup_revoked", "wrong_account", "revoked")}
+        expected_gets["no_id"] = 0
+        assert calls.count("get") == expected_gets.get(kind, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form_name", ["draft", "prepare"])
+@pytest.mark.parametrize("missing", [True, False])
+async def test_ad_ideas_ignore_inaccessible_callback_origin(monkeypatch, form_name, missing):
+    from aiogram.types import InaccessibleMessage
+    from handlers import admin_campaign_draft, admin_campaign_prepare
+
+    form = admin_campaign_draft if form_name == "draft" else admin_campaign_prepare
+    ack = AsyncMock()
+    ai = Mock(side_effect=AssertionError("inaccessible callback cannot contact AI"))
+    monkeypatch.setattr(form, "safe_answer_callback", ack)
+    monkeypatch.setattr(form, "suggest_direct_ads", ai)
+    origin = None if missing else InaccessibleMessage.model_validate(
+        {"date": 0, "chat": {"id": 1, "type": "private"}, "message_id": 1}
+    )
+    cb = SimpleNamespace(data=f"{form.PREFIX}:ideas:s", message=origin)
+    assert await form.run(cb, None, None)
+    ack.assert_awaited_once()
+    ai.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["deterioration", "stable", "empty", "low_sample", "status_changed", "role_revoked", "cabinet_changed"])
+async def test_direct_review_uses_two_closed_periods_and_only_offers_existing_pause_preview(test_provider, monkeypatch, kind):
+    from datetime import UTC, datetime
+    from handlers import admin_campaign_controls as controls
+    from services import growth_autopilot as service
+
+    campaign, calls = test_provider
+    source_post = direct.requests.post
+    monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
+    edit, control_edit, answer = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    monkeypatch.setattr(controls, "safe_edit", control_edit)
+    periods = []
+
+    def provider(url, **kwargs):
+        if not url.endswith("/reports"):
+            return source_post(url, **kwargs)
+        criteria = kwargs["json"]["params"]["SelectionCriteria"]
+        dates = (criteria["DateFrom"], criteria["DateTo"])
+        periods.append(dates)
+        calls.append("reports")
+        assert criteria["Filter"][0]["Values"] == ["765"]
+        current = dates[0] == "2026-12-13"
+        header = b"CampaignId\tImpressions\tClicks\tCost\n"
+        rows = (b"765\t1000\t50\t200.00\n" if current else b"765\t1000\t100\t100.00\n")
+        if kind == "stable":
+            rows = b"765\t1000\t100\t100.00\n"
+        if kind == "low_sample":
+            rows = b"765\t50\t5\t200.00\n" if current else b"765\t50\t10\t100.00\n"
+        if current and kind == "empty":
+            rows = b""
+        if current and kind == "status_changed":
+            campaign["State"] = "SUSPENDED"
+        if current and kind == "role_revoked":
+            monkeypatch.setattr("services.admin.staff_roles", lambda _uid: set())
+        if current and kind == "cabinet_changed":
+            monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", "766")
+        return SimpleNamespace(status_code=200, content=header + rows)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={growth_autopilot.GROWTH_AD_PAUSE_PERMISSION})
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT+":compare:7:765",
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    buttons = [b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    pause = [b for b in buttons if b.text == "Проверить заявку на остановку"]
+    assert bool(pause) is (kind == "deterioration")
+    if kind in {"role_revoked", "cabinet_changed"}:
+        assert "200 ₽" not in text and len(periods) == 1
+        assert calls == ["get", "reports"]
+    else:
+        assert periods == [("2026-12-13", "2026-12-19"), ("2026-12-06", "2026-12-12")]
+        assert calls == ["get", "reports", "get", "reports"]
+        if kind == "deterioration":
+            assert "расход вырос" in text and "не доказательство продаж" in text
+            # Open the same existing guarded control owner, not a second direct write path.
+            cb.data = pause[0].callback_data
+            data = {}
+            async def update(values):
+                data.update(values)
+            state = SimpleNamespace(get_state=AsyncMock(return_value=None), update_data=update,
+                                    get_data=AsyncMock(side_effect=lambda: dict(data)))
+            await growth_autopilot.run(cb, state, ctx, None)
+            assert calls[-1] == "get"
+            preview = control_edit.await_args.args[1]
+            assert "#765" in preview and "без согласования" in preview
+            submit = next(b for row in control_edit.await_args.kwargs["reply_markup"].inline_keyboard
+                          for b in row if b.text == "Подать заявку")
+            cb.data = submit.callback_data
+            await growth_autopilot.run(cb, state, ctx, None)
+            assert "передана на согласование" in control_edit.await_args.args[1]
+    assert set(calls) <= {"get", "reports"}
+    assert bool(gateway.apply_gateway_snapshot()["latest"]) is (kind == "deterioration")
+
+
+def test_direct_single_report_refuses_disclosure_when_cabinet_changes_mid_read(test_provider, monkeypatch):
+    from services.growth_autopilot import build_provider_campaign_report
+    source_post = direct.requests.post
+
+    def provider(url, **kwargs):
+        if not url.endswith("/reports"):
+            return source_post(url, **kwargs)
+        monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "different-account")
+        return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n765\t100\t10\t42.00\n")
+    monkeypatch.setattr(direct.requests, "post", provider)
+    with pytest.raises(direct.CampaignBlocked, match="Кабинет изменился"):
+        build_provider_campaign_report(staff_id=1, campaign_id=765)
+
+
+@pytest.mark.parametrize("threshold,spend,expected", [
+    (60000, 0, "blocked"),       # 500 RUB net ⇒ 610 RUB gross in even one week
+    (100000, 0, "blocked"),      # recurring weekly cap exceeds the month
+    (366000, 183001, "blocked"), # even a one-kopeck excess must fail
+    (366000, 183000, "verified"),
+    (365999, 0, "blocked"),      # a later six-week calendar month is unsafe
+])
+def test_monthly_envelope_covers_vat_all_remaining_weeks_and_rollover(test_provider, monkeypatch, threshold, spend, expected):
+    from datetime import UTC, datetime
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", str(threshold))
+    now = datetime(2026, 12, 19, 21, tzinfo=UTC)  # 20 Dec, three calendar weeks left
+    monkeypatch.setattr(gateway, "_utc_now", lambda: now)
+    monkeypatch.setattr(review, "_utc_now", lambda: now)
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission",
+                        lambda *_args, **_kw: ({765: spend}, frozenset({765}), ()))
+    intent = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=intent["id"], actor=1)
+    assert result["status"] == expected
+    assert calls == (["get", "resume", "get"] if expected == "verified" else ["get"])
+
+
+@pytest.mark.parametrize("today,weeks", [("2026-08-01", 6), ("2026-12-20", 3), ("2026-12-31", 1), ("2027-02-01", 4)])
+def test_calendar_and_vat_reserve_is_integer_not_a_one_week_net_limit(today, weeks):
+    from datetime import date
+
+    envelope = direct.monthly_spend_envelope(today=date.fromisoformat(today), spent_minor=1000, net_weekly_minor=50001)
+    assert envelope.weeks_remaining == weeks
+    assert envelope.gross_weekly_minor == 61002  # ceil 50001 × 1.22
+    assert envelope.current_month_minor == 1000 + weeks * 61002
+    assert envelope.future_month_minor == 6 * 61002
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["fits", "over_next_month", "over_current_month", "unknown_limit", "partial", "revoked", "cabinet_changed", "threshold_changed", "midnight"])
+async def test_owner_monthly_report_warns_and_offers_existing_pause_request_before_overspend(test_provider, monkeypatch, kind):
+    from datetime import UTC, datetime
+
+    state, _ = test_provider
+    clock = [datetime(2026, 12, 19, 21, tzinfo=UTC)]
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: clock[0])
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "366000" if kind != "over_next_month" else "365999")
+    existing = direct.requests.post
+    edit = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    seen = []
+
+    def provider(url, *, json, **kwargs):
+        if url.endswith("/campaigns"):
+            seen.append("inventory")
+            assert "TimeZone" in json["params"]["FieldNames"]
+            row = dict(state)
+            if kind == "unknown_limit":
+                row["TimeZone"] = "Asia/Yekaterinburg"
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [row]}})
+        if url.endswith("/reports"):
+            seen.append("report")
+            if kind == "revoked":
+                monkeypatch.setattr("services.admin.is_superadmin", lambda _uid: False)
+            elif kind == "cabinet_changed":
+                monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-account")
+            elif kind == "threshold_changed":
+                monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "999999")
+            elif kind == "midnight":
+                clock[0] = datetime(2026, 12, 20, 21, tzinfo=UTC)
+            rows = {"over_current_month": b"765\t1\t1\t1830.01\n", "partial": b""}.get(kind, b"765\t1\t1\t0.00\n")
+            return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n" + rows)
+        return existing(url, json=json, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    ctx = AdminCtx(uid=3, roles={"admin"}, staff_kb=None, is_superadmin=True, allowed_perms=None)
+    cb = SimpleNamespace(data=growth_autopilot._DIRECT_REPORT + ":month", message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    await growth_autopilot.run(cb, None, ctx, None)
+    text = edit.await_args.args[1]
+    visible = kind not in {"unknown_limit", "revoked", "cabinet_changed", "threshold_changed", "midnight"}
+    assert ("Недельный резерв с НДС (22%): 610.00 ₽" in text) == visible
+    assert ("Резерв на будущий месяц" in text) == visible
+    if kind in {"revoked", "cabinet_changed", "threshold_changed", "midnight"}:
+        assert "Кабинет целиком" not in text and "Расход по отчёту" not in text
+    buttons = edit.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any("Заявка на остановку" == b.text for row in buttons for b in row) == (kind in {"over_current_month", "over_next_month"})
+    assert seen == ["inventory", "report"]
+    assert not gateway.apply_gateway_snapshot()["latest"]
+
+
+
+@pytest.mark.parametrize(("threshold", "expected"), [(805218, "blocked"), (805223, "blocked"), (805224, "verified")])
+def test_monthly_guard_rounds_each_campaign_before_summing_gross_weeks(test_provider, monkeypatch, threshold, expected):
+    from datetime import UTC, datetime
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", str(threshold))
+    now = datetime(2026, 12, 19, 21, tzinfo=UTC)
+    monkeypatch.setattr(gateway, "_utc_now", lambda: now)
+    monkeypatch.setattr(review, "_utc_now", lambda: now)
+    # Each other campaign costs 36602 gross kopecks per week, not
+    # 36601.22 rounded together. The old aggregate reserve was 805218.
+    monkeypatch.setattr(direct.YandexCampaigns, "monthly_spend_admission",
+                        lambda *_args, **_kw: ({765: 0, 766: 0, 767: 0}, frozenset({765, 766, 767}), (30001, 30001)))
+    intent = _approve(gateway.create_campaign_change(
+        action="campaign_resume", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=50000,
+    ))
+    result = gateway.execute_campaign_change(request_id=intent["id"], actor=1)
+    assert result["status"] == expected
+    assert calls == (["get", "resume", "get"] if expected == "verified" else ["get"])
