@@ -78,3 +78,52 @@ def test_corrupt_cached_png_is_replaced(monkeypatch, tmp_path: Path):
     path.write_bytes(b"truncated")
     assert charts.build_vk_mood_progress_chart_path(987654321) == path
     assert path.read_bytes() == original
+
+
+def test_same_chart_fingerprint_is_rendered_once_under_concurrent_demand(monkeypatch, tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(charts, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(charts, "get_db_ro", _fake_db)
+    render = charts.render_chart
+    barrier = threading.Barrier(2)
+    calls = []
+
+    def competing_render(chart):
+        calls.append(chart)
+        try:
+            barrier.wait(timeout=1)
+        except threading.BrokenBarrierError:
+            pass
+        return render(chart)
+
+    monkeypatch.setattr(charts, "render_chart", competing_render)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(charts.build_vk_mood_progress_chart_path, [987654321] * 2))
+    assert results[0] == results[1] and results[0] is not None
+    assert len(calls) == 1
+
+
+def test_unrelated_accounts_render_concurrently_without_global_cache_lock(monkeypatch, tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(charts, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(charts, "get_db_ro", _fake_db)
+    render = charts.render_chart
+    barrier = threading.Barrier(2)
+    calls = []
+
+    def competing_render(chart):
+        calls.append(chart)
+        barrier.wait(timeout=3)
+        return render(chart)
+
+    monkeypatch.setattr(charts, "render_chart", competing_render)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(charts.build_vk_mood_progress_chart_snapshot, [987654321, 987654322]))
+    assert len(calls) == 2 and all(result is not None for result in results)
+    assert results[0].data == results[1].data  # the fixture uses identical, independent history
+    out_dir = tmp_path / "cache" / "metrotherapy_vk_charts"
+    assert len(list(out_dir.glob("progress_*.png"))) == 2

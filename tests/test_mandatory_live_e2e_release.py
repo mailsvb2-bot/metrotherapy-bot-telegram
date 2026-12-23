@@ -188,11 +188,17 @@ def test_runner_proof_matches_the_device_matrix_configuration() -> None:
 def test_audio_evidence_requires_attachment_not_text_only() -> None:
     browser = BROWSER.read_text(encoding="utf-8")
     mobile = MOBILE_JOURNEY.read_text(encoding="utf-8")
-    assert "LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED" in browser
+    browser_player = (ROOT / "tools/live-e2e/playback-evidence.mjs").read_text(encoding="utf-8")
+    assert "LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED" in browser_player
     assert "LIVE_AUDIO_SELECTOR_MISSING" in browser
-    assert "toBeGreaterThan(previousAudioCount)" in browser
+    assert "current.length > previous.length" in browser_player
+    assert "LIVE_AUDIO_NEW_ATTACHMENT_AMBIGUOUS" in browser_player
+    assert "LIVE_AUDIO_PLAYBACK_PROGRESS_NOT_PROVEN" in browser_player
+    assert browser.index("await proveAudioPlayback(attachment") < browser.index("await confirmDone(page, platform)")
     assert "LIVE_AUDIO_ATTACHMENT_NOT_DELIVERED" in mobile
-    assert "before_audio_count" in mobile
+    assert "len(current) > len(previous)" in mobile
+    assert "LIVE_AUDIO_PLAYBACK_PROGRESS_NOT_PROVEN" in mobile
+    assert mobile.index("_prove_audio_playback(driver, messenger, attachment)") < mobile.index('if not _click_labels(driver, ("✅ Прослушал", "Прослушал"))')
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
-  "total_percent": 76.95,
-  "branch_percent": 69.84,
+  "total_percent": 77.65,
+  "branch_percent": 70.68,
   "comparison_tolerance": 0.01,
   "require_update_on_improvement": true,
   "measurement": "combined coverage with an independent branch coverage ratchet",

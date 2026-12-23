@@ -532,6 +532,90 @@ def _assert_ledgers(charge_id: str) -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED refund ledger contract")
 
 
+def _exercise_atomic_demo_schedule() -> None:
+    from services.jobs import add_job, replace_demo_schedule
+
+    # CI-only synthetic subject, far-future timestamps, no messenger effects.
+    uid = -9_100_000_000 - (uuid.uuid4().int % 1_000_000_000)
+    choices = [("2099-12-23T08:00:00+00:00", "2099-12-23T07:55:00+00:00", "work"),
+               ("2099-12-23T09:00:00+00:00", "2099-12-23T08:55:00+00:00", "home")]
+    barrier = Barrier(2)
+
+    def move(choice):
+        send_at, reminder_at, kind = choice
+        barrier.wait(timeout=10)
+        return replace_demo_schedule(uid, send_at, {"kind": kind}, reminder_at_utc=reminder_at)
+
+    def read_schedule():
+        with db() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT job_type, run_at_utc, payload FROM jobs WHERE user_id=? AND done_at IS NULL ORDER BY job_type", (uid,)
+            ).fetchall()]
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert all(pool.map(move, choices)), "both serialized demo selections must commit"
+        prior = read_schedule()
+        assert len(prior) == 2
+        reminder, send = prior
+        assert (send["run_at_utc"], reminder["run_at_utc"], json.loads(send["payload"])["kind"]) in choices
+        assert json.loads(send["payload"])["kind"] == json.loads(reminder["payload"])["kind"]
+        conflict = "2099-12-23T09:55:00+00:00"
+        assert add_job(uid, "demo_reminder", conflict, {"kind": "work"})
+        with db() as conn:
+            conn.execute("UPDATE jobs SET done_at=? WHERE user_id=? AND run_at_utc=?", (conflict, uid, conflict))
+        assert not replace_demo_schedule(uid, "2099-12-23T10:00:00+00:00", {"kind": "work"}, reminder_at_utc=conflict)
+        assert read_schedule() == prior, "failed reminder must roll back both rows"
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type IN ('demo_send','demo_reminder')", (uid,))
+
+
+def _exercise_candidate_demo_claim_scope() -> None:
+    from services.jobs import add_job, claim_due_jobs
+
+    # Fresh isolated CI database; no worker or messenger is called.
+    uid = 9_100_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    other = uid + 1
+    due = "2099-12-24T08:00:00+00:00"
+    old_due = "2099-12-24T06:00:00+00:00"
+    try:
+        for actor, kind in ((uid, "demo_send"), (uid, "demo_reminder"), (uid, "funnel_offer"), (other, "demo_send")):
+            assert add_job(actor, kind, due, {"kind": "work"})
+        assert add_job(uid, "demo_send", old_due, {"kind": "home"})
+        claimed = claim_due_jobs(due, demo_user_id=uid, demo_window=("2099-12-24T07:00:00+00:00", "2099-12-24T09:00:00+00:00"))
+        assert {(job.user_id, job.job_type) for job in claimed} == {(uid, "demo_send"), (uid, "demo_reminder")}
+        with db() as conn:
+            rows = conn.execute("SELECT user_id, job_type, run_at_utc, locked_at FROM jobs WHERE user_id IN (?,?)", (uid, other)).fetchall()
+        assert len(rows) == 5
+        assert all(bool(row["locked_at"]) == (row["user_id"] == uid and row["run_at_utc"] == due and row["job_type"] in {"demo_send", "demo_reminder"}) for row in rows)
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id IN (?,?) AND run_at_utc IN (?,?)", (uid, other, due, old_due))
+
+
+def _exercise_concurrent_media_cache_rejection() -> None:
+    from tempfile import TemporaryDirectory
+    from services.messenger.media_assets import get_cached_media_token, invalidate_media_token, store_media_token
+
+    # Real PostgreSQL, synthetic token/file; no network or production data.
+    with TemporaryDirectory(prefix="metro-media-smoke-") as temporary:
+        path = Path(temporary) / "fixture.ogg"
+        path.write_bytes(b"synthetic")
+        for platform in ("vk", "max"):
+            try:
+                store_media_token(platform, path, "old-token", media_type="audio")
+                assert invalidate_media_token(platform, path, media_type="audio", expected_remote_token="old-token")
+                store_media_token(platform, path, "new-token", media_type="audio")
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda _: invalidate_media_token(platform, path, media_type="audio", expected_remote_token="old-token"), range(2)))
+                assert results == [False, False]
+                cached = get_cached_media_token(platform, path, media_type="audio")
+                assert cached is not None and cached.remote_token == "new-token"
+            finally:
+                invalidate_media_token(platform, path, media_type="audio")
+
+
 def _exercise_yookassa_checkout_quote() -> None:
     suffix = uuid.uuid4().hex
     user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
@@ -611,6 +695,9 @@ def main() -> int:
     _exercise_concurrent_payment_grant()
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
+    _exercise_atomic_demo_schedule()
+    _exercise_candidate_demo_claim_scope()
+    _exercise_concurrent_media_cache_rejection()
     _exercise_yookassa_checkout_quote()
     _exercise_concurrent_catalog_edit()
     print("POSTGRES_CI_SMOKE_OK")

@@ -81,6 +81,22 @@ def _isolated_default_database(monkeypatch):
     yield
 
 
+@pytest.fixture
+def isolated_job_db(tmp_path, monkeypatch):
+    """Keep the real queue and asynchronous writer on one fresh SQLite file.
+
+    Other legacy tests reload db.core and may leave its module-level path
+    pointing at a different test DB. These end-to-end proofs must not drain it.
+    """
+    from services.db import core
+    from services import db_writer
+    target = tmp_path / "isolated-jobs.db"
+    shutil.copy2(SCHEMA_TEMPLATE_PATH, target)
+    monkeypatch.setattr(core, "DB_PATH", target)
+    monkeypatch.setattr(db_writer, "DB_PATH", target)
+    return target
+
+
 @pytest.fixture(autouse=True)
 def _phase2_stars_invoice_transport_bridge(request, monkeypatch):
     """Keep the focused phase-2 test aligned with the installed transport owner.

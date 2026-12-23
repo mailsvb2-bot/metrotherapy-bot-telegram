@@ -135,3 +135,80 @@ def test_native_chart_period_query_and_linked_messenger_deliveries(monkeypatch, 
     asyncio.run(post_chart.post_score_chart(callback(foreign)))
     assert photos == [all_png]
     assert len(notices) == 1 and "вашу сессию" in notices[0]
+
+
+def test_new_linked_messenger_rating_never_deletes_chart_during_existing_upload(monkeypatch, tmp_path):
+    account = 123456781
+    recipients = {"vk": "238191211", "max": "928012344"}
+    for channel, recipient in recipients.items():
+        assert link_channel_to_account(account, channel, recipient, verified=True, link_source="hermetic_test") == account
+    today = datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date().isoformat()
+    first = _session(account, today, -4)
+    monkeypatch.setattr(progress_charts, "DATA_DIR", tmp_path)
+    uploaded = {}
+    paths = []
+    notices = []
+    waiting = asyncio.Event()
+    updated = asyncio.Event()
+
+    class Sender:
+        def __init__(self, channel):
+            self.channel = channel
+
+        async def send_image_file(self, external_user_id, path, **kwargs):
+            assert external_user_id == recipients[self.channel]
+            if self.channel == "vk":
+                waiting.set()
+                await updated.wait()
+            paths.append(Path(path))
+            payload = Path(path).read_bytes()
+            validate_png(payload, 1400, 770)
+            uploaded[self.channel] = payload
+
+        async def send_text(self, external_user_id, text, **kwargs):
+            notices.append((self.channel, text))
+
+    async def request(channel):
+        await reply_dispatcher._send_progress_chart_or_notice(platform=channel, sender=Sender(channel),
+            external_user_id=recipients[channel], canonical_user_id=account)
+
+    async def update_then_request():
+        await asyncio.wait_for(waiting.wait(), timeout=10)
+        try:
+            assert set_post(first, 5)
+            await request("max")
+        finally:
+            updated.set()
+
+    async def scenario():
+        await asyncio.gather(request("vk"), update_then_request())
+
+    asyncio.run(scenario())
+    assert set(uploaded) == {"vk", "max"}
+    assert uploaded["vk"] != uploaded["max"]
+    assert not notices
+    assert all(not path.exists() for path in paths)
+
+
+def test_render_failure_is_not_reported_as_missing_rating_data(monkeypatch, tmp_path):
+    from services.chart_renderer import ChartRenderError
+
+    user = 123456782
+    assert link_channel_to_account(user, "vk", "238191210", verified=True, link_source="hermetic_test") == user
+    _session(user, datetime.now(ZoneInfo(str(settings.TIMEZONE or "Europe/Moscow"))).date().isoformat(), -2)
+    monkeypatch.setattr(progress_charts, "DATA_DIR", tmp_path)
+    def unavailable(_chart):
+        raise ChartRenderError("chart_renderer_busy")
+    monkeypatch.setattr(progress_charts, "render_chart", unavailable)
+
+    messages = []
+    class Sender:
+        async def send_image_file(self, *_args, **_kwargs):
+            raise AssertionError("renderer failure must not attempt upload")
+        async def send_text(self, _user_id, text, **_kwargs):
+            messages.append(text)
+
+    asyncio.run(reply_dispatcher._send_progress_chart_or_notice(platform="vk", sender=Sender(),
+                external_user_id="238191210", canonical_user_id=user))
+    assert len(messages) == 1
+    assert "Временно не удалось построить график" in messages[0] and "недостаточно данных" not in messages[0]

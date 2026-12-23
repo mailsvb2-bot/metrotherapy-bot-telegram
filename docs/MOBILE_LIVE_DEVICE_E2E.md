@@ -30,7 +30,7 @@ Samsung One UI, Xiaomi HyperOS, OPPO ColorOS, realme UI and similar Android vend
 
 The workflow is `.github/workflows/mobile-device-live-e2e.yml`.
 
-- required jobs are enabled by `LIVE_REQUIRED_MOBILE_E2E_ENABLED=1` or manual dispatch;
+- required jobs run for material pushes to `main`, and cannot be disabled by an opt-out variable;
 - optional jobs are enabled by `LIVE_OPTIONAL_DEVICE_E2E_ENABLED=1`, or by manual dispatch with `include_optional=true`;
 - both matrices use `fail-fast: false`;
 - no pull request can drive authenticated physical devices;
@@ -163,6 +163,31 @@ Minimal Appium example:
   }
 }
 ```
+
+For every Appium messenger, configure an `audio_attachment_locator` selecting
+one complete audio message container, and three **relative** XPath locators
+inside that exact container. Example schema (replace the illustrative selectors
+with actual inspected controls of the relevant native client):
+
+```json
+{
+  "audio_attachment_locator": {"using": "xpath", "value": "//ACTUAL_AUDIO_CONTAINER"},
+  "audio_play_locator": {"using": "xpath", "value": ".//ACTUAL_PLAY_CONTROL"},
+  "audio_pause_locator": {"using": "xpath", "value": ".//ACTUAL_PAUSE_CONTROL"},
+  "audio_elapsed_locator": {"using": "xpath", "value": ".//ACTUAL_ELAPSED_CLOCK"},
+  "audio_elapsed_attribute": "text"
+}
+```
+
+The elapsed element must expose only an elapsed clock such as `0:03`; a total
+duration, progress percentage or remaining countdown is not acceptable. The
+session must see **one** newly delivered attachment, click its play control,
+observe its pause control while its elapsed clock advances by at least three
+seconds over multiple samples, then pause that same message before confirming
+`Прослушал`. Old/ambiguous messages, a static clock, elapsed-time jumps, or
+unconfirmed stop fail closed. No audio files, profile data or UI text are
+exported. This verifies client playback progression, not speaker audibility;
+physical listening and candidate process-SHA attestation remain distinct.
 
 Do not store OTPs, passwords, recovery codes, reusable session exports or payment credentials in this file.
 

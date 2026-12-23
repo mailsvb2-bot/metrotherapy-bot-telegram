@@ -94,19 +94,17 @@ async def test_demo_send_other_schedules_only_cross_demo_delivery(
     install(monkeypatch)
     monkeypatch.setattr(demo, "can_repeat_demo_for_user", lambda _uid: bypass)
     monkeypatch.setattr(demo, "demo_sent_kinds", lambda _uid: {"home"} if bypass else set())
-    cancelled: list[tuple[Any, ...]] = []
     jobs: list[tuple[Any, ...]] = []
     events: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(demo, "cancel_jobs", lambda *args, **kwargs: cancelled.append((args, kwargs)))
-    monkeypatch.setattr(demo, "add_job", lambda *args, **kwargs: jobs.append((args, kwargs)))
+    monkeypatch.setattr(demo, "replace_demo_schedule", lambda *args, **kwargs: jobs.append((args, kwargs)) or True)
+    monkeypatch.setattr(demo, "exclusive_candidate_enabled", lambda: False)
     monkeypatch.setattr(demo, "log_event", lambda *args, **kwargs: events.append((args, kwargs)))
 
     callback = FakeCallback("demo:other:work")
     await demo.demo_send_other(callback)
 
-    assert cancelled == [((7,), {"job_types": ["demo_send"]})]
     assert len(jobs) == 1
-    assert jobs[0][0][0:2] == (7, "demo_send")
-    assert jobs[0][0][3] == {"kind": "work", "src": "cross"}
+    assert jobs[0][0][0] == 7
+    assert jobs[0][0][2] == {"kind": "work", "src": "cross"}
     assert events[0][0][1] == "demo_cross_requested"
     assert "второй ресурсный" in callback.message.answers[-1][0]

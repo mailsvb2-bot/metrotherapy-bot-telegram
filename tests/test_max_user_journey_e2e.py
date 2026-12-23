@@ -127,7 +127,7 @@ def test_max_full_user_journey_score_audio_done_repeat_pay_gift(monkeypatch, tmp
     monkeypatch.setattr("services.mood_text_flow.ensure_max_opus_file", lambda path: opus_path)
     monkeypatch.setattr("services.messenger.audio_delivery.ensure_max_opus_file", lambda path: opus_path)
     monkeypatch.setattr("services.messenger.reply_dispatcher.MaxBotSender", lambda: sender)
-    monkeypatch.setattr("services.messenger.reply_dispatcher.build_vk_mood_progress_chart_path", lambda uid, **kwargs: None)
+    monkeypatch.setattr("services.messenger.reply_dispatcher.build_vk_mood_progress_chart_snapshot", lambda uid, **kwargs: None)
 
     asyncio.run(_dispatch_max(user_id, "start"))
     canonical_user_id = resolve_account_for_identity(

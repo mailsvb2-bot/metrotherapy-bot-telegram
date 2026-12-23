@@ -10,6 +10,7 @@ matches, API version, and the two events required by Metrotherapy.
 import hmac
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -27,6 +28,11 @@ def _env(name: str) -> str:
     return (os.getenv(name) or "").strip()
 
 
+def _secret_equal(left: str, right: str) -> bool:
+    # Compare bytes so unexpected non-ASCII provider values fail normally.
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def _safe_error(payload: dict[str, Any], fallback: str = "VK_API_ERROR") -> str:
     error = payload.get("error")
     if isinstance(error, dict):
@@ -36,8 +42,12 @@ def _safe_error(payload: dict[str, Any], fallback: str = "VK_API_ERROR") -> str:
         except (TypeError, ValueError):
             code = 0
         return f"VK_ERROR_{code}" if code else fallback
-    raw = payload.get("error_code") or payload.get("error") or fallback
-    return str(raw).strip().upper().replace(" ", "_")[:80] or fallback
+    raw = payload.get("error")
+    # Only emit fixed local diagnostics; external strings can contain secrets.
+    return raw if isinstance(raw, str) and raw in {
+        "TLS_VERIFY_ERROR", "DNS_ERROR", "NETWORK_TIMEOUT", "CONNECTION_REFUSED",
+        "NETWORK_OR_TLS_ERROR", "INVALID_JSON", "INVALID_RESPONSE",
+    } else fallback
 
 
 def _api_call(token: str, api_version: str, method: str, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -163,8 +173,14 @@ def run() -> tuple[str, int]:
         return "status=error stage=config group=unknown code=0 error=VK_GROUP_ID_INVALID", 3
     if group_id <= 0:
         return "status=error stage=config group=unknown code=0 error=VK_GROUP_ID_INVALID", 3
-    if not public_base.startswith("https://"):
-        return f"status=error stage=config group={group_id} code=0 error=PUBLIC_BASE_INVALID", 4
+    try:
+        base_url = urllib.parse.urlsplit(public_base)
+        valid_base = (base_url.scheme == "https" and bool(base_url.hostname) and not base_url.username
+                      and not base_url.password and not base_url.query and not base_url.fragment)
+    except ValueError:
+        valid_base = False
+    if not valid_base or not re.fullmatch(r"[0-9]{1,2}[.][0-9]{1,3}", api_version):
+        return f"status=error stage=config group={group_id} code=0 error=PUBLIC_BASE_OR_API_INVALID", 4
 
     group_payload, code = _api_call(
         token,
@@ -184,79 +200,78 @@ def run() -> tuple[str, int]:
     confirmation_code = str(_response_object(confirmation_payload).get("code") or "").strip()
     if code != 200:
         return _error("confirmation", group_id=str(group_id), code=code, payload=confirmation_payload)
-    if not confirmation_code or not hmac.compare_digest(confirmation_code, confirmation):
-        return (
-            f"status=error stage=confirmation group={group_id} code=200 error=CONFIRMATION_MISMATCH"
-        ), 6
-
+    confirmation_ok = bool(confirmation_code and _secret_equal(confirmation_code, confirmation))
+    # Continue read-only inspection after a mismatch. A stale local code can
+    # coexist with a disabled/incorrectly registered callback server; fixing
+    # only the first symptom would not restore a customer message journey.
     servers_payload, code = _api_call(
-        token,
-        api_version,
-        "groups.getCallbackServers",
-        {"group_id": group_id},
+        token, api_version, "groups.getCallbackServers", {"group_id": group_id},
     )
     if code != 200:
-        return _error("servers", group_id=str(group_id), code=code, payload=servers_payload)
+        return _error("servers", group_id=str(group_id), code=code, payload=servers_payload,
+                      details=f"confirmation={'match' if confirmation_ok else 'mismatch'}")
 
     expected_url = f"{public_base}/webhooks/vk"
-    matching = [
-        server
-        for server in _servers(servers_payload)
-        if str(server.get("url") or "").strip().rstrip("/") == expected_url
-    ]
-    if not matching:
-        return (
-            f"status=error stage=servers group={group_id} code=200 error=WEBHOOK_NOT_REGISTERED "
-            f"api={api_version}"
-        ), 7
-    matching.sort(key=lambda item: str(item.get("status") or "") != "ok")
-    server = matching[0]
-    server_status = str(server.get("status") or "unknown").strip().lower()
-    if server_status != "ok":
-        safe_status = server_status.upper().replace(" ", "_")[:40] or "UNKNOWN"
-        return (
-            f"status=error stage=servers group={group_id} code=200 error=SERVER_{safe_status} "
-            f"api={api_version} webhook=present"
-        ), 8
+    servers = _servers(servers_payload)
+    matching = [server for server in servers if str(server.get("url") or "").strip().rstrip("/") == expected_url]
+    # A different hostname with the same callback path and secret identifies
+    # a plausible old server. Report only an unambiguous numeric ID and safe
+    # status; never emit the provider-supplied URL, title or credentials.
+    def old_candidate(server: dict[str, Any]) -> bool:
+        try:
+            value = urllib.parse.urlsplit(str(server.get("url") or ""))
+        except ValueError:
+            return False
+        return (value.scheme == "https" and bool(value.hostname) and not value.username and not value.password
+                and not value.query and not value.fragment and value.path.rstrip("/") == "/webhooks/vk"
+                and _secret_equal(str(server.get("secret_key") or "").strip(), secret))
 
+    alternative = [server for server in servers if old_candidate(server)] if not matching else []
+    details = f"api={api_version} webhook={'present' if matching else 'missing'} confirmation={'match' if confirmation_ok else 'mismatch'}"
+    selected = matching if matching else alternative
+    if len(selected) != 1:
+        error = "MULTIPLE_MATCHING_SERVERS" if len(matching) > 1 else (
+            "AMBIGUOUS_OLD_SERVERS" if len(alternative) > 1 else "WEBHOOK_NOT_REGISTERED")
+        return f"status=error stage=servers group={group_id} code=200 error={error} {details}", 7
+    server = selected[0]
+    raw_status = str(server.get("status") or "").strip().lower()
+    server_status = raw_status if raw_status in {"ok", "failed", "unconfigured", "wait", "unconfirmed"} else "unknown"
     server_secret = str(server.get("secret_key") or "").strip()
-    if not server_secret or not hmac.compare_digest(server_secret, secret):
-        return (
-            f"status=error stage=servers group={group_id} code=200 error=SECRET_MISMATCH "
-            f"api={api_version} webhook=present server=ok"
-        ), 9
+    secret_ok = bool(server_secret and _secret_equal(server_secret, secret))
     try:
         server_id = int(server.get("id"))
     except (TypeError, ValueError):
-        return (
-            f"status=error stage=servers group={group_id} code=200 error=SERVER_ID_INVALID "
-            f"api={api_version} webhook=present"
-        ), 10
-
+        server_id = 0
+    details += f" server={server_status} secret={'match' if secret_ok else 'mismatch'}"
+    if server_id <= 0:
+        return f"status=error stage=servers group={group_id} code=200 error=SERVER_ID_INVALID {details}", 10
+    details += f" server_id={server_id}"
     settings_payload, code = _api_call(
-        token,
-        api_version,
-        "groups.getCallbackSettings",
-        {"group_id": group_id, "server_id": server_id},
+        token, api_version, "groups.getCallbackSettings", {"group_id": group_id, "server_id": server_id},
     )
     if code != 200:
-        return _error("callback_settings", group_id=str(group_id), code=code, payload=settings_payload)
+        return _error("callback_settings", group_id=str(group_id), code=code, payload=settings_payload, details=details)
     callback_settings = _response_object(settings_payload)
-    callback_api_version = str(callback_settings.get("api_version") or "").strip()
+    raw_version = str(callback_settings.get("api_version") or "").strip()
+    callback_api_version = raw_version if re.fullmatch(r"[0-9]{1,2}[.][0-9]{1,3}", raw_version) else "unknown"
     events = callback_settings.get("events") if isinstance(callback_settings.get("events"), dict) else {}
     message_new = _enabled(events.get("message_new"))
     message_event = _enabled(events.get("message_event"))
-    if callback_api_version and callback_api_version != api_version:
-        return (
-            f"status=error stage=callback_settings group={group_id} code=200 error=API_VERSION_MISMATCH "
-            f"api={callback_api_version} expected={api_version} webhook=present server=ok"
-        ), 11
+    details += f" callback_api={callback_api_version} message_new={int(message_new)} message_event={int(message_event)}"
+    # Report every verified field in one result, but never mark the release
+    # healthy unless all requirements match the exact configured endpoint.
+    if not matching:
+        return f"status=error stage=servers group={group_id} code=200 error=WEBHOOK_NOT_REGISTERED {details}", 7
+    if not confirmation_ok:
+        return f"status=error stage=confirmation group={group_id} code=200 error=CONFIRMATION_MISMATCH {details}", 6
+    if server_status != "ok":
+        return f"status=error stage=servers group={group_id} code=200 error=SERVER_{server_status.upper()} {details}", 8
+    if not secret_ok:
+        return f"status=error stage=servers group={group_id} code=200 error=SECRET_MISMATCH {details}", 9
+    if callback_api_version != api_version:
+        return f"status=error stage=callback_settings group={group_id} code=200 error=API_VERSION_MISMATCH {details}", 11
     if not message_new or not message_event:
-        return (
-            f"status=error stage=callback_settings group={group_id} code=200 error=EVENTS_DISABLED "
-            f"api={callback_api_version or api_version} webhook=present server=ok "
-            f"message_new={int(message_new)} message_event={int(message_event)}"
-        ), 12
+        return f"status=error stage=callback_settings group={group_id} code=200 error=EVENTS_DISABLED {details}", 12
 
     return (
         f"status=ok stage=callback_settings group={group_id} code=200 error=NONE "

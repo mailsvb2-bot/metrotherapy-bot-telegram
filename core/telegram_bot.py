@@ -5,8 +5,10 @@ from typing import Any
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import GetUpdates
 
 from core.runtime_env import env_float, env_int
+from core.candidate_access import require_free_trial_telegram_method, require_telegram_candidate_batch
 
 
 class ResilientBot(Bot):
@@ -38,7 +40,11 @@ class ResilientBot(Bot):
         last_exc: Exception | None = None
         for attempt in range(self._network_retries + 1):
             try:
-                return await super().__call__(method, request_timeout=timeout)
+                require_free_trial_telegram_method(method)
+                result = await super().__call__(method, request_timeout=timeout)
+                if isinstance(method, GetUpdates):
+                    require_telegram_candidate_batch(result)
+                return result
             except (TelegramNetworkError, asyncio.TimeoutError) as exc:
                 last_exc = exc
                 if attempt >= self._network_retries:

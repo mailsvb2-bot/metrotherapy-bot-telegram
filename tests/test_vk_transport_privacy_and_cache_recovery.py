@@ -74,7 +74,7 @@ def test_vk_attachment_recovery_invalidates_cache_and_reuploads(
     source.write_bytes(b"audio")
     attachments = iter(["doc1_1_cached", "doc1_2_fresh"])
     sent: list[str] = []
-    invalidated: list[tuple[str, Path, str]] = []
+    invalidated: list[tuple[str, Path, str, str]] = []
 
     async def attachment_factory() -> str:
         return next(attachments)
@@ -98,7 +98,7 @@ def test_vk_attachment_recovery_invalidates_cache_and_reuploads(
     monkeypatch.setattr(VkBotSender, "send_text", fake_send_text)
     monkeypatch.setattr(
         "runtime.messenger_vk_sender.invalidate_media_token",
-        lambda platform, path, *, media_type: invalidated.append((platform, path, media_type)) or True,
+        lambda platform, path, *, media_type, expected_remote_token: invalidated.append((platform, path, media_type, expected_remote_token)) or True,
     )
 
     result = asyncio.run(
@@ -113,4 +113,4 @@ def test_vk_attachment_recovery_invalidates_cache_and_reuploads(
 
     assert result == {"ok": True}
     assert sent == ["doc1_1_cached", "doc1_2_fresh"]
-    assert invalidated == [("vk", source, "audio:audio_message")]
+    assert invalidated == [("vk", source, "audio:audio_message", "doc1_1_cached")]

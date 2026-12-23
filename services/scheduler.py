@@ -8,6 +8,7 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Optional
 
+from core.candidate_access import candidate_demo_scope, exclusive_candidate_enabled
 from core.runtime_env import env_float, env_int
 
 if TYPE_CHECKING:
@@ -261,6 +262,19 @@ def get_precise_scheduler() -> PreciseScheduler:
     return _precise
 
 
+def candidate_demo_scheduler_ready() -> bool:
+    """The root lease alone cannot promise delivery if its worker never started."""
+    if not exclusive_candidate_enabled() or _bg_task is None or _bg_task.done():
+        return False
+    last = max(_bg_started_at_monotonic, _bg_last_tick_at_monotonic)
+    now = time.monotonic()
+    if last <= 0 or not 0 <= now - last <= 5:
+        return False
+    current_tick = _owner_tasks.get("engine.tick")
+    return (current_tick is None or current_tick.done() or
+            0 <= now - _owner_started_at.get("engine.tick", 0) <= 5)
+
+
 def scheduler_health_snapshot() -> dict[str, bool | int | float | str]:
     precise = get_precise_scheduler()
     precise_task = getattr(precise, "_task", None)
@@ -281,6 +295,7 @@ def scheduler_health_snapshot() -> dict[str, bool | int | float | str]:
     except (ImportError, AttributeError, RuntimeError, OSError, ValueError, TypeError):
         payment_retry = {"payment_retry_active": -1, "payment_retry_dead": -1}
     return {
+        "scheduler_profile": ("exclusive_demo" if bg_running else "exclusive_disabled") if exclusive_candidate_enabled() else "normal",
         "scheduler_loop_task_running": bg_running,
         "precise_scheduler_running": precise_running,
         "precise_scheduler_task_running": precise_task_running,
@@ -399,7 +414,8 @@ async def _background_loop(bot: "Bot") -> None:
 
     global _bg_iteration_count, _bg_last_tick_at_monotonic
 
-    self_heal = SelfHealingEngine()
+    exclusive = exclusive_candidate_enabled()
+    self_heal = None if exclusive else SelfHealingEngine()
     app_env = (os.getenv("APP_ENV") or "dev").lower()
     heal_interval = env_float(
         "SELF_HEAL_INTERVAL_SEC",
@@ -464,7 +480,15 @@ async def _background_loop(bot: "Bot") -> None:
         _bg_last_tick_at_monotonic = time.monotonic()
         now_m = _bg_last_tick_at_monotonic
 
-        if now_m - last_heal >= heal_interval:
+        # Same engine and due queue, but never start commercial, healing or
+        # ordinary delivery workers in a temporary same-bot trial.
+        if exclusive:
+            if candidate_demo_scope() is None:
+                return
+            _start_owner_tick("engine.tick", lambda: engine.tick(bot))
+            continue
+
+        if self_heal is not None and now_m - last_heal >= heal_interval:
             last_heal = now_m
             _start_owner_tick(
                 "SelfHealingEngine.tick",
@@ -517,7 +541,8 @@ def start_scheduler(bot: "Bot") -> None:
     global _bg_task, _bg_started_at_monotonic
 
     async def runner_bg() -> None:
-        await get_precise_scheduler().start()
+        if not exclusive_candidate_enabled():
+            await get_precise_scheduler().start()
         await _background_loop(bot)
 
     if not _bg_task or _bg_task.done():

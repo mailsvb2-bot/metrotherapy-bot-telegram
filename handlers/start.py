@@ -16,6 +16,7 @@ from services.growth_click_tracking import record_measured_start_safe
 from services.events import log_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.entrypoints import register_user_entry
+from services.messenger.release_probe import candidate_probe_response
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -163,6 +164,12 @@ async def start_cmd(message: Message):
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) == 2:
         payload = parts[1].strip()
+
+    if getattr(getattr(message, "chat", None), "type", None) == "private":
+        proof = candidate_probe_response(payload, platform="telegram", external_user_id=_user_id(message))
+        if proof is not None:
+            await message.answer(proof)
+            return
 
     token = normalize_gift_token(payload)
     if is_gift_token(token):

@@ -18,6 +18,32 @@ permissions:
   statuses: write
 
 jobs:
+  unblock-audit-queue:
+    # Queue maintenance grants no release proof. Only never-started, same-tree
+    # audit runs ahead of the current material push may be cancelled.
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, metrotherapy-ci]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    concurrency:
+      group: metrotherapy-obsolete-audit-queue-maintenance
+      cancel-in-progress: false
+    steps:
+      - name: Checkout exact main history for queue identity
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Release only obsolete audit queue leases
+        env:
+          MAIN_TIP: ${{ github.sha }}
+          METRO_GITHUB_QUEUE_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.recover_live_release_queue --main-tip "$MAIN_TIP" --apply
+
   recover:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[recover-production-deploy]'))
     runs-on: ubuntu-22.04
