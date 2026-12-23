@@ -780,9 +780,49 @@ def _exercise_direct_campaign_measurement() -> None:
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 
+def _exercise_exclusive_candidate_actor_scope() -> None:
+    import psycopg
+
+    from scripts.check_candidate_isolation import IsolationError
+    from scripts.prepare_exclusive_candidate import read_actor_scope
+
+    # Temporary tables shadow the real schema only on this CI connection.
+    # No account or event from the smoke DB is changed or considered.
+    with psycopg.connect(CONFIG.database_url, autocommit=True) as conn:
+        cur = conn.cursor()
+        cur.execute("CREATE TEMP TABLE accounts(account_id bigint, primary_user_id bigint, status text)")
+        cur.execute("CREATE TEMP TABLE account_channel_identities(account_id bigint, platform text, external_user_id text, verified_at text)")
+        cur.execute("CREATE TEMP TABLE events(user_id bigint NOT NULL, name text, source text, created_at text)")
+        cur.execute("INSERT INTO accounts VALUES (1,101,'active')")
+        cur.execute("INSERT INTO account_channel_identities VALUES (1,'telegram','11','verified'),(1,'vk','12','verified'),(1,'max','13','verified')")
+        recent, cutoff, old = '2026-01-02T12:00:00', '2026-01-02T00:00:00', '2026-01-01T00:00:00'
+        event = 'messenger_payload_normalized'
+        cur.executemany("INSERT INTO events VALUES (%s,%s,%s,%s)", [
+            (11, event, 'telegram', recent), (12, event, 'vk', recent), (13, event, 'max', recent),
+            (101, 'messenger_action_completed', 'vk', recent), (999, event, 'vk', old),
+        ])
+        assert read_actor_scope(cur, [101], cutoff) == {'telegram':['11'], 'vk':['12'], 'max':['13']}
+        # Never mistake raw numeric collisions, an unlinked second VK user,
+        # or a canonical foreign account for the verified administrator.
+        for actor, name, platform in [(999,event,'vk'), (101,event,'vk'), (11,event,'vk'),
+                                      (13,event,None), (12,'messenger_action_completed','vk')]:
+            with conn.transaction():
+                cur.execute("INSERT INTO events VALUES (%s,%s,%s,%s)", (actor,name,platform,recent))
+                try:
+                    read_actor_scope(cur,[101],cutoff)
+                except IsolationError as exc:
+                    assert 'another account' in str(exc)
+                else:
+                    raise AssertionError('foreign or ambiguous activity admitted')
+                cur.execute("DELETE FROM events WHERE user_id=%s AND name=%s AND source IS NOT DISTINCT FROM %s AND created_at=%s", (actor,name,platform,recent))
+        assert read_actor_scope(cur,[101],cutoff)['vk'] == ['12']
+    print("POSTGRES_CI_EXCLUSIVE_ACTOR_SCOPE_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
+    _exercise_exclusive_candidate_actor_scope()
     _exercise_wide_messenger_account()
     _, charge_id = _exercise_payment_and_refund()
     _assert_ledgers(charge_id)

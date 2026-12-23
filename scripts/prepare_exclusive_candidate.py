@@ -53,17 +53,31 @@ def read_designated_actor(prod: dict[str, str]) -> dict[str, list[str]]:
     with psycopg.connect(prod["DATABASE_URL"], connect_timeout=5,
                          options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
         with conn.cursor() as cur:
-            cur.execute("""SELECT a.primary_user_id,i.platform,i.external_user_id
-                FROM accounts a JOIN account_channel_identities i ON i.account_id=a.account_id
-                WHERE a.primary_user_id=ANY(%s) AND a.status='active'
-                  AND i.verified_at IS NOT NULL AND i.platform IN ('telegram','vk','max')""", (admins,))
-            primary, actors = select_actor(list(cur.fetchall()))
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()[:19]
-            cur.execute("""SELECT count(DISTINCT user_id) FROM events
-                WHERE user_id>0 AND user_id<>%s
-                  AND LEFT(REPLACE(COALESCE(created_at::text,' '),' ','T'),19)>=%s""", (primary, cutoff))
-            if cur.fetchone()[0]:
-                raise IsolationError("another account has been active during the last 24 hours")
+            return read_actor_scope(cur, admins, cutoff)
+
+
+def read_actor_scope(cur: Any, admins: list[int], cutoff: str) -> dict[str, list[str]]:
+    cur.execute("""SELECT a.primary_user_id,i.platform,i.external_user_id
+        FROM accounts a JOIN account_channel_identities i ON i.account_id=a.account_id
+        WHERE a.primary_user_id=ANY(%s) AND a.status='active'
+          AND i.verified_at IS NOT NULL AND i.platform IN ('telegram','vk','max')""", (admins,))
+    primary, actors = select_actor(list(cur.fetchall()))
+    # Messenger ingress logs the authenticated *external* ID before
+    # resolving it to a canonical account. All other event types use
+    # the canonical account ID. Never compare provider IDs across
+    # channels or treat an unlinked raw event as the administrator.
+    cur.execute("""SELECT EXISTS(SELECT 1 FROM events
+        WHERE user_id>0
+          AND LEFT(REPLACE(COALESCE(created_at::text,' '),' ','T'),19)>=%s
+          AND CASE WHEN name='messenger_payload_normalized' THEN
+              user_id::text IS DISTINCT FROM CASE source
+                  WHEN 'telegram' THEN %s WHEN 'vk' THEN %s WHEN 'max' THEN %s END
+             ELSE user_id IS DISTINCT FROM %s END)""",
+        (cutoff, actors["telegram"][0], actors["vk"][0], actors["max"][0], primary))
+    if cur.fetchone()[0]:
+        raise IsolationError("another account has been active during the last 24 hours")
     return actors
 
 

@@ -192,3 +192,60 @@ def test_recovery_generation_requires_running_current_and_full_release_proof(tmp
     else:
         with pytest.raises(IsolationError, match="canonical immutable"):
             isolation._verify_running_release(release, runtime)
+
+
+@pytest.mark.parametrize('state', ['same', 'foreign_activity', 'changed_actor', 'database_unavailable'])
+def test_exclusive_preflight_revalidates_current_actor_scope(isolated_env, tmp_path, monkeypatch, capsys, state):
+    import sys
+    from scripts import check_candidate_isolation as isolation, prepare_exclusive_candidate as prepare
+
+    _, prod, root = isolated_env
+    actors = {'telegram': ['11'], 'vk': ['12'], 'max': ['13']}
+    stage = prepare.make_environment(prod, root=root, database_url='postgresql://test:test@localhost/test_db',
+                                     actors=actors, vk_confirmation='fixture-confirmation', health_port=18082)
+    config = tmp_path / 'candidate.env'
+    prepare.write_environment(config, stage)
+    monkeypatch.setattr(isolation, '_process_environment', lambda pid: prod)
+    calls = []
+
+    def current_scope(observed_prod):
+        calls.append(observed_prod)
+        if state == 'foreign_activity':
+            raise IsolationError('another account has been active during the last 24 hours')
+        if state == 'database_unavailable':
+            raise RuntimeError('private database connection detail')
+        if state == 'changed_actor':
+            return {**actors, 'vk': ['99']}
+        return actors
+
+    monkeypatch.setattr(prepare, 'read_designated_actor', current_scope)
+    monkeypatch.setattr(sys, 'argv', ['check_candidate_isolation', '--production-pid', '123',
+                                    '--candidate-env', str(config), '--candidate-root', str(root), '--exclusive-reuse'])
+    assert isolation.main() == (0 if state == 'same' else 2)
+    assert calls == [prod]
+    result = capsys.readouterr().out
+    assert 'private database connection detail' not in result
+    assert ('EXCLUSIVE_CANDIDATE_CONFIGURATION_OK' in result) == (state == 'same')
+
+
+@pytest.mark.parametrize('foreign_activity', [False, True])
+def test_prepare_actor_scope_is_read_only_and_exact(monkeypatch, foreign_activity):
+    from unittest.mock import MagicMock
+    import psycopg
+    from scripts.prepare_exclusive_candidate import read_designated_actor
+
+    conn = MagicMock()
+    curs = conn.__enter__.return_value.cursor.return_value.__enter__.return_value
+    curs.fetchall.return_value = [(101,'telegram','11'), (101,'vk','12'), (101,'max','13')]
+    curs.fetchone.return_value = (foreign_activity,)
+    connect = MagicMock(return_value=conn)
+    monkeypatch.setattr(psycopg,'connect',connect)
+    prod = {'DATABASE_URL':'postgresql://test:test@localhost/test_db','ADMIN_IDS':'101'}
+    if foreign_activity:
+        with pytest.raises(IsolationError, match='another account'):
+            read_designated_actor(prod)
+    else:
+        assert read_designated_actor(prod) == {'telegram':['11'],'vk':['12'],'max':['13']}
+    assert 'default_transaction_read_only=on' in connect.call_args.kwargs['options']
+    assert curs.execute.call_args_list[0].args[0] == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'
+    assert curs.execute.call_args_list[-1].args[1][1:] == ('11','12','13',101)

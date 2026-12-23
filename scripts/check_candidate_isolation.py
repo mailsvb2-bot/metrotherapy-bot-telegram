@@ -33,12 +33,15 @@ def _parse_candidate(path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     with path.open(encoding="utf-8") as source:
         for binding in parse_stream(source):
-            if binding.error or (binding.key is not None and (binding.key in result or binding.value is None)):
+            if binding.error:
                 raise IsolationError("candidate environment has an invalid or duplicate assignment")
             if binding.key is not None:
-                if "${" in binding.value:
+                value = binding.value
+                if binding.key in result or value is None:
+                    raise IsolationError("candidate environment has an invalid or duplicate assignment")
+                if "${" in value:
                     raise IsolationError("candidate environment may not interpolate other credentials")
-                result[binding.key] = binding.value
+                result[binding.key] = value
     return result
 
 
@@ -273,7 +276,23 @@ def main() -> int:
     parser.add_argument("--exclusive-reuse", action="store_true", help="configuration check only; separate maintenance lease required")
     args = parser.parse_args()
     try:
-        validate_isolation(_parse_candidate(args.candidate_env), _process_environment(args.production_pid), args.candidate_root, exclusive_reuse=args.exclusive_reuse)
+        stage = _parse_candidate(args.candidate_env)
+        prod = _process_environment(args.production_pid)
+        validate_isolation(stage, prod, args.candidate_root, exclusive_reuse=args.exclusive_reuse)
+        if args.exclusive_reuse:
+            # Preparation may precede launch by hours. Re-read the same
+            # authoritative identity and activity scope immediately before the
+            # operator stops production, not just the saved environment.
+            from scripts.prepare_exclusive_candidate import read_designated_actor
+
+            try:
+                current_actors = read_designated_actor(prod)
+            except IsolationError:
+                raise
+            except Exception as exc:  # validator: allow-wide-except
+                raise IsolationError("cannot revalidate exclusive candidate activity scope") from exc
+            if json.loads(stage["METRO_CANDIDATE_PROOF_ACTORS"]) != current_actors:
+                raise IsolationError("exclusive candidate actor mapping has changed since preparation")
     except IsolationError as exc:
         print(f"CANDIDATE_CONFIGURATION_BLOCKED: {exc}")
         return 2
