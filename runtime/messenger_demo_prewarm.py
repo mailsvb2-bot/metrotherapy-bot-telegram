@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 
+from core.candidate_access import require_candidate_actor
 from runtime.messenger_max_sender import MaxBotSender
 from runtime.messenger_transport_errors import MessengerTransportError
 from runtime.messenger_vk_sender import VkBotSender
@@ -41,6 +42,7 @@ async def prewarm_selected_demo_media(
     if kind is None or normalized_platform not in {"vk", "max"}:
         return False
 
+    require_candidate_actor(normalized_platform, external_user_id)
     source = pick_demo_file(kind)
     if source is None or not source.exists() or not source.is_file():
         log.warning(
@@ -61,7 +63,7 @@ async def prewarm_selected_demo_media(
             await VkBotSender().prewarm_audio_file(str(external_user_id), prepared)
         else:
             prepared = await asyncio.to_thread(ensure_max_opus_file, source)
-            await MaxBotSender().prewarm_audio_file(prepared)
+            await MaxBotSender().prewarm_audio_file(prepared, external_user_id=str(external_user_id))
     except (
         MessengerTransportError,
         RuntimeError,

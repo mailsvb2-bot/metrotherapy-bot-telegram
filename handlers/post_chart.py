@@ -9,7 +9,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
 from keyboards.inline import kb_menu_only
-from services.messenger.progress_charts import build_vk_mood_progress_chart_path
+from services.messenger.progress_charts import build_vk_mood_progress_chart_snapshot
 from services.mood import get_session
 
 router = Router()
@@ -52,22 +52,20 @@ async def post_score_chart(cb: CallbackQuery) -> None:
     if session is None or int(session.user_id) != user_id:
         await message.answer("⚠️ Не нашёл вашу сессию для построения графика.", reply_markup=kb_menu_only())
         return
-    chart_path = await asyncio.to_thread(build_vk_mood_progress_chart_path, user_id)
-    if chart_path is None:
-        await message.answer(
-            "📈 Пока недостаточно данных для графика. Пройдите цикл: шкала ДО → аудио → Прослушал → шкала ПОСЛЕ.",
-            reply_markup=kb_menu_only(),
-        )
-        return
-
     try:
-        data = await asyncio.to_thread(chart_path.read_bytes)
+        chart = await asyncio.to_thread(build_vk_mood_progress_chart_snapshot, user_id)
+        if chart is None:
+            await message.answer(
+                "📈 Пока недостаточно данных для графика. Пройдите цикл: шкала ДО → аудио → Прослушал → шкала ПОСЛЕ.",
+                reply_markup=kb_menu_only(),
+            )
+            return
         await message.answer_photo(
-            BufferedInputFile(data, filename="metrotherapy_state_change.png"),
+            BufferedInputFile(chart.data, filename=chart.filename),
             caption="📈 График изменения состояния после практики",
             reply_markup=kb_menu_only(),
         )
-        log.info("Telegram post-score chart sent: user_id=%s session_id=%s path=%s", user_id, session_id, chart_path)
+        log.info("Telegram post-score chart sent: user_id=%s session_id=%s", user_id, session_id)
     except TelegramAPIError:
         log.exception("Telegram post-score chart send failed")
         await message.answer("⚠️ Не удалось построить или отправить график. Попробуйте позже.", reply_markup=kb_menu_only())

@@ -12,6 +12,7 @@ from services.messenger.audio_progress import (
     get_progress_snapshot,
 )
 from services.messenger.entrypoints import register_user_entry
+from services.messenger.release_probe import candidate_probe_payload, candidate_probe_response
 from services.messenger import text_ui as legacy_text_ui
 from services.messenger.text_ui import MessengerReply, package_tariff_reply
 from services.mood import create_session, get_session
@@ -378,6 +379,17 @@ def handle_incoming_text(
     first_name: str | None = None,
 ) -> tuple[int, list[MessengerReply]]:
     """Canonical cross-messenger user route for demo/paid practice boundaries."""
+
+    proof = candidate_probe_response(candidate_probe_payload(text), platform=platform, external_user_id=external_user_id)
+    if proof is not None:
+        # The existing transport outbox requires a canonical test account.
+        # Register only the explicitly allowlisted stage actor, with no campaign
+        # payload, then use the normal reply pipeline (not a new webhook).
+        canonical_user_id = _register(
+            user_id, platform=platform, external_user_id=external_user_id,
+            username=username, display_name=display_name, first_name=first_name,
+        )
+        return canonical_user_id, [MessengerReply(text=proof)]
 
     privacy_action = _privacy_action(text)
     if privacy_action is not None:

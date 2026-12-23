@@ -12,6 +12,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.mobile_live_journey import playback_config
+except ModuleNotFoundError:  # direct script invocation on a runner
+    from mobile_live_journey import playback_config  # type: ignore[no-redef]
+
 
 TARGETS: dict[str, dict[str, Any]] = {
     "android-phone": {
@@ -273,6 +278,7 @@ def main() -> int:
             capabilities = data["messengers"][name].get("capabilities")
             if not isinstance(capabilities, dict) or not capabilities:
                 raise RuntimeError(f"{name} requires non-empty Appium capabilities")
+            playback_config(data["messengers"][name])
     elif driver == "command":
         command = data.get("journey_command")
         if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):

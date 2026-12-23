@@ -51,7 +51,7 @@ def test_rejected_cached_max_media_token_is_invalidated_and_rebuilt(
     source.write_bytes(b"audio")
     issued = iter(["cached-token", "fresh-token"])
     sent_tokens: list[str] = []
-    invalidated: list[tuple[str, Path, str]] = []
+    invalidated: list[tuple[str, Path, str, str]] = []
 
     async def fake_ensure(_self: MaxBotSender, _path: Path, *, media_type: str) -> str:
         assert media_type == "audio"
@@ -80,7 +80,7 @@ def test_rejected_cached_max_media_token_is_invalidated_and_rebuilt(
     monkeypatch.setattr(MaxBotSender, "_send_media_payload", fake_send)
     monkeypatch.setattr(
         "runtime.messenger_max_sender.invalidate_media_token",
-        lambda platform, path, *, media_type: invalidated.append((platform, path, media_type)) or True,
+        lambda platform, path, *, media_type, expected_remote_token: invalidated.append((platform, path, media_type, expected_remote_token)) or True,
     )
 
     result = asyncio.run(
@@ -95,7 +95,7 @@ def test_rejected_cached_max_media_token_is_invalidated_and_rebuilt(
 
     assert result == {"ok": True}
     assert sent_tokens == ["cached-token", "fresh-token"]
-    assert invalidated == [("max", source, "audio")]
+    assert invalidated == [("max", source, "audio", "cached-token")]
 
 
 @pytest.mark.parametrize("photo_id", ["photoIds", "183847483"])

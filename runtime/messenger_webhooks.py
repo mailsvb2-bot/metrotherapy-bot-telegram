@@ -10,6 +10,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiohttp import web
 
 from config.settings import settings
+from core.candidate_access import exclusive_candidate_enabled
 from runtime.health_server import growth_choice_landing, growth_click_redirect, growth_platform_redirect
 from runtime.ingress_flags import (
     http_ingress_enabled,
@@ -144,6 +145,11 @@ def _register_growth_routes(app: web.Application) -> None:
     app.router.add_get("/pay/r/{payload}", growth_choice_landing)
 
 
+async def _candidate_payment_unavailable(request: web.Request) -> web.Response:
+    # Never acknowledge production payment events into an isolated test DB.
+    return web.Response(status=503, text="temporary maintenance", headers={"Retry-After": "60"})
+
+
 def _register_payment_routes(app: web.Application) -> None:
     app.router.add_get("/terms", payment_terms_web)
     app.router.add_get("/pay/yookassa", pay_yookassa_web)
@@ -221,7 +227,11 @@ async def start_messenger_webhook_runtime(
         middlewares=[payment_webhook_admission_middleware],
     )
     _register_health_routes(app)
-    _register_growth_routes(app)
+    if exclusive_candidate_enabled():
+        app.router.add_route("*", "/pay/yookassa", _candidate_payment_unavailable)
+        app.router.add_post("/pay/yookassa/webhook", _candidate_payment_unavailable)
+    else:
+        _register_growth_routes(app)
 
     if payment_enabled:
         _register_payment_routes(app)

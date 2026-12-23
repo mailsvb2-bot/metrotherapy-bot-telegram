@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 import pytest
 
+from core.release_identity import read_release_identity
 from runtime import health_server
 
 
@@ -143,19 +144,19 @@ def test_runtime_release_identity_is_from_its_own_sealed_directory(tmp_path: Pat
     root = tmp_path / sha
     root.mkdir()
     marker = root / ".release.json"
-    assert health_server._read_release_identity(root) is None
+    assert read_release_identity(root) is None
     marker.write_text(json.dumps({"sha": "b" * 40}), encoding="utf-8")
-    assert health_server._read_release_identity(root) is None
+    assert read_release_identity(root) is None
     marker.write_bytes(b" " * 4097)
-    assert health_server._read_release_identity(root) is None
+    assert read_release_identity(root) is None
     marker.write_text(json.dumps({"sha": sha, "ignore": "private build information"}), encoding="utf-8")
     current = tmp_path / "current"
     current.symlink_to(root)
-    assert health_server._read_release_identity(current.resolve()) == sha
+    assert read_release_identity(current.resolve()) == sha
     marker.unlink()
     marker.symlink_to(tmp_path / "untrusted.json")
     (tmp_path / "untrusted.json").write_text(json.dumps({"sha": sha}), encoding="utf-8")
-    assert health_server._read_release_identity(root) is None
+    assert read_release_identity(root) is None
 
 
 @pytest.mark.asyncio
@@ -171,7 +172,7 @@ async def test_probe_keeps_old_process_identity_after_symlink_moves(
         (release / ".release.json").write_text(json.dumps({"sha": sha}), encoding="utf-8")
     current = tmp_path / "current"
     current.symlink_to(tmp_path / old)
-    booted = health_server._read_release_identity(current.resolve())
+    booted = read_release_identity(current.resolve())
     monkeypatch.setattr(health_server, "_BOOTED_RELEASE_SHA", booted)
     monkeypatch.setenv("HEALTHCHECK_DIAGNOSTICS_TOKEN", "operator-private")
     for builder, probe in (("build_health_payload", "health"), ("build_readiness_payload", "readiness")):
