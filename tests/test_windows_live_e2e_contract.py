@@ -25,18 +25,20 @@ def test_windows_matrix_runs_canonical_and_full_suites() -> None:
     assert source.count("python -m pytest -q -p no:cacheprovider") == 2
 
 
-def test_messenger_e2e_is_two_independent_windows_10_and_11_jobs() -> None:
+def test_messenger_e2e_windows_10_is_required_windows_11_is_separate() -> None:
     source = LIVE_WORKFLOW.read_text(encoding="utf-8")
 
     assert "strategy:" in source
     assert "fail-fast: false" in source
-    assert "max-parallel: 2" in source
+    assert "max-parallel: 1" in source
     assert "os_key: windows10" in source
     assert "os_caption: Windows 10" in source
-    assert "runner_label: metrotherapy-win10-live" in source
-    assert "os_key: windows11" in source
-    assert "os_caption: Windows 11" in source
-    assert "runner_label: metrotherapy-win11-live" in source
+    assert "runner_label: metrotherapy-win10-candidate-live" in source
+    assert "os_key: windows11" not in source
+    assert "runner_label: metrotherapy-win11-live" not in source
+    compatibility = (ROOT / ".github" / "workflows" / "extended-live-device-e2e.yml").read_text()
+    assert "metrotherapy-win11-live" in compatibility
+    assert "METRO_LIVE_EXPECTED_SHA: ${{ github.sha }}" in source
     assert "- ${{ matrix.runner_label }}" in source
     assert "Get-CimInstance Win32_OperatingSystem" in source
     assert "[regex]::Escape($expected)" in source

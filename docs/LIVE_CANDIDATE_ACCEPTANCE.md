@@ -1,6 +1,12 @@
 # Acceptance of a specific candidate on available real equipment
 
-The existing mandatory two-Windows/four-mobile production release gate is unchanged. A manual Windows 10 + Android phone acceptance proves those two clients only. It must not be reported as Windows 11 / Android tablet / iPhone / iPad evidence, a successful production deployment, or a replacement for the release gate.
+The owner-approved 2026-12-23 release policy requires exact-candidate Windows
+10 and physical Android phone evidence from the original authenticated main
+push jobs plus all software gates. A manual local run is valuable rehearsal,
+not a GitHub acceptance receipt. Windows 11 / Android tablet / iPhone / iPad
+remain separately unverified unless independently tested. A test of an
+isolated candidate does not itself constitute production deployment. See
+[the current release policy](MANDATORY_LIVE_E2E_RELEASE.md).
 
 ## 1. Prepare an isolated candidate, not an update to the current bot
 
@@ -65,7 +71,7 @@ Record the actual material SHA, device OS/form factor, test time, all three chat
 
 Independent stage above remains the default. Reuse of the existing provider
 identities is a distinct, explicitly authorized **temporary** test, never a
-release or a bypass of the six mandatory device checks. First obtain the
+release or a bypass of the two exact candidate device checks. First obtain the
 owner's approval for the maintenance window and restore. Check for other
 active accounts. Do not copy production data or commercial credentials.
 
@@ -153,4 +159,22 @@ URLs, filenames, tokens or user payload.
 
 ### Проверка доставки по выбранному времени в ограниченном same-bot trial
 
-Прежние временные сессии по умолчанию не запускают планировщик. Если владелец отдельно согласовал живую проверку доставки на тех же ботах, в **новом** root-controlled lease точного кандидата допускается явно указать `"scheduled_demo": true` до запуска процесса. Это не продление старого lease и не разрешение на переключение само по себе. Допустим только один заданный Telegram actor, только `demo_send` и `demo_reminder`, только время внутри lease с защитным запасом 10 секунд. Канонический Engine обрабатывает их через обычную очередь; остальные фоновые владельцы и precise scheduler не запускаются. После истечения или отзыва lease тот же guard блокирует новые внешние вызовы; уже принятый провайдером запрос отозвать нельзя. Нельзя обещать отправку за пределами lease либо при неработающем или зависшем тестовом worker. `scheduler_profile=exclusive_demo` — диагностическое свидетельство ограниченного тестового режима, не признак production readiness. Результат подтверждается фактическим PRE → аудио → Прослушал → POST на точном SHA; все ранее обязательные live/device release checks остаются обязательными.
+Прежние временные сессии по умолчанию не запускают планировщик. Если владелец отдельно согласовал живую проверку доставки на тех же ботах, в **новом** root-controlled lease точного кандидата допускается явно указать `"scheduled_demo": true` до запуска процесса. Это не продление старого lease и не разрешение на переключение само по себе. Допустим только один заданный Telegram actor, только `demo_send` и `demo_reminder`, только время внутри lease с защитным запасом 10 секунд. Канонический Engine обрабатывает их через обычную очередь; остальные фоновые владельцы и precise scheduler не запускаются. После истечения или отзыва lease тот же guard блокирует новые внешние вызовы; уже принятый провайдером запрос отозвать нельзя. Нельзя обещать отправку за пределами lease либо при неработающем или зависшем тестовом worker. `scheduler_profile=exclusive_demo` — диагностическое свидетельство ограниченного тестового режима, не признак production readiness. Результат подтверждается фактическим PRE → аудио → Прослушал → POST на точном SHA; оба обязательных exact candidate device checks и программные проверки остаются обязательными.
+
+### One Windows PC and one physical Android phone
+
+The same dedicated Actions runner may carry
+`metrotherapy-win10-candidate-live,metrotherapy-android-phone-candidate-live`
+and run the two real jobs serially. The two workflows use
+`C:\metrotherapy-candidate-e2e\live-targets.json`,
+`C:\metrotherapy-candidate-e2e\profiles`, and
+`C:\metrotherapy-candidate-e2e\android-phone.json`. Both files must name
+the exact same tested main material SHA; the actual nonce responses bind
+the running bot to that SHA. Configure the files and isolated backend before
+allowing jobs to start. Rerun the original exact main push job if it fails.
+Do not start a longer maintenance trial than its independently enforced lease.
+If the two jobs cannot fit in one lease, stop/restore production and use a
+new separately authorized lease for the same SHA for the other job. The
+Telegram scheduled audio journey requires the approved restricted demo
+scheduler during its lease; without it the timed path fails, not passes.
+Do not use the test lease to publish permanent provider settings.

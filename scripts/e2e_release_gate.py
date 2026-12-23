@@ -23,23 +23,28 @@ REPO = "mailsvb2-bot/metrotherapy-bot-telegram"
 REQUIRED: dict[str, dict[str, frozenset[str]]] = {
     "live-messenger-e2e.yml": {
         "live / Windows 10 x64 / Telegram VK MAX": frozenset(
-            {"self-hosted", "windows", "x64", "metrotherapy-win10-live"},
-        ),
-        "live / Windows 11 x64 / Telegram VK MAX": frozenset(
-            {"self-hosted", "windows", "x64", "metrotherapy-win11-live"},
+            {"self-hosted", "windows", "x64", "metrotherapy-win10-candidate-live"},
         ),
     },
     "mobile-device-live-e2e.yml": {
-        "required live / Android Phone / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-phone-live"}),
-        "required live / Android Tablet / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-android-tablet-live"}),
-        "required live / iPhone / iOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ios-iphone-live"}),
-        "required live / iPad / iPadOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ipados-ipad-live"}),
+        "required live / Android Phone / Telegram VK MAX": frozenset(
+            {"self-hosted", "windows", "x64", "metrotherapy-android-phone-candidate-live"},
+        ),
     },
 }
-# Existing mandatory software gates are separate from physical-device proof.
-# The optional hosted Windows matrix can be skipped by configuration; it
-# never substitutes for the six REQUIRED real jobs.
-QUALITY_WORKFLOWS = ("ci.yml", "release-gate.yml", "critical-static.yml", "user-scenario-matrix.yml")
+# Owner-approved available-equipment release policy. Extended platforms are
+# separately dispatched compatibility checks, never fabricated green proof.
+QUEUE_GROUPS = {
+    "live-messenger-e2e.yml": "live-messenger-candidate-v1",
+    "mobile-device-live-e2e.yml": "mobile-device-candidate-v1",
+}
+QUALITY_JOBS = {
+    "ci.yml": ("quality / py3.12", "static security / py3.12", "postgres / payment and concurrency"),
+    "release-gate.yml": ("release-gate",),
+    "critical-static.yml": ("expanded mypy, Bandit and deploy governance / py3.12",),
+    "user-scenario-matrix.yml": ("all public journeys / py3.12",),
+}
+QUALITY_WORKFLOWS = tuple(QUALITY_JOBS)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -150,12 +155,12 @@ def _required_steps(workflow: str, job_name: str) -> tuple[str, ...]:
             "Checkout",
             f"Prove persistent {os_caption} x64 runner",
             "Install pinned live E2E harness",
-            "Run real Telegram VK MAX journeys",
+            "Run exact candidate Telegram VK MAX journeys",
         )
     return (
         "Checkout",
         "Prove real device and automation endpoint",
-        "Run real Telegram VK MAX user journeys",
+        "Run exact candidate Telegram VK MAX user journeys",
     )
 
 
@@ -255,6 +260,18 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
             ):
                 raise LiveReleaseBlocked(f"workflow_not_green:{workflow}")
             verified.append(required)
+    # Exact software evidence is required by the server and manual recovery,
+    # not just the automatic workflow. A green run with skipped mandatory
+    # jobs is insufficient even when both physical paths passed.
+    for workflow, required_jobs in QUALITY_JOBS.items():
+        run_id = _latest_green_push_run(sha, workflow, fetch, missing_reason="no_exact_sha_quality_run")
+        jobs = fetch(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100").get("jobs")
+        if not isinstance(jobs, list):
+            raise LiveReleaseBlocked(f"invalid_jobs:{workflow}")
+        for required in required_jobs:
+            matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == required]
+            if len(matching) != 1 or matching[0].get("head_sha") != sha or matching[0].get("run_id") != run_id or matching[0].get("status") != "completed" or matching[0].get("conclusion") != "success":
+                raise LiveReleaseBlocked(f"quality_job_not_green:{workflow}:{required}")
     return verified
 
 
@@ -272,8 +289,6 @@ def automatic_recovery_wait_reason(candidate: str, completed_sha: str, main_tip:
         return "superseded_or_audit_sha"
     try:
         evaluate(candidate, fetch=fetch)
-        for workflow in QUALITY_WORKFLOWS:
-            _latest_green_push_run(candidate, workflow, fetch, missing_reason="no_exact_sha_quality_run")
         verify_current_main_tip(main_tip, fetch=fetch)
     except LiveReleaseBlocked as exc:
         reason = str(exc)
@@ -330,8 +345,8 @@ def main() -> int:
             print("Main advanced during release recovery; reselect the exact material SHA.", file=sys.stderr)
             return 1
         print(
-            "Required: real Windows 10/11 authenticated Telegram/VK/MAX audio "
-            "journeys and physical Android/iOS device E2E on this exact commit. "
+            "Required: exact isolated candidate on Windows 10 and a physical Android phone, "
+            "all three authenticated messenger audio journeys and software CI. "
             "Provision runners and authenticated test profiles; skipped, queued "
             "and synthetic runs cannot authorize deployment. "
             "Private GitHub repo: provision METRO_GITHUB_READ_TOKEN with "

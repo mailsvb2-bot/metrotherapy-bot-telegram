@@ -27,37 +27,28 @@ def _module():
 def _fixture_fetch(module, *, changed_sha: bool = False, skipped: bool = False,
                    pending: bool = False, absent: bool = False):
     def fetch(path: str):
-        windows = "live-messenger" in path or "/runs/97/" in path
-        run_id = 97 if windows else 98
-        workflow = "live-messenger-e2e.yml" if windows else "mobile-device-live-e2e.yml"
-        labels = (("metrotherapy-win10-live", "metrotherapy-win11-live") if windows else
-                  ("metrotherapy-android-phone-live", "metrotherapy-android-tablet-live",
-                   "metrotherapy-ios-iphone-live", "metrotherapy-ipados-ipad-live"))
+        workflows = {"live-messenger-e2e.yml": 97, "mobile-device-live-e2e.yml": 98,
+                     **{wf: i for i, wf in enumerate(module.QUALITY_WORKFLOWS, 200)}}
+        workflow, run_id = next((wf, rid) for wf, rid in workflows.items()
+                                if f"workflows/{wf}/" in path or f"/runs/{rid}/" in path)
         if "/actions/workflows/" in path:
             return {"workflow_runs": [{
-                "id": run_id,
-                "head_sha": "b" * 40 if changed_sha else SHA,
-                "head_branch": "main",
-                "head_repository": {"full_name": "mailsvb2-bot/metrotherapy-bot-telegram"},
-                "path": f".github/workflows/{workflow}",
-                "event": "push",
-                "created_at": "2026-11-20T07:00:00Z",
-                "run_attempt": 1,
+                "id": run_id, "head_sha": "b" * 40 if changed_sha else SHA,
+                "head_branch": "main", "head_repository": {"full_name": module.REPO},
+                "path": f".github/workflows/{workflow}", "event": "push",
+                "created_at": "2026-11-20T07:00:00Z", "run_attempt": 1,
                 "status": "in_progress" if pending else "completed",
                 "conclusion": None if pending else "success",
             }]}
-        steps = (
-            ["Checkout", "Prove persistent Windows {version} x64 runner",
-             "Install pinned live E2E harness", "Run real Telegram VK MAX journeys"] if windows else
-            ["Checkout", "Prove real device and automation endpoint", "Run real Telegram VK MAX user journeys"]
-        )
+        required = module.REQUIRED.get(workflow)
+        cases = required.items() if required else ((name, frozenset()) for name in module.QUALITY_JOBS[workflow])
         jobs = [
             {"name": name, "status": "completed", "conclusion": "skipped" if skipped else "success",
              "run_id": run_id, "head_sha": SHA, "runner_id": i + 21, "runner_name": f"test-device-{i}",
-             "labels": ["self-hosted", *(["Windows", "X64"] if windows else []), label],
-             "steps": [{"name": step.format(version=10 + i), "status": "completed", "conclusion": "success",
-                        "number": j} for j, step in enumerate(steps, start=1)]}
-            for i, (name, label) in enumerate(zip(module.REQUIRED[workflow], labels, strict=True))
+             "labels": list(labels),
+             "steps": [{"name": step, "status": "completed", "conclusion": "success", "number": j}
+                       for j, step in enumerate(module._required_steps(workflow, name) if required else (), start=1)]}
+            for i, (name, labels) in enumerate(cases)
         ]
         return {"jobs": jobs[1:] if absent else jobs}
     return fetch
@@ -66,8 +57,8 @@ def _fixture_fetch(module, *, changed_sha: bool = False, skipped: bool = False,
 def test_exact_sha_real_browser_and_mobile_jobs_succeed() -> None:
     module = _module()
     evidence = module.evaluate(SHA, fetch=_fixture_fetch(module))
-    assert len(evidence) == 6
-    assert "live / Windows 11 x64 / Telegram VK MAX" in evidence
+    assert evidence == ["live / Windows 10 x64 / Telegram VK MAX",
+                        "required live / Android Phone / Telegram VK MAX"]
 
 
 @pytest.mark.parametrize("change", ("changed_sha", "skipped", "pending", "absent"))
@@ -138,7 +129,7 @@ def test_real_messenger_workflows_have_no_silent_opt_out() -> None:
 
 @pytest.mark.parametrize(
     ("workflow", "group"),
-    [(WINDOWS, "live-messenger-e2e"), (MOBILE, "mobile-device-live-e2e")],
+    [(WINDOWS, "live-messenger-candidate-v1"), (MOBILE, "mobile-device-candidate-v1")],
 )
 def test_device_workflows_keep_waiting_release_runs_without_overlapping_devices(
     workflow: Path, group: str,
@@ -151,7 +142,7 @@ def test_device_workflows_keep_waiting_release_runs_without_overlapping_devices(
     # has no match against a tree-identical deployment audit commit.
     assert triggers["push"] == {"branches": ["main"], "paths": ["**"]}
     assert "workflow_dispatch" in triggers
-    assert "schedule" in triggers
+    assert "schedule" not in triggers
     # All triggers share the same group (and authenticated test profiles).
     # GitHub's default single pending slot silently replaces the prior run.
     assert config["concurrency"] == {
@@ -183,6 +174,15 @@ def test_runner_proof_matches_the_device_matrix_configuration() -> None:
                 for label in data["runs-on"]
             )
         assert module.REQUIRED[path.name] == expected
+        assert data["env"]["METRO_LIVE_EXPECTED_SHA"] == "${{ github.sha }}"
+        assert len(matrix) == 1
+        assert "-candidate-live" in matrix[0]["runner_label"]
+        assert "Run exact candidate Telegram VK MAX" in expanded_steps[-1]
+    compatibility = yaml.load((ROOT / ".github" / "workflows" / "extended-live-device-e2e.yml").read_text(), Loader=yaml.BaseLoader)
+    assert set(compatibility["on"]) == {"workflow_dispatch"}
+    assert "push" not in compatibility["on"]
+    assert "windows11" in compatibility["on"]["workflow_dispatch"]["inputs"]["target"]["options"]
+    assert "ipados-ipad" in compatibility["on"]["workflow_dispatch"]["inputs"]["target"]["options"]
 
 
 def test_audio_evidence_requires_attachment_not_text_only() -> None:
@@ -267,7 +267,7 @@ def test_audit_tail_does_not_change_sha_used_for_exact_device_proof(tmp_path: Pa
                 job["head_sha"] = release
         return result
 
-    assert len(module.evaluate(selected, fetch=fetch)) == 6
+    assert len(module.evaluate(selected, fetch=fetch)) == 2
     with pytest.raises(module.LiveReleaseBlocked, match="no_exact_sha_live_run"):
         module.evaluate(audit, fetch=lambda _path: {"workflow_runs": []})
 
@@ -441,6 +441,10 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
                 record["run_attempt"] = 3
                 runs.append(dict(record, id=299, run_attempt=1, conclusion="failure"))
         responses[path] = {"workflow_runs": runs}
+        responses[f"/repos/{module.REPO}/actions/runs/{i}/jobs"] = {
+            "jobs": [{"name": name, "run_id": i, "head_sha": release,
+                      "status": "completed", "conclusion": "success"} for name in module.QUALITY_JOBS[workflow_name]]
+        }
     responses[f"/repos/{module.REPO}/git/ref/heads/main"] = {
         "ref": "refs/heads/main",
         "object": {"type": "commit", "sha": "c" * 40 if scenario == "main_advanced" else audit},
@@ -516,7 +520,7 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
 
     assert selected.returncode == 0, selected.stderr
     assert output.read_text(encoding="utf-8") == f"sha={release}\nready=true\n"
-    assert "MANDATORY_LIVE_E2E_OK" in selected.stdout
+    assert f"MANDATORY_LIVE_E2E_OK sha={release} verified_real_jobs=2" in selected.stdout
     # Execute the actual signed queue step with a local curl recording stub:
     # no external connection or production state change.
     bin_dir = tmp_path / "bin"
@@ -554,3 +558,43 @@ def test_main_material_ci_runs_cannot_be_cancelled_by_an_unrelated_audit_sha():
         # validation even if a subsequent audit commit has identical files.
         assert workflow["concurrency"]["group"].endswith(suffix), name
         assert workflow["concurrency"]["cancel-in-progress"] is True, name
+
+
+@pytest.mark.parametrize("reason", ("wrong_sha", "wrong_run", "skipped", "missing", "duplicate"))
+def test_all_software_jobs_are_mandatory_even_after_both_exact_candidate_devices(reason) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if "/runs/200/jobs" in path:
+            jobs = result["jobs"]
+            if reason == "wrong_sha":
+                jobs[0]["head_sha"] = "b" * 40
+            elif reason == "wrong_run":
+                jobs[0]["run_id"] = 777
+            elif reason == "skipped":
+                jobs[0]["conclusion"] = "skipped"
+            elif reason == "missing":
+                jobs.pop()
+            else:
+                jobs.append(dict(jobs[0]))
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked, match="quality_job_not_green:ci.yml"):
+        module.evaluate(SHA, fetch=fetch)
+
+
+@pytest.mark.parametrize("old_label", ("metrotherapy-win10-live", "metrotherapy-win11-live"))
+def test_an_old_unbound_or_extended_browser_run_is_not_candidate_evidence(old_label) -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if "/runs/97/jobs" in path:
+            result["jobs"][0]["labels"] = ["self-hosted", "Windows", "X64", old_label]
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked):
+        module.evaluate(SHA, fetch=fetch)

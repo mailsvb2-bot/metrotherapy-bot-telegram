@@ -10,43 +10,34 @@ SUMMARY = ROOT / "scripts" / "mobile_live_summary.py"
 
 
 def test_mobile_device_workflow_separates_required_and_optional_tiers() -> None:
+    import yaml
     source = WORKFLOW.read_text(encoding="utf-8")
-
-    assert "required-mobile:" in source
-    assert "optional-mobile:" in source
-    assert source.count("fail-fast: false") == 2
+    config = yaml.load(source, Loader=yaml.BaseLoader)
+    required = config["jobs"]["required-mobile"]
+    assert set(config["jobs"]) == {"required-mobile"}
+    assert [row["target"] for row in required["strategy"]["matrix"]["include"]] == ["android-phone"]
+    assert required["strategy"]["matrix"]["include"][0]["runner_label"] == "metrotherapy-android-phone-candidate-live"
+    assert required["env"]["METRO_MOBILE_EXERCISE_AUDIO"] == "1"
+    assert required["env"]["METRO_LIVE_EXPECTED_SHA"] == "${{ github.sha }}"
     assert "LIVE_REQUIRED_MOBILE_E2E_ENABLED" not in source
-    assert "METRO_MOBILE_EXERCISE_AUDIO: '1'" in source
-    assert "LIVE_OPTIONAL_DEVICE_E2E_ENABLED" in source
-    assert "include_optional" in source
-
-    required = (
-        ("android-phone", "metrotherapy-android-phone-live"),
-        ("android-tablet", "metrotherapy-android-tablet-live"),
-        ("ios-iphone", "metrotherapy-ios-iphone-live"),
-        ("ipados-ipad", "metrotherapy-ipados-ipad-live"),
-    )
-    optional = (
-        ("harmony-phone", "metrotherapy-harmony-phone-live"),
-        ("harmony-tablet", "metrotherapy-harmony-tablet-live"),
-        ("fire-tablet", "metrotherapy-fire-tablet-live"),
-        ("chromeos-tablet", "metrotherapy-chromeos-tablet-live"),
-    )
-    for target, label in (*required, *optional):
-        assert f"target: {target}" in source
-        assert f"runner_label: {label}" in source
-
-    assert source.count("python scripts/mobile_live_preflight.py") == 2
-    assert source.count("python scripts/mobile_live_journey.py") == 2
-    assert source.count("python scripts/mobile_live_summary.py") == 2
+    compatibility = (ROOT / ".github" / "workflows" / "extended-live-device-e2e.yml").read_text()
+    extended = yaml.load(compatibility, Loader=yaml.BaseLoader)
+    assert set(extended["on"]) == {"workflow_dispatch"}
+    options = extended["on"]["workflow_dispatch"]["inputs"]["target"]["options"]
+    for target in ("android-tablet", "ios-iphone", "ipados-ipad", "harmony-phone",
+                   "harmony-tablet", "fire-tablet", "chromeos-tablet"):
+        assert target in options
+        assert target not in source
+    for script in ("mobile_live_preflight.py", "mobile_live_journey.py", "mobile_live_summary.py"):
+        assert source.count("python scripts/" + script) == 1
+        assert compatibility.count("python scripts/" + script) == 1
 
 
 def test_mobile_device_jobs_are_independent_and_never_run_on_pull_requests() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
-
     assert "pull_request:" not in source
     assert "cancel-in-progress: false" in source
-    assert source.count("max-parallel: 4") == 2
+    assert "max-parallel: 1" in source
     assert "github.ref == 'refs/heads/main'" in source
     assert "persist-credentials: false" in source
 

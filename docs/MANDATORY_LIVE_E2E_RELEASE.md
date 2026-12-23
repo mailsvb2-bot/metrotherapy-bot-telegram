@@ -1,116 +1,100 @@
-# Mandatory authenticated Telegram / VK / MAX live E2E release gate
+# Available-equipment candidate release policy (owner-approved 2026-12-23)
 
-The existing Windows-browser and physical mobile-device live workflows are
-mandatory on every push to `main`. They exercise a finite, non-paid journey:
-menu -> free practice -> score BEFORE -> **new audio attachment in the client**
--> "Прослушал" -> score AFTER. A textual "audio sent" message is not sufficient.
+The release gate now requires the equipment actually available to the owner:
+a persistent Windows 10 x64 browser runner and a real Android phone attached
+to a Windows runner. This is a deliberate release-policy change, not a way
+to call untested device classes green.
 
-## Deployment behavior
+## Exact candidate evidence
 
-`scripts/immutable_deploy.sh` refuses to switch to a **new SHA** unless
-`scripts/e2e_release_gate.py --sha <40-character commit>` has verified:
+Every material push to main requires these two independent authenticated jobs:
+- Windows 10: `metrotherapy-win10-candidate-live`
+- Android phone: `metrotherapy-android-phone-candidate-live`
 
-- successful non-skipped authenticated Windows 10 **and** 11 jobs, each testing
-  Telegram, VK and MAX;
-- successful non-skipped *physical* Android phone, Android tablet, iPhone and
-  iPad jobs, each testing Telegram, VK and MAX;
-- a `main` push run from this repository and the canonical workflow file
-  for that exact SHA (not an older successful run);
-- each required job is successful and is bound to the same run and SHA,
-  with the required device labels and an actual assigned runner. A green
-  workflow or a matching job name alone is not proof.
+Both must exercise real Telegram, VK and MAX clients against the **exact
+isolated candidate**, not the previous running production. The workflow
+sets METRO_LIVE_EXPECTED_SHA from its own source SHA and requires full audio
+mode. The harness challenges the actual bot with a fresh nonce and checks its
+own immutable boot SHA before and after each messenger journey:
+menu -> free practice -> score BEFORE -> new native audio attachment and
+playback progress -> "Прослушал" -> score AFTER. Telegram exercises the real
+scheduled delivery path; no monetary or advertising operations occur.
+An old production chat, command-only device, emulator, empty test output,
+wrong SHA or skipped/failed required step does not authorize promotion.
 
-`queued`, `skipped`, missing profiles, missing devices, missing permission,
-invalid evidence, API failures and timeouts **block new deployments**.
-Previously running production remains unchanged. A failed live gate is not
-permission to disable the gate or to mark the release healthy.
+The four mandatory software workflows (CI including PostgreSQL, Pre-deploy
+Release Gate, Critical Static Surface, User Scenario Matrix) must pass on the
+same material main SHA; every named required software job must succeed.
+Both real jobs need their specific new runner labels and actual assigned
+runner identities, exact main push run and successful required steps. The
+server verifies the same evidence for ordinary, automatic and manual deploy
+recovery. There is no flag or operator status-setting bypass.
 
-## One-time operator setup (not yet automatically provisioned)
+Windows 11, Android tablet, iPhone, iPad and the existing HarmonyOS/Fire
+OS/ChromeOS contours remain in the separate **Extended Device Compatibility**
+manual workflow. They are **not verified by the release gate**. Run each when
+the corresponding real hardware becomes available. Do not claim compatibility
+for absent devices; an extended check against the live service is not proof
+of the candidate's boot SHA.
 
-1. Provision persistent Windows 10 and 11 x64 self-hosted GitHub runners with
-   the existing `metrotherapy-win10-live` / `metrotherapy-win11-live`
-   labels. Run `scripts/bootstrap_windows_live_e2e.ps1` for the corresponding
-   Windows version, then `npm --prefix tools/live-e2e run seed` interactively.
-   Use **dedicated test accounts** in all three messengers. Configure each
-   `C:\\metrotherapy-e2e\\live-targets.json` entry with an
-   `audio_selector` matching the actual incoming audio bubble; the seed
-   provides a starting selector which must be validated for each UI.
-2. Provision the four labeled physical-device GitHub runners already defined
-   in `.github/workflows/mobile-device-live-e2e.yml`. Each device requires
-   a persistent authenticated Telegram/VK/MAX session, Appium, real ADB or
-   xctrace proof, and per-messenger `audio_attachment_locator` using the
-   existing locator shape `{"using":"xpath","value":"..."}`. Required mobile
-   jobs may **not** substitute command-only proof.
-3. For a **private** repository, supply a fine-grained GitHub credential
-   with only **Metadata:read** and **Actions:read** for this repository as
-   `METRO_GITHUB_READ_TOKEN` in the protected production environment file
-   `/etc/metrotherapy/metrotherapy.env`. Do not commit it, echo it, or add
-   repository write scope. The server uses this credential only to read run
-   and job conclusions from GitHub.
-4. Verify the job runs in GitHub Actions on the exact proposed `main` SHA.
-   Once the required live evidence is green, the ordinary immutable deployment
-   can pass this additional pre-switch gate.
+## Set up the available equipment
 
-## Retry the same tested release
+The same persistent Windows 10 x64 machine may host both labels on one
+repository-dedicated GitHub Actions runner, with the Android phone connected
+via ADB and working Appium. One runner executes jobs serially; no second PC
+or purchased device is required. The runner account must be the same account
+that owns the protected stage browser profiles and can reach Appium.
+Use the [candidate acceptance procedure](LIVE_CANDIDATE_ACCEPTANCE.md).
+For the existing setup, use the separate directory
+`C:\metrotherapy-candidate-e2e`; never reuse production browser profiles.
+See [Windows setup](WINDOWS_LIVE_MESSENGER_E2E.md) and
+[Android setup](MOBILE_LIVE_DEVICE_E2E.md).
 
-If the original webhook was received before the required checks finished,
-the successful completion of a trusted same-repository push-to-main
-workflow wakes **Production deploy recovery**. It resolves the exact
-material main SHA (including same-tree deploy audit tails) and waits for
-the two Windows and four physical-device jobs, CI, Pre-deploy Release
-Gate, Critical Static Surface and User Scenario Matrix to be green on
-that SHA. A pending, stale, audit-only or duplicate completion is a
-neutral deferral, never permission to deploy. Only the exact accepted
-SHA is signed and queued. A prior successful recovery queue request
-for that SHA suppresses duplicate automatic requests.
+In GitHub Settings > Actions > Runners, register a dedicated runner with both
+new candidate labels. Do not add old `metrotherapy-win10-live` or
+`metrotherapy-android-phone-live` labels to that runner: prior queued jobs
+belong to the old policy and must not consume the stage. A runner registration
+token is short-lived; enter it on that PC, never in the repository or chat.
+Check the installed runner supports the actual Windows version before using
+it. ADB/Appium success alone is not GitHub runner registration.
 
-If a previously queued deployment fails, operators can still explicitly
-dispatch **Production deploy recovery** from main with
-`expected_release_sha` equal to the exact accepted material SHA.
-The server independently checks the evidence again before its ordinary
-immutable switch. This does not create another main commit or require new
-device runs just to retry the same source. A changed main release, invalid
-SHA, or missing/failed live evidence blocks the retry. A queued webhook is
-not proof of a successful deployment; confirm the running process SHA and
-live messenger behavior afterwards.
+The exact main push jobs wait until the runner is online and the stage is
+ready. If a target is missing, let that exact job fail and rerun the original
+main-push job after correcting setup; a manual dispatch from an audit-tail
+commit cannot substitute for exact main push evidence. The two new concurrency
+groups are separate from obsolete old-policy queues. Nightly unconditional jobs
+are removed from these candidate-only workflows: an inactive isolated
+candidate must not be interpreted as a failed live production user.
 
-## Recover an obsolete audit queue lease
+For a private repository retain only Metadata:read and Actions:read in
+`METRO_GITHUB_READ_TOKEN` in the protected production env. Do not commit or
+print the token.
 
-A workflow can remain pending without any jobs when an older run holds the
-shared concurrency lease. `Production deploy recovery` now contains an
-independent queue-maintenance job on the existing Linux CI runner. It uses
-GitHub's concurrency-group API to identify only workflows ahead of the exact
-material main push. It may request cancellation only for a prior canonical
-same-tree audit commit on main, with no attributed runner or started steps;
-all identities and runner state are rechecked immediately before the request.
-A current material release, a real older material commit, a fork, an active
-client job or incomplete API data is never selected. GitHub cancellation is
-asynchronous; the next check must confirm the new run actually obtained the
-lease. A new runner assignment can race with a cancellation request, so do not
-use this tool to interrupt known running client tests.
+## Promotion and recovery
 
-For an operator's read-only diagnosis (in an exact main checkout):
+The existing immutable deployment owner builds and validates the exact
+candidate, checks the previous release against the expanded schema, switches
+atomically, then checks the real systemd MainPID's immutable release directory
+and manifest SHA, local readiness, public health, and the mandatory production
+gate (including restoration proof). It rechecks running SHA before recording
+success. A failed gate leaves current production unchanged; post-switch
+failure uses the existing atomic rollback and verifies the previous real SHA
+and readiness. A queue receipt, symlink or HTTP 200 alone is not proof.
 
-```sh
-python3 -m scripts.recover_live_release_queue --main-tip "$(git rev-parse HEAD)"
-```
+A trusted same-repository push-to-main workflow completion wakes
+**Production deploy recovery**, checking the exact material main SHA (excluding
+same-tree audit tails), both real candidate paths and the four software gates.
+Pending, stale, audit-only or duplicate completions defer without queueing.
+Successful enqueue suppresses duplicate automatic requests. If that worker
+fails, an explicit recovery dispatch on main with the exact accepted
+`expected_release_sha` may retry through the same gate. A changed main,
+missing or failed evidence blocks recovery.
 
-Only the CI maintenance job has the short-lived `actions: write` token. No
-write credential is added to the production host. No statuses are synthesized,
-no required runner labels are changed, and the canonical release gate still
-requires all six real jobs. An empty queue or successful cancellation does not
-establish device availability or release readiness.
+The queue-maintenance job may cancel only never-started, same-tree historical
+audit jobs in the current candidate concurrency groups using the existing
+narrow Actions token and current main recheck. It never cancels a real material
+candidate or fabricates a passing job. Previous policy queues are not considered
+release proof or silently converted to successful checks.
 
-## Important limitations
-
-These existing live workflows use the configured **live chat URLs**. A green
-workflow proves real client behavior against whichever bot version those
-URLs actually reach. Matching the workflow source SHA does **not by itself**
-prove that the already-deployed bot ran that SHA. To validate *candidate*
-code before publication, a staging deployment pinned to that candidate
-SHA (or a version-bound staged rollout with rollback) is still required.
-Do not describe the above as a candidate-build E2E proof until deployment
-identity is attested independently. See [specific candidate acceptance on available equipment](LIVE_CANDIDATE_ACCEPTANCE.md) for a separate, opt-in stage mode that checks the actual bot reply before and after each journey without weakening this gate.
-
-No payment or refund transactions are automated. Browser screenshots,
-videos and traces are disabled to protect test-account privacy.
+No real payment, charge/refund, AI request or advertising spend is part of
+candidate testing. Browser screenshots, recordings and traces remain disabled.

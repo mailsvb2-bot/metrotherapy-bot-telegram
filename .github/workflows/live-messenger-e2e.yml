@@ -13,14 +13,12 @@ on:
     # Empty deploy-audit commits must not replace the queued release SHA
     # in this workflow's concurrency group. All changed paths qualify.
     paths: ['**']
-  schedule:
-    - cron: '17 2 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: live-messenger-e2e
+  group: live-messenger-candidate-v1
   queue: max
   cancel-in-progress: false
 
@@ -30,15 +28,12 @@ jobs:
     if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include:
           - os_key: windows10
             os_caption: Windows 10
-            runner_label: metrotherapy-win10-live
-          - os_key: windows11
-            os_caption: Windows 11
-            runner_label: metrotherapy-win11-live
+            runner_label: metrotherapy-win10-candidate-live
     name: live / ${{ matrix.os_caption }} x64 / Telegram VK MAX
     runs-on:
       - self-hosted
@@ -47,13 +42,14 @@ jobs:
       - ${{ matrix.runner_label }}
     timeout-minutes: 35
     env:
-      METRO_LIVE_HOME: 'C:\metrotherapy-e2e'
-      METRO_LIVE_PROFILE_ROOT: 'C:\metrotherapy-e2e\profiles'
-      METRO_LIVE_TARGETS: 'C:\metrotherapy-e2e\live-targets.json'
+      METRO_LIVE_HOME: 'C:\metrotherapy-candidate-e2e'
+      METRO_LIVE_PROFILE_ROOT: 'C:\metrotherapy-candidate-e2e\profiles'
+      METRO_LIVE_TARGETS: 'C:\metrotherapy-candidate-e2e\live-targets.json'
       METRO_LIVE_BROWSER_CHANNEL: 'msedge'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
       METRO_LIVE_OS: ${{ matrix.os_key }}
       METRO_LIVE_EXERCISE_AUDIO: '1'
+      METRO_LIVE_EXPECTED_SHA: ${{ github.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -61,7 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Prove persistent ${{ matrix.os_caption }} x64 runner
-        shell: pwsh
+        shell: powershell
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
           $expected = '${{ matrix.os_caption }}'
@@ -77,21 +73,22 @@ jobs:
           Write-Host "LIVE_RUNNER_READY os=$env:METRO_LIVE_OS arch=x64 profiles=3"
 
       - name: Install pinned live E2E harness
-        shell: pwsh
+        shell: powershell
         run: |
           npm install --prefix tools/live-e2e --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run real Telegram VK MAX journeys
-        shell: pwsh
+      - name: Run exact candidate Telegram VK MAX journeys
+        shell: powershell
         run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:METRO_LIVE_EXPECTED_SHA) { throw "wrong candidate checkout" }
           npm --prefix tools/live-e2e test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "LIVE_MESSENGER_E2E_OK os=$env:METRO_LIVE_OS telegram=ok vk=ok max=ok"
+          Write-Host "LIVE_CANDIDATE_E2E_OK sha=$env:METRO_LIVE_EXPECTED_SHA os=$env:METRO_LIVE_OS telegram=ok vk=ok max=ok"
 
       - name: Publish sanitized summary
         if: always()
-        shell: pwsh
+        shell: powershell
         run: |
           "### Live messenger E2E — ${{ matrix.os_caption }}" >> $env:GITHUB_STEP_SUMMARY
           "- ${{ matrix.os_caption }} x64 persistent runner" >> $env:GITHUB_STEP_SUMMARY
@@ -99,4 +96,5 @@ jobs:
           "- Telegram / VK / MAX real authenticated client sessions" >> $env:GITHUB_STEP_SUMMARY
           "- Privacy mode: screenshots, videos and traces disabled" >> $env:GITHUB_STEP_SUMMARY
           "- No automatic real-money checkout/refund actions" >> $env:GITHUB_STEP_SUMMARY
+          "- Candidate identity is challenged in every chat before and after the full journey; exact SHA: $env:METRO_LIVE_EXPECTED_SHA" >> $env:GITHUB_STEP_SUMMARY
           "- Full audio journey: $env:METRO_LIVE_EXERCISE_AUDIO" >> $env:GITHUB_STEP_SUMMARY

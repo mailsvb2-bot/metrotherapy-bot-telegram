@@ -3,13 +3,15 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { chromium } from '@playwright/test';
+import { candidateSeedPlan } from './candidate-evidence.mjs';
 
 const liveHome = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
 const profileRoot = process.env.METRO_LIVE_PROFILE_ROOT || path.join(liveHome, 'profiles');
 const targetsFile = process.env.METRO_LIVE_TARGETS || path.join(liveHome, 'live-targets.json');
 const channel = process.env.METRO_LIVE_BROWSER_CHANNEL || 'msedge';
 
-const initialTargets = {
+const candidate = candidateSeedPlan();
+const initialTargets = candidate?.urls ?? {
   telegram: 'https://web.telegram.org/k/#@metrotherapybot',
   vk: 'https://vk.com/im?sel=-238191212',
   max: 'https://max.ru/id525819954686_bot',
@@ -47,7 +49,7 @@ async function seedOne(platform, rl) {
   try {
     const page = context.pages()[0] || await context.newPage();
     await page.goto(initialTargets[platform], { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    output.write('\n[' + platform + '] Войдите в тестовый аккаунт, откройте чат Метротерапии и убедитесь, что видно поле ввода.\n');
+    output.write('\n[' + platform + '] Войдите в тестовый аккаунт, откройте ' + (candidate ? 'чат изолированного кандидата' : 'тестовый чат Метротерапии') + ' и убедитесь, что видно поле ввода.\n');
     output.write('Коды подтверждения и пароли вводите только в самом мессенджере, не в консоль.\n');
     await rl.question('Когда чат Метротерапии открыт, нажмите Enter здесь: ');
     const active = await pageWithComposer(context);
@@ -61,7 +63,7 @@ async function seedOne(platform, rl) {
 fs.mkdirSync(liveHome, { recursive: true });
 fs.mkdirSync(profileRoot, { recursive: true });
 const rl = readline.createInterface({ input, output });
-const targets = {};
+const targets = candidate ? { ...candidate.config } : {};
 const previous = fs.existsSync(targetsFile) ? JSON.parse(fs.readFileSync(targetsFile, 'utf8')) : {};
 const playbackKeys = ['audio_selector', 'audio_play_selector', 'audio_pause_selector', 'audio_elapsed_selector', 'audio_elapsed_attribute'];
 try {
