@@ -51,13 +51,50 @@ def _process_environment(pid: int) -> dict[str, str]:
         if b"=" in item:
             key, value = item.split(b"=", 1)
             result[key.decode()] = value.decode()
-    from core.release_identity import read_release_identity
-
-    cwd = (Path(f"/proc/{pid}/cwd").resolve())
+    cwd = Path(f"/proc/{pid}/cwd").resolve()
     runtime = Path(result.get("METRO_RUNTIME_ROOT") or "/var/lib/metrotherapy/runtime").resolve()
-    if cwd.parent != runtime / "releases" or read_release_identity(cwd) is None:
-        raise IsolationError("PID is not running a canonical immutable Metrotherapy release")
+    _verify_running_release(cwd, runtime)
     return result
+
+
+def _root_owned_sealed(path: Path) -> bool:
+    info = path.lstat()
+    return info.st_uid == 0 and not path.is_symlink() and not info.st_mode & 0o022
+
+
+def _verify_running_release(cwd: Path, runtime: Path) -> None:
+    from core.release_identity import read_release_identity
+    from scripts.immutable_release import resolve_link
+
+    identity = read_release_identity(cwd)
+    if identity is None:
+        raise IsolationError("PID is not running a canonical immutable Metrotherapy release")
+    if cwd.parent == runtime / "releases":
+        return
+    # The canonical recovery owner builds a fresh, sealed generation, then
+    # atomically points current at it. A recovery artifact is not a stale
+    # checkout: require the actual process, root-controlled current link,
+    # exact generation path and full existing release-manager validation.
+    recovery = runtime / "recovery-releases"
+    generation = cwd.parent
+    current = runtime / "current"
+    try:
+        if (generation.parent != recovery or not re.fullmatch(r"generation-[A-Za-z0-9._-]+", generation.name)
+                or not current.is_symlink() or current.lstat().st_uid != 0
+                or not all(_root_owned_sealed(path) for path in (runtime, recovery, generation, cwd, cwd / ".release.json"))):
+            raise ValueError("untrusted recovery generation")
+        try:
+            current_target = current.resolve(strict=True)
+        except RuntimeError as exc:
+            # Python 3.12 Path.resolve may raise RuntimeError for a symlink loop.
+            raise ValueError("recovery link cannot be resolved") from exc
+        if current_target != cwd:
+            raise ValueError("untrusted recovery target")
+        active = resolve_link(current, required=True)
+        if active is None or active.sha != identity or Path(active.path) != cwd:
+            raise ValueError("recovery identity mismatch")
+    except (OSError, ValueError) as exc:
+        raise IsolationError("PID is not running a canonical immutable Metrotherapy release") from exc
 
 
 def _db_identity(env: dict[str, str]) -> tuple[str, str]:

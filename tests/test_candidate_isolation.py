@@ -135,3 +135,60 @@ def test_only_one_verified_admin_is_eligible_for_same_bot_trial():
     for invalid in (one[:2], one + [(102, "telegram", "21"), (102, "vk", "22"), (102, "max", "23")]):
         with pytest.raises(IsolationError):
             select_actor(invalid)
+
+
+@pytest.mark.parametrize("kind", ["valid", "stale", "outside", "wrong-generation", "mutated", "wrong-sha", "writable", "symlink-marker", "unowned", "current-loop", "current-missing"])
+def test_recovery_generation_requires_running_current_and_full_release_proof(tmp_path, monkeypatch, kind):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    from scripts import check_candidate_isolation as isolation, immutable_release
+
+    runtime = tmp_path / "runtime"
+    parent = runtime / "recovery-releases" / "generation-rebuild-bbff.Lnv2BV"
+    if kind == "outside":
+        parent = tmp_path / "outside" / "generation-rebuild-bbff.Lnv2BV"
+    if kind == "wrong-generation":
+        parent = runtime / "recovery-releases" / "untrusted"
+    release = parent / ("a" * 40)
+    executable = release / ".venv" / "bin" / "python"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    (release / "main.py").write_text("validated")
+    lock = release / "requirements.txt"
+    lock.write_text("pinned\n")
+    marker = release / ".release.json"
+    marker.write_text(json.dumps({"sha": "a" * 40, "built_at_utc": "2026-12-23T00:00:00Z",
+        "lock_file": "requirements.txt", "lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
+        "tree_sha256": immutable_release.release_tree_sha256(release)}))
+    marker.chmod(0o444)
+    runtime.mkdir(exist_ok=True)
+    current = runtime / "current"
+    current.symlink_to(current if kind == "current-loop" else tmp_path if kind == "stale" else release)
+    if kind == "current-missing":
+        current.unlink()
+    # Simulate root ownership in non-root CI; actual file layout, permission
+    # bits, marker, link and full release digest are exercised by the owner.
+    original_lstat = Path.lstat
+    def owned(path):
+        info = original_lstat(path)
+        return SimpleNamespace(st_uid=1000 if kind == "unowned" and path == parent else 0,
+                               st_mode=info.st_mode, st_size=info.st_size)
+    monkeypatch.setattr(Path, "lstat", owned)
+    if kind == "mutated":
+        (release / "main.py").write_text("changed")
+    if kind == "wrong-sha":
+        marker.chmod(0o644)
+        marker.write_text(json.dumps({"sha": "b" * 40}))
+    if kind == "writable":
+        parent.chmod(0o777)
+    if kind == "symlink-marker":
+        saved = release / "saved-marker"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+    if kind == "valid":
+        isolation._verify_running_release(release, runtime)
+    else:
+        with pytest.raises(IsolationError, match="canonical immutable"):
+            isolation._verify_running_release(release, runtime)
