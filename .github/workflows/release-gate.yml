@@ -34,13 +34,20 @@ jobs:
         shell: bash
         run: |
           python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
-          python3 -m venv "$RUNNER_TEMP/venv"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          runtime_venv="$RUNNER_TEMP/metro-release-venv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test ! -e "$runtime_venv"
+          python3 -m venv "$runtime_venv"
+          echo "$runtime_venv/bin" >> "$GITHUB_PATH"
 
-      - name: Install hash-locked dependencies
+      - name: Prove clean production-only entrypoint import
         run: |
           python -m pip install --no-cache-dir --disable-pip-version-check pip==26.1.2
-          python -m pip install --no-cache-dir --require-hashes -r requirements-dev.txt
+          python -m pip install --no-cache-dir --require-hashes -r requirements.txt
+          python -m pip check
+          python scripts/check_runtime_imports.py
+
+      - name: Install hash-locked development dependencies
+        run: python -m pip install --no-cache-dir --require-hashes -r requirements-dev.txt
 
       - name: Build, audit and verify native chart renderer
         run: python scripts/build_chart_renderer.py --bootstrap --audit
