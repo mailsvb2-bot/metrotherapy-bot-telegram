@@ -36,6 +36,10 @@ REQUIRED: dict[str, dict[str, frozenset[str]]] = {
         "required live / iPad / iPadOS / Telegram VK MAX": frozenset({"self-hosted", "metrotherapy-ipados-ipad-live"}),
     },
 }
+# Existing mandatory software gates are separate from physical-device proof.
+# The optional hosted Windows matrix can be skipped by configuration; it
+# never substitutes for the six REQUIRED real jobs.
+QUALITY_WORKFLOWS = ("ci.yml", "release-gate.yml", "critical-static.yml", "user-scenario-matrix.yml")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -177,43 +181,53 @@ def _steps_succeeded(job: dict[str, Any], required: tuple[str, ...]) -> bool:
     return True
 
 
+def _latest_green_push_run(sha: str, workflow: str, fetch: Any, *, missing_reason: str = "no_exact_sha_live_run") -> int:
+    query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "branch": "main", "per_page": 30})
+    runs = fetch(f"/repos/{REPO}/actions/workflows/{workflow}/runs?{query}").get("workflow_runs")
+    if not isinstance(runs, list):
+        raise LiveReleaseBlocked(f"invalid_runs:{workflow}")
+    exact = [
+        run for run in runs
+        if isinstance(run, dict)
+        and run.get("head_sha") == sha
+        and run.get("event") == "push"
+        and run.get("head_branch") == "main"
+        and run.get("path") == f".github/workflows/{workflow}"
+        and isinstance(run.get("head_repository"), dict)
+        and run["head_repository"].get("full_name") == REPO
+    ]
+    if not exact:
+        raise LiveReleaseBlocked(f"{missing_reason}:{workflow}")
+    # An earlier green result cannot hide a newer failed/restarted run.
+    # Run attempt only orders reruns of the same ID, not different runs
+    # created within the same timestamp.
+    if any(type(run.get("id")) is not int or run["id"] <= 0
+           or type(run.get("run_attempt", 1)) is not int or run.get("run_attempt", 1) <= 0 for run in exact):
+        raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
+    latest = max(exact, key=lambda run: (str(run.get("created_at", "")), run["id"], run.get("run_attempt", 1)))
+    status, conclusion = latest.get("status"), latest.get("conclusion")
+    if status != "completed":
+        reason = (
+            "workflow_pending"
+            if status in ("requested", "waiting", "pending", "queued", "in_progress")
+            else "workflow_not_green"
+        )
+        raise LiveReleaseBlocked(f"{reason}:{workflow}")
+    if conclusion != "success":
+        reason = "workflow_cancelled" if conclusion == "cancelled" else "workflow_not_green"
+        raise LiveReleaseBlocked(f"{reason}:{workflow}")
+    run_id = latest.get("id")
+    if type(run_id) is not int or run_id <= 0:
+        raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
+    return run_id
+
+
 def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
     if SHA_RE.fullmatch(sha) is None or sha == "0" * 40:
         raise LiveReleaseBlocked("invalid_release_sha")
     verified: list[str] = []
     for workflow, required_jobs in REQUIRED.items():
-        query = urllib.parse.urlencode({"head_sha": sha, "event": "push", "branch": "main", "per_page": 30})
-        runs = fetch(f"/repos/{REPO}/actions/workflows/{workflow}/runs?{query}").get("workflow_runs")
-        if not isinstance(runs, list):
-            raise LiveReleaseBlocked(f"invalid_runs:{workflow}")
-        exact = [
-            run for run in runs
-            if isinstance(run, dict)
-            and run.get("head_sha") == sha
-            and run.get("event") == "push"
-            and run.get("head_branch") == "main"
-            and run.get("path") == f".github/workflows/{workflow}"
-            and isinstance(run.get("head_repository"), dict)
-            and run["head_repository"].get("full_name") == REPO
-        ]
-        if not exact:
-            raise LiveReleaseBlocked(f"no_exact_sha_live_run:{workflow}")
-        # An earlier green result cannot hide a newer failed/restarted run.
-        latest = max(exact, key=lambda run: (str(run.get("created_at", "")), int(run.get("run_attempt", 1))))
-        status, conclusion = latest.get("status"), latest.get("conclusion")
-        if status != "completed":
-            reason = (
-                "workflow_pending"
-                if status in ("requested", "waiting", "pending", "queued", "in_progress")
-                else "workflow_not_green"
-            )
-            raise LiveReleaseBlocked(f"{reason}:{workflow}")
-        if conclusion != "success":
-            reason = "workflow_cancelled" if conclusion == "cancelled" else "workflow_not_green"
-            raise LiveReleaseBlocked(f"{reason}:{workflow}")
-        run_id = latest.get("id")
-        if type(run_id) is not int or run_id <= 0:
-            raise LiveReleaseBlocked(f"invalid_run_id:{workflow}")
+        run_id = _latest_green_push_run(sha, workflow, fetch)
         jobs = fetch(f"/repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100").get("jobs")
         if not isinstance(jobs, list):
             raise LiveReleaseBlocked(f"invalid_jobs:{workflow}")
@@ -244,11 +258,51 @@ def evaluate(sha: str, fetch: Any = _github_json) -> list[str]:
     return verified
 
 
+def automatic_recovery_wait_reason(candidate: str, completed_sha: str, main_tip: str, fetch: Any = _github_json) -> str | None:
+    """A completed main push is a wakeup, never release proof itself.
+
+    Enqueue only today's exact material release after both independently
+    checked live matrices are green. An earlier successful signed enqueue
+    suppresses a duplicate automatic attempt; explicit recovery remains
+    available if that server-side attempt failed.
+    """
+    if any(SHA_RE.fullmatch(value) is None or value == "0" * 40 for value in (candidate, completed_sha, main_tip)):
+        raise LiveReleaseBlocked("invalid_release_sha")
+    if completed_sha != candidate:
+        return "superseded_or_audit_sha"
+    try:
+        evaluate(candidate, fetch=fetch)
+        for workflow in QUALITY_WORKFLOWS:
+            _latest_green_push_run(candidate, workflow, fetch, missing_reason="no_exact_sha_quality_run")
+        verify_current_main_tip(main_tip, fetch=fetch)
+    except LiveReleaseBlocked as exc:
+        reason = str(exc)
+        if reason == "recovery_main_advanced" or reason.startswith(("workflow_pending:", "no_exact_sha_live_run:", "no_exact_sha_quality_run:")):
+            return reason
+        raise
+    state = fetch(f"/repos/{REPO}/commits/{candidate}/status")
+    statuses = state.get("statuses")
+    if state.get("sha") != candidate or not isinstance(statuses, list):
+        raise LiveReleaseBlocked("invalid_recovery_status")
+    if any(isinstance(status, dict) and status.get("context") == "ops/production-deploy-recovery"
+           and status.get("state") == "success" for status in statuses):
+        return "already_queued"
+    # The status read is not proof; do not allow a newer main to slip past.
+    try:
+        verify_current_main_tip(main_tip, fetch=fetch)
+    except LiveReleaseBlocked as exc:
+        if str(exc) == "recovery_main_advanced":
+            return str(exc)
+        raise
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--resolve-source-dir", type=Path)
     parser.add_argument("--expected-main-tip", help="For a recovery dispatch, reject a superseded main event")
+    parser.add_argument("--automatic-trigger-sha", help="Completed main push SHA; independently check both exact live workflows")
     args = parser.parse_args()
     if args.resolve_source_dir is not None:
         try:
@@ -258,6 +312,15 @@ def main() -> int:
             return 1
         return 0
     try:
+        if args.automatic_trigger_sha is not None:
+            if args.expected_main_tip is None:
+                raise LiveReleaseBlocked("invalid_release_sha")
+            reason = automatic_recovery_wait_reason(args.sha, args.automatic_trigger_sha, args.expected_main_tip)
+            if reason is not None:
+                print(f"MANDATORY_LIVE_E2E_DEFERRED reason={reason}")
+                return 0
+            print(f"MANDATORY_LIVE_E2E_OK sha={args.sha} verified_real_jobs={sum(map(len, REQUIRED.values()))}")
+            return 0
         verified = evaluate(args.sha)
         if args.expected_main_tip is not None:
             verify_current_main_tip(args.expected_main_tip)
