@@ -247,6 +247,8 @@ def replace_demo_schedule(user_id: int, run_at_utc: str, payload: dict, *, remin
     uid = int(user_id)
     if payload.get("kind") not in {"work", "home"}:
         raise ValueError("unsupported demo kind")
+    if payload.get("platform", "telegram") not in {"telegram", "vk", "max"}:
+        raise ValueError("unsupported demo platform")
     delivery = normalize_utc_iso(run_at_utc)
     planned = [("demo_send", delivery)]
     if reminder_at_utc is not None:
@@ -269,7 +271,9 @@ def replace_demo_schedule(user_id: int, run_at_utc: str, payload: dict, *, remin
                     raise _DemoScheduleConflict
                 conn.execute("DELETE FROM jobs WHERE user_id=? AND done_at IS NULL AND job_type IN ('demo_send','demo_reminder')", (uid,))
                 for job_type, when in planned:
-                    job_payload = dict(payload) if job_type == "demo_send" else {"kind": payload["kind"]}
+                    job_payload = dict(payload) if job_type == "demo_send" else {
+                        key: payload[key] for key in ("kind", "platform") if key in payload
+                    }
                     if not _insert_job_row(conn, user_id=uid, job_type=job_type, run_at_utc=when,
                                            encoded_payload=json.dumps(job_payload, ensure_ascii=False),
                                            job_key=default_job_key(uid, job_type, when, job_payload), postgres=CONFIG.uses_postgres):

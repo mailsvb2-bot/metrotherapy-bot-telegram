@@ -347,11 +347,23 @@ async def _send_privacy_export(
     )
 
 
+def _confirmed_text_receipt(platform: str, result: Any) -> bool:
+    """The provider accepted a concrete message; an empty HTTP success proves nothing."""
+    if platform == "vk":
+        return type(result) is int and result > 0
+    if platform == "max" and isinstance(result, dict):
+        body = result.get("body")
+        mid = body.get("mid") if isinstance(body, dict) else None
+        return isinstance(mid, str) and bool(mid.strip())
+    return False
+
+
 async def send_reply_bundle(
     platform: str,
     external_user_id: str,
     canonical_user_id: int,
     replies: list[MessengerReply],
+    *, require_text_receipt: bool = False,
 ) -> None:
     registry = SenderRegistry(max=MaxBotSender(), vk=VkBotSender())
     sender = registry.get(platform)
@@ -389,7 +401,9 @@ async def send_reply_bundle(
                     attachment = max_ui.attachment_for_reply_kind(keyboard_kind, reply.meta or {})
                     if attachment is not None:
                         kwargs["attachments"] = [attachment]
-            await sender.send_text(external_user_id, text, **_vk_kwargs(platform, kwargs, canonical_user_id, text=text))
+            receipt = await sender.send_text(external_user_id, text, **_vk_kwargs(platform, kwargs, canonical_user_id, text=text))
+            if require_text_receipt and not _confirmed_text_receipt(platform, receipt):
+                raise MessengerTransportError("scheduled demo text receipt not confirmed", code="scheduled_demo_receipt_missing")
             continue
 
         if reply.kind == "privacy_export":

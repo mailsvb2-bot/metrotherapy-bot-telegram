@@ -455,14 +455,14 @@ def _exercise_atomic_demo_schedule() -> None:
 
     # CI-only synthetic subject, far-future timestamps, no messenger effects.
     uid = -9_100_000_000 - (uuid.uuid4().int % 1_000_000_000)
-    choices = [("2099-12-23T08:00:00+00:00", "2099-12-23T07:55:00+00:00", "work"),
-               ("2099-12-23T09:00:00+00:00", "2099-12-23T08:55:00+00:00", "home")]
+    choices = [("2099-12-23T08:00:00+00:00", "2099-12-23T07:55:00+00:00", "work", "vk"),
+               ("2099-12-23T09:00:00+00:00", "2099-12-23T08:55:00+00:00", "home", "max")]
     barrier = Barrier(2)
 
     def move(choice):
-        send_at, reminder_at, kind = choice
+        send_at, reminder_at, kind, platform = choice
         barrier.wait(timeout=10)
-        return replace_demo_schedule(uid, send_at, {"kind": kind}, reminder_at_utc=reminder_at)
+        return replace_demo_schedule(uid, send_at, {"kind": kind, "platform": platform}, reminder_at_utc=reminder_at)
 
     def read_schedule():
         with db() as conn:
@@ -476,13 +476,14 @@ def _exercise_atomic_demo_schedule() -> None:
         prior = read_schedule()
         assert len(prior) == 2
         reminder, send = prior
-        assert (send["run_at_utc"], reminder["run_at_utc"], json.loads(send["payload"])["kind"]) in choices
-        assert json.loads(send["payload"])["kind"] == json.loads(reminder["payload"])["kind"]
+        payload = json.loads(send["payload"])
+        assert (send["run_at_utc"], reminder["run_at_utc"], payload["kind"], payload["platform"]) in choices
+        assert payload == json.loads(reminder["payload"]), "reminder must use the exact same selected messenger"
         conflict = "2099-12-23T09:55:00+00:00"
-        assert add_job(uid, "demo_reminder", conflict, {"kind": "work"})
+        assert add_job(uid, "demo_reminder", conflict, {"kind": "work", "platform": "vk"})
         with db() as conn:
             conn.execute("UPDATE jobs SET done_at=? WHERE user_id=? AND run_at_utc=?", (conflict, uid, conflict))
-        assert not replace_demo_schedule(uid, "2099-12-23T10:00:00+00:00", {"kind": "work"}, reminder_at_utc=conflict)
+        assert not replace_demo_schedule(uid, "2099-12-23T10:00:00+00:00", {"kind": "work", "platform": "vk"}, reminder_at_utc=conflict)
         assert read_schedule() == prior, "failed reminder must roll back both rows"
     finally:
         with db() as conn:

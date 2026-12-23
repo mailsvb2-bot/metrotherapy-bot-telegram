@@ -68,7 +68,8 @@ def test_max_demo_full_weather_and_score_surfaces_have_native_buttons() -> None:
     weather = max_ui.native_keyboard_attachments("🌤 Погода\n\nВ MAX и ВКонтакте доступны те же базовые действия")
     score = max_ui.native_keyboard_attachments("🌿 Перед аудио оцените состояние сейчас от -10 до +10")
 
-    assert _button_texts(demo[0]) == ["🚗 Практика на утро / дорогу", "🌙 Практика на вечер / домой", "⬅️ Меню"]
+    assert _button_texts(demo[0]) == ["🚗 Практика на утро / дорогу", "🌙 Практика на вечер / домой",
+        "🕰 Запланировать утро", "🕰 Запланировать вечер", "⬅️ Меню"]
     assert _button_texts(full[0]) == ["🎧 Получить аудио", "✅ Прослушал", "🕒 Ритм практик", "⬅️ Меню"]
     assert _button_texts(weather[0]) == ["🔄 Обновить погоду", "🏙 Изменить город", "⬅️ Меню"]
     assert "-10" in _button_texts(score[0])

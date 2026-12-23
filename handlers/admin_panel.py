@@ -93,6 +93,7 @@ async def funnel_cmd(message: Message):
         "invoice_paid",
         "sub_paid",
         "demo_scheduled",
+        "demo_pre_prompt_sent",
         "demo_sent",
         "demo_ack",
     ]
@@ -106,6 +107,7 @@ async def funnel_cmd(message: Message):
         f"Подписка: оплачена — {c['sub_paid']}\n"
         "\n"
         f"Демо: запланировали — {c['demo_scheduled']}\n"
+        f"Демо: шкала ДО отправлена по расписанию — {c['demo_pre_prompt_sent']}\n"
         f"Демо: отправлено — {c['demo_sent']}\n"
         f"Демо: отметили прослушивание — {c['demo_ack']}\n"
     )
