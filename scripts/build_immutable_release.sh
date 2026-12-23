@@ -44,6 +44,24 @@ FINAL_DIR="$RELEASES_DIR/$SHA"
 MANAGER="$SOURCE_DIR/scripts/immutable_release.py"
 AUDIO_MANAGER="$SOURCE_DIR/services/audio_asset_integrity.py"
 
+# Import the actual archived runtime with exactly its production venv before
+# sealing or reusing a new candidate. Development-only dependencies cannot
+# conceal an undeclared package. Legacy recovery may predate this probe.
+check_archived_runtime_imports() {
+  local release_dir="$1"
+  local probe="$release_dir/scripts/check_runtime_imports.py"
+  if [ "$BUILD_MODE" = "--historical-recovery" ] && [ ! -e "$probe" ]; then
+    echo "IMMUTABLE_RELEASE_HISTORICAL_IMPORT_CONTRACT sha=$SHA"
+    return 0
+  fi
+  if [ ! -f "$probe" ] || [ -L "$probe" ]; then
+    echo "BUILD_IMMUTABLE_RELEASE_FAILED runtime import probe missing or unsafe" >&2
+    return 13
+  fi
+  PIP_DISABLE_PIP_VERSION_CHECK=1 "$release_dir/.venv/bin/python" -B -m pip check
+  "$release_dir/.venv/bin/python" -B "$probe"
+}
+
 if [ ! -f "$AUDIO_MANAGER" ]; then
   echo "BUILD_IMMUTABLE_RELEASE_FAILED audio integrity manager is missing: $AUDIO_MANAGER" >&2
   exit 5
@@ -56,6 +74,7 @@ if [ -f "$FINAL_DIR/.release.json" ]; then
   else
     "$SYSTEM_PYTHON" "$AUDIO_MANAGER" validate-release "$FINAL_DIR" >/dev/null
   fi
+  check_archived_runtime_imports "$FINAL_DIR"
   echo "IMMUTABLE_RELEASE_REUSED sha=$SHA path=$FINAL_DIR"
   exit 0
 fi
@@ -161,6 +180,7 @@ if [ ! -f "$BUILD_DIR/$LOCK_FILE" ]; then
 fi
 
 "$RELEASE_PIP" install --no-compile --require-hashes -r "$BUILD_DIR/$LOCK_FILE"
+check_archived_runtime_imports "$BUILD_DIR"
 # A clean rebuild of a pre-native release must reproduce its own archived
 # renderer, not execute a script from the mutable main checkout. The explicit
 # recovery mode is allowed only for a complete historical Python chart

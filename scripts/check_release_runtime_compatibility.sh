@@ -45,6 +45,7 @@ mkdir -p \
 
   cd "$RELEASE_DIR"
   "$RELEASE_DIR/.venv/bin/python" - <<'PY'
+import main  # noqa: F401 - prove the real entrypoint before data migration
 from services.schema import init_db
 from services.validator import validate_all
 
