@@ -159,6 +159,7 @@ def _required_steps(workflow: str, job_name: str) -> tuple[str, ...]:
         )
     return (
         "Checkout",
+        "Resolve installed Android platform tools",
         "Prove real device and automation endpoint",
         "Run exact candidate Telegram VK MAX user journeys",
     )
