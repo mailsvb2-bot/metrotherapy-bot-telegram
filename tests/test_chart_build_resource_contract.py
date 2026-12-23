@@ -54,19 +54,22 @@ def test_audit_runs_before_build_with_disposable_owned_products(monkeypatch, tmp
     unrelated.write_bytes(b"preserve")
     monkeypatch.setattr(builder, "NATIVE", native)
     paths = []
+    targets = []
 
     def run(args, **kwargs):
         audit_dir = kwargs["cwd"]
-        target = Path(kwargs["env"]["CARGO_TARGET_DIR"])
-        assert audit_dir.parent == work and target.parent == audit_dir
+        assert audit_dir.parent == work
         paths.append(audit_dir)
         if args[1] == "install":
+            target = Path(kwargs["env"]["CARGO_TARGET_DIR"])
+            assert target.parent == audit_dir
             assert builder.AUDIT_VERSION in args and "--locked" in args
-            target.mkdir()
             (target / "large-intermediate").write_bytes(b"cache")
+            targets.append(target)
         else:
             assert args[1:] == ["audit", "--file", str(native / "Cargo.lock")]
-            assert (target / "large-intermediate").exists()
+            assert not targets[0].exists(), "compiler products must disappear before advisory fetch"
+            assert "CARGO_TARGET_DIR" not in kwargs["env"]
 
     monkeypatch.setattr(builder.subprocess, "run", run)
     builder._audit_lock("cargo", work, {})

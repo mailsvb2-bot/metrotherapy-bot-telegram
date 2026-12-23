@@ -88,16 +88,20 @@ def _audit_lock(cargo: str, work: Path, env: dict[str, str]) -> None:
     with tempfile.TemporaryDirectory(prefix="rustsec-", dir=work) as audit_dir:
         audit_work = Path(audit_dir)
         tools = audit_work / "tools"
-        temporary_env = {**env, "CARGO_TARGET_DIR": str(audit_work / "target")}
-        subprocess.run(  # nosec B603 - pinned RustSec tool, confined to disposable build directory
-            [cargo, "install", "cargo-audit", "--version", AUDIT_VERSION, "--locked",
-             "--no-default-features", "--root", str(tools)],
-            env=temporary_env, cwd=audit_work, check=True, timeout=1200,
-        )
+        # Cargo installs the executable under tools/bin. Compiler products
+        # are not needed to execute it; release scarce disk before fetching
+        # the RustSec advisory database (not after that fetch has failed).
+        with tempfile.TemporaryDirectory(prefix="compile-", dir=audit_work) as build_dir:
+            install_env = {**env, "CARGO_TARGET_DIR": build_dir}
+            subprocess.run(  # nosec B603 - pinned RustSec tool, confined to disposable build directory
+                [cargo, "install", "cargo-audit", "--version", AUDIT_VERSION, "--locked",
+                 "--no-default-features", "--root", str(tools)],
+                env=install_env, cwd=audit_work, check=True, timeout=1200,
+            )
         audit = tools / "bin" / ("cargo-audit.exe" if os.name == "nt" else "cargo-audit")
         subprocess.run(  # nosec B603 - exact checked-in lock; no advisory exemptions
             [str(audit), "audit", "--file", str(NATIVE / "Cargo.lock")],
-            env=temporary_env, cwd=audit_work, check=True, timeout=300,
+            env=env, cwd=audit_work, check=True, timeout=300,
         )
     print("CHART_RUST_AUDIT_OK")
 
