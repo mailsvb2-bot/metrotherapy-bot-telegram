@@ -48,7 +48,10 @@ jobs:
           python -m pip install --no-cache-dir --require-hashes -r requirements-dev.txt
 
       - name: Build and verify native chart renderer
-        run: python scripts/build_chart_renderer.py --bootstrap
+        shell: bash
+        run: |
+          set -o pipefail
+          python scripts/build_chart_renderer.py --bootstrap 2>&1 | tee "$RUNNER_TEMP/chart-renderer-build.log"
 
       - name: Emulate all critical user scenarios
         run: |
@@ -62,5 +65,7 @@ jobs:
         with:
           name: all-user-scenario-log
           retention-days: 3
-          path: ${{ runner.temp }}/all-user-scenarios.log
+          path: |
+            ${{ runner.temp }}/chart-renderer-build.log
+            ${{ runner.temp }}/all-user-scenarios.log
           if-no-files-found: error

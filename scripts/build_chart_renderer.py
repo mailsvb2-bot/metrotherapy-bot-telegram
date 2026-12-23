@@ -83,18 +83,22 @@ def _verify_fonts() -> None:
 
 def _audit_lock(cargo: str, work: Path, env: dict[str, str]) -> None:
     """Release gate: audit the exact checked-in dependency lock, never bypass findings."""
-    tools = work / "audit-tools"
-    temporary_env = {**env, "CARGO_TARGET_DIR": str(work / "audit-target")}
-    subprocess.run(  # nosec B603 - pinned RustSec tool, confined to disposable build directory
-        [cargo, "install", "cargo-audit", "--version", AUDIT_VERSION, "--locked",
-         "--no-default-features", "--root", str(tools)],
-        env=temporary_env, cwd=work, check=True, timeout=1200,
-    )
-    audit = tools / "bin" / ("cargo-audit.exe" if os.name == "nt" else "cargo-audit")
-    subprocess.run(  # nosec B603 - exact checked-in lock; no advisory exemptions
-        [str(audit), "audit", "--file", str(NATIVE / "Cargo.lock")],
-        env=temporary_env, cwd=work, check=True, timeout=300,
-    )
+    # Audit is a release prerequisite, not a retained build artifact. Its
+    # compiler products must be gone before the renderer compilation begins.
+    with tempfile.TemporaryDirectory(prefix="rustsec-", dir=work) as audit_dir:
+        audit_work = Path(audit_dir)
+        tools = audit_work / "tools"
+        temporary_env = {**env, "CARGO_TARGET_DIR": str(audit_work / "target")}
+        subprocess.run(  # nosec B603 - pinned RustSec tool, confined to disposable build directory
+            [cargo, "install", "cargo-audit", "--version", AUDIT_VERSION, "--locked",
+             "--no-default-features", "--root", str(tools)],
+            env=temporary_env, cwd=audit_work, check=True, timeout=1200,
+        )
+        audit = tools / "bin" / ("cargo-audit.exe" if os.name == "nt" else "cargo-audit")
+        subprocess.run(  # nosec B603 - exact checked-in lock; no advisory exemptions
+            [str(audit), "audit", "--file", str(NATIVE / "Cargo.lock")],
+            env=temporary_env, cwd=audit_work, check=True, timeout=300,
+        )
     print("CHART_RUST_AUDIT_OK")
 
 
@@ -116,8 +120,11 @@ def main(argv: list[str] | None = None) -> int:
                 [cargo, "build", "--release", "--locked", "--manifest-path", str(NATIVE/"Cargo.toml"), "--target-dir", str(target)],
                 check=True, timeout=600, env=env,
             )
-            subprocess.run(  # nosec B603 - exact same locked source and compiler
-                [cargo, "test", "--locked", "--manifest-path", str(NATIVE/"Cargo.toml"), "--target-dir", str(target)],
+            # Test the deployed optimized profile with the same dependency
+            # products, instead of building a second full debug dependency
+            # tree on the persistent runner. Every Rust test still executes.
+            subprocess.run(  # nosec B603 - exact same locked source, profile and compiler
+                [cargo, "test", "--release", "--locked", "--manifest-path", str(NATIVE/"Cargo.toml"), "--target-dir", str(target)],
                 check=True, timeout=600, env=env,
             )
             output = NATIVE/"bin"/name
