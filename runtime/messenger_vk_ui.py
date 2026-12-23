@@ -209,7 +209,12 @@ def vk_clear_keyboard_json() -> str:
 
 
 def vk_demo_kind_keyboard_json() -> str:
-    return vk_keyboard_from_telegram(kb_demo_kind())
+    keyboard = json.loads(vk_keyboard_from_telegram(kb_demo_kind()))
+    keyboard["buttons"].insert(-1, [
+        _button("🕰 Запланировать утро", "demo_schedule_work"),
+        _button("🕰 Запланировать вечер", "demo_schedule_home"),
+    ])
+    return json.dumps(keyboard, ensure_ascii=False, separators=(",", ":"))
 
 
 def vk_weather_keyboard_json() -> str:

@@ -35,6 +35,7 @@ from services.mood_text_flow import (
 )
 from services.mood import create_session
 from services.pending import set_pending, peek_pending, pop_pending
+from services.demo_scheduling import handle_native_demo_schedule_input
 from services.bonuses import compute_bonus_stats, paid_referrals_count, gift_grants_count, gift_days_granted
 from services.state_ratings import add_rating
 from datetime import datetime, timezone, timedelta
@@ -300,7 +301,7 @@ def _demo_text() -> str:
         "Выберите короткий маршрут.\n\n"
         "1️⃣ Утро / дорога — мягко включиться в день.\n"
         "2️⃣ Вечер / домой — снять напряжение и завершить день спокойнее.\n\n"
-        "Нажмите нужную кнопку ниже.\n\n"
+        "Нажмите нужную кнопку ниже: начать сейчас или запланировать отправку.\n\n"
         "После аудио нажмите «✅ Прослушал», затем выберите оценку состояния ПОСЛЕ от −10 до +10."
     )
 
@@ -634,6 +635,8 @@ def _parse_command(text: str) -> tuple[str, str | None]:
         return "channel", ""
     if lowered in {"demo", "/demo", "демо", "попробовать бесплатно", "🌿 попробовать бесплатно", "бесплатная практика"}:
         return "demo", None
+    if lowered in {"demo_schedule_work", "demo_schedule_home"}:
+        return "demo_schedule", lowered.rsplit("_", 1)[-1]
     if lowered in {"demo_work", "1", "1.", "1️⃣", "1️⃣ утро / дорога", "утро", "утро / дорога", "дорога на работу", "практика на утро / дорогу"}:
         return "demo_work", None
     if lowered in {"demo_home", "2", "2.", "2️⃣", "2️⃣ вечер / домой", "вечер", "вечер / домой", "дорога домой", "практика на вечер / домой"}:
@@ -787,6 +790,11 @@ def handle_incoming_text(
         start_payload=payload,
     )
     canonical_user_id = int(entry.user_id)
+
+    scheduled = handle_native_demo_schedule_input(canonical_user_id, platform=norm_platform,
+                                                   action=action, value=value, text=text)
+    if scheduled is not None:
+        return canonical_user_id, [MessengerReply(text=scheduled)]
 
     if raw_lower in {"pay", "/pay", "оплата", "оплатить", "тарифы", "💳 тарифы"}:
         return canonical_user_id, [

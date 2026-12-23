@@ -1,19 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from config.settings import settings
 from core.callback_utils import safe_answer_callback
 from core.candidate_access import candidate_demo_scope, exclusive_candidate_enabled
-from handlers.text_input_parts.common import parse_hhmm
 from handlers.text_input_parts.states import InputState
 from keyboards.inline import kb_back_main
 from services.delivery_preferences import get_user_timezone
+from services.demo_scheduling import parse_demo_time, resolve_demo_timezone, schedule_demo
 from services.events import log_event
 from services.jobs import replace_demo_schedule
 from services.scheduler import candidate_demo_scheduler_ready
@@ -32,20 +31,7 @@ def _message_user_id(message: Message) -> int | None:
 
 
 def _resolved_user_timezone(user_id: int) -> tuple[str, ZoneInfo]:
-    candidates = (
-        get_user_timezone(int(user_id)),
-        getattr(settings, "TIMEZONE", "UTC"),
-        "UTC",
-    )
-    for candidate in candidates:
-        name = str(candidate or "").strip()
-        if not name:
-            continue
-        try:
-            return name, ZoneInfo(name)
-        except ZoneInfoNotFoundError:
-            continue
-    return "UTC", UTC
+    return resolve_demo_timezone(int(user_id), preferred=get_user_timezone(int(user_id)))
 
 
 @router.callback_query(lambda c: c.data in ("demo_kind_work", "demo_kind_home"))
@@ -93,7 +79,7 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
             reply_markup=kb_back_main(),
         )
         return
-    parsed = parse_hhmm(message.text or "")
+    parsed = parse_demo_time(message.text or "")
     if parsed is None:
         await message.answer(
             "Пожалуйста, напишите время в формате HH:MM (например, 08:30).",
@@ -109,42 +95,11 @@ async def msg_demo_time(message: Message, state: FSMContext) -> None:
     kind = "home" if data.get("demo_kind") == "home" else "work"
     timezone_name, timezone = _resolved_user_timezone(user_id)
 
-    now_local = datetime.now(timezone)
-    send_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if send_local <= now_local:
-        send_local += timedelta(days=1)
-    send_utc = send_local.astimezone(UTC)
-    now_utc = datetime.now(UTC)
-    if scope is not None and not scope.accepts(user_id, send_utc.timestamp()):
-        deadline = datetime.fromtimestamp(scope.expires_at - 10, timezone)
-        await message.answer(
-            f"Временное тестирование заканчивается в {deadline.strftime('%H:%M')} ({timezone_name}). "
-            "Выберите время внутри этого окна; отправка за его пределами не запланирована.",
-            reply_markup=kb_back_main(),
-        )
-        return
-
-    reminder_scheduled = (send_utc - now_utc).total_seconds() > 5 * 60
-    remind_utc = send_utc - timedelta(minutes=5) if reminder_scheduled else None
-    if not replace_demo_schedule(
-        user_id, send_utc.isoformat(), {"kind": kind},
-        reminder_at_utc=remind_utc.isoformat() if remind_utc else None,
-    ):
-        await message.answer(
-            "Не удалось подтвердить новую отправку. Прежнее расписание не изменено. Выберите другое время.",
-            reply_markup=kb_back_main(),
-        )
-        return
-    log_event(user_id, "demo_scheduled", {"kind": kind, "send_utc": send_utc.isoformat(), "timezone": timezone_name})
-    if remind_utc is not None:
-        log_event(user_id, "demo_reminder_scheduled", {"kind": kind, "remind_utc": remind_utc.isoformat(), "timezone": timezone_name})
-
-    await state.clear()
-    day_label = "сегодня" if send_local.date() == now_local.date() else "завтра"
-    confirmation = (
-        f"✅ Отлично. {day_label.capitalize()} в {send_local.strftime('%H:%M')} ({timezone_name}) пришлю шкалу состояния. "
-        "После Вашей оценки сразу отправлю демо-транс.\n"
+    result = schedule_demo(
+        user_id, kind=kind, hour=hour, minute=minute, platform="telegram",
+        timezone_name=timezone_name, timezone=timezone, now_local=datetime.now(timezone),
+        scope=scope, enqueue=replace_demo_schedule, record=log_event,
     )
-    if reminder_scheduled:
-        confirmation += "И мягко напомню за 5 минут до отправки.\n"
-    await message.answer(confirmation, reply_markup=kb_back_main())
+    if result.ok:
+        await state.clear()
+    await message.answer(result.text, reply_markup=kb_back_main())

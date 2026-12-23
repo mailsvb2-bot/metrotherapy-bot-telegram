@@ -103,6 +103,8 @@ def demo_kind_attachment() -> dict[str, Any]:
     return inline_keyboard_attachment([
         [max_message_button("🚗 Практика на утро / дорогу", command="demo_work")],
         [max_message_button("🌙 Практика на вечер / домой", command="demo_home")],
+        [max_message_button("🕰 Запланировать утро", command="demo_schedule_work"),
+         max_message_button("🕰 Запланировать вечер", command="demo_schedule_home")],
         [max_message_button(MAX_LEGACY_BACK_LABEL, command=MENU_COMMAND)],
     ])
 
