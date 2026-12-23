@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import os
 import platform
 import shutil
+import stat
 import subprocess  # nosec B404 - fixed audited build command
 import sys
+import tarfile
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +21,18 @@ NATIVE = ROOT / "native" / "chart_renderer"
 TOOLCHAIN = "1.97.1"
 RUSTUP_VERSION = "1.29.4"
 AUDIT_VERSION = "0.23.0"
+# Official RustSec release assets, digests and sizes from GitHub release API.
+# Never infer a checksum from downloaded bytes or compile the audit tool on
+# the constrained release runner. This is the same pinned cargo-audit version.
+AUDIT_ASSETS = {
+    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl", "tgz", 6481356, "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"),
+    ("Linux", "aarch64"): ("aarch64-unknown-linux-gnu", "tgz", 5867831, "00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8"),
+    ("Linux", "armv7l"): ("armv7-unknown-linux-gnueabihf", "tgz", 5582137, "56d04288332b44d611118a844d220fef6dd835e50879f7c94d7e71142a472653"),
+    ("Windows", "x86_64"): ("x86_64-pc-windows-msvc", "zip", 6158091, "aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4"),
+    ("Darwin", "aarch64"): ("aarch64-apple-darwin", "tgz", 5758164, "84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056"),
+    ("Darwin", "x86_64"): ("x86_64-apple-darwin", "tgz", 6220205, "845ec02452dd233c292be887700ac99a38a697299423081ee0d8ea1a0c961464"),
+}
+_MAX_AUDIT_BINARY = 32 * 1024 * 1024
 # Pinned official https://static.rust-lang.org/rustup/archive/1.29.4/... .sha256
 RUSTUP_INSTALLERS = {
     "Linux": ("x86_64-unknown-linux-gnu/rustup-init", "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"),
@@ -81,30 +97,68 @@ def _verify_fonts() -> None:
         raise RuntimeError("chart_font_manifest_incomplete")
 
 
-def _audit_lock(cargo: str, work: Path, env: dict[str, str]) -> None:
-    """Release gate: audit the exact checked-in dependency lock, never bypass findings."""
-    # Audit is a release prerequisite, not a retained build artifact. Its
-    # compiler products must be gone before the renderer compilation begins.
+def _install_verified_audit(work: Path) -> Path:
+    machine = platform.machine().casefold()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    asset = AUDIT_ASSETS.get((platform.system(), machine))
+    if asset is None:
+        raise RuntimeError("chart_audit_unsupported_host")
+    target, extension, size, expected = asset
+    stem = f"cargo-audit-{target}-v{AUDIT_VERSION}"
+    name = "cargo-audit.exe" if extension == "zip" else "cargo-audit"
+    member_name = f"{stem}/{name}"
+    url = f"https://github.com/RustSec/rustsec/releases/download/cargo-audit/v{AUDIT_VERSION}/{stem}.{extension}"
+    with urllib.request.urlopen(url, timeout=90) as response:  # nosec B310 - pinned official HTTPS release and SHA-256
+        archive_bytes = response.read(size + 1)
+    if len(archive_bytes) != size or hashlib.sha256(archive_bytes).hexdigest() != expected:
+        raise RuntimeError("chart_audit_asset_integrity")
+
+    # Read the single expected regular binary, never extract arbitrary paths.
+    try:
+        if extension == "zip":
+            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+                members = [entry for entry in archive.infolist() if entry.filename == member_name]
+                if (len(members) != 1 or members[0].is_dir() or stat.S_ISLNK(members[0].external_attr >> 16)
+                        or not 0 < members[0].file_size <= _MAX_AUDIT_BINARY):
+                    raise RuntimeError("chart_audit_asset_member")
+                with archive.open(members[0]) as source:
+                    binary_bytes = source.read(_MAX_AUDIT_BINARY + 1)
+        else:
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+                members = [entry for entry in archive.getmembers() if entry.name == member_name]
+                if len(members) != 1 or not members[0].isfile() or not 0 < members[0].size <= _MAX_AUDIT_BINARY:
+                    raise RuntimeError("chart_audit_asset_member")
+                source = archive.extractfile(members[0])
+                if source is None:
+                    raise RuntimeError("chart_audit_asset_member")
+                with source:
+                    binary_bytes = source.read(_MAX_AUDIT_BINARY + 1)
+    except (tarfile.TarError, zipfile.BadZipFile) as exc:
+        raise RuntimeError("chart_audit_asset_archive") from exc
+    if not 0 < len(binary_bytes) <= _MAX_AUDIT_BINARY:
+        raise RuntimeError("chart_audit_asset_member")
+    binary = work / name
+    binary.write_bytes(binary_bytes)
+    binary.chmod(0o755)
+    return binary
+
+
+def _audit_lock(work: Path, env: dict[str, str]) -> None:
+    """Audit the exact checked-in lock with a verified release binary and fresh advisory database."""
     with tempfile.TemporaryDirectory(prefix="rustsec-", dir=work) as audit_dir:
         audit_work = Path(audit_dir)
-        tools = audit_work / "tools"
-        # Cargo installs the executable under tools/bin. Compiler products
-        # are not needed to execute it; release scarce disk before fetching
-        # the RustSec advisory database (not after that fetch has failed).
-        with tempfile.TemporaryDirectory(prefix="compile-", dir=audit_work) as build_dir:
-            install_env = {**env, "CARGO_TARGET_DIR": build_dir}
-            subprocess.run(  # nosec B603 - pinned RustSec tool, confined to disposable build directory
-                [cargo, "install", "cargo-audit", "--version", AUDIT_VERSION, "--locked",
-                 "--no-default-features", "--root", str(tools)],
-                env=install_env, cwd=audit_work, check=True, timeout=1200,
-            )
-        audit = tools / "bin" / ("cargo-audit.exe" if os.name == "nt" else "cargo-audit")
+        audit = _install_verified_audit(audit_work)
+        version = subprocess.run(  # nosec B603 - verified pinned executable
+            [str(audit), "audit", "--version"], env=env, cwd=audit_work,
+            check=True, timeout=30, capture_output=True, text=True,
+        )
+        if version.stdout.strip() not in {f"cargo-audit-audit {AUDIT_VERSION}", f"cargo-audit {AUDIT_VERSION}"}:
+            raise RuntimeError("chart_audit_version")
         subprocess.run(  # nosec B603 - exact checked-in lock; no advisory exemptions
             [str(audit), "audit", "--file", str(NATIVE / "Cargo.lock")],
             env=env, cwd=audit_work, check=True, timeout=300,
         )
     print("CHART_RUST_AUDIT_OK")
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -118,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             work = Path(directory)
             cargo, env = _toolchain(work, args.bootstrap)
             if args.audit:
-                _audit_lock(cargo, work, env)
+                _audit_lock(work, env)
             target = work/"target"
             subprocess.run(  # nosec B603 - fixed Cargo build with exact lock
                 [cargo, "build", "--release", "--locked", "--manifest-path", str(NATIVE/"Cargo.toml"), "--target-dir", str(target)],
