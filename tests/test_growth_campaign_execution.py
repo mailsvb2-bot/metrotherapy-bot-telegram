@@ -1998,7 +1998,7 @@ async def test_video_request_is_private_and_never_mutates_from_command(test_prov
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["approved", "budget_drift", "another_group", "invalid_bid", "no_region",
                                   "revoked", "private_only", "cancel", "different_account",
-                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit", "repriced_copy", "price_picker"])
+                                  "ai", "ai_unavailable", "ai_cancelled", "ai_edit", "repriced_copy", "price_picker", "precise_profile", "remove_profile"])
 async def test_prepare_buttons_select_region_and_create_review_only(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
@@ -2168,6 +2168,19 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         cb.data = stale_submit
         await admin_inline.admin_gate(cb, state)
         assert not gateway.apply_gateway_snapshot()["latest"]
+    if kind in {"precise_profile", "remove_profile"}:
+        stale_submit = _find_button(sent, "Подать заявку")
+        cb.data = _find_button(sent, "Настроить точный Поиск")
+        assert len(cb.data.encode()) <= 64
+        await admin_inline.admin_gate(cb, state)
+        assert "только целевые и узкие" in sent.await_args.args[0]
+        cb.data = stale_submit
+        await admin_inline.admin_gate(cb, state)
+        assert not gateway.apply_gateway_snapshot()["latest"]
+        if kind == "remove_profile":
+            cb.data = _find_button(sent, "Оставить настройки Директа")
+            await admin_inline.admin_gate(cb, state)
+            assert "без изменения" in sent.await_args.args[0]
     assert "25.50 ₽" in sent.await_args.args[0] and "Нижний Новгород" in sent.await_args.args[0]
     assert gateway.apply_gateway_snapshot()["latest"] == []
     cb.data = next(b.callback_data for row in sent.await_args.kwargs["reply_markup"].inline_keyboard
@@ -2210,6 +2223,7 @@ async def test_prepare_buttons_select_region_and_create_review_only(test_provide
         payload = json.loads(stored["payload_json"])
         assert (payload["region_id"], payload["bid_minor"], payload["weekly_budget_minor"]) == (47, 2550, 50000)
         assert payload["ad_text"] == expected
+        assert payload.get("targeting_profile") == (direct.PRECISE_SEARCH_PROFILE if kind == "precise_profile" else None)
         await admin_inline.admin_gate(cb, state)
         assert "устарела" in answer.await_args.args[1]
 
@@ -4165,3 +4179,111 @@ def test_targeting_receipt_round_trip_and_rejects_unknown_fields():
     ):
         with pytest.raises(ValueError, match="invalid_direct_targeting"):
             normalize_payload({"targeting": altered})
+
+
+@pytest.mark.parametrize("case", ["changed", "already_exact", "category_drift", "foreign_id", "bid_lost", "bid_drift", "later_drift", "network"])
+def test_selected_precise_search_profile_is_applied_and_read_back_before_moderation(test_provider, monkeypatch, case):
+    from copy import deepcopy
+
+    state, calls = test_provider
+    state.update(State="OFF", Status="DRAFT")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    stages = {"AdGroups": [], "Keywords": [], "Ads": []}
+    old_http = direct.requests.post
+    desired = direct.precise_search_settings()
+    observed = deepcopy(desired)
+    auto_bid = "NO" if case == "already_exact" else "YES"
+    bid = 25_000_000 if case == "already_exact" else 10_000_000
+    if case != "already_exact":
+        observed["Categories"]["Broader"] = "YES"
+
+    def provider(url, *, json, **args):
+        nonlocal observed, auto_bid, bid
+        method, params = json["method"], json["params"]
+        if url.endswith("/campaigns"):
+            assert method == "get"
+            return old_http(url, json=json, **args)
+        resource = url.rsplit("/", 1)[-1]
+        calls.append((resource, method))
+        if resource == "audiencetargets":
+            assert method == "get"
+            result = {"AudienceTargets": []}
+        elif resource == "keywordbids":
+            assert method == "set"
+            assert params == {"KeywordBids": [{"KeywordId": 901, "SearchBid": 25_000_000, "AutotargetingSearchBidIsAuto": "NO"}]}
+            auto_bid, bid = "NO", 25_000_000
+            if case == "bid_lost":
+                raise requests.Timeout("write receipt lost")
+            if case == "bid_drift":
+                auto_bid = "YES"
+            result = {"SetResults": [{"KeywordId": 901}]}
+        elif resource == "keywords" and method == "update":
+            assert params == {"Keywords": [{"Id": 901, "AutotargetingSettings": desired}]}
+            if case != "category_drift":
+                observed = deepcopy(desired)
+            result = {"UpdateResults": [{"Id": 902 if case == "foreign_id" else 901}]}
+        else:
+            name = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[resource]
+            if method == "get":
+                rows = deepcopy(stages[name])
+                if name == "Keywords" and rows:
+                    rows = _search_keyword_rows(rows[0])
+                    rows[1].update(AutotargetingSettings=deepcopy(observed), Bid=bid, AutotargetingSearchBidIsAuto=auto_bid)
+                result = {name: rows}
+            else:
+                assert method == "add"
+                item, = params[name]
+                if name == "AdGroups":
+                    row = {**item, "Id": 18, "Type": "UNIFIED_AD_GROUP"}
+                elif name == "Keywords":
+                    assert item == {"AdGroupId": 18, "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+                    row = {**item, "Id": 19, "Status": "DRAFT", "CampaignId": 765}
+                else:
+                    # No ad can be created before the exact selected proof.
+                    assert observed == desired and auto_bid == "NO" and bid == 25_000_000
+                    row = {"Id": 20, "CampaignId": 765, "AdGroupId": 18, "Type": "RESPONSIVE_AD", "State": "OFF",
+                           "Status": "DRAFT", "ResponsiveAd": {"Href": item["ResponsiveAd"]["Href"], "AdImages": None,
+                           "VideoExtensions": None, "Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}]}}
+                stages[name].append(row)
+                result = {"AddResults": [{"Id": row["Id"]}]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    draft = dict(region_id=47, bid_minor=2500, keyword="аудио для отдыха", title="Метротерапия", text="Спокойный вечер",
+                 targeting_profile=direct.PRECISE_SEARCH_PROFILE)
+    if case == "network":
+        candidate = {"placement": "network", "bid_ceiling_minor": 2500, "weekly_budget_minor": 50000}
+        monkeypatch.setattr(direct.YandexCampaigns, "preparation_candidate", lambda *_: candidate)
+        monkeypatch.setattr(gateway, "_require_network_origin", lambda *_: None)
+        with pytest.raises(direct.CampaignBlocked, match="только к Поиску"):
+            gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1,
+                                           weekly_budget_minor=50000, ad_draft=draft, reviewed_preparation=candidate)
+        assert not calls
+        return
+    row = _approve(gateway.create_campaign_change(action="ad_draft_prepare", campaign_id=765, actor=1,
+                   weekly_budget_minor=50000, ad_draft=draft))
+    assert not calls
+    assert gateway.preview_campaign_execution(request_id=row["id"], actor=1)["ad_draft"]["targeting_profile"] == direct.PRECISE_SEARCH_PROFILE
+    outcome = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    if case in {"category_drift", "foreign_id", "bid_lost", "bid_drift"}:
+        assert outcome["status"] == "unknown"
+        assert not stages["Ads"]
+        assert calls.count(("keywords", "update")) == 1
+        assert calls.count(("keywordbids", "set")) == (1 if case.startswith("bid_") else 0)
+        return
+    assert outcome["status"] == "verified" and outcome["targeting"]["autotargeting"]["settings"] == desired
+    expected_writes = [("adgroups", "add"), ("keywords", "add")]
+    if case != "already_exact":
+        expected_writes += [("keywords", "update"), ("keywordbids", "set")]
+    expected_writes += [("ads", "add")]
+    assert [c for c in calls if isinstance(c, tuple) and c[1] != "get"] == expected_writes
+    if case == "later_drift":
+        observed["Categories"]["Broader"] = "YES"
+        with pytest.raises(direct.CampaignBlocked, match="профиль"):
+            gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+    else:
+        candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
+        assert candidate["snapshot"]["targeting"]["autotargeting"]["search_bid_minor"] == 2500
+    assert state["State"] == "OFF"

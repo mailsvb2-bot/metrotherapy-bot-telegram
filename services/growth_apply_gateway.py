@@ -658,9 +658,10 @@ def _approved_video_creative(account: str, campaign_id: int, ad_id: int) -> int 
 
 def preview_ad_draft_copy(
     *, region_id: object, bid_minor: object, keyword: object, title: str, text: str,
+    targeting_profile: str | None = None,
 ) -> dict[str, Any]:
-    """Bind the shown copy and its optional tariff templates to one catalog read."""
-    from services.growth_yandex_campaigns import CampaignBlocked, validate_ad_draft
+    """Bind the shown copy, optional tariff templates and selected profile."""
+    from services.growth_yandex_campaigns import CampaignBlocked, targeting_profile_payload, validate_ad_draft
     from services.practice_price_copy import resolve_practice_price_refs
 
     sources = [" ".join(value.split()) for value in (title, text)]
@@ -673,6 +674,7 @@ def preview_ad_draft_copy(
         raise CampaignBlocked("Проверьте ссылку на цену публичного пакета.") from exc
     headline, body = materialized.split("\n", 1)
     result = validate_ad_draft(region_id=region_id, bid_minor=bid_minor, keyword=keyword, title=headline, text=body)
+    result.update(targeting_profile_payload(targeting_profile))
     for field, source in zip(("ad_title", "ad_text"), sources, strict=True):
         if "[[price:" in source:
             result[f"{field}_template"] = source
@@ -696,7 +698,7 @@ def _check_prepared_copy_price(payload: dict[str, Any]) -> None:
         raise CampaignBlocked("Тариф в тексте изменился. Подготовьте новый черновик с актуальной ценой.")
 
 
-def _verified_price_copy(account: str, campaign_id: int) -> list[tuple[int, dict[str, Any]]]:
+def _verified_ad_preparations(account: str, campaign_id: int) -> list[tuple[int, dict[str, Any]]]:
     with db() as conn:
         if not table_exists(conn, "growth_apply_executions"):
             return []
@@ -711,10 +713,14 @@ def _verified_price_copy(account: str, campaign_id: int) -> list[tuple[int, dict
     for row in rows:
         evidence, prepared = json.loads(row["evidence_json"]), json.loads(row["payload_json"])
         expected_ad = evidence.get("ad_id")
-        if (evidence.get("ad_draft_ready") is True and type(expected_ad) is int and expected_ad > 0
-                and any(key in prepared for key in ("ad_title_template", "ad_text_template"))):
+        if evidence.get("ad_draft_ready") is True and type(expected_ad) is int and expected_ad > 0:
             result.append((expected_ad, prepared))
     return result
+
+
+def _verified_price_copy(account: str, campaign_id: int) -> list[tuple[int, dict[str, Any]]]:
+    return [(ad_id, prepared) for ad_id, prepared in _verified_ad_preparations(account, campaign_id)
+            if any(key in prepared for key in ("ad_title_template", "ad_text_template"))]
 
 
 def _check_ad_price_copy(prepared: dict[str, Any], snapshot: dict[str, Any]) -> None:
@@ -728,6 +734,13 @@ def _check_ad_price_copy(prepared: dict[str, Any], snapshot: dict[str, Any]) -> 
 
 
 def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapshot: dict[str, Any]) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, require_prepared_targeting_profile
+
+    for expected_ad, prepared in _verified_ad_preparations(account, campaign_id):
+        if expected_ad == ad_id and prepared.get("targeting_profile"):
+            if prepared["bid_minor"] != snapshot.get("bid_minor"):
+                raise CampaignBlocked("Ставка ручной фразы изменилась после настройки точного профиля.")
+            require_prepared_targeting_profile(prepared, snapshot.get("targeting"))
     _check_attached_image_price(account, campaign_id, ad_id, snapshot.get("image_hash"))
     if snapshot.get("placement") == "network" and snapshot.get("video_creative_id") is not None:
         _check_network_video(account, campaign_id, ad_id, snapshot["video_creative_id"])
@@ -1153,6 +1166,8 @@ def create_campaign_change(
             raise CampaignBlocked("Черновик, бюджет или страница изменились. Подготовьте заявку заново.")
         binding = placement_payload(reviewed_preparation or {})
         _require_network_origin(adapter.account, campaign_id, binding)
+        if binding and details.get("targeting_profile"):
+            raise CampaignBlocked("Точный профиль применяется только к Поиску.")
         if binding and details["bid_minor"] != binding["bid_ceiling_minor"]:
             raise CampaignBlocked("Максимум за клик должен соответствовать согласованному черновику РСЯ.")
         payload.update(details, **binding, landing_url=adapter.preparation_landing(campaign_id, create=True), weekly_budget_minor=cap)

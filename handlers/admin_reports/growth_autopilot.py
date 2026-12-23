@@ -286,13 +286,14 @@ def _rendered_image_label(image: dict[str, Any]) -> str:
     return f"Готовый макет студии: {image['pack_id']} · {image['format_id']}"
 
 def _prepared_ad_summary(payload: dict[str, Any]) -> str:
-    from services.growth_yandex_campaigns import targeting_summary
+    from services.growth_yandex_campaigns import targeting_profile_summary, targeting_summary
 
     image = payload.get("image_hash")
     return (f"Регион Директа: {payload['region_id']}; {'максимум за клик в РСЯ' if payload.get('placement') == 'network' else 'ставка'}: {payload['bid_minor']} коп.\n"
             f"Фраза: {payload['keyword']}\nЗаголовок: {payload['ad_title']}\n"
             f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}"
             + (f"\nИзображение Директа: {image if image != 'none' else 'нет'}" if image else "")
+            + ("\n" + targeting_profile_summary(payload) if payload.get("targeting_profile") else "")
             + ("\n" + targeting_summary(payload) if "targeting" in payload else ""))
 
 

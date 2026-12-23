@@ -23,6 +23,7 @@ _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
 _DICTIONARIES_ENDPOINT = "https://api.direct.yandex.com/json/v501/dictionaries"
 _GROUPS_ENDPOINT = "https://api.direct.yandex.com/json/v501/adgroups"
 _KEYWORDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywords"
+_KEYWORD_BIDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywordbids"
 _AUDIENCE_ENDPOINT = "https://api.direct.yandex.com/json/v501/audiencetargets"
 _AUTO_KEYWORD = "---autotargeting"
 _AUTO_CATEGORIES = ("Exact", "Narrow", "Alternative", "Accessory", "Broader")
@@ -62,6 +63,46 @@ def direct_network_drafts_enabled() -> bool:
 
 def placement_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {key: payload[key] for key in ("placement", "bid_ceiling_minor") if key in payload}
+
+
+PRECISE_SEARCH_PROFILE = "precise_search_v1"
+
+
+def targeting_profile_payload(value: Any) -> dict[str, str]:
+    if value is None:
+        return {}
+    if value != PRECISE_SEARCH_PROFILE:
+        raise CampaignBlocked("Неизвестный профиль настройки Поиска.")
+    return {"targeting_profile": PRECISE_SEARCH_PROFILE}
+
+
+def precise_search_settings() -> dict[str, dict[str, str]]:
+    # Official Keywords.update: send ALL values; omitted categories may
+    # default to YES. This is query matching, not audience/user profiling.
+    return {
+        "Categories": {key: ("YES" if key in {"Exact", "Narrow"} else "NO") for key in _AUTO_CATEGORIES},
+        "BrandOptions": {key: ("NO" if key == "WithCompetitorsBrand" else "YES") for key in _AUTO_BRANDS},
+    }
+
+
+def require_prepared_targeting_profile(payload: dict[str, Any], proof: Any) -> None:
+    if not targeting_profile_payload(payload.get("targeting_profile")):
+        return
+    if placement_payload(payload):
+        raise CampaignBlocked("Этот профиль доступен только на Поиске.")
+    auto = proof.get("autotargeting") if isinstance(proof, dict) else None
+    if (not isinstance(auto, dict) or auto.get("state") != "ON"
+            or auto.get("settings") != precise_search_settings()
+            or auto.get("search_bid_auto") != "NO"
+            or auto.get("search_bid_minor") != bounded_int(payload.get("bid_minor"))):
+        raise CampaignBlocked("Согласованный точный профиль или ручная ставка автотаргетинга изменились.")
+
+
+def targeting_profile_summary(payload: dict[str, Any]) -> str:
+    if payload.get("targeting_profile") == PRECISE_SEARCH_PROFILE:
+        return ("Поиск: только целевые и узкие запросы, без брендов конкурентов. "
+                "Ручная ставка автотаргетинга равна выбранной ставке.")
+    return "Автотаргетинг: текущие настройки Директа, без изменения."
 
 
 def targeting_summary(payload: dict[str, Any]) -> str:
@@ -977,6 +1018,58 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Директ пока не подтвердил статус модерации.")
         return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "changed": True}
 
+    def _apply_precise_search_profile(
+        self, campaign_id: int, group_id: int, keyword_id: int, payload: dict[str, Any],
+        targeting: dict[str, Any], *, authorize: Callable[[], None], check_campaign: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Configure only the exact new disabled draft, with proof after each write."""
+        if not targeting_profile_payload(payload.get("targeting_profile")):
+            return targeting
+        if placement_payload(payload):
+            raise CampaignBlocked("Настройка категорий допустима только на Поиске.")
+        auto = targeting["autotargeting"]
+        if auto["state"] != "ON" or "id" not in auto:
+            raise CampaignBlocked("Не подтверждено отдельное активное условие автотаргетинга.")
+        auto_id = bounded_int(auto["id"])
+        cap, bid_minor = bounded_int(payload.get("weekly_budget_minor")), bounded_int(payload.get("bid_minor"))
+        desired = precise_search_settings()
+
+        def readback() -> dict[str, Any]:
+            phrase, proof = self._targeting_snapshot(campaign_id, group_id, network=False, cap=cap,
+                                                    keyword_statuses=("DRAFT",), preparing=True)
+            if (phrase["Id"] != keyword_id or phrase["Keyword"] != payload["keyword"]
+                    or phrase.get("Bid") != bid_minor * _DIRECT_MINOR_RATIO
+                    or proof["autotargeting"].get("id") != auto_id
+                    or proof["autotargeting"].get("state") != "ON"):
+                raise CampaignUnconfirmed("Условия показа изменились во время настройки.")
+            return proof
+
+        if auto.get("settings") != desired:
+            check_campaign()
+            authorize()
+            result = self._one_provider_row(self._call("update", {"Keywords": [{
+                "Id": auto_id, "AutotargetingSettings": desired,
+            }]}, endpoint=_KEYWORDS_ENDPOINT), "UpdateResults")
+            if result.get("Errors") or result.get("Id") != auto_id:
+                raise CampaignUnconfirmed("Директ не подтвердил изменение категорий автотаргетинга.")
+            targeting = readback()
+            if targeting["autotargeting"].get("settings") != desired:
+                raise CampaignUnconfirmed("Выбранные категории не подтверждены повторным чтением.")
+        auto = targeting["autotargeting"]
+        if auto.get("search_bid_auto") != "NO" or auto.get("search_bid_minor") != bid_minor:
+            check_campaign()
+            authorize()
+            result = self._one_provider_row(self._call("set", {"KeywordBids": [{
+                "KeywordId": auto_id, "SearchBid": bid_minor * _DIRECT_MINOR_RATIO,
+                "AutotargetingSearchBidIsAuto": "NO",
+            }]}, endpoint=_KEYWORD_BIDS_ENDPOINT), "SetResults")
+            if result.get("Errors") or result.get("KeywordId") != auto_id:
+                raise CampaignUnconfirmed("Директ не подтвердил ручную ставку автотаргетинга.")
+            targeting = readback()
+        require_prepared_targeting_profile(payload, targeting)
+        check_campaign()
+        return targeting
+
     def prepare_ad_draft(
         self, campaign_id: int, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
@@ -992,6 +1085,8 @@ class YandexCampaigns:
         bid = prepared["bid_minor"] * _DIRECT_MINOR_RATIO
         group_query = self._preparation_group_query(campaign_id)
         binding = placement_payload(payload)
+        if targeting_profile_payload(payload.get("targeting_profile")) and binding:
+            raise CampaignBlocked("Настройка точного профиля допустима только на Поиске.")
 
         def check_campaign() -> None:
             record = self.read(campaign_id)
@@ -1029,9 +1124,11 @@ class YandexCampaigns:
                                                "AdGroupId": group_id, "Keyword": keyword,
                                                **({"Bid": bid} if not binding else {}), "Status": "DRAFT"}.items()):
                 raise CampaignUnconfirmed("Ключевая фраза не подтверждена.")
+            pending_ad.update(prepared_group_id=group_id, prepared_keyword_id=keyword_id)
+            targeting = self._apply_precise_search_profile(campaign_id, group_id, keyword_id, payload, targeting,
+                                                            authorize=authorize, check_campaign=check_campaign)
             check_campaign()
             authorize()
-            pending_ad.update(prepared_group_id=group_id, prepared_keyword_id=keyword_id)
             ad_id = self._added_id(self._call("add", {"Ads": [{
                 "AdGroupId": group_id, "ResponsiveAd": {
                     "Titles": [prepared["ad_title"]], "Texts": [prepared["ad_text"]], "Href": landing,
@@ -1071,6 +1168,7 @@ class YandexCampaigns:
         observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, observe_only=True,
                                              preparation_readback=True)
         targeting = observed.pop("targeting")
+        require_prepared_targeting_profile(payload, targeting)
         expected = {key: payload.get(key) for key in ("region_id", "bid_minor", "keyword", "ad_title", "ad_text", "landing_url")}
         expected.update(group_id=group_id, keyword_id=keyword_id, image_hash="none", **placement_payload(payload))
         if observed != expected or self._preparation_budget(self.read(campaign_id), observe_only=True) != cap:
