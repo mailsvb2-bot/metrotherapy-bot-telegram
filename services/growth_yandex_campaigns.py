@@ -23,6 +23,10 @@ _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
 _DICTIONARIES_ENDPOINT = "https://api.direct.yandex.com/json/v501/dictionaries"
 _GROUPS_ENDPOINT = "https://api.direct.yandex.com/json/v501/adgroups"
 _KEYWORDS_ENDPOINT = "https://api.direct.yandex.com/json/v501/keywords"
+_AUDIENCE_ENDPOINT = "https://api.direct.yandex.com/json/v501/audiencetargets"
+_AUTO_KEYWORD = "---autotargeting"
+_AUTO_CATEGORIES = ("Exact", "Narrow", "Alternative", "Accessory", "Broader")
+_AUTO_BRANDS = ("WithoutBrands", "WithAdvertiserBrand", "WithCompetitorsBrand")
 _VIDEOS_ENDPOINT = "https://api.direct.yandex.com/json/v501/advideos"
 _CREATIVES_ENDPOINT = "https://api.direct.yandex.com/json/v501/creatives"
 _ADS_ENDPOINT = "https://api.direct.yandex.com/json/v501/ads"
@@ -58,6 +62,31 @@ def direct_network_drafts_enabled() -> bool:
 
 def placement_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {key: payload[key] for key in ("placement", "bid_ceiling_minor") if key in payload}
+
+
+def targeting_summary(payload: dict[str, Any]) -> str:
+    """One bounded, provider-observed explanation for requester and reviewer."""
+    evidence = payload.get("targeting")
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("autotargeting"), dict):
+        return "Таргетинг ещё не подтверждён."
+    auto = evidence["autotargeting"]
+    status = auto.get("state")
+    label = {"ON": "включён (может расширять охват)", "OFF": "неактивен",
+             "SUSPENDED": "остановлен", "not_returned": "API не вернул условие; это не подтверждает выключение"}
+    lines = [f"Автотаргетинг: {label.get(status, 'не подтверждён')}",
+             "Дополнительные сегменты: не обнаружены (проверка API)"]
+    categories = {"Exact": "целевые", "Narrow": "узкие", "Alternative": "альтернативные",
+                  "Accessory": "сопутствующие", "Broader": "широкие"}
+    brands = {"WithoutBrands": "без брендов", "WithAdvertiserBrand": "наш бренд",
+              "WithCompetitorsBrand": "бренды конкурентов"}
+    for key, names in (("Categories", categories), ("BrandOptions", brands)):
+        rows = (auto.get("settings") or {}).get(key)
+        if isinstance(rows, dict):
+            lines.append(("Категории: " if key == "Categories" else "Бренды: ")
+                         + (", ".join(title for name, title in names.items() if rows.get(name) == "YES") or "нет"))
+    if type(auto.get("search_bid_minor")) is int:
+        lines.append(f"Ставка автотаргетинга: {auto['search_bid_minor']} коп.")
+    return "\n".join(lines)
 
 
 def _minor_units(value: Any) -> int:
@@ -717,6 +746,81 @@ class YandexCampaigns:
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor, **binding} if action != "campaign_pause" else {})}
 
+    def _targeting_snapshot(
+        self, campaign_id: int, group_id: int, *, network: bool, cap: int,
+        keyword_statuses: tuple[str, ...], preparing: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        # Keywords.get includes both manual phrases and the provider-owned
+        # service row. Never use a filtered selection that hides extra targets.
+        result = self._call("get", {
+            "SelectionCriteria": {"AdGroupIds": [group_id]},
+            "FieldNames": ["Id", "CampaignId", "AdGroupId", "Keyword", "Bid", "Status",
+                           "State", "AutotargetingSearchBidIsAuto"],
+            "AutotargetingSettingsCategoriesFieldNames": list(_AUTO_CATEGORIES),
+            "AutotargetingSettingsBrandOptionsFieldNames": list(_AUTO_BRANDS),
+            "Page": {"Limit": 3},
+        }, endpoint=_KEYWORDS_ENDPOINT)
+        rows = result.get("Keywords")
+        if (result.get("LimitedBy") is not None or not isinstance(rows, list) or not 1 <= len(rows) <= 2
+                or any(not isinstance(row, dict) for row in rows)):
+            raise CampaignUnconfirmed("Не подтверждён полный состав условий показа.")
+        manual = [row for row in rows if row.get("Keyword") != _AUTO_KEYWORD]
+        auto = [row for row in rows if row.get("Keyword") == _AUTO_KEYWORD]
+        if len(manual) != 1 or len(auto) > 1:
+            raise CampaignBlocked("Нужна ровно одна ручная фраза и не более одного условия автотаргетинга.")
+        ids = set()
+        for row in rows:
+            identity = bounded_int(row.get("Id"))
+            if (identity in ids or row.get("CampaignId") != campaign_id or row.get("AdGroupId") != group_id
+                    or row.get("State") not in ("ON", "OFF", "SUSPENDED")
+                    or row.get("Status") not in keyword_statuses):
+                raise CampaignBlocked("Состояние или принадлежность условия показа не подтверждены.")
+            ids.add(identity)
+        phrase = manual[0]
+        if phrase["State"] != "ON" and not preparing:
+            raise CampaignBlocked("Ручная фраза не активна. Проверьте её состояние в Директе.")
+        # An audience target is not an OfferRetargeting flag. For the current
+        # one-phrase product do not approve additional segments or interests.
+        # They can widen placement, and we have no separate consent or review.
+        audience = self._call("get", {
+            "SelectionCriteria": {"AdGroupIds": [group_id]},
+            "FieldNames": ["Id", "CampaignId", "AdGroupId", "RetargetingListId", "InterestId", "State"],
+            "Page": {"Limit": 1},
+        }, endpoint=_AUDIENCE_ENDPOINT)
+        targets = audience.get("AudienceTargets")
+        if audience.get("LimitedBy") is not None or not isinstance(targets, list):
+            raise CampaignUnconfirmed("Директ не подтвердил состав сегментов аудитории.")
+        if targets:
+            raise CampaignBlocked("В группе есть отдельное условие аудитории. Пока бот не согласовывает такие сегменты.")
+        proof: dict[str, Any] = {"manual_state": phrase["State"], "audience_targets": "none_observed",
+                                 "autotargeting": {"state": "not_returned"}}
+        if auto:
+            row = auto[0]
+            service: dict[str, Any] = {"id": bounded_int(row["Id"]), "state": row["State"]}
+            settings = row.get("AutotargetingSettings")
+            if settings is not None:
+                if not isinstance(settings, dict) or set(settings) != {"Categories", "BrandOptions"}:
+                    raise CampaignUnconfirmed("Настройки автотаргетинга неизвестны.")
+                for key, fields in (("Categories", _AUTO_CATEGORIES), ("BrandOptions", _AUTO_BRANDS)):
+                    values = settings[key]
+                    if (not isinstance(values, dict) or set(values) != set(fields)
+                            or any(value not in ("YES", "NO") for value in values.values())):
+                        raise CampaignUnconfirmed("Настройки автотаргетинга подтверждены не полностью.")
+                service["settings"] = settings
+            if not network:
+                auto_bid = row.get("AutotargetingSearchBidIsAuto")
+                bid = _minor_units(row.get("Bid"))
+                if auto_bid in ("YES", "NO") and bid:
+                    service.update(search_bid_auto=auto_bid, search_bid_minor=bid)
+                if not preparing and (row["State"] != "ON" or settings is None
+                        or not any(value == "YES" for value in settings["Categories"].values())
+                        or auto_bid != "NO" or not 0 < bid <= cap):
+                    raise CampaignBlocked("Для Поиска проверьте категории и отдельную ручную ставку автотаргетинга в Директе.")
+            proof["autotargeting"] = service
+        elif not network and not preparing:
+            raise CampaignBlocked("Поиск требует автотаргетинга. API не вернул его условие; модерация заблокирована.")
+        return phrase, proof
+
     def moderation_candidate(
         self, campaign_id: int, *, approved_video: Callable[[int, int], int | None],
     ) -> dict[str, Any]:
@@ -735,7 +839,7 @@ class YandexCampaigns:
     def moderation_snapshot(
         self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
         approved_video_creative_id: int | None = None, observe_submitted: bool = False, resuming: bool = False,
-        observe_only: bool = False,
+        observe_only: bool = False, preparation_readback: bool = False,
     ) -> dict[str, Any]:
         before = self.read(campaign_id) if campaign is None else campaign
         self._check_budget(before, cap, cap, expected_state="SUSPENDED" if resuming else "OFF")
@@ -763,17 +867,13 @@ class YandexCampaigns:
                 or group.get("UnifiedAdGroup") != {"OfferRetargeting": "NO"}
                 or not isinstance(regions, list) or len(regions) != 1):
             raise CampaignBlocked("Нужна одна согласуемая группа с одним регионом без ретаргетинга.")
-        phrase = self._one_provider_row(self._call("get", {
-            "SelectionCriteria": {"AdGroupIds": [group_id]},
-            "FieldNames": ["Id", "AdGroupId", "CampaignId", "Status", "Keyword", "Bid"],
-            "Page": {"Limit": 2},
-        }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
+        keyword_statuses = ("ACCEPTED",) if resuming else ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        phrase, targeting = self._targeting_snapshot(campaign_id, group_id, network=bool(binding), cap=cap,
+                                                       keyword_statuses=keyword_statuses, preparing=preparation_readback)
         # Automatic network placement uses the immutable campaign-level CPC ceiling;
         # a provider keyword bid, if present, is not that strategy's governing limit.
         bid = binding["bid_ceiling_minor"] * _DIRECT_MINOR_RATIO if binding else phrase.get("Bid")
-        keyword_statuses = ("ACCEPTED",) if resuming else ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
-        if (phrase.get("CampaignId") != campaign_id or phrase.get("AdGroupId") != group_id
-                or phrase.get("Status") not in keyword_statuses or type(bid) is not int
+        if (type(bid) is not int
                 or bid <= 0 or bid % _DIRECT_MINOR_RATIO or bid // _DIRECT_MINOR_RATIO > cap):
             raise CampaignBlocked("Не подтверждена единственная ключевая фраза и её ставка.")
         creative = ad.get("ResponsiveAd")
@@ -794,7 +894,7 @@ class YandexCampaigns:
         if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
             raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
         return {**snapshot, **binding, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
-                "landing_url": creative["Href"], "image_hash": copy["image_hash"],
+                "landing_url": creative["Href"], "image_hash": copy["image_hash"], "targeting": targeting,
                 **({"moderation": ad["Status"]} if observe_submitted else {}),
                 **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
 
@@ -923,11 +1023,8 @@ class YandexCampaigns:
             keyword_id = self._added_id(self._call("add", {"Keywords": [{
                 "AdGroupId": group_id, "Keyword": keyword, **({"Bid": bid} if not binding else {}),
             }]}, endpoint=_KEYWORDS_ENDPOINT))
-            row = self._one_provider_row(self._call("get", {
-                "SelectionCriteria": {"AdGroupIds": [group_id]},
-                "FieldNames": ["Id", "CampaignId", "AdGroupId", "Keyword", "Bid", "Status"],
-                "Page": {"Limit": 2},
-            }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
+            row, targeting = self._targeting_snapshot(campaign_id, group_id, network=bool(binding), cap=cap,
+                                                      keyword_statuses=("DRAFT",), preparing=True)
             if any(row.get(k) != v for k, v in {"Id": keyword_id, "CampaignId": campaign_id,
                                                "AdGroupId": group_id, "Keyword": keyword,
                                                **({"Bid": bid} if not binding else {}), "Status": "DRAFT"}.items()):
@@ -956,7 +1053,7 @@ class YandexCampaigns:
                 raise CampaignReadbackUnconfirmed(message, **pending_ad) from exc
             raise CampaignUnconfirmed(message) from exc
         return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
-                "ad_draft_ready": True, "changed": True}
+                "ad_draft_ready": True, "changed": True, "targeting": targeting}
 
     def reconcile_prepared_ad(
         self, campaign_id: int, payload: dict[str, Any], *,
@@ -971,13 +1068,15 @@ class YandexCampaigns:
         # observe the single ad in that exact approved draft; never re-add it.
         if ad_id is None:
             ad_id = bounded_int(self._single_ad(campaign_id, None)["Id"])
-        observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, observe_only=True)
+        observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, observe_only=True,
+                                             preparation_readback=True)
+        targeting = observed.pop("targeting")
         expected = {key: payload.get(key) for key in ("region_id", "bid_minor", "keyword", "ad_title", "ad_text", "landing_url")}
         expected.update(group_id=group_id, keyword_id=keyword_id, image_hash="none", **placement_payload(payload))
         if observed != expected or self._preparation_budget(self.read(campaign_id), observe_only=True) != cap:
             raise CampaignUnconfirmed("Выключенный черновик не совпадает с согласованной заявкой. Повтора не будет.")
         return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
-                "ad_draft_ready": True, "observed_only": True}
+                "ad_draft_ready": True, "observed_only": True, "targeting": targeting}
 
     @staticmethod
     def _matches_copy(rows: Any, key: str, expected: str) -> bool:

@@ -79,6 +79,45 @@ def normalize_status(value: Any) -> str:
     return status
 
 
+def normalize_direct_targeting(value: Any) -> dict[str, Any]:
+    """Persist only the bounded advertising proof shown in the existing approval."""
+    if (not isinstance(value, dict) or set(value) != {"manual_state", "audience_targets", "autotargeting"}
+            or value["manual_state"] not in ("ON", "OFF", "SUSPENDED")
+            or value["audience_targets"] != "none_observed"):
+        raise ValueError("invalid_direct_targeting")
+    auto = value["autotargeting"]
+    if not isinstance(auto, dict):
+        raise ValueError("invalid_direct_targeting")
+    state = auto.get("state")
+    if state == "not_returned":
+        if set(auto) != {"state"}:
+            raise ValueError("invalid_direct_targeting")
+        return {"manual_state": value["manual_state"], "audience_targets": "none_observed",
+                "autotargeting": {"state": state}}
+    if (state not in ("ON", "OFF", "SUSPENDED") or type(auto.get("id")) is not int
+            or not 0 < auto["id"] < 10**18
+            or set(auto) - {"id", "state", "settings", "search_bid_auto", "search_bid_minor"}):
+        raise ValueError("invalid_direct_targeting")
+    proof: dict[str, Any] = {"id": auto["id"], "state": state}
+    if "settings" in auto:
+        settings = auto["settings"]
+        fields = {"Categories": ("Exact", "Narrow", "Alternative", "Accessory", "Broader"),
+                  "BrandOptions": ("WithoutBrands", "WithAdvertiserBrand", "WithCompetitorsBrand")}
+        if not isinstance(settings, dict) or set(settings) != set(fields):
+            raise ValueError("invalid_direct_targeting")
+        for key, names in fields.items():
+            row = settings[key]
+            if not isinstance(row, dict) or set(row) != set(names) or any(flag not in ("YES", "NO") for flag in row.values()):
+                raise ValueError("invalid_direct_targeting")
+        proof["settings"] = {key: {name: settings[key][name] for name in names} for key, names in fields.items()}
+    if "search_bid_auto" in auto or "search_bid_minor" in auto:
+        if (auto.get("search_bid_auto") not in ("YES", "NO") or type(auto.get("search_bid_minor")) is not int
+                or not 0 < auto["search_bid_minor"] <= 10**12):
+            raise ValueError("invalid_direct_targeting")
+        proof.update(search_bid_auto=auto["search_bid_auto"], search_bid_minor=auto["search_bid_minor"])
+    return {"manual_state": value["manual_state"], "audience_targets": "none_observed", "autotargeting": proof}
+
+
 def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
     source = dict(value or {})
     out: dict[str, Any] = {}
@@ -86,7 +125,9 @@ def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
         clean_key = _clean(key, limit=64)
         if not clean_key:
             continue
-        if clean_key in {"rendered_image", "rendered_video"}:
+        if clean_key == "targeting":
+            out[clean_key] = normalize_direct_targeting(raw)
+        elif clean_key in {"rendered_image", "rendered_video"}:
             # The existing approval record owns only a bounded copy of this
             # artifact's receipt. Do not stringify it or accept arbitrary objects.
             if not isinstance(raw, dict):

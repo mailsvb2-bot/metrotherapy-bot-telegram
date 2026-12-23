@@ -837,13 +837,17 @@ def _check_network_video(account: str, campaign_id: int, ad_id: int, creative_id
     raise CampaignBlocked("Нужна подтверждённая загрузка и прикрепление видео студии именно к этому объявлению.")
 
 
-def _check_network_resume(adapter: Any, campaign_id: int, placement: dict[str, Any]) -> None:
+def _check_reviewed_resume(adapter: Any, campaign_id: int, placement: dict[str, Any]) -> bool:
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, placement_payload
 
-    _require_network_origin(adapter.account, campaign_id, placement)
+    network = placement.get("placement") == "network"
+    if network:
+        _require_network_origin(adapter.account, campaign_id, placement)
     with db() as conn:
         if not table_exists(conn, "growth_apply_executions"):
-            raise CampaignBlocked("Нет подтверждённой заявки на модерацию РСЯ.")
+            if network:
+                raise CampaignBlocked("Нет подтверждённой заявки на модерацию РСЯ.")
+            return False
         rows = conn.execute(
             """SELECT r.payload_json,e.evidence_json FROM growth_apply_executions e
                JOIN growth_apply_requests r ON r.id=e.request_id
@@ -851,8 +855,14 @@ def _check_network_resume(adapter: Any, campaign_id: int, placement: dict[str, A
                  AND r.target_platform='yandex_direct' AND r.status='approved'""",
             (f"yandex_direct:{adapter.account}:{campaign_id}",),
         ).fetchall()
+    if not network:
+        # Legacy manually managed Search campaigns lack a bot-bound targeting
+        # snapshot. Preserve their existing controls without claiming parity.
+        rows = [row for row in rows if isinstance(json.loads(row["payload_json"]).get("targeting"), dict)]
+        if not rows:
+            return False
     if len(rows) != 1:
-        raise CampaignBlocked("Нужна одна подтверждённая отправка объявления РСЯ на модерацию.")
+        raise CampaignBlocked("Нужна одна подтверждённая отправка объявления на модерацию.")
     approved, evidence = json.loads(rows[0]["payload_json"]), json.loads(rows[0]["evidence_json"])
     ad_id = approved.get("ad_id")
     if (type(ad_id) is not int or ad_id <= 0 or evidence.get("campaign_id") != campaign_id or evidence.get("ad_id") != ad_id
@@ -862,17 +872,17 @@ def _check_network_resume(adapter: Any, campaign_id: int, placement: dict[str, A
         snapshot = adapter.moderation_snapshot(campaign_id, ad_id, bounded_int(placement.get("weekly_budget_minor")),
                                                approved_video_creative_id=approved.get("video_creative_id"), resuming=True)
     except CampaignUnconfirmed as exc:
-        raise CampaignBlocked("Не удалось подтвердить объявление РСЯ перед возобновлением.") from exc
+        raise CampaignBlocked("Не удалось подтвердить согласованное объявление перед возобновлением.") from exc
     if any(approved.get(key) != value for key, value in snapshot.items()):
-        raise CampaignBlocked("Согласованное объявление РСЯ изменилось. Нужна новая модерация.")
+        raise CampaignBlocked("Согласованное объявление или таргетинг изменились. Нужна новая модерация.")
     _check_moderation_prices(adapter.account, campaign_id, ad_id, approved)
+    return True
 
 
 def _check_resume_tariffs(adapter: Any, campaign_id: int, candidate: dict[str, Any] | None = None) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
 
-    if candidate and candidate.get("placement") == "network":
-        _check_network_resume(adapter, campaign_id, candidate)
+    if candidate and _check_reviewed_resume(adapter, campaign_id, candidate):
         return
 
     # This runtime's campaign strategy verifies Search with Network OFF.
