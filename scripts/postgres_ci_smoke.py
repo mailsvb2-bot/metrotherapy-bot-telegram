@@ -606,7 +606,8 @@ def _exercise_shared_demo_session_and_status() -> None:
 
 
 def _exercise_candidate_demo_claim_scope() -> None:
-    from services.jobs import add_job, claim_due_jobs
+    from services.jobs import add_job, claim_due_jobs, enqueue_post_prompt, mark_done, reschedule
+    from services.mood import create_session, mark_audio_sent, set_pre
 
     # Fresh isolated CI database; no worker or messenger is called.
     uid = 9_100_000_000 + (uuid.uuid4().int % 1_000_000_000)
@@ -617,15 +618,40 @@ def _exercise_candidate_demo_claim_scope() -> None:
         for actor, kind in ((uid, "demo_send"), (uid, "demo_reminder"), (uid, "funnel_offer"), (other, "demo_send")):
             assert add_job(actor, kind, due, {"kind": "work"})
         assert add_job(uid, "demo_send", old_due, {"kind": "home"})
+        sid = create_session(uid, kind="work", source="demo", day="2099-12-24")
+        set_pre(sid, 0)
+        mark_audio_sent(sid)
+        paid = create_session(uid, kind="home", source="auto", day="2099-12-24")
+        set_pre(paid, 0)
+        mark_audio_sent(paid)
+        assert add_job(uid, "post_prompt", due, {"session_id": str(paid)})
+        barrier = Barrier(2)
+        def enqueue(_):
+            barrier.wait(timeout=10)
+            return enqueue_post_prompt(uid, sid, due)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(enqueue, range(2)))
+        assert sum(results) == 1
         claimed = claim_due_jobs(due, demo_user_id=uid, demo_window=("2099-12-24T07:00:00+00:00", "2099-12-24T09:00:00+00:00"))
-        assert {(job.user_id, job.job_type) for job in claimed} == {(uid, "demo_send"), (uid, "demo_reminder")}
+        assert {(job.user_id, job.job_type) for job in claimed} == {(uid, "demo_send"), (uid, "demo_reminder"), (uid, "post_prompt")}
+        post = next(job for job in claimed if job.job_type == "post_prompt")
+        assert json.loads(post.payload)["session_id"] == str(sid)
+        assert not enqueue_post_prompt(uid, sid, due)  # a repeat cannot remove the in-flight delivery
+        retry = "2099-12-24T08:01:00+00:00"
+        assert reschedule(post, retry, last_error="synthetic timeout")
+        assert not enqueue_post_prompt(uid, sid, retry)
         with db() as conn:
-            rows = conn.execute("SELECT user_id, job_type, run_at_utc, locked_at FROM jobs WHERE user_id IN (?,?)", (uid, other)).fetchall()
-        assert len(rows) == 5
+            rows = conn.execute("SELECT user_id, job_type, run_at_utc, locked_at,payload FROM jobs WHERE user_id IN (?,?)", (uid, other)).fetchall()
+        assert len(rows) == 7
         assert all(bool(row["locked_at"]) == (row["user_id"] == uid and row["run_at_utc"] == due and row["job_type"] in {"demo_send", "demo_reminder"}) for row in rows)
+        retried = claim_due_jobs(retry, demo_user_id=uid, demo_window=(due, "2099-12-24T09:00:00+00:00"))
+        assert len(retried) == 1 and retried[0].id == post.id and mark_done(retried[0].id,retried[0].lock_token)
+        print("POSTGRES_CI_ATOMIC_DEMO_POST_PROMPT_OK")
     finally:
         with db() as conn:
-            conn.execute("DELETE FROM jobs WHERE user_id IN (?,?) AND run_at_utc IN (?,?)", (uid, other, due, old_due))
+            conn.execute("DELETE FROM jobs WHERE user_id IN (?,?)", (uid, other))
+            conn.execute("DELETE FROM idempotency WHERE user_id IN (?,?)", (uid, other))
+            conn.execute("DELETE FROM mood_sessions WHERE user_id IN (?,?)", (uid, other))
 
 
 def _exercise_concurrent_media_cache_rejection() -> None:

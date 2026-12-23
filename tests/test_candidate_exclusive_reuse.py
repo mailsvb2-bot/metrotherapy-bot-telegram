@@ -425,3 +425,69 @@ def test_provider_transport_retry_never_starts_after_exclusive_lease_expires(exc
     with pytest.raises(access.CandidateAccessBlocked):
         provider_transport._with_retries(operation, retries=3)
     assert attempts == ["attempt"]
+
+
+@pytest.mark.asyncio
+async def test_double_listened_delivers_post_scale_once_in_scoped_lease(exclusive, monkeypatch, isolated_job_db):
+    """The actual callback used to delete its pending POST job on a repeat."""
+    from datetime import datetime, timezone
+    from core import engine as engine_module
+    from handlers.mood_flow import done
+    from services.db import db
+    from services.db_writer import start_db_writer, stop_db_writer
+    from services.mood import get_or_create_demo_session, mark_audio_sent, set_pre
+    from services.jobs import add_job
+
+    exclusive["scheduled_demo"] = True
+    sid = get_or_create_demo_session(11, kind="work", day="2026-12-23")
+    set_pre(sid, 0)
+    mark_audio_sent(sid)
+    monkeypatch.setattr(done, "safe_answer_callback", AsyncMock())
+    monkeypatch.setattr(done, "utc_now", lambda: datetime.fromtimestamp(1200, timezone.utc))
+    monkeypatch.setattr(engine_module, "utc_now_iso", lambda: "1970-01-01T00:20:02+00:00")
+    monkeypatch.setenv("ENGINE_TICK_MIN_INTERVAL", "0")
+    cb = SimpleNamespace(data=f"mood:done:{sid}", message=None, from_user=SimpleNamespace(id=11))
+    await done.mood_done(cb)
+    await done.mood_done(cb)
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type='post_prompt' AND done_at IS NULL").fetchone()[0] == 1
+    assert add_job(11, "funnel_offer", "1970-01-01T00:20:01+00:00", {"kind": "work"})
+    bot = SimpleNamespace(send_message=AsyncMock())
+    start_db_writer()
+    try:
+        worker = engine_module.Engine()
+        await worker.tick(bot)
+        await done.mood_done(cb)
+        await worker.tick(bot)
+    finally:
+        await stop_db_writer()
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_args.args[0] == 11
+    assert "после прослушивания" in bot.send_message.await_args.args[1]
+    buttons = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(btn.callback_data == f"mood:post:{sid}:0" for row in buttons for btn in row)
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type='funnel_offer' AND done_at IS NULL").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE job_type='post_prompt'").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["foreign", "paid", "unsent", "rated", "invalid"])
+async def test_exclusive_post_prompt_fails_closed_for_non_demo_sessions(exclusive, mode):
+    from core import engine as engine_module
+    from services.mood import create_session, mark_audio_sent, set_pre, set_post
+
+    exclusive["scheduled_demo"] = True
+    uid = 12 if mode == "foreign" else 11
+    sid = create_session(uid, kind="work", source="auto" if mode == "paid" else "demo", day="2026-12-23")
+    set_pre(sid, 0)
+    if mode != "unsent":
+        mark_audio_sent(sid)
+    if mode == "rated":
+        set_post(sid, 0)
+    payload = {"session_id": "invalid" if mode == "invalid" else str(sid)}
+    job = engine_module.Job(1, 11, "post_prompt", "1970-01-01T00:20:01+00:00", "{}")
+    bot = SimpleNamespace(send_message=AsyncMock())
+    with pytest.raises(access.CandidateAccessBlocked):
+        await engine_module.Engine()._execute_job(bot, job, payload)
+    bot.send_message.assert_not_called()

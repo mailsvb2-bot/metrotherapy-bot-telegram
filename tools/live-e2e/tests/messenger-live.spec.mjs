@@ -45,6 +45,8 @@ const COMPOSERS = [
   '[contenteditable="true"][role="textbox"]',
   'textarea',
   '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="textbox"][contenteditable]',
 ];
 
 async function composer(page) {
@@ -218,7 +220,7 @@ async function runAudioJourney(page, platform, target) {
     const sendAt = hhmmInZone(zone, 2);
     let before = await bodyText(page);
     await sendText(page, sendAt);
-    await waitForNewFragment(page, before, ['пришлю демо-транс', 'напомню']);
+    await waitForNewFragment(page, before, ['пришлю шкалу состояния', 'пришлю демо-транс', 'напомню']);
     before = await bodyText(page);
     await waitForNewFragment(
       page,
@@ -270,6 +272,23 @@ for (const platform of ['telegram', 'vk', 'max']) {
       const pages = context.pages();
       const page = pages[0] || await context.newPage();
       await page.goto(targets[platform].url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+      if (platform === 'max') {
+        // MAX may initially redirect a persisted numeric chat URL to the
+        // chat list. Select the configured exact visible title only, then
+        // require the original chat path before sending the candidate nonce.
+        const expected = new URL(targets[platform].url);
+        await page.waitForTimeout(3000);
+        if (new URL(page.url()).origin !== expected.origin) throw new Error('LIVE_CHAT_ORIGIN_MISMATCH');
+        if (new URL(page.url()).pathname !== expected.pathname) {
+          const title = targets[platform].chat_title;
+          if (typeof title !== 'string' || !title.trim()) throw new Error('MAX_CHAT_TITLE_REQUIRED');
+          const chat = page.getByText(title, { exact: true });
+          await chat.waitFor({ timeout: 15_000 });
+          if (await chat.count() !== 1) throw new Error('MAX_CHAT_TITLE_AMBIGUOUS');
+          await chat.click();
+          await page.waitForURL(url => url.origin === expected.origin && url.pathname === expected.pathname, { timeout: 15_000 });
+        }
+      }
       await composer(page);
       if (candidate) await proveCandidateChat(page, candidate);
       await runSafePublicJourney(page);

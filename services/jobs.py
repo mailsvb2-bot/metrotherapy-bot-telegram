@@ -233,6 +233,60 @@ def add_job(
                                    run_at_utc=run_at_utc, encoded_payload=encoded_payload, job_key=str(job_key), postgres=False)
 
 
+def enqueue_post_prompt(user_id: int, session_id: int, run_at_utc: str) -> bool:
+    """Keep one durable POST prompt per session; a repeat never deletes it.
+
+    Reuse a queued or claimed legacy job. If it is not claimed, a listening
+    confirmation can accelerate a prior scheduled reminder. The final send
+    marker is owned by Engine._post_prompt, not an optimistic enqueue marker.
+    """
+    uid, sid = int(user_id), int(session_id)
+    if sid <= 0:
+        raise ValueError("invalid mood session")
+    when = normalize_utc_iso(run_at_utc)
+    payload = {"session_id": str(sid), "run_at": int(datetime.fromisoformat(when).timestamp())}
+    encoded = json.dumps(payload, ensure_ascii=False)
+    with db() as conn:
+        with tx(conn):
+            if CONFIG.uses_postgres:
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)", (f"post_prompt:{uid}:{sid}",))
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+            session = conn.execute(
+                "SELECT kind, audio_sent, pre_score, post_score FROM mood_sessions WHERE id=? AND user_id=?",
+                (sid, uid),
+            ).fetchone()
+            if (session is None or int(session["audio_sent"] or 0) != 1 or
+                    session["pre_score"] is None or session["post_score"] is not None):
+                return False
+            final_key = f"{session['kind']}:post_prompt_sent:{sid}"
+            if conn.execute("SELECT 1 FROM idempotency WHERE user_id=? AND key=?", (uid, final_key)).fetchone():
+                return False
+            select = ("SELECT id,run_at_utc,locked_at,payload FROM jobs WHERE user_id=? AND job_type='post_prompt' "
+                      "AND done_at IS NULL ORDER BY id")
+            if CONFIG.uses_postgres:
+                select += " FOR UPDATE"
+            for row in conn.execute(select, (uid,)).fetchall():
+                try:
+                    stored = json.loads(row["payload"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(stored, dict) or str(stored.get("session_id", "")) != str(sid):
+                    continue
+                if row["locked_at"] is None and when < row["run_at_utc"]:
+                    conn.execute("UPDATE jobs SET run_at_utc=?,payload=? WHERE id=? AND locked_at IS NULL AND done_at IS NULL",
+                                 (when, encoded, row["id"]))
+                return False
+            # A previous terminal job may have failed before delivering its prompt.
+            # A new explicit action can retry without reusing a completed job key.
+            key = default_job_key(uid, "post_prompt", when, payload)
+            if _insert_job_row(conn, user_id=uid, job_type="post_prompt", run_at_utc=when,
+                               encoded_payload=encoded, job_key=key, postgres=CONFIG.uses_postgres):
+                return True
+            return _insert_job_row(conn, user_id=uid, job_type="post_prompt", run_at_utc=when,
+                                   encoded_payload=encoded, job_key=f"{key}:{uuid.uuid4().hex}", postgres=CONFIG.uses_postgres)
+
+
 class _DemoScheduleConflict(Exception):
     """An existing delivery is active or the requested replacement cannot be committed."""
 
@@ -414,10 +468,27 @@ def cancel_post_prompt(user_id: int, session_id: int | str) -> None:
             )
 
 
+# The restricted proof may claim a POST prompt only when the persisted payload
+# names an already delivered demo belonging to the designated actor. Engine
+# independently parses the exact session ID and revalidates before any effect.
+_CANDIDATE_DEMO_CLAIM_FILTER = """
+    AND user_id=? AND run_at_utc>=? AND run_at_utc<?
+    AND (job_type IN ('demo_send','demo_reminder') OR (
+        job_type='post_prompt' AND EXISTS (
+            SELECT 1 FROM mood_sessions m
+            WHERE m.user_id=jobs.user_id AND m.source='demo' AND m.audio_sent=1
+              AND m.pre_score IS NOT NULL AND m.post_score IS NULL
+              AND (jobs.payload LIKE (? || CAST(m.id AS TEXT) || ?)
+                   OR jobs.payload LIKE (? || CAST(m.id AS TEXT) || ?))
+        )
+    ))
+"""
+
+
 def _claim_due_jobs_postgres(*, now_utc_iso: str, stale_before: str, limit: int, token: str, demo_user_id: int | None = None, demo_window: tuple[str, str] | None = None) -> list[ClaimedJob]:
     """Atomically claim due jobs using native Postgres row locks."""
-    scope = "AND user_id=? AND job_type IN ('demo_send','demo_reminder') AND run_at_utc>=? AND run_at_utc<?" if demo_user_id is not None else ""
-    scope_params = (demo_user_id, *(demo_window or ())) if demo_user_id is not None else ()
+    scope = _CANDIDATE_DEMO_CLAIM_FILTER if demo_user_id is not None else ""
+    scope_params = (demo_user_id, *(demo_window or ()), '%"session_id": "', '"%', '%"session_id":"', '"%') if demo_user_id is not None else ()
     with db() as conn:
         with tx(conn):
             rows = conn.execute(
@@ -447,8 +518,8 @@ def _claim_due_jobs_postgres(*, now_utc_iso: str, stale_before: str, limit: int,
 
 
 def _claim_due_jobs_sqlite(*, now_utc_iso: str, stale_before: str, limit: int, token: str, demo_user_id: int | None = None, demo_window: tuple[str, str] | None = None) -> list[ClaimedJob]:
-    scope = "AND user_id=? AND job_type IN ('demo_send','demo_reminder') AND run_at_utc>=? AND run_at_utc<?" if demo_user_id is not None else ""
-    scope_params = (demo_user_id, *(demo_window or ())) if demo_user_id is not None else ()
+    scope = _CANDIDATE_DEMO_CLAIM_FILTER if demo_user_id is not None else ""
+    scope_params = (demo_user_id, *(demo_window or ()), '%"session_id": "', '"%', '%"session_id":"', '"%') if demo_user_id is not None else ()
     with db() as conn:
         with tx(conn):
             rows = conn.execute(
