@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from scripts import e2e_release_gate as gate
 
-_GROUPS = {workflow: workflow.removesuffix(".yml") for workflow in gate.REQUIRED}
+_GROUPS = gate.QUEUE_GROUPS
 _ROOT = "/repos/" + gate.REPO
 _WAITING = {"requested", "waiting", "pending", "queued"}
 Fetch = Callable[[str], dict[str, Any]]

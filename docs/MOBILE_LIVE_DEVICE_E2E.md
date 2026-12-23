@@ -1,42 +1,35 @@
-# Physical mobile and tablet live E2E
+# Physical mobile and tablet E2E
 
-The canonical device strategy distinguishes required coverage from optional expansion.
+## Required candidate contour
 
-## Required contours
+Real Android phone on the available Windows PC:
+`metrotherapy-android-phone-candidate-live`. The main-push
+`mobile-device-live-e2e.yml` requires the exact isolated candidate SHA,
+ADB physical-device proof, three authenticated Appium clients and full
+audio checks. A successful manual command-only test is not its substitute.
+Pair it with the Windows 10 candidate workflow; both paths are mandatory.
 
-These are the minimum physical-device live contours for product confidence:
+## Separate extended compatibility
 
-1. Android phone — `metrotherapy-android-phone-live`
-2. Android tablet — `metrotherapy-android-tablet-live`
-3. iPhone / iOS — `metrotherapy-ios-iphone-live`
-4. iPad / iPadOS — `metrotherapy-ipados-ipad-live`
-
-Together with the independent Windows 10 and Windows 11 jobs, the required cross-device contour contains six live jobs.
-
-## Optional expansion
-
-These are separate physical-device contours that can be enabled after the required fleet is stable:
-
-1. HarmonyOS phone — `metrotherapy-harmony-phone-live`
-2. HarmonyOS tablet — `metrotherapy-harmony-tablet-live`
-3. Fire OS tablet — `metrotherapy-fire-tablet-live`
-4. ChromeOS convertible/tablet — `metrotherapy-chromeos-tablet-live`
-
-If every optional contour is enabled, the project has ten independent live device jobs in total: two Windows, four required mobile/tablet and four optional mobile/tablet.
-
-Samsung One UI, Xiaomi HyperOS, OPPO ColorOS, realme UI and similar Android vendor skins are not separate operating-system contours. Cover them as device-family variants inside the Android phone/tablet fleet. A sensible later fleet can include at least one Samsung and one Xiaomi-class device without duplicating the OS-level CI model.
+The manual `extended-live-device-e2e.yml` tests Android tablet, iPhone,
+iPad, HarmonyOS phone/tablet, Fire OS tablet, ChromeOS tablet/convertible
+and Windows 11. These are individually scoped compatibility results,
+not release authorization. No automatic job is queued for absent hardware.
+Their labels use `metrotherapy-<target>-live`; Windows 11 uses
+`metrotherapy-win11-live`. Use the usual per-device real-client harness.
+The owner's two required candidate labels are new and separate from old
+queued legacy jobs. Consult [mandatory candidate policy](MANDATORY_LIVE_E2E_RELEASE.md)
+for the current release rules.
 
 ## Workflow
 
-The workflow is `.github/workflows/mobile-device-live-e2e.yml`.
-
-- required jobs run for material pushes to `main`, and cannot be disabled by an opt-out variable;
-- optional jobs are enabled by `LIVE_OPTIONAL_DEVICE_E2E_ENABLED=1`, or by manual dispatch with `include_optional=true`;
-- both matrices use `fail-fast: false`;
-- no pull request can drive authenticated physical devices;
-- one failed device does not cancel the remaining devices;
-- no screenshots, video, chat exports or authenticated profile artifacts are uploaded;
-- live jobs never perform automatic real-money checkout or refund.
+- Android candidate workflow runs for every material main push with exact SHA
+  and full audio, no opt-out; both candidate jobs are required.
+- The other device classes are manually dispatched through
+  `extended-live-device-e2e.yml`, with one explicit target per run.
+- No pull request drives authenticated physical devices.
+- No screenshots, recordings, chat exports or authenticated profiles are
+  uploaded; no automatic real-money checkout or refund.
 
 ## Real-device rule
 
@@ -78,8 +71,8 @@ x64 computer. It runs on `workflow_dispatch` from `main`, uses
 It requests the complete PRE -> real audio attachment -> done -> POST journey
 for Telegram, VK and MAX. Its runner uses the distinct label
 `metrotherapy-android-phone-manual`; **do not add**
-`metrotherapy-android-phone-live` to the manual runner. The mandatory
-`mobile-device-live-e2e.yml` push/scheduled gate is unchanged. A manual
+`metrotherapy-android-phone-candidate-live` to the legacy manual diagnostic runner. The mandatory
+`mobile-device-live-e2e.yml` remains the distinct exact main-push candidate gate. A manual
 diagnostic pass is NOT accepted as exact-SHA mandatory release evidence.
 
 On the Windows host, `C:\\Android\\Sdk\\platform-tools\\adb.exe` must exist,

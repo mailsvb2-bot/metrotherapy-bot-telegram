@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { candidateChallenge, expectedCandidateSha } from './candidate-evidence.mjs';
+import { candidateChallenge, expectedCandidateSha, candidateSeedPlan } from './candidate-evidence.mjs';
 const sha = 'a'.repeat(40);
 const fixture = {environment:'isolated-candidate',release_sha:sha};
 const env = {METRO_LIVE_EXPECTED_SHA:sha,METRO_LIVE_TARGETS:'stage.json',METRO_LIVE_PROFILE_ROOT:'stage-profiles',METRO_LIVE_EXERCISE_AUDIO:'1'};
@@ -17,4 +17,14 @@ test('each proof uses a fresh nonce and sent message cannot equal expected reply
   assert.ok(!a.request.includes(sha));assert.ok(!a.request.includes('METRO_CANDIDATE_PROOF'));
   assert.match(a.reply,/^METRO_CANDIDATE_PROOF [0-9a-f]{24} [a-f0-9]{40}$/);
   assert.throws(()=>candidateChallenge(sha,'old nonce'));
+});
+
+test('candidate seeding cannot default to production bot links and records exact candidate',()=>{
+  const plan = candidateSeedPlan(env);
+  assert.deepEqual(plan.config, fixture);
+  for (const url of Object.values(plan.urls)) {
+    assert.ok(!url.includes('metrotherapybot') && !url.includes('238191212') && !url.includes('525819954686'));
+  }
+  assert.equal(candidateSeedPlan({}), null);
+  assert.throws(()=>candidateSeedPlan({...env, METRO_LIVE_TARGETS:''}));
 });

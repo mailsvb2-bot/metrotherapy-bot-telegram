@@ -96,7 +96,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
             proof="$(python scripts/e2e_release_gate.py --sha "$candidate" --expected-main-tip "$MAIN_TIP" --automatic-trigger-sha "$COMPLETED_SHA")"
             printf '%s\n' "$proof"
-            if [ "$proof" != "MANDATORY_LIVE_E2E_OK sha=$candidate verified_real_jobs=6" ]; then
+            if [ "$proof" != "MANDATORY_LIVE_E2E_OK sha=$candidate verified_real_jobs=2" ]; then
               echo 'No recovery queued: exact mandatory evidence still pending, superseded or already queued.'
               exit 0
             fi

@@ -420,3 +420,61 @@ def test_candidate_with_pending_gate_is_checked_before_production_repair(tmp_pat
                           env={**env, "CANDIDATE": "b" * 40}, text=True,
                           capture_output=True, check=False, timeout=10)
     assert same.returncode == 0 and log.read_text().count("GATE_CALL") == 1
+
+
+def test_running_release_verification_distinguishes_current_link_from_actual_process(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    source = _text("scripts/immutable_deploy.sh")
+    start = source.index("verify_running_release() {")
+    end = source.index("\n}\n", start) + len("\n}\n")
+    helper = source[start:end]
+    expected = "a" * 40
+    candidate = tmp_path / "candidate"
+    previous = tmp_path / "previous"
+    candidate.mkdir()
+    previous.mkdir()
+    children = [
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], cwd=folder)
+        for folder in (candidate, previous)
+    ]
+    try:
+        # The real /proc/<pid>/cwd is inspected. Stub only systemd and the
+        # manifest reader: healthy previous process cannot prove new SHA.
+        script = """
+systemctl() { printf '%s\\n' "$TEST_PID"; }
+is_valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+release_path_from_link() { printf '%s\\n' "$EXPECTED_DIR"; }
+release_sha_from_link() { printf '%s\\n' "$MANIFEST_SHA"; }
+CURRENT_LINK="$EXPECTED_DIR"; SERVICE_NAME=fixture
+""" + helper + '\nverify_running_release "$EXPECTED_SHA"'
+        for pid, sha, ok in (
+            (children[0].pid, expected, True),
+            (children[1].pid, expected, False),
+            (children[0].pid, "b" * 40, False),
+            (0, expected, False),
+        ):
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=ROOT,
+                env=os.environ | {
+                    "TEST_PID": str(pid), "EXPECTED_DIR": str(candidate),
+                    "MANIFEST_SHA": sha, "EXPECTED_SHA": expected,
+                }, capture_output=True, text=True, timeout=5,
+            )
+            assert (result.returncode == 0) is ok, result.stderr
+            assert ("IMMUTABLE_RUNNING_SHA_OK" in result.stdout) is ok
+    finally:
+        for child in children:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def test_running_release_check_precedes_success_record_and_validates_rollback() -> None:
+    source = _text("scripts/immutable_deploy.sh")
+    after = source.index('restart_runtime_and_wait\nverify_running_release "$NEW_SHA"')
+    proof = source.index('write-proof', after)
+    assert source.index('verify_running_release "$NEW_SHA"', after) < proof
+    assert source.rindex('verify_running_release "$NEW_SHA"', after, proof) < proof
+    assert 'verify_running_release "$OLD_RUNTIME_SHA"; then' in source
+    assert "IMMUTABLE_DEPLOY_ROLLBACK_FAILED previous runtime not verified" in source

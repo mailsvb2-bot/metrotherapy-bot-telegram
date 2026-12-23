@@ -8,24 +8,17 @@ on:
         required: false
         default: false
         type: boolean
-      include_optional:
-        description: 'Also run HarmonyOS, Fire OS and ChromeOS device contours'
-        required: false
-        default: false
-        type: boolean
   push:
     branches: [main]
     # Empty deploy-audit commits must not replace the queued release SHA
     # in this workflow's concurrency group. All changed paths qualify.
     paths: ['**']
-  schedule:
-    - cron: '47 2 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: mobile-device-live-e2e
+  group: mobile-device-candidate-v1
   queue: max
   cancel-in-progress: false
 
@@ -35,29 +28,24 @@ jobs:
     if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 1
       matrix:
         include:
           - target: android-phone
             display_name: Android Phone
-            runner_label: metrotherapy-android-phone-live
-          - target: android-tablet
-            display_name: Android Tablet
-            runner_label: metrotherapy-android-tablet-live
-          - target: ios-iphone
-            display_name: iPhone / iOS
-            runner_label: metrotherapy-ios-iphone-live
-          - target: ipados-ipad
-            display_name: iPad / iPadOS
-            runner_label: metrotherapy-ipados-ipad-live
+            runner_label: metrotherapy-android-phone-candidate-live
     name: required live / ${{ matrix.display_name }} / Telegram VK MAX
     runs-on:
       - self-hosted
+      - Windows
+      - X64
       - ${{ matrix.runner_label }}
     timeout-minutes: 45
     env:
       METRO_MOBILE_LIVE_TARGET: ${{ matrix.target }}
       METRO_MOBILE_EXERCISE_AUDIO: '1'
+      METRO_LIVE_EXPECTED_SHA: ${{ github.sha }}
+      METRO_MOBILE_LIVE_CONFIG: 'C:\metrotherapy-candidate-e2e\android-phone.json'
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -65,64 +53,22 @@ jobs:
           persist-credentials: false
 
       - name: Prove real device and automation endpoint
+        shell: cmd
         run: python scripts/mobile_live_preflight.py --target "${{ matrix.target }}"
 
-      - name: Run real Telegram VK MAX user journeys
-        run: python scripts/mobile_live_journey.py --target "${{ matrix.target }}"
+      - name: Run exact candidate Telegram VK MAX user journeys
+        shell: cmd
+        run: |
+          python -c "import os,subprocess; assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==os.environ['METRO_LIVE_EXPECTED_SHA']"
+          if errorlevel 1 exit /b 1
+          python scripts/mobile_live_journey.py --target "${{ matrix.target }}"
 
       - name: Publish sanitized summary
         if: always()
+        shell: cmd
         run: >-
           python scripts/mobile_live_summary.py
           --target "${{ matrix.target }}"
           --display-name "${{ matrix.display_name }}"
           --runner-label "${{ matrix.runner_label }}"
           --tier required
-
-  optional-mobile:
-    if: (github.event_name == 'workflow_dispatch' && inputs.include_optional == true || vars.LIVE_OPTIONAL_DEVICE_E2E_ENABLED == '1') && github.ref == 'refs/heads/main'
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        include:
-          - target: harmony-phone
-            display_name: HarmonyOS Phone
-            runner_label: metrotherapy-harmony-phone-live
-          - target: harmony-tablet
-            display_name: HarmonyOS Tablet
-            runner_label: metrotherapy-harmony-tablet-live
-          - target: fire-tablet
-            display_name: Fire OS Tablet
-            runner_label: metrotherapy-fire-tablet-live
-          - target: chromeos-tablet
-            display_name: ChromeOS Convertible / Tablet
-            runner_label: metrotherapy-chromeos-tablet-live
-    name: optional live / ${{ matrix.display_name }} / Telegram VK MAX
-    runs-on:
-      - self-hosted
-      - ${{ matrix.runner_label }}
-    timeout-minutes: 45
-    env:
-      METRO_MOBILE_LIVE_TARGET: ${{ matrix.target }}
-      METRO_MOBILE_EXERCISE_AUDIO: ${{ github.event_name == 'workflow_dispatch' && inputs.exercise_audio == true && '1' || '0' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          persist-credentials: false
-
-      - name: Prove real device and automation endpoint
-        run: python scripts/mobile_live_preflight.py --target "${{ matrix.target }}"
-
-      - name: Run real Telegram VK MAX user journeys
-        run: python scripts/mobile_live_journey.py --target "${{ matrix.target }}"
-
-      - name: Publish sanitized summary
-        if: always()
-        run: >-
-          python scripts/mobile_live_summary.py
-          --target "${{ matrix.target }}"
-          --display-name "${{ matrix.display_name }}"
-          --runner-label "${{ matrix.runner_label }}"
-          --tier optional

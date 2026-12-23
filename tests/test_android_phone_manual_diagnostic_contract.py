@@ -28,6 +28,6 @@ def test_manual_android_diagnostic_uses_cmd_and_existing_canonical_harness() -> 
 def test_mandatory_mobile_gate_remains_independent_of_manual_runner() -> None:
     source = MANDATORY.read_text(encoding="utf-8")
     assert "  push:" in source
-    assert "  schedule:" in source
-    assert "metrotherapy-android-phone-live" in source
+    assert "  schedule:" not in source
+    assert "metrotherapy-android-phone-candidate-live" in source
     assert "metrotherapy-android-phone-manual" not in source

@@ -1,0 +1,98 @@
+name: Extended Device Compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Real device or Windows browser to check (separate compatibility evidence)
+        required: true
+        type: choice
+        options:
+          - windows11
+          - android-tablet
+          - ios-iphone
+          - ipados-ipad
+          - harmony-phone
+          - harmony-tablet
+          - fire-tablet
+          - chromeos-tablet
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metrotherapy-extended-compatibility-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main' && inputs.target == 'windows11'
+    name: compatibility / Windows 11 x64 / Telegram VK MAX
+    runs-on: [self-hosted, Windows, X64, metrotherapy-win11-live]
+    timeout-minutes: 35
+    env:
+      METRO_LIVE_HOME: 'C:\metrotherapy-e2e'
+      METRO_LIVE_PROFILE_ROOT: 'C:\metrotherapy-e2e\profiles'
+      METRO_LIVE_TARGETS: 'C:\metrotherapy-e2e\live-targets.json'
+      METRO_LIVE_BROWSER_CHANNEL: msedge
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      METRO_LIVE_OS: windows11
+      METRO_LIVE_EXERCISE_AUDIO: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Prove persistent Windows 11 x64 runner
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          if ($os.Caption -notmatch 'Windows 11' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Real Windows 11 x64 required' }
+          if (-not (Test-Path $env:METRO_LIVE_TARGETS)) { throw 'live-targets.json missing; seed messenger auth first' }
+          foreach ($platform in @('telegram','vk','max')) {
+            if (-not (Test-Path (Join-Path $env:METRO_LIVE_PROFILE_ROOT $platform))) { throw "persistent profile missing: $platform" }
+          }
+      - name: Install pinned live E2E harness
+        shell: powershell
+        run: |
+          npm install --prefix tools/live-e2e --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run real Telegram VK MAX journeys
+        shell: powershell
+        run: |
+          npm --prefix tools/live-e2e test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish compatibility scope
+        if: always()
+        shell: powershell
+        run: |
+          "Windows 11 compatibility only. Does not authorize a release or attest candidate SHA." >> $env:GITHUB_STEP_SUMMARY
+  mobile:
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["android-tablet","ios-iphone","ipados-ipad","harmony-phone","harmony-tablet","fire-tablet","chromeos-tablet"]'), inputs.target)
+    name: compatibility / ${{ inputs.target }} / Telegram VK MAX
+    runs-on: [self-hosted, '${{ format(''metrotherapy-{0}-live'', inputs.target) }}']
+    timeout-minutes: 45
+    env:
+      METRO_MOBILE_LIVE_TARGET: ${{ inputs.target }}
+      METRO_MOBILE_RUNNER_LABEL: ${{ format('metrotherapy-{0}-live', inputs.target) }}
+      METRO_MOBILE_EXERCISE_AUDIO: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Prove real device and automation endpoint
+        shell: bash
+        run: python scripts/mobile_live_preflight.py --target "$METRO_MOBILE_LIVE_TARGET"
+      - name: Run real Telegram VK MAX user journeys
+        shell: bash
+        run: python scripts/mobile_live_journey.py --target "$METRO_MOBILE_LIVE_TARGET"
+      - name: Publish sanitized compatibility summary
+        if: always()
+        shell: bash
+        run: >-
+          python scripts/mobile_live_summary.py
+          --target "$METRO_MOBILE_LIVE_TARGET"
+          --display-name "$METRO_MOBILE_LIVE_TARGET"
+          --runner-label "$METRO_MOBILE_RUNNER_LABEL"
+          --tier optional

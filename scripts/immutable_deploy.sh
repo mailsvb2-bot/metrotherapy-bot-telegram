@@ -334,6 +334,29 @@ restart_runtime_and_wait() {
   wait_for_health "$LOCAL_READY_URL" "$HEALTH_WAIT_SECONDS"
 }
 
+# Health alone can belong to the previous process or a competing listener.
+# Check the actual systemd MainPID's immutable cwd/manifest and recheck PID
+# after inspection before recording a successful switch or rollback.
+verify_running_release() {
+  local expected_sha="$1" pid actual_dir expected_dir actual_sha checked_pid
+  is_valid_sha "$expected_sha" || return 1
+  pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  expected_dir="$(release_path_from_link "$CURRENT_LINK")" || return 1
+  actual_dir="$(readlink -f "/proc/$pid/cwd")" || return 1
+  if [ "$actual_dir" != "$expected_dir" ]; then
+    echo "IMMUTABLE_DEPLOY_FAILED running process release directory mismatch" >&2
+    return 1
+  fi
+  actual_sha="$(release_sha_from_link "$actual_dir")" || return 1
+  checked_pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value)" || return 1
+  if [ "$checked_pid" != "$pid" ] || [ "$actual_sha" != "$expected_sha" ]; then
+    echo "IMMUTABLE_DEPLOY_FAILED running process SHA or PID mismatch" >&2
+    return 1
+  fi
+  echo "IMMUTABLE_RUNNING_SHA_OK sha=$actual_sha"
+}
+
 rollback() {
   local code="${1:-1}"
   trap - ERR TERM INT HUP
@@ -347,10 +370,16 @@ rollback() {
       rollback_release_dir="$(release_path_from_link "$CURRENT_LINK" 2>/dev/null || true)"
       if [ -n "$rollback_release_dir" ] && [ -f "$RUNTIME_WRITE_GUARD" ] && \
         bash "$RUNTIME_WRITE_GUARD" for-release "$rollback_release_dir"; then
-        "$TIMEOUT_BIN" --signal=TERM --kill-after=15s \
+        if "$TIMEOUT_BIN" --signal=TERM --kill-after=15s \
           "$SERVICE_RESTART_TIMEOUT_SECONDS" \
-          systemctl restart "$SERVICE_NAME" || true
-        wait_for_health "$LOCAL_HEALTH_URL" "$HEALTH_WAIT_SECONDS" || true
+          systemctl restart "$SERVICE_NAME" && \
+          wait_for_health "$LOCAL_HEALTH_URL" "$HEALTH_WAIT_SECONDS" && \
+          wait_for_health "$LOCAL_READY_URL" "$HEALTH_WAIT_SECONDS" && \
+          verify_running_release "$OLD_RUNTIME_SHA"; then
+          echo "IMMUTABLE_DEPLOY_ROLLBACK_OK sha=$OLD_RUNTIME_SHA"
+        else
+          echo "IMMUTABLE_DEPLOY_ROLLBACK_FAILED previous runtime not verified" >&2
+        fi
       else
         echo "IMMUTABLE_DEPLOY_ROLLBACK_FAILED compatible runtime guard was not installed" >&2
       fi
@@ -467,6 +496,7 @@ if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
 fi
 
 restart_runtime_and_wait
+verify_running_release "$NEW_SHA"
 wait_for_health "$PUBLIC_HEALTH_URL" "$HEALTH_WAIT_SECONDS"
 
 run_bounded "$PRODUCTION_GATE_TIMEOUT_SECONDS" \
@@ -476,6 +506,7 @@ run_bounded "$PRODUCTION_GATE_TIMEOUT_SECONDS" \
     --health-url "$LOCAL_HEALTH_URL" \
     --ready-url "$LOCAL_READY_URL"
 
+verify_running_release "$NEW_SHA"
 validate_release "$(release_path_from_link "$CURRENT_LINK")"
 if [ -L "$PREVIOUS_LINK" ]; then
   validate_release "$(release_path_from_link "$PREVIOUS_LINK")"

@@ -25,7 +25,7 @@ class LiveQueueRecoveryTest(unittest.TestCase):
         self.candidate = self.commit('new material', 'newer')
         self.tip = self.commit('[deploy-failure-result] current', None)
         self.workflow = 'live-messenger-e2e.yml'
-        self.group = 'live-messenger-e2e'
+        self.group = 'live-messenger-candidate-v1'
         self.current_id = 100
         self.old_ids = [10, 11, 12, 13, 14, 15, 16]
         self.runs = {10: self.make_run(10, self.audit, 'queued'), 11: self.make_run(11, self.audit, 'pending', 'schedule'),

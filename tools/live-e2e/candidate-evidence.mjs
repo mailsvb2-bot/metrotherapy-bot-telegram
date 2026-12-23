@@ -18,3 +18,20 @@ export function candidateChallenge(expected, nonce = randomBytes(12).toString('h
   }
   return { request: '/start release_probe_' + nonce, reply: 'METRO_CANDIDATE_PROOF ' + nonce + ' ' + expected };
 }
+
+export function candidateSeedPlan(env = process.env) {
+  const sha = env.METRO_LIVE_EXPECTED_SHA;
+  if (!sha) return null;
+  const config = { environment: 'isolated-candidate', release_sha: sha };
+  // Explicit separate stage destinations are mandatory. Never use seed's
+  // default live bot URLs or the legacy profile location for stage proof.
+  expectedCandidateSha(config, env);
+  return {
+    config,
+    urls: {
+      telegram: 'https://web.telegram.org/k/',
+      vk: 'https://vk.com/im',
+      max: 'https://web.max.ru',
+    },
+  };
+}
