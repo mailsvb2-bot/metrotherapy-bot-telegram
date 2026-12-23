@@ -19,7 +19,7 @@ from services.growth_apply_gateway import (
     preview_moderation_candidate,
     require_campaign_operator,
 )
-from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int, targeting_summary
 
 PREFIX = "admin:growth:autopilot:launch"
 _BACK = "admin:growth:autopilot:campaigns"
@@ -52,6 +52,7 @@ def _format_candidate(candidate: dict[str, Any]) -> str:
         f"Текст: {escape(snapshot['ad_text'])}",
         f"Ссылка: {escape(snapshot['landing_url'])}",
         f"Регион: #{snapshot['region_id']} · Фраза: {escape(snapshot['keyword'])}",
+        escape(targeting_summary(snapshot)),
         f"{'РСЯ · максимум за клик' if snapshot.get('placement') == 'network' else 'Ставка'}: {_rubles(snapshot['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Изображение: {escape(image) if image != 'none' else 'не прикреплено'}",
         f"Видеорасширение: #{snapshot['video_creative_id']}" if "video_creative_id" in snapshot else "Видео: не прикреплено",

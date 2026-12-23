@@ -12,6 +12,19 @@ from services import growth_apply_gateway as gateway
 from services import growth_apply_review as review
 from services import growth_yandex_campaigns as direct
 
+def _search_keyword_rows(phrase):
+    """Provider-shaped manual phrase plus distinct required search autotargeting."""
+    manual = {**phrase, "State": "ON"}
+    return [manual, {
+        "Id": 901, "Keyword": "---autotargeting", "CampaignId": phrase["CampaignId"],
+        "AdGroupId": phrase["AdGroupId"], "Status": phrase["Status"], "State": "ON",
+        "Bid": phrase.get("Bid", 25_000_000), "AutotargetingSearchBidIsAuto": "NO",
+        "AutotargetingSettings": {
+            "Categories": {"Exact": "YES", "Narrow": "YES", "Alternative": "NO", "Accessory": "NO", "Broader": "NO"},
+            "BrandOptions": {"WithoutBrands": "YES", "WithAdvertiserBrand": "YES", "WithCompetitorsBrand": "NO"},
+        },
+    }]
+
 
 @pytest.fixture
 def test_provider(monkeypatch, tmp_path):
@@ -389,6 +402,7 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
 @pytest.mark.parametrize("drift", [
     None, "second_ad", "headline", "region", "bid", "image", "video", "missing_video_field", "landing", "retargeting", "keyword_inventory",
     "empty_copy", "invalid_bid", "foreign_ad_type", "invalid_image", "campaign_state", "legacy_approval",
+    "auto_category", "auto_bid", "auto_missing", "auto_malformed", "audience_drift",
 ])
 def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_provider, monkeypatch, drift):
     state, calls = test_provider
@@ -405,6 +419,7 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
              "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
     phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
               "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+    resume_auto_drift = False
 
     def fixture(url, *, json, **kwargs):
         if url.endswith(("/campaigns", "/reports")):
@@ -412,7 +427,25 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
         if url.endswith("/keywords"):
             assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"AdGroupIds": [25]}
             calls.append("get keywords")
-            result = {"Keywords": [phrase] * (2 if drift == "keyword_inventory" and "change" in calls else 1)}
+            rows = _search_keyword_rows(phrase)
+            if "change" in calls:
+                if drift == "keyword_inventory":
+                    rows.append(phrase)
+                elif drift == "auto_category":
+                    rows[1]["AutotargetingSettings"]["Categories"]["Broader"] = "YES"
+                elif drift == "auto_bid":
+                    rows[1]["Bid"] = 30_000_000
+                elif drift == "auto_missing":
+                    rows.pop()
+                elif drift == "auto_malformed":
+                    del rows[1]["AutotargetingSettings"]["Categories"]["Exact"]
+            if resume_auto_drift:
+                rows[1]["AutotargetingSettings"]["Categories"]["Broader"] = "YES"
+            result = {"Keywords": rows}
+        elif url.endswith("/audiencetargets"):
+            assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"AdGroupIds": [25]}
+            calls.append("get audience")
+            result = {"AudienceTargets": [{"Id":70,"State":"ON"}] if drift == "audience_drift" and "change" in calls else []}
         elif url.endswith("/adgroups"):
             assert json["method"] == "get" and json["params"]["SelectionCriteria"] == {"CampaignIds": [765]}
             calls.append("get groups")
@@ -437,7 +470,7 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
     ))
     preview = gateway.preview_campaign_execution(request_id=first["id"], actor=1)
     assert preview["ad_draft"]["ad_title"] == "Метротерапия" and preview["ad_draft"]["bid_minor"] == 2500
-    preflight = ["get", "get ads", "get groups", "get keywords"]
+    preflight = ["get", "get ads", "get groups", "get keywords", "get audience"]
     assert calls == preflight, "submitting or approving the review must never write to Direct"
 
     calls.append("change")
@@ -486,6 +519,12 @@ def test_launch_moderates_only_the_reviewed_ad_and_never_resumes_a_draft(test_pr
         assert result == {"status": "verified", "campaign_id": 765, "ad_id": 27,
                           "moderation": "MODERATION", "changed": True}
         assert calls == [*preflight, "change", *preflight, "moderate", "get ads"]
+        state.update(State="SUSPENDED", Status="ACCEPTED")
+        ad["Status"] = phrase["Status"] = "ACCEPTED"
+        gateway.preview_campaign_control(actor=1, action="campaign_resume", campaign_id=765)
+        resume_auto_drift = True
+        with pytest.raises(direct.CampaignBlocked, match="таргетинг изменились"):
+            gateway.preview_campaign_control(actor=1, action="campaign_resume", campaign_id=765)
 
 
 def test_resume_blocks_rollover_and_legacy_budget_approval(test_provider):
@@ -737,13 +776,14 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         if url.endswith("/campaigns"):
             assert method == "get" or (method == "resume" and case.startswith("price_resume_"))
             return http(url, json=json, **args)
-        resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads"}[url.rsplit("/", 1)[-1]]
+        resource = {"adgroups": "AdGroups", "keywords": "Keywords", "ads": "Ads", "audiencetargets": "AudienceTargets"}[url.rsplit("/", 1)[-1]]
         calls.append((resource, method))
         if method == "get":
             if (resource == "Ads" and case in {"lost_readback", "wrong_ad_id"}
                     and calls.count(("Ads", "get")) == 1):
                 raise direct.requests.Timeout("accepted but first readback lost")
-            response = {resource: stages[resource]}
+            response = {resource: (_search_keyword_rows(stages[resource][0]) if resource == "Keywords" and stages[resource]
+                                    else [] if resource == "AudienceTargets" else stages[resource])}
         else:
             assert method == "add"
             item, = params[resource]
@@ -855,6 +895,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         if case in {"revoked", "wrong_account"}:
             assert len(calls) == start
     else:
+        assert outcome.pop("targeting")["autotargeting"]["state"] == "ON"
         assert outcome == {"status": "verified", "campaign_id": 765, "group_id": 18, "ad_id": 20,
                            "ad_draft_ready": True, "changed": True}
     assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
@@ -1686,7 +1727,10 @@ async def test_moderation_buttons_bind_preview_and_never_bypass_gateway(test_pro
             data = {"AdGroups": [group]}
         elif url.endswith("/keywords"):
             assert method == "get"
-            data = {"Keywords": [phrase]}
+            data = {"Keywords": _search_keyword_rows(phrase)}
+        elif url.endswith("/audiencetargets"):
+            assert method == "get"
+            data = {"AudienceTargets": []}
         elif method == "moderate":
             assert json["params"]["SelectionCriteria"]["Ids"] == [27]
             ad["Status"] = "MODERATION"
@@ -1833,7 +1877,10 @@ def test_ready_video_attachment_and_moderation_share_review_gateway(test_provide
             data = {"AdGroups": [group]}
         elif url.endswith("/keywords"):
             assert method == "get"
-            data = {"Keywords": [phrase]}
+            data = {"Keywords": _search_keyword_rows(phrase)}
+        elif url.endswith("/audiencetargets"):
+            assert method == "get"
+            data = {"AudienceTargets": []}
         elif method == "update":
             assert json["params"] == {"Ads": [{"Id": 27, "ResponsiveAd": {"VideoExtensionIds": {"Items": [311]}}}]}
             copy["VideoExtensions"] = {"Items": [{"CreativeId": 311}]}
@@ -2984,8 +3031,11 @@ async def test_exact_studio_preview_reaches_direct_and_cannot_reuse_old_tariff(
             data = {"AdGroups": [{"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP",
                                   "RegionIds": [47], "UnifiedAdGroup": {"OfferRetargeting": "NO"}}]}
         elif url.endswith("/keywords"):
-            data = {"Keywords": [{"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
-                                  "Keyword": "аудио для отдыха", "Bid": 25_000_000}]}
+            data = {"Keywords": _search_keyword_rows({"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+                                  "Keyword": "аудио для отдыха", "Bid": 25_000_000})}
+        elif url.endswith("/audiencetargets"):
+            assert op == "get"
+            data = {"AudienceTargets": []}
         elif op == "update":
             assert json["params"]["Ads"][0]["ResponsiveAd"]["AdImageHashes"] == {"Items": ["preview-copy"]}
             responsive["AdImages"] = {"Items": [{"ImageHash": "preview-copy"}]}
@@ -3779,7 +3829,7 @@ def test_spend_request_rejects_missing_cap_before_ad_review_or_any_provider_call
     assert not gateway.apply_gateway_snapshot()["latest"]
 
 
-@pytest.mark.parametrize("outcome", ["success", "price_drift", "drift_after_admission"])
+@pytest.mark.parametrize("outcome", ["success", "price_drift", "drift_after_admission", "target_drift", "segment_drift", "active_auto"])
 def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(test_provider, monkeypatch, outcome):
     import base64
     from datetime import date, timedelta
@@ -3800,7 +3850,7 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
     pricing = current_price("practice_start_7")
     rendered = {"pack_id":"network-pack", "format_id":"story", "mime_type":"video/mp4", "sha256":sha256(binary).hexdigest(),
                 "price":{"concept":"Пакет [[price:practice_start_7:rub]]", "body":f"Пакет {pricing.rub} ₽"}}
-    observed = {'groups': [], 'keywords': [], 'ads': []}
+    observed = {'groups': [], 'keywords': [], 'ads': [], 'audience': []}
     mutations = []
     drift_on_report = False
     original = direct.requests.post
@@ -3835,10 +3885,14 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
         elif surface == 'keywords':
             if method == 'add':
                 item,=params['Keywords']; assert 'Bid' not in item and item['AdGroupId']==25
-                observed['keywords']=[{**item, 'Id':56,'CampaignId':765,'Status':'DRAFT'}]
+                observed['keywords']=[{**item, 'Id':56,'CampaignId':765,'Status':'DRAFT','State':'ON'},
+                    {'Id':901,'AdGroupId':25,'CampaignId':765,'Keyword':'---autotargeting','Status':'DRAFT','State':'ON' if outcome == 'active_auto' else 'SUSPENDED'}]
                 data={'AddResults':[{'Id':56}]}
             else:
                 data={'Keywords':observed['keywords']}
+        elif surface == 'audiencetargets':
+            assert method == 'get' and params['SelectionCriteria']=={'AdGroupIds':[25]}
+            data={'AudienceTargets':observed['audience']}
         elif surface == 'ads':
             if method == 'add':
                 item,=params['Ads']; copy=item['ResponsiveAd']
@@ -3904,8 +3958,21 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
     assert execute(attachment)['video_attached'] is True
     candidate=gateway.preview_moderation_candidate(actor=1,campaign_id=765)
     assert candidate['snapshot']['video_creative_id']==311 and candidate['snapshot']['placement']=='network'
+    assert candidate['snapshot']['targeting']['autotargeting'] == {'id':901, 'state':'ON' if outcome == 'active_auto' else 'SUSPENDED'}
+    from handlers.admin_campaign_launch import _format_candidate
+    assert ('может расширять охват' if outcome == 'active_auto' else 'Автотаргетинг: остановлен') in _format_candidate(candidate)
     launch=gateway.create_campaign_change(action='campaign_launch',campaign_id=765,actor=1,ad_id=27,
         previous_weekly_minor=50000,weekly_budget_minor=50000,reviewed_moderation=candidate)
+    if outcome in ("target_drift", "segment_drift"):
+        _approve(launch)
+        if outcome == "target_drift":
+            observed["keywords"][1]["State"] = "ON"
+        else:
+            observed["audience"] = [{"Id": 8, "AdGroupId":25, "CampaignId":765, "RetargetingListId": 19, "State":"ON"}]
+        result = gateway.execute_campaign_change(request_id=launch["id"], actor=1)
+        assert result["status"] == "blocked" and mutations[-1] == "update:ads"
+        assert campaign["Status"] == "DRAFT"
+        return
     if outcome == "drift_after_admission":
         drift_on_report = True
         _approve(launch)
@@ -3917,7 +3984,7 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
     assert mutations==['add:campaigns','add:adgroups','add:keywords','add:ads','add:advideos','add:creatives','update:ads','moderate:ads']
     assert campaign['State']=='OFF'
     campaign.update(State='SUSPENDED',Status='ACCEPTED')
-    ad=observed['ads'][0]; ad['Status']='ACCEPTED'; observed['keywords'][0]['Status']='ACCEPTED'
+    ad=observed['ads'][0]; ad['Status']='ACCEPTED'; observed['keywords'][0]['Status']='ACCEPTED'; observed['keywords'][1]['Status']='ACCEPTED'
     video=ad['ResponsiveAd']['VideoExtensions']['Items'][0]
     video['Status']='REJECTED'
     with pytest.raises(direct.CampaignBlocked,match='Видеодополнение'):
@@ -3929,6 +3996,11 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
             gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
         assert campaign['State']=='SUSPENDED' and mutations[-1]=='moderate:ads'
         return
+    old_auto_state = observed['keywords'][1]['State']
+    observed['keywords'][1]['State'] = 'SUSPENDED' if old_auto_state == 'ON' else 'ON'
+    with pytest.raises(direct.CampaignBlocked, match='таргетинг изменились'):
+        gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+    observed['keywords'][1]['State'] = old_auto_state
     preview=gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
     assert preview['placement']=='network'
     resume=_approve(gateway.create_campaign_change(action='campaign_resume',campaign_id=765,actor=1,
@@ -4072,3 +4144,24 @@ async def test_network_preparation_ui_uses_campaign_ceiling_not_manual_keyword_b
     flow=await form._flow(state)
     assert flow['step']=='copy' and flow['bid_minor']==2500 and flow['reply_to'] is None
     assert 'Ответьте ставкой' not in ''.join(str(call.args[0]) for call in sent.await_args_list)
+
+
+def test_targeting_receipt_round_trip_and_rejects_unknown_fields():
+    from services.growth_apply_gateway_core import normalize_payload, stable_json
+    import json
+
+    auto = _search_keyword_rows({"Id": 56, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT"})[1]
+    targeting = {"manual_state": "ON", "audience_targets": "none_observed", "autotargeting": {
+        "id": auto["Id"], "state": "ON", "settings": auto["AutotargetingSettings"],
+        "search_bid_auto": "NO", "search_bid_minor": 2500,
+    }}
+    payload = {"targeting": targeting, "moderation_review": "bound_v1"}
+    assert json.loads(stable_json(normalize_payload(payload))) == payload
+    for altered in (
+        {**targeting, "unexpected": "private text"},
+        {**targeting, "manual_state": "UNKNOWN"},
+        {**targeting, "autotargeting": {**targeting["autotargeting"], "id": True}},
+        {**targeting, "autotargeting": {"state": "not_returned", "opaque": "not consented"}},
+    ):
+        with pytest.raises(ValueError, match="invalid_direct_targeting"):
+            normalize_payload({"targeting": altered})
