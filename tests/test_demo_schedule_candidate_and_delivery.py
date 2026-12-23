@@ -305,3 +305,196 @@ def test_invalid_demo_queue_scope_never_falls_back_to_unrestricted_claim(actor, 
         claim_due_jobs(now, demo_user_id=actor, demo_window=window)
     with db() as conn:
         assert conn.execute("SELECT locked_at FROM jobs").fetchone()[0] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_telegram_send_reuses_same_session_and_shows_actual_queue_state(monkeypatch, tmp_path):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendMessage
+    from services.demo_scheduling import describe_demo_schedule, schedule_demo
+    from services.jobs import demo_queue_counts, latest_demo_job_status
+    from services.messenger import text_ui_router
+
+    uid = 812349
+    zone = ZoneInfo("Europe/Moscow")
+    local = datetime(2026, 12, 22, 23, 55, 10, tzinfo=zone)
+    clock = local.astimezone(ZoneInfo("UTC"))
+    record_channel_identity(uid, "telegram", str(uid))
+    monkeypatch.setattr("services.demo_scheduling.get_user_timezone", lambda uid: zone.key)
+    monkeypatch.setattr(engine_module, "utc_now", lambda: clock)
+    monkeypatch.setattr(engine_module, "utc_now_iso", lambda: clock.isoformat())
+    monkeypatch.setenv("ENGINE_TICK_MIN_INTERVAL", "0")
+    result = schedule_demo(uid, kind="work", hour=23, minute=56, platform="telegram",
+                           timezone_name=zone.key, timezone=zone, now_local=local)
+    assert result.ok
+    assert "23:56" in describe_demo_schedule(uid, now_utc=clock)[0]
+    assert latest_demo_job_status(uid, now_utc=clock.isoformat()).state == "planned"
+    audio = tmp_path / "demo.mp3"
+    audio.write_bytes(b"synthetic audio")
+    monkeypatch.setattr(engine_module, "pick_demo_file", lambda kind: audio)
+
+    class Bot:
+        def __init__(self):
+            self.messages = []
+
+        async def send_message(self, user_id, text, **kwargs):
+            self.messages.append(kwargs["reply_markup"])
+            if len(self.messages) == 1:
+                raise TelegramNetworkError(method=SendMessage(chat_id=user_id, text=text), message="fixture timeout")
+
+    bot = Bot()
+    engine = engine_module.Engine()
+    start_db_writer()
+    try:
+        clock = clock.replace(second=0) + timedelta(minutes=1)
+        await engine.tick(bot)
+        retry = latest_demo_job_status(uid, now_utc=clock.isoformat())
+        assert retry.state == "retry"
+        assert retry.scheduled_at_utc != retry.next_attempt_at_utc
+        display, route = describe_demo_schedule(uid, now_utc=clock)
+        assert route == "work" and "23:56" in display and "23:57" in display
+        assert "не подтверждена" in display
+        assert demo_queue_counts(now_utc=clock.isoformat(), since_utc=local.date().isoformat())["retrying"] == 1
+        # The same account can inspect its plan from its linked native client.
+        record_channel_identity(uid, "vk", "2147483998")
+        _, replies = text_ui_router.handle_incoming_text(uid, platform="vk", external_user_id="2147483998", text="demo")
+        assert "Telegram" in replies[-1].text and "не подтверждена" in replies[-1].text
+        clock += timedelta(minutes=1)
+        await engine.tick(bot)
+        assert len(bot.messages) == 2
+        initial = bot.messages[0].inline_keyboard[0][0].callback_data
+        retried = bot.messages[1].inline_keyboard[0][0].callback_data
+        assert initial == retried
+        assert latest_demo_job_status(uid, now_utc=clock.isoformat()).state == "processed"
+        assert demo_queue_counts(now_utc=clock.isoformat(), since_utc=local.date().isoformat())["failed"] == 0
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM mood_sessions WHERE user_id=? AND source='demo'", (uid,)).fetchone()[0] == 1
+            assert conn.execute("SELECT last_error FROM jobs WHERE user_id=? AND job_type='demo_send'", (uid,)).fetchone()[0] is None
+    finally:
+        await stop_db_writer()
+
+
+def test_shared_demo_session_owner_is_atomic_and_keeps_other_route_independent():
+    from concurrent.futures import ThreadPoolExecutor
+    from services.mood import get_or_create_demo_session, mark_audio_sent
+
+    uid = 812350
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(lambda _: get_or_create_demo_session(uid, kind="work", day="2026-12-23"), range(24)))
+    assert len(set(ids)) == 1
+    other = get_or_create_demo_session(uid, kind="home", day="2026-12-23")
+    assert other != ids[0]
+    mark_audio_sent(ids[0])
+    assert get_or_create_demo_session(uid, kind="work", day="2026-12-23") != ids[0]
+
+
+@pytest.mark.asyncio
+async def test_missing_audio_is_terminal_and_visible_to_listener_and_admin(monkeypatch):
+    from services.demo_scheduling import describe_demo_schedule
+    from services.jobs import demo_queue_counts, latest_demo_job_status, replace_demo_schedule
+
+    uid = 812352
+    now = datetime.now(ZoneInfo("UTC")).replace(microsecond=0)
+    record_channel_identity(uid, "telegram", str(uid))
+    monkeypatch.setattr(engine_module, "utc_now", lambda: now)
+    monkeypatch.setattr(engine_module, "utc_now_iso", lambda: now.isoformat())
+    monkeypatch.setattr(engine_module, "pick_demo_file", lambda kind: None)
+    monkeypatch.setenv("ENGINE_TICK_MIN_INTERVAL", "0")
+    assert replace_demo_schedule(uid, now.isoformat(), {"kind": "work"})
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()).state == "due"
+    messages = []
+
+    class Bot:
+        async def send_message(self, user_id, text, **kwargs):
+            messages.append((user_id, text))
+
+    engine = engine_module.Engine()
+    start_db_writer()
+    try:
+        await engine.tick(Bot())
+        await engine.tick(Bot())
+        assert len(messages) == 1 and "аудиофайл не найден" in messages[0][1]
+    finally:
+        await stop_db_writer()
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()).state == "failed"
+    status, route = describe_demo_schedule(uid, now_utc=now)
+    assert "Не удалось выполнить" in status and route == "work"
+    counts = demo_queue_counts(now_utc=now.isoformat(), since_utc=(now-timedelta(days=1)).isoformat())
+    assert counts == {"planned": 0, "due": 0, "retrying": 0, "failed": 1, "processed": 0}
+    assert replace_demo_schedule(uid, (now+timedelta(minutes=1)).isoformat(), {"kind": "home"})
+    assert "Вечер" in describe_demo_schedule(uid, now_utc=now)[0]
+
+
+def test_demo_queue_status_tracks_lock_and_legacy_success_without_false_failure(monkeypatch):
+    from services.demo_scheduling import describe_demo_schedule
+    from services.jobs import claim_due_jobs, demo_queue_counts, latest_demo_job_status, mark_done, replace_demo_schedule
+
+    uid = 812353
+    now = datetime.now(ZoneInfo("UTC")).replace(microsecond=0)
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
+    assert describe_demo_schedule(uid, now_utc=now) == ("", None)
+    assert replace_demo_schedule(uid, now.isoformat(), {"kind": "work", "platform": "max"})
+    job = claim_due_jobs(now.isoformat())[0]
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()).state == "processing"
+    assert "Доставка ещё не подтверждена" in describe_demo_schedule(uid, now_utc=now)[0]
+    assert mark_done(job.id, job.lock_token)
+    # Older runtime kept last_error after a successful retry; exact idempotency
+    # marker proves the job completed even if that historical column is stale.
+    with db() as conn:
+        conn.execute("UPDATE jobs SET last_error=? WHERE id=?", ("historical transient error", job.id))
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()).state == "processed"
+    assert "Запрос обработан" in describe_demo_schedule(uid, now_utc=now)[0]
+    assert demo_queue_counts(now_utc=now.isoformat(), since_utc=(now-timedelta(days=1)).isoformat())["processed"] == 1
+    with db() as conn:
+        conn.execute("UPDATE jobs SET payload=? WHERE id=?", ("{}", job.id))
+    assert latest_demo_job_status(uid, now_utc=now.isoformat()) is None
+    monkeypatch.setattr("services.demo_scheduling.latest_demo_job_status", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("fixture")))
+    assert "Не удалось проверить расписание" in describe_demo_schedule(uid, now_utc=now)[0]
+
+
+@pytest.mark.asyncio
+async def test_admin_demo_report_shows_real_queue_without_claiming_listening(monkeypatch):
+    from types import SimpleNamespace
+    from handlers.admin_reports import demo_brief
+    from services.jobs import claim_due_jobs, mark_done, replace_demo_schedule
+
+    now = datetime.now(ZoneInfo("UTC")).replace(microsecond=0)
+    assert replace_demo_schedule(812360, now.isoformat(), {"kind": "work", "platform": "vk"})
+    job = claim_due_jobs(now.isoformat())[0]
+    assert mark_done(job.id, job.lock_token, last_error="fixture provider failure")
+    assert replace_demo_schedule(812361, (now+timedelta(minutes=10)).isoformat(), {"kind": "home", "platform": "max"})
+    edits = []
+
+    async def edit(cb, text, **kwargs):
+        edits.append((text, kwargs))
+
+    monkeypatch.setattr(demo_brief, "safe_edit", edit)
+    assert await demo_brief.run(SimpleNamespace(), None, SimpleNamespace(staff_kb="existing"), None)
+    text, kwargs = edits[0]
+    assert "запланированы: 1" in text and "завершено с ошибкой: 1" in text
+    assert "Обработка не означает прослушивание" in text
+    assert kwargs["reply_markup"] == "existing"
+
+
+@pytest.mark.asyncio
+async def test_already_delivered_demo_has_no_replay_offer_or_redundant_reminder(monkeypatch):
+    from services.demo_analytics import record_demo_sent
+    from services.demo_scheduling import describe_demo_schedule
+    from services.jobs import replace_demo_schedule
+
+    uid = 812364
+    now = datetime.now(ZoneInfo("UTC")).replace(microsecond=0)
+    assert replace_demo_schedule(uid, (now+timedelta(minutes=5)).isoformat(),
+                                 {"kind": "work"}, reminder_at_utc=now.isoformat())
+    record_demo_sent(uid, "work", 123, now.isoformat(), 60)
+    status, route = describe_demo_schedule(uid, now_utc=now)
+    assert "уже отправлялось" in status and route is None
+    class Bot:
+        async def send_message(self, *_args, **_kwargs):
+            raise AssertionError("already received practice cannot issue another reminder")
+    await engine_module.Engine()._demo_reminder(Bot(), uid, {"kind": "work"})
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='demo_reminder_skipped'", (uid,)).fetchone()[0] == 1
+    monkeypatch.setattr("services.demo_scheduling.demo_sent_kinds", lambda *_args: (_ for _ in ()).throw(RuntimeError("fixture")))
+    status, route = describe_demo_schedule(uid, now_utc=now)
+    assert "Не удалось подтвердить" in status and route is None

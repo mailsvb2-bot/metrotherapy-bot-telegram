@@ -3,14 +3,16 @@ name: User Scenario Matrix
 on:
   push:
     branches: [main]
+    paths: ["**"]  # Every material change; no same-tree deployment-audit work.
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A later same-tree deploy audit must not cancel the required material SHA checks.
 concurrency:
-  group: user-scenario-matrix-${{ github.ref }}
+  group: user-scenario-matrix-${{ github.ref }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'branch' }}
   cancel-in-progress: true
 
 jobs:

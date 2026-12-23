@@ -107,4 +107,5 @@ async def test_demo_send_other_schedules_only_cross_demo_delivery(
     assert jobs[0][0][0] == 7
     assert jobs[0][0][2] == {"kind": "work", "src": "cross"}
     assert events[0][0][1] == "demo_cross_requested"
-    assert "второй ресурсный" in callback.message.answers[-1][0]
+    assert "Отправка запланирована на сейчас" in callback.message.answers[-1][0]
+    assert ("второй ресурсный" in callback.message.answers[-1][0]) is bypass

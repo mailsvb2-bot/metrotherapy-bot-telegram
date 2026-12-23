@@ -480,3 +480,14 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
     signature = hmac.new(b"local-test-secret", payload.encode(), hashlib.sha256).hexdigest()
     assert f"X-Hub-Signature-256: sha256={signature}" in args
     assert _git(repo, "rev-parse", "HEAD") == audit
+
+
+def test_main_material_ci_runs_cannot_be_cancelled_by_an_unrelated_audit_sha():
+    import yaml
+    suffix = "-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'branch' }}"
+    for name in ("ci.yml", "critical-static.yml", "release-gate.yml", "user-scenario-matrix.yml"):
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+        # Preserve PR coalescing; on main each exact push gets independent
+        # validation even if a subsequent audit commit has identical files.
+        assert workflow["concurrency"]["group"].endswith(suffix), name
+        assert workflow["concurrency"]["cancel-in-progress"] is True, name

@@ -35,7 +35,7 @@ from services.mood_text_flow import (
 )
 from services.mood import create_session
 from services.pending import set_pending, peek_pending, pop_pending
-from services.demo_scheduling import handle_native_demo_schedule_input
+from services.demo_scheduling import describe_demo_schedule, handle_native_demo_schedule_input
 from services.bonuses import compute_bonus_stats, paid_referrals_count, gift_grants_count, gift_days_granted
 from services.state_ratings import add_rating
 from datetime import datetime, timezone, timedelta
@@ -288,8 +288,8 @@ def _help_text() -> str:
     )
 
 
-def _demo_text() -> str:
-    return (
+def _demo_text(user_id: int | None = None) -> str:
+    text = (
         "🌿 Бесплатная практика\n\n"
         "Выберите короткий маршрут.\n\n"
         "1️⃣ Утро / дорога — мягко включиться в день.\n"
@@ -297,6 +297,12 @@ def _demo_text() -> str:
         "Нажмите нужную кнопку ниже: начать сейчас или запланировать отправку.\n\n"
         "После аудио нажмите «✅ Прослушал», затем выберите оценку состояния ПОСЛЕ от −10 до +10."
     )
+
+    if user_id is not None:
+        schedule, _ = describe_demo_schedule(user_id)
+        if schedule:
+            text += "\n\n" + schedule
+    return text
 
 
 def _full_route_text(user_id: int) -> str:
@@ -943,7 +949,7 @@ def handle_incoming_text(
             meta={"vk_keyboard": "platform_select"},
         )]
     if action == "demo":
-        return canonical_user_id, [MessengerReply(text=_demo_text(), meta={"vk_keyboard": "demo_kind"})]
+        return canonical_user_id, [MessengerReply(text=_demo_text(canonical_user_id), meta={"vk_keyboard": "demo_kind"})]
     if action in {"demo_work", "demo_home"}:
         kind = "work" if action == "demo_work" else "home"
         return canonical_user_id, [_start_vk_pre_audio_session(canonical_user_id, kind=kind)]

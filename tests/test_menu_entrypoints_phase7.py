@@ -421,3 +421,32 @@ async def test_main_menu_builds_staff_keyboard_off_event_loop(monkeypatch: pytes
     assert message.answers[0][1]["reply_markup"] == ("kb", 7)
     assert "_main_menu_keyboard" in calls
     assert calls.index("_main_menu_keyboard") < calls.index("_log_funnel_safe")
+
+
+@pytest.mark.asyncio
+async def test_demo_menu_shows_selected_messenger_and_resume_only_for_its_account(monkeypatch):
+    from datetime import timedelta
+    from core.time_utils import utc_now
+    from services.jobs import replace_demo_schedule
+
+    install_types(monkeypatch)
+    uid = 812357
+    scheduled = utc_now().replace(microsecond=0) + timedelta(minutes=10)
+    assert replace_demo_schedule(uid, scheduled.isoformat(), {"kind": "home", "platform": "max"})
+    monkeypatch.setattr(menu, "_log_funnel_safe", lambda *_args: None)
+    monkeypatch.setattr(menu, "set_funnel_stage", lambda *_args: None)
+    monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
+    edits = []
+
+    async def edit(message, text, **kwargs):
+        edits.append((text, kwargs["reply_markup"]))
+
+    monkeypatch.setattr(menu, "safe_edit", edit)
+    await menu.cb_demo_menu(FakeCallback(uid, message=FakeMessage(uid), data="demo"))
+    text, keyboard = edits[-1]
+    assert "MAX" in text and "Шкала состояния запланирована" in text
+    assert any(btn.callback_data == "demo:other:home" for row in keyboard.inline_keyboard for btn in row)
+    await menu.cb_demo_menu(FakeCallback(uid+1, message=FakeMessage(uid+1), data="demo"))
+    text, keyboard = edits[-1]
+    assert "MAX" not in text
+    assert all(not str(btn.callback_data).startswith("demo:other:") for row in keyboard.inline_keyboard for btn in row)

@@ -5,6 +5,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
 from config.settings import settings
+from core.time_utils import utc_now_iso
+from services.jobs import demo_queue_counts
 from handlers.admin_inline_common import AdminCtx, fmt_sec, fmt_ts, safe_edit
 
 from services.demo_analytics import demo_summary, today_range_utc, demo_summary_for_range
@@ -26,12 +28,13 @@ def _fmt_delta(value) -> str:
 
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     start_utc, end_utc = today_range_utc(settings.TIMEZONE)
-    s, t, d, outcome, conv = await asyncio.gather(
+    s, t, d, outcome, conv, queue = await asyncio.gather(
         asyncio.to_thread(demo_summary),
         asyncio.to_thread(demo_summary_for_range, start_utc, end_utc),
         asyncio.to_thread(demo_listen_distribution),
         asyncio.to_thread(trial_outcome_summary),
         asyncio.to_thread(trial_conversion_summary),
+        asyncio.to_thread(demo_queue_counts, now_utc=utc_now_iso(), since_utc=start_utc),
     )
 
     by_kind = outcome.get("by_kind") or {}
@@ -45,6 +48,11 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         f"— отправлено work/home: {t['sent_work']} / {t['sent_home']}\n"
         f"— отметили прослушивание work/home: {t['ack_work']} / {t['ack_home']}\n"
         f"— суммарная длительность (по метаданным): {fmt_sec(t['duration_sum_sec'])}\n\n"
+        "Очередь демо (Telegram, VK, MAX):\n"
+        f"— запланированы: {queue['planned']}; срок наступил: {queue['due']}\n"
+        f"— ожидают повторной попытки: {queue['retrying']}\n"
+        f"— обработано сегодня: {queue['processed']}; завершено с ошибкой: {queue['failed']}\n"
+        "Обработка не означает прослушивание.\n\n"
         "За всё время:\n"
         f"— отправлено work/home: {s['sent_work']} / {s['sent_home']}\n"
         f"— отметили прослушивание work/home: {s['ack_work']} / {s['ack_home']}\n"

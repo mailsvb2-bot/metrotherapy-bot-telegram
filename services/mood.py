@@ -21,6 +21,7 @@ from typing import Any
 
 from core.time_utils import utcnow_iso
 from services.db import db
+from services.db.runtime import CONFIG
 
 
 def _write_changed_count(conn, cursor=None, *, table: str = "", id_column: str = "id", row_id=None) -> int:
@@ -74,23 +75,67 @@ def create_session(
     """Создаёт сессию оценки и возвращает её id."""
 
     with db() as conn:
-        conn.execute(
-            """
-            INSERT INTO mood_sessions(user_id, kind, source, day, slot, scheduled_at, anchor_id, created_at_utc)
-            VALUES(?,?,?,?,?,?,?,?)
-            """,
-            (
-                int(user_id),
-                (kind or "").strip() or "work",
-                (source or "").strip() or "auto",
-                str(day),
-                (slot or "").strip() or None,
-                (scheduled_at or "").strip() or None,
-                int(anchor_id) if anchor_id is not None else None,
-                utcnow_iso(),
-            ),
-        )
-        return int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+        return _insert_session(conn, user_id, kind=kind, source=source, day=day,
+                               slot=slot, scheduled_at=scheduled_at, anchor_id=anchor_id)
+
+
+def _insert_session(conn, user_id: int, *, kind: str, source: str, day: str,
+                    slot: str | None, scheduled_at: str | None, anchor_id: int | None) -> int:
+    conn.execute(
+        """
+        INSERT INTO mood_sessions(user_id, kind, source, day, slot, scheduled_at, anchor_id, created_at_utc)
+        VALUES(?,?,?,?,?,?,?,?)
+        """,
+        (
+            int(user_id),
+            (kind or "").strip() or "work",
+            (source or "").strip() or "auto",
+            str(day),
+            (slot or "").strip() or None,
+            (scheduled_at or "").strip() or None,
+            int(anchor_id) if anchor_id is not None else None,
+            utcnow_iso(),
+        ),
+    )
+    return int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+
+
+def get_or_create_demo_session(user_id: int, *, kind: str, day: str) -> int:
+    """One recent unsent PRE session for a free route on the canonical account.
+
+    Scheduled delivery, retry and an explicit native start share this owner.
+    The read and insertion are fenced across concurrent requests, not just
+    inside one messenger process.
+    """
+    if kind not in {"work", "home"}:
+        raise ValueError("invalid demo kind")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cutoff = (now - timedelta(hours=_pending_paid_context_max_age_hours())).isoformat()
+    with db() as conn:
+        if CONFIG.uses_postgres:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)", (f"demo_pre:{int(user_id)}:{kind}",))
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT id FROM mood_sessions
+               WHERE user_id=? AND kind=? AND source='demo'
+                 AND COALESCE(audio_sent,0)=0 AND post_score IS NULL
+                 AND COALESCE(updated_at_utc,created_at_utc,'') >= ?
+               ORDER BY id DESC LIMIT 1""",
+            (int(user_id), kind, cutoff),
+        ).fetchone()
+        if row is not None:
+            session_id = int(row["id"])
+            cursor = conn.execute(
+                """UPDATE mood_sessions SET updated_at_utc=?
+                   WHERE id=? AND user_id=? AND source='demo'
+                     AND COALESCE(audio_sent,0)=0 AND post_score IS NULL""",
+                (now.isoformat(), session_id, int(user_id)),
+            )
+            if cursor.rowcount == 1:
+                return session_id
+        return _insert_session(conn, user_id, kind=kind, source="demo", day=day,
+                               slot="demo", scheduled_at=None, anchor_id=None)
 
 
 def set_pre(session_id: int, score: int) -> bool:

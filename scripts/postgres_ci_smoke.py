@@ -490,6 +490,39 @@ def _exercise_atomic_demo_schedule() -> None:
             conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type IN ('demo_send','demo_reminder')", (uid,))
 
 
+def _exercise_shared_demo_session_and_status() -> None:
+    from services.jobs import claim_due_jobs, latest_demo_job_status, mark_done, replace_demo_schedule, reschedule
+    from services.mood import get_or_create_demo_session, mark_audio_sent
+
+    uid = 9_200_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    due, retry = "2099-12-24T11:00:00+00:00", "2099-12-24T11:01:00+00:00"
+    try:
+        # Distinct connections against actual PostgreSQL; no bot transport.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(lambda _: get_or_create_demo_session(uid, kind="work", day="2099-12-24"), range(24)))
+        assert len(set(ids)) == 1, "concurrent native/Telegram PRE must reuse one canonical session"
+        assert get_or_create_demo_session(uid, kind="home", day="2099-12-24") != ids[0]
+        mark_audio_sent(ids[0])
+        assert get_or_create_demo_session(uid, kind="work", day="2099-12-24") != ids[0]
+        assert replace_demo_schedule(uid, due, {"kind": "work", "platform": "max"})
+        status = latest_demo_job_status(uid, now_utc="2099-12-24T10:59:00+00:00")
+        assert status and status.state == "planned" and status.platform == "max"
+        jobs = claim_due_jobs(due, demo_user_id=uid, demo_window=(due, "2099-12-24T11:02:00+00:00"))
+        assert len(jobs) == 1
+        assert reschedule(jobs[0], retry, last_error="fixture timeout")
+        status = latest_demo_job_status(uid, now_utc=due)
+        assert status and status.state == "retry" and status.scheduled_at_utc == due and status.next_attempt_at_utc == retry
+        jobs = claim_due_jobs(retry, demo_user_id=uid, demo_window=(due, "2099-12-24T11:02:00+00:00"))
+        assert len(jobs) == 1 and mark_done(jobs[0].id, jobs[0].lock_token)
+        status = latest_demo_job_status(uid, now_utc=retry)
+        assert status and status.state == "processed"
+    finally:
+        with db() as conn:
+            conn.execute("DELETE FROM jobs WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM idempotency WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM mood_sessions WHERE user_id=?", (uid,))
+
+
 def _exercise_candidate_demo_claim_scope() -> None:
     from services.jobs import add_job, claim_due_jobs
 
@@ -545,6 +578,7 @@ def main() -> int:
     _exercise_concurrent_distinct_wallet_credits()
     _exercise_payment_retry_claim_concurrency()
     _exercise_atomic_demo_schedule()
+    _exercise_shared_demo_session_and_status()
     _exercise_candidate_demo_claim_scope()
     _exercise_concurrent_media_cache_rejection()
     print("POSTGRES_CI_SMOKE_OK")

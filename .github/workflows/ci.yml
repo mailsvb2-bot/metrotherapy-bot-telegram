@@ -2,11 +2,13 @@ name: CI
 
 on:
   push:
+    paths: ["**"]  # Every material change; no same-tree deployment-audit work.
   pull_request:
   workflow_dispatch:
 
+# A later same-tree deploy audit must not cancel the required material SHA checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'branch' }}
   cancel-in-progress: true
 
 permissions:

@@ -214,7 +214,7 @@ def test_handle_menu_bridge_and_simple_routes(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(ui, "_menu_text", lambda _uid: "MENU")
     monkeypatch.setattr(ui, "_help_text", lambda: "HELP")
     monkeypatch.setattr(ui, "_settings_text", lambda _uid: "SETTINGS")
-    monkeypatch.setattr(ui, "_demo_text", lambda: "DEMO")
+    monkeypatch.setattr(ui, "_demo_text", lambda *_args: "DEMO")
     monkeypatch.setattr(ui, "_share_text", lambda _uid: "SHARE")
     monkeypatch.setattr(ui, "_switch_text", lambda _uid: "SWITCH")
     monkeypatch.setattr(ui, "_repeat_last_vk_audio", lambda _uid: ui.MessengerReply(text="REPEAT"))

@@ -39,7 +39,7 @@ from services.engine_state import acquire_lock, release_lock
 from services.idempotency_keys import for_session, for_job_run_at
 
 # ЭТАП 2: самооценка до/после + графики
-from services.mood import create_session
+from services.mood import get_or_create_demo_session
 from keyboards.inline import kb_mood_scale
 
 # Funnel 2.0 (сценарии)
@@ -95,14 +95,7 @@ def _demo_send_state_sync(user_id: int) -> tuple[set[str], bool]:
 
 def _create_demo_session_sync(user_id: int, *, kind: str, day: str) -> int:
     return int(
-        create_session(
-            int(user_id),
-            kind=("work" if kind == "work" else "home"),
-            source="demo",
-            day=day,
-            slot="demo",
-            anchor_id=None,
-        )
+        get_or_create_demo_session(int(user_id), kind=("work" if kind == "work" else "home"), day=day)
     )
 
 
@@ -430,9 +423,13 @@ class Engine:
 
     async def _demo_reminder(self, bot: Bot, user_id: int, payload: dict):
         kind = _funnel_kind(payload.get("kind"), default="work")
+        sent, admin_demo_bypass = await asyncio.to_thread(_demo_send_state_sync, int(user_id))
+        if not admin_demo_bypass and kind in sent:
+            await asyncio.to_thread(log_event, user_id, "demo_reminder_skipped", {"kind": kind, "reason": "already_sent"})
+            return
         text = (
             "🕊 Напоминание\n\n"
-            "Совсем скоро я пришлю Вам ресурсный демо-транс. "
+            "Совсем скоро я пришлю шкалу состояния, после оценки — ресурсный демо-транс. "
             "Выберите спокойное место и, по возможности, наденьте наушники — так эффект ощущается глубже.\n\n"
             "Не включайте практику за рулём или при управлении механизмами. "
             "Дождитесь безопасной остановки или слушайте как пассажир."
@@ -474,7 +471,10 @@ class Engine:
                 bot, user_id, payload,
                 "⚠️ Демо временно недоступно: аудиофайл не найден. Пожалуйста, сообщите администратору."
             )
-            return
+            # The user received an actionable explanation, not a successful
+            # practice prompt. Mark the canonical job terminal failure without
+            # retrying the same missing local file/message.
+            raise ValueError("demo_audio_unavailable")
         if payload.get("platform") in {"vk", "max"}:
             # Immediate and scheduled native demos go through exactly the same
             # reusable pre-score session and reply path. On a network retry a
@@ -492,8 +492,10 @@ class Engine:
         if payload.get("platform", "telegram") != "telegram":
             raise ValueError("invalid demo job messenger")
         # --- ЭТАП 2: мини-опрос до/после демо ---
-        # Для демо используем локальный день проекта; ошибки тут не ожидаются.
-        day = today_tz().isoformat()
+        # The local day belongs to the selected listener, not the server.
+        from services.demo_scheduling import resolve_demo_timezone
+        timezone_name, _ = await asyncio.to_thread(resolve_demo_timezone, int(user_id))
+        day = today_tz(timezone_name).isoformat()
         sid = await asyncio.to_thread(_create_demo_session_sync, int(user_id), kind=kind, day=day)
         await bot.send_message(
             user_id,
