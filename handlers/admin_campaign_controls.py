@@ -58,6 +58,8 @@ def _preview(flow: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     else:
         effect = (f"{_rubles(c['weekly_budget_minor'])} → {_rubles(flow['desired'])} в неделю.\n"
                   "Кампания останется остановленной. Кнопка только создаёт заявку на изменение.")
+    if c.get("placement") == "network":
+        label += f"\nРСЯ, только сети · максимум за клик {_rubles(c['bid_ceiling_minor'])}"
     return f"{label}\n{effect}", _keyboard([[
         _button(mode, "Подать заявку", f"send:{token}"), _button(mode, "Отмена", f"cancel:{token}"),
     ]])
