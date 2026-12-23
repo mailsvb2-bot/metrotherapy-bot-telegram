@@ -685,6 +685,41 @@ def _exercise_concurrent_catalog_edit() -> None:
     print("POSTGRES_CI_CATALOG_COMPARE_AND_SET_OK")
 
 
+def _exercise_direct_campaign_measurement() -> None:
+    from unittest.mock import patch
+    from services.admin_ad_links import direct_campaign_link
+    from services.growth_autopilot import _verified_acquisition_snapshot
+    from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+
+    account = f"ci-{uuid.uuid4().hex}"
+    campaign_id = 765
+    ready = Barrier(2)
+
+    def bind(_):
+        ready.wait(timeout=10)
+        return direct_campaign_link(account, campaign_id, create=True)
+
+    with patch.dict(os.environ, {"GROWTH_CLICK_BASE_URL": "https://metrotherapy.ru"}):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            links = list(pool.map(bind, range(2)))
+        link, duplicate = links
+        if not link or link != duplicate:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED duplicate Direct campaign binding")
+        foreign = direct_campaign_link(account+"-other", campaign_id, create=True)
+        if not foreign or foreign["payload"] == link["payload"]:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign Direct campaign binding")
+        ticket = issue_measurement_ticket(link["payload"], platform="vk")
+        user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+        if not ticket or not redeem_measurement_ticket(user_id, platform="vk", token=ticket):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED consented Direct entry")
+        if not issue_measurement_ticket(foreign["payload"], platform="vk"):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign receipt fixture")
+        cohort = _verified_acquisition_snapshot("all", link=link)
+        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["paid"]) != (1, 1, 0):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED exact Direct receipt cohort")
+    print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -700,6 +735,7 @@ def main() -> int:
     _exercise_concurrent_media_cache_rejection()
     _exercise_yookassa_checkout_quote()
     _exercise_concurrent_catalog_edit()
+    _exercise_direct_campaign_measurement()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

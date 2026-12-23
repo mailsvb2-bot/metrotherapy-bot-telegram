@@ -108,7 +108,7 @@ build_clean_recovery_release() {
   if ! "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$RELEASE_BUILD_TIMEOUT_SECONDS" \
     env SOURCE_DIR="$SOURCE_DIR" RUNTIME_ROOT="$RUNTIME_ROOT" RELEASES_DIR="$generation_dir" \
       SYSTEM_PYTHON="$SYSTEM_PYTHON" SHARED_AUDIO_DIR="${SHARED_AUDIO_DIR:-$SOURCE_DIR/audio}" \
-      bash "$RELEASE_BUILDER" "$sha"; then
+      bash "$RELEASE_BUILDER" "$sha" --historical-recovery; then
     rm -rf --one-file-system "$generation_dir"
     echo "CURRENT_RELEASE_RECOVERY_FAILED clean rollback build failed: $sha" >&2
     return 1

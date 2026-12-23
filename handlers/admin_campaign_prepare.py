@@ -113,7 +113,10 @@ async def _show_review(
         f"Регион: {flow['region_label']}",
         f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Ключевая фраза: {shown['keyword']}", f"Заголовок: {shown['ad_title']}", f"Текст: {shown['ad_text']}",
-        f"Ссылка: {candidate['landing_url']}", "Заявка не отправляет объявление на модерацию.",
+        f"Ссылка: {candidate['landing_url']}",
+        *(["Посадочная страница предлагает добровольный учёт перехода. Данные не отправляются в рекламный кабинет."]
+          if "/pay/r/ad_" in candidate["landing_url"] else []),
+        "Заявка не отправляет объявление на модерацию.",
     )), parse_mode=None, reply_markup=_markup([
         [_button("Подать заявку", f"send:{revision}:{token}")],
         *([[_button("Добавить цену пакета", f"price:{revision}:{token}")]]

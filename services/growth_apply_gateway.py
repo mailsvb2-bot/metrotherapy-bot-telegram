@@ -698,6 +698,8 @@ def _check_ad_price_copy(prepared: dict[str, Any], snapshot: dict[str, Any]) -> 
     _check_prepared_copy_price(prepared)
     if any(prepared.get(key) != snapshot.get(key) for key in ("ad_title", "ad_text")):
         raise CampaignBlocked("Текст с ценой изменён вне заявки. Подготовьте новый черновик.")
+    if "landing_url" in prepared and prepared["landing_url"] != snapshot.get("landing_url"):
+        raise CampaignBlocked("Посадочная ссылка объявления изменилась вне заявки.")
 
 
 def _check_moderation_prices(account: str, campaign_id: int, ad_id: int, snapshot: dict[str, Any]) -> None:
@@ -1045,8 +1047,6 @@ def create_campaign_change(
             payload.update({f"brief_{key}": idea[key] for key in _DRAFT_BRIEF_FIELDS})
         campaign_id = 0
     elif action == "ad_draft_prepare":
-        from services.growth_yandex_campaigns import direct_landing_url
-
         cap = bounded_int(weekly_budget_minor)
         details = preview_ad_draft_copy(**ad_draft) if ad_draft else None
         if reviewed_copy is not None and details != reviewed_copy:
@@ -1058,7 +1058,7 @@ def create_campaign_change(
             or adapter.preparation_candidate(campaign_id) != reviewed_preparation
         ):
             raise CampaignBlocked("Черновик, бюджет или страница изменились. Подготовьте заявку заново.")
-        payload.update(details, landing_url=direct_landing_url(), weekly_budget_minor=cap)
+        payload.update(details, landing_url=adapter.preparation_landing(campaign_id, create=True), weekly_budget_minor=cap)
     elif action == "creative_upload_video":
         from services.metrotherapy_visual_creatives import read_metrotherapy_ad_video
 
@@ -1216,9 +1216,7 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
             _check_moderation_prices(adapter.account, campaign_id, bounded_int(payload.get("ad_id")), payload)
         if action == "ad_draft_prepare":
             _check_prepared_copy_price(payload)
-            from services.growth_yandex_campaigns import direct_landing_url
-
-            if payload.get("landing_url") != direct_landing_url():
+            if payload.get("landing_url") != adapter.preparation_landing(campaign_id):
                 raise CampaignBlocked("Страница объявления изменилась после согласования.")
     return adapter, campaign_id, payload
 

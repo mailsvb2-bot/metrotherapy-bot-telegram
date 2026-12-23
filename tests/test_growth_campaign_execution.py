@@ -240,6 +240,50 @@ def test_provider_report_returns_real_contract_numbers_not_attribution_estimate(
     assert calls == ["get", "reports"]
 
 
+def test_direct_report_separates_provider_cost_from_exact_consented_link(test_provider, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services import growth_autopilot as metrics
+    from services.admin_ad_links import direct_campaign_link
+    from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    link = direct_campaign_link("test-agency", 765, create=True)
+    foreign = direct_campaign_link("other-cabinet", 765, create=True)
+    assert link and foreign
+    for target, uid in [(link, 99870001), (foreign, 99870002)]:
+        token = issue_measurement_ticket(target["payload"], platform="vk")
+        assert redeem_measurement_ticket(uid, platform="vk", token=token)
+    monkeypatch.setattr(metrics, "_utc_now", lambda: datetime.now(timezone.utc)+timedelta(days=2))
+    original = direct.requests.post
+    href = link["tracking_url"]
+    requests_seen = []
+
+    def provider(url, **kwargs):
+        if url.endswith("/reports"):
+            return SimpleNamespace(status_code=200,
+                content=b"CampaignId\tImpressions\tClicks\tCost\n765\t42\t3\t12.34\n")
+        if url.endswith("/ads"):
+            assert kwargs["json"]["method"] == "get"
+            requests_seen.append("read_ad")
+            return SimpleNamespace(status_code=200, json=lambda: {"result":{"Ads":[{
+                "Id": 20, "CampaignId": 765, "Type": "RESPONSIVE_AD", "ResponsiveAd": {"Href": href}
+            }]}})
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    report = metrics.build_provider_campaign_report(staff_id=1,campaign_id=765)
+    assert "12.34 ₽" in report and "Клики: 3" in report
+    assert "Выбрали канал: 1; вошли в бот: 1" in report
+    assert "не все клики Директа" in report and "данные не передаются Директу" in report
+    assert link["payload"] not in report and foreign["payload"] not in report
+    href = foreign["tracking_url"]
+    stale = metrics.build_provider_campaign_report(staff_id=1,campaign_id=765)
+    assert "Учёт переходов по ссылке этой кампании не подтверждён" in stale
+    assert "Выбрали канал:" not in stale
+    assert requests_seen == ["read_ad", "read_ad"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("days,begin,empty", [("1", "2026-12-19", False), ("30", "2026-11-20", True)])
 async def test_ad_results_command_uses_closed_moscow_dates_and_distinguishes_empty_reports(
@@ -662,13 +706,14 @@ def test_creative_image_content_cannot_change_after_approval(test_provider, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["ordinary", "lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "lost_reply_price", "price_resume_current", "price_resume_changed", "price_resume_edited", "price_review"])
+@pytest.mark.parametrize("case", ["ordinary", "ordinary_measured", "lost_reply", "measured_lost_reply", "lost_readback", "wrong_ad_id", "missing_ad", "duplicate_ad", "wrong_account", "edited_copy", "foreign_keyword", "edited_budget", "revoked", "price_before_prepare", "price_before_moderation", "price_before_moderation_measured", "lost_reply_price", "price_resume_current", "price_resume_current_measured", "price_resume_changed", "price_resume_edited", "price_review"])
 async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provider, monkeypatch, case):
     from handlers import admin_inline
 
     from services.practice_package_prices import change_price, current_price
 
-    lose_ad_reply = case != "ordinary" and not case.startswith("price_")
+    lose_ad_reply = case not in {"ordinary", "ordinary_measured"} and not case.startswith("price_")
+    measured = case in {"ordinary_measured", "measured_lost_reply", "price_before_moderation_measured", "price_resume_current_measured"}
     before = current_price("practice_start_7")
     text = "Аудио для спокойного вечера"
     source = text
@@ -679,6 +724,9 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     state.update(State="OFF", Status="DRAFT")
     monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", "true")
     monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    if measured:
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "true")
+        monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
     stages = {"AdGroups": [], "Keywords": [], "Ads": []}
     http = direct.requests.post
 
@@ -707,9 +755,13 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
                 assert item == {"AdGroupId": 18, "Keyword": "аудио для отдыха", "Bid": 25_000_000}
                 row = {**item, "Id": 19, "Status": "DRAFT", "CampaignId": 765}
             else:
+                from services.admin_ad_links import direct_campaign_link
+                link = direct_campaign_link("test-agency", 765) if measured else None
+                assert not measured or link
+                landing = link["tracking_url"] if link else "https://metrotherapy.ru/listen"
                 assert item == {"AdGroupId": 18, "ResponsiveAd": {
                     "Titles": ["Метротерапия"], "Texts": [text],
-                    "Href": "https://metrotherapy.ru/listen",
+                    "Href": landing,
                 }}
                 row = {"Id": 20, "CampaignId": 765, "AdGroupId": 18, "Type": "RESPONSIVE_AD",
                        "State": "OFF", "Status": "DRAFT", "ResponsiveAd": {
@@ -785,7 +837,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         await admin_inline.admin_gate(cb, AsyncMock())
         with gateway.db() as conn:
             saved = conn.execute("SELECT status FROM growth_apply_executions WHERE request_id=?", (latest["id"],)).fetchone()
-        if case in {"lost_reply", "lost_readback", "lost_reply_price"}:
+        if case in {"lost_reply", "measured_lost_reply", "lost_readback", "lost_reply_price"}:
             assert saved["status"] == "verified"
             assert "выключенный черновик объявления #20" in edit.await_args.args[1]
             assert "Повторное действие не отправлялось" in edit.await_args.args[1]
@@ -808,6 +860,28 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
     assert [entry for entry in calls if isinstance(entry, tuple) and entry[1] == "add"] == [
         ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
     assert state["State"] == "OFF" and all(ad["Status"] == "DRAFT" for ad in stages["Ads"])
+    if measured:
+        from services.admin_ad_links import direct_campaign_link
+        adapter = direct.YandexCampaigns.from_env()
+        link = direct_campaign_link("test-agency", 765)
+        assert adapter.observed_measurement_link(765) == link
+        assert adapter.moderation_snapshot(765, 20, 50000)["landing_url"] == link["tracking_url"]
+        # Switching off future tracked preparation preserves old exact links.
+        monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_MEASUREMENT_ENABLED", "false")
+        assert adapter.moderation_snapshot(765, 20, 50000)["landing_url"] == link["tracking_url"]
+        foreign = direct_campaign_link("other-cabinet", 765, create=True)
+        stages["Ads"][0]["ResponsiveAd"]["Href"] = foreign["tracking_url"]
+        assert adapter.observed_measurement_link(765) is None
+        with pytest.raises(direct.CampaignBlocked, match="Страница объявления"):
+            adapter.moderation_snapshot(765, 20, 50000)
+        # A foreign provider scope cannot be smuggled in as a generic URL.
+        with monkeypatch.context() as patch:
+            patch.setenv("GROWTH_YANDEX_LANDING_URL", foreign["tracking_url"])
+            with pytest.raises(direct.CampaignBlocked, match="ручная ссылка"):
+                direct.direct_landing_url()
+        assert [x for x in calls if isinstance(x, tuple) and x[1] == "add"] == [
+            ("AdGroups", "add"), ("Keywords", "add"), ("Ads", "add")]
+        stages["Ads"][0]["ResponsiveAd"]["Href"] = link["tracking_url"]
 
 
     if case == "price_review":
@@ -890,7 +964,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         assert "Актуальность рекламы не подтверждена" in edit.await_args.args[1]
         assert len(calls) == start, "no provider traffic, including after repricing"
 
-    if case == "price_before_moderation":
+    if case in {"price_before_moderation", "price_before_moderation_measured"}:
         monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
         snapshot = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
         assert snapshot["snapshot"]["ad_text"] == text
@@ -928,7 +1002,7 @@ async def test_operator_prepares_group_keyword_and_ad_without_launch(test_provid
         elif case == "price_resume_edited":
             ad["ResponsiveAd"]["Texts"] = [{"Text": "Старая цена вручную"}]
         result = gateway.execute_campaign_change(request_id=resume["id"], actor=1)
-        if case == "price_resume_current":
+        if case in {"price_resume_current", "price_resume_current_measured"}:
             assert result["status"] == "verified" and calls.count("resume") == 1
         else:
             assert result["status"] == "blocked" and "resume" not in calls
@@ -3539,7 +3613,7 @@ def test_original_video_upload_source_checks_staff_scope_and_cleans_temp_file(ca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start", "registry_initial_error", "registry_repeat_error"])
+@pytest.mark.parametrize("kind", ["exact", "bound_exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start", "registry_initial_error", "registry_repeat_error"])
 async def test_direct_review_joins_current_registered_link_to_exact_consent_cohorts(test_provider, monkeypatch, kind):
     import json
     from datetime import UTC, datetime
@@ -3556,10 +3630,17 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
     source_post = direct.requests.post
     monkeypatch.setattr(service, "_utc_now", lambda: datetime(2026, 12, 19, 21, 15, tzinfo=UTC))
     monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
-    link = create_ad_link("yandex_direct", campaign="same", creative="same")
-    foreign = create_ad_link("yandex_direct", campaign="same", creative="same")
+    if kind == "bound_exact":
+        from services.admin_ad_links import direct_campaign_link
+        monkeypatch.setattr("services.admin_ad_links._utc_now", lambda: datetime(2026, 12, 1, tzinfo=UTC))
+        link = direct_campaign_link("test-agency", 765, create=True)
+        foreign = create_ad_link("yandex_direct", campaign=link["campaign"], creative=link["creative"])
+        monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    else:
+        link = create_ad_link("yandex_direct", campaign="same", creative="same")
+        foreign = create_ad_link("yandex_direct", campaign="same", creative="same")
+        monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", link["tracking_url"] if kind != "unregistered" else "https://metrotherapy.ru/pay/r/ad_999999999")
     landing = link["tracking_url"]
-    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", landing if kind != "unregistered" else "https://metrotherapy.ru/pay/r/ad_999999999")
     with db() as conn:
         apply(conn)
 
@@ -3640,7 +3721,7 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
                          message=SimpleNamespace(chat=SimpleNamespace(type="private")))
     await growth_autopilot.run(cb, None, ctx, None)
     text = edit.await_args.args[1]
-    if kind == "exact":
+    if kind in {"exact", "bound_exact"}:
         assert "Ранее: выбор мессенджера 1, вход 1, демо 0, тарифы 0, переходы с оплатой 0" in text
         assert "Сейчас: выбор мессенджера 2, вход 2, демо 0, тарифы 0, переходы с оплатой 1" in text
         assert "CAC и ROMI не рассчитаны" in text and ad_reads == 2

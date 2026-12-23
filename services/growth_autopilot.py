@@ -191,12 +191,17 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
     """
     from services.growth_conversion_event_bridge_core import parse_event_meta
 
-    params = ("growth-measurement:%", start or "", end or "", end or "")
+    # Match the complete JSON string value before the bounded scan, not a
+    # substring of another ad id. The canonical reducer verifies the actual
+    # payload, source, campaign and creative. JSON formatting is immaterial.
+    quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
+    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
            WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
              AND e.correlation_id LIKE ? AND e.created_at>=? AND (?='' OR e.created_at<?)
+             AND (?='' OR e.meta LIKE ? ESCAPE '!')
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
@@ -224,20 +229,29 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                     continue
                 if meta.get("payload") != tracking_payload:
                     continue
-                if not attribution or any(meta.get(key) != attribution.get(key) for key in ("source", "campaign", "creative")):
-                    complete = False
-                    continue
                 exact.append(row)
             selected = exact
-        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now())
+            if not attribution:
+                complete = False
+            link = {**(attribution or {}), "payload": tracking_payload}
+            if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
+                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+        else:
+            link = None
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
 
 
 
-def _verified_acquisition_snapshot(period: str) -> dict[str, Any]:
-    return _verified_acquisition_window(start=_period_start(period))
+def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _verified_acquisition_window(
+        start=start_utc.isoformat() if start_utc else _period_start(period),
+        end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
+        attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
+    )
 
 
 def _demo_counts(period: str) -> dict[str, int]:
@@ -470,6 +484,42 @@ def _check_report_scope(staff_id: int, owner: bool, cabinet: Any) -> None:
         raise CampaignBlocked("Кабинет изменился во время проверки. Откройте отчёт заново.")
 
 
+def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any) -> list[str]:
+    """First-party opt-in receipts only; current ad binding is confirmed by provider readback."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    try:
+        link = cabinet.observed_measurement_link(campaign_id)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        link = None
+    if not link:
+        return ["Учёт переходов по ссылке этой кампании не подтверждён."]
+    zone = ZoneInfo("Europe/Moscow")
+    start = datetime.combine(since, datetime.min.time(), zone).astimezone(timezone.utc)
+    end = datetime.combine(until + timedelta(days=1), datetime.min.time(), zone).astimezone(timezone.utc)
+    try:
+        created = datetime.fromisoformat(link["created_at"])
+        if created.tzinfo is None:
+            raise ValueError
+        start = max(start, created)
+    except (TypeError, ValueError):
+        return ["Дата привязки ссылки не подтверждена; учёт не сопоставим с периодом."]
+    if start >= end:
+        return ["Ссылка этой кампании создана после выбранного периода."]
+    cohort = _verified_acquisition_snapshot("all", start_utc=start, end_utc=end, link=link)
+    if not cohort["complete"]:
+        return ["Учёт переходов по ссылке: доказательства неполны; не использовать для оптимизации."]
+    return [
+        f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",
+        f"Выбрали канал: {cohort['choices']}; вошли в бот: {cohort['starts']}; "
+        f"открыли тариф: {cohort['tariff_open']}; оплатили: {cohort['paid']}.",
+        "Это переходы с согласием, а не все клики Директа. Результаты входов учтены на момент отчёта. "
+        "Ссылка может быть переслана. Не подтверждает рекламный источник каждого платежа; "
+        "данные не передаются Директу.",
+    ]
+
+
 def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
     """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
     from zoneinfo import ZoneInfo
@@ -488,10 +538,12 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         campaign_id, = cabinet.allowed_ids
     report = cabinet.results(campaign_id, since, until)
     _check_report_scope(staff_id, scope, cabinet)
+    link_report = _provider_link_report(cabinet, campaign_id, since, until)
+    _check_report_scope(staff_id, scope, cabinet)
     if not report["row_count"]:
         return (f"Яндекс Директ · кампания #{campaign_id}\n"
                 f"Период (МСК): {since} — {until}\n"
-                "В отчёте нет строк. Расходы, показы и клики не подтверждены.")
+                "В отчёте нет строк. Расходы, показы и клики не подтверждены.\n" + "\n".join(link_report))
     spend_minor = int(report["spend_minor"])
     spend = f"{spend_minor // 100}.{spend_minor % 100:02d}"
     state = {"OFF": "выключена", "ON": "активна (это не подтверждает показы)",
@@ -505,6 +557,7 @@ def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = N
         f"Расход по отчёту с НДС и с учётом абонемента: {spend} ₽",
         f"Показы: {report['impressions']}", f"Клики: {report['clicks']}",
         "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
+        "", *link_report,
     ))
 
 
@@ -516,18 +569,25 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     from datetime import time
     from os import getenv
     from zoneinfo import ZoneInfo
-    from services.admin_ad_links import build_click_tracking_url, resolve_ad_link_payload
+    from services.admin_ad_links import build_click_tracking_url, manual_tracking_link, resolve_ad_link_payload
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
 
-    configured = getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    bound = cabinet.registered_measurement_link(campaign_id)
+    configured = bound["tracking_url"] if bound else getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
     match = re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru/pay/r/(ad_[1-9][0-9]{0,17})", configured)
     if not match:
         return ["Для сопоставления переходов нужна собственная зарегистрированная ссылка /pay/r/ad_…."]
     payload = match[1]
+
     def read_attribution() -> dict[str, str] | None:
-        # A storage I/O failure means the link cannot be established; a
-        # runtime configuration failure must stop the review entirely.
+        # Legacy manual links remain usable, but they cannot borrow the
+        # exact account/campaign scope of a registered provider link.
         try:
+            if bound:
+                if cabinet.registered_measurement_link(campaign_id) != bound:
+                    raise CampaignBlocked("Привязка кампании изменилась во время проверки.")
+            elif not manual_tracking_link(payload):
+                return None
             return resolve_ad_link_payload(payload)
         except (OSError, sqlite3.Error):
             return None
@@ -549,11 +609,18 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     moscow = ZoneInfo("Europe/Moscow")
     cohorts = []
     for since, until in periods:
-        start = datetime.combine(since, time.min, tzinfo=moscow).astimezone(timezone.utc).isoformat()
-        end = datetime.combine(until + timedelta(days=1), time.min, tzinfo=moscow).astimezone(timezone.utc).isoformat()
-        cohorts.append(_verified_acquisition_window(start=start, end=end, tracking_payload=payload, attribution=attribution))
+        start = datetime.combine(since, time.min, tzinfo=moscow).astimezone(timezone.utc)
+        end = datetime.combine(until + timedelta(days=1), time.min, tzinfo=moscow).astimezone(timezone.utc)
+        if bound:
+            created = datetime.fromisoformat(bound["created_at"])
+            if created.tzinfo is None:
+                raise CampaignBlocked("Дата привязки ссылки не подтверждена.")
+            start = max(start, created)
+        cohorts.append(_verified_acquisition_window(start=start.isoformat(), end=end.isoformat(),
+                                                    tracking_payload=payload, attribution=attribution))
     _check_report_scope(staff_id, owner, cabinet)
-    if (getenv("GROWTH_YANDEX_LANDING_URL", "").strip() != configured
+    current_configured = (cabinet.registered_measurement_link(campaign_id) or {}).get("tracking_url") if bound else getenv("GROWTH_YANDEX_LANDING_URL", "").strip()
+    if (current_configured != configured
             or build_click_tracking_url(payload) != configured
             or read_attribution() != attribution
             or cabinet.report_landing_url(campaign_id) != configured):
