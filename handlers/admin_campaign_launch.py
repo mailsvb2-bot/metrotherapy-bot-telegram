@@ -52,7 +52,7 @@ def _format_candidate(candidate: dict[str, Any]) -> str:
         f"Текст: {escape(snapshot['ad_text'])}",
         f"Ссылка: {escape(snapshot['landing_url'])}",
         f"Регион: #{snapshot['region_id']} · Фраза: {escape(snapshot['keyword'])}",
-        f"Ставка: {_rubles(snapshot['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
+        f"{'РСЯ · максимум за клик' if snapshot.get('placement') == 'network' else 'Ставка'}: {_rubles(snapshot['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Изображение: {escape(image) if image != 'none' else 'не прикреплено'}",
         f"Видеорасширение: #{snapshot['video_creative_id']}" if "video_creative_id" in snapshot else "Видео: не прикреплено",
         "",

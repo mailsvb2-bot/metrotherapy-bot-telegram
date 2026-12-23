@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from html import escape
 from secrets import token_hex
 from time import time
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from aiogram.fsm.context import FSMContext
@@ -17,6 +18,7 @@ from handlers.admin_inline_common import AdminCtx, safe_edit
 from handlers.admin_inline_states import AdminManageState
 from services.ai_copywriter import suggest_direct_ads
 from services.growth_apply_gateway import create_campaign_change, require_campaign_operator
+from services.growth_yandex_campaigns import direct_network_drafts_enabled, placement_payload
 
 PREFIX = "admin:growth:autopilot:draft"
 BACK = "admin:growth:autopilot:campaigns"
@@ -71,10 +73,16 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             return True
         token = token_hex(8)
         await state.set_state(AdminManageState.waiting_campaign_draft)
+        flow: dict[str, Any] = {"token": token, "expires": time() + 600}
+        if direct_network_drafts_enabled():
+            await state.update_data({_KEY: {**flow, "step": "placement"}})
+            await safe_edit(cb, "Где размещать новый выключенный черновик?", reply_markup=_menu(token,
+                [_button("Поиск · ручные ставки", f"search:{token}")],
+                [_button("РСЯ · видео и изображения", f"network:{token}")]))
+            return True
         await safe_edit(cb, "Новый выключенный черновик Директа",
                         reply_markup=_menu(token, [_button("ИИ: идеи кампаний", f"ideas:{token}")]))
-        await _prompt(message, state, {"token": token, "expires": time() + 600}, "name",
-                      "Ответьте на это сообщение названием кампании.")
+        await _prompt(message, state, flow, "name", "Ответьте на это сообщение названием кампании.")
         return True
     flow = await _active(state)
     if not flow or token != flow.get("token"):
@@ -83,6 +91,16 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
     if action == "cancel":
         await _close(state)
         await safe_edit(cb, "Форма закрыта. Заявка не создана.")
+        return True
+    if action in {"search", "network"} and flow["step"] == "placement":
+        if action == "network" and not direct_network_drafts_enabled():
+            await safe_answer_callback(cb, "Черновики РСЯ отключены.", show_alert=True)
+            return True
+        flow = {**flow, **({"placement": "network"} if action == "network" else {})}
+        name = "РСЯ · оптимизация кликов, только сети" if action == "network" else "Поиск · ручное управление ставками"
+        await safe_edit(cb, f"Новый выключенный черновик: {name}",
+                        reply_markup=_menu(token, [_button("ИИ: идеи кампаний", f"ideas:{token}")]))
+        await _prompt(message, state, flow, "name", "Ответьте на это сообщение названием кампании.")
         return True
     if action == "ideas" and flow["step"] == "name":
         if flow.get("ideas_loading") or flow.get("ideas"):
@@ -119,14 +137,14 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
                         ]))
         return True
     if action in {"idea0", "idea1"} and flow["step"] == "name":
-        ideas = flow.get("ideas") or []
+        selected_ideas = flow.get("ideas") or []
         index = int(action[-1])
-        if index >= len(ideas):
+        if index >= len(selected_ideas):
             await safe_answer_callback(cb, "Сначала получите идеи.", show_alert=True)
             return True
-        await safe_edit(cb, f"Идея: {escape(ideas[index]['name'])}\nДальше укажите свой бюджет.",
+        await safe_edit(cb, f"Идея: {escape(selected_ideas[index]['name'])}\nДальше укажите свой бюджет.",
                         reply_markup=_menu(token))
-        await _prompt(message, state, {**flow, "name": ideas[index]["name"], "draft_idea": ideas[index]}, "budget",
+        await _prompt(message, state, {**flow, "name": selected_ideas[index]["name"], "draft_idea": selected_ideas[index]}, "budget",
                       "Ответьте недельным бюджетом в рублях, например 500,50.")
         return True
     if action in {"today", "tomorrow"} and flow["step"] == "date":
@@ -137,8 +155,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
         await safe_edit(
             cb,
             f"Черновик: {escape(flow['name'])}\nДата начала: {start}\n"
-            f"Недельный бюджет: {rubles}.{kopecks:02d} ₽\n\n"
-            "Это заявка на выключенный черновик. Для исполнения нужно отдельное согласование и подтверждение.",
+            f"Недельный бюджет: {rubles}.{kopecks:02d} ₽\n"
+            + (f"РСЯ, только сети. Максимум за клик: {flow['bid_ceiling_minor'] // 100}.{flow['bid_ceiling_minor'] % 100:02d} ₽.\n"
+               if flow.get("placement") == "network" else "Поиск · ручные ставки.\n")
+            + "\nЭто заявка на выключенный черновик. Для исполнения нужно отдельное согласование и подтверждение.",
             reply_markup=_menu(token, [_button("Подать заявку", f"submit:{token}")],
                                [_button("Изменить бюджет", f"editbudget:{token}")]),
         )
@@ -158,6 +178,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             create_campaign_change, action=_ACTION, campaign_id=0, actor=ctx.uid,
             submission_id=f"ui-draft:{token}", start_date=flow["date"],
             weekly_budget_minor=flow["weekly_minor"], draft_name=flow["name"], draft_idea=flow.get("draft_idea"),
+            **placement_payload(flow),
         )
     except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
         await safe_answer_callback(cb, str(exc), show_alert=True)
@@ -199,14 +220,21 @@ async def handle_text(message: Message, state: FSMContext) -> None:
             return
         await _prompt(message, state, {**flow, "name": name}, "budget",
                       "Ответьте недельным бюджетом в рублях, например 500 или 500,50.")
-    elif flow["step"] == "budget":
+    elif flow["step"] in {"budget", "ceiling"}:
         parts = re.fullmatch(r"(\d{1,10})(?:[,.](\d{1,2}))?", text, flags=re.ASCII)
         minor = (int(parts[1]) * 100 + int((parts[2] or "").ljust(2, "0"))) if parts else 0
-        if minor <= 0:
-            await _prompt(message, state, flow, "budget", "Нужна положительная сумма в рублях, например 500,50.")
+        if minor <= 0 or (flow["step"] == "ceiling" and minor > flow["weekly_minor"]):
+            await _prompt(message, state, flow, flow["step"], "Нужна положительная сумма в рублях, не выше недельного бюджета для лимита клика.")
             return
+        if flow["step"] == "budget":
+            flow = {**flow, "weekly_minor": minor}
+            if flow.get("placement") == "network":
+                await _prompt(message, state, flow, "ceiling", "Ответьте максимальной ценой одного клика в РСЯ в рублях, например 25,50.")
+                return
+        else:
+            flow = {**flow, "bid_ceiling_minor": minor}
         token = flow["token"]
-        await state.update_data({_KEY: {**flow, "step": "date", "weekly_minor": minor, "reply_to": None}})
+        await state.update_data({_KEY: {**flow, "step": "date", "reply_to": None}})
         await message.answer("Выберите дату начала, МСК:", reply_markup=_menu(token, [
             _button("Сегодня", f"today:{token}"), _button("Завтра", f"tomorrow:{token}"),
         ]))

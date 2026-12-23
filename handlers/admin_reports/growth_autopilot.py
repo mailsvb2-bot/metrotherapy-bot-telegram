@@ -268,6 +268,7 @@ def _request_text(preview: dict[str, Any]) -> str:
         "dispatch_allowed=False",
         "Одобрение не отправляет запрос в рекламный кабинет.",
         *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
+        *([f"РСЯ, только сети · максимум за клик: {payload['bid_ceiling_minor']} коп."] if payload.get("placement") == "network" else []),
         *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
         *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
         *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
@@ -286,7 +287,7 @@ def _rendered_image_label(image: dict[str, Any]) -> str:
 
 def _prepared_ad_summary(payload: dict[str, Any]) -> str:
     image = payload.get("image_hash")
-    return (f"Регион Директа: {payload['region_id']}; ставка: {payload['bid_minor']} коп.\n"
+    return (f"Регион Директа: {payload['region_id']}; {'максимум за клик в РСЯ' if payload.get('placement') == 'network' else 'ставка'}: {payload['bid_minor']} коп.\n"
             f"Фраза: {payload['keyword']}\nЗаголовок: {payload['ad_title']}\n"
             f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}"
             + (f"\nИзображение Директа: {image if image != 'none' else 'нет'}" if image else ""))
@@ -420,6 +421,8 @@ async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: 
             )
             if view["ad_id"]:
                 target += f", объявление #{view['ad_id']}"
+            if view.get("placement") == "network":
+                target += f"\nРСЯ, только сети · максимум за клик {view['bid_ceiling_minor']} коп."
             if view.get("ad_draft"):
                 target += "\n" + _prepared_ad_summary(view["ad_draft"])
             if view["creative_job_id"]:

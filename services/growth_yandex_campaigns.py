@@ -51,6 +51,19 @@ class CampaignSelectionRequired(CampaignBlocked):
     """The operator must pick one of the configured campaigns."""
 
 
+def direct_network_drafts_enabled() -> bool:
+    """Explicit opt-in to verified, network-only click-budget drafts."""
+    return os.getenv("GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED", "").lower() in {"true", "1"}
+
+
+def placement_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: payload[key] for key in ("placement", "bid_ceiling_minor") if key in payload}
+
+
+def _minor_units(value: Any) -> int:
+    return value // _DIRECT_MINOR_RATIO if type(value) is int and value > 0 and value % _DIRECT_MINOR_RATIO == 0 else 0
+
+
 def require_direct_moderation_placement(video_creative_id: int | None) -> None:
     # Current budget/strategy validation only permits Search with Network OFF.
     # An attached video is not eligible delivery on that execution path.
@@ -251,8 +264,9 @@ class YandexCampaigns:
         if existing.get("LimitedBy") is not None or existing.get("AdGroups") != []:
             raise CampaignBlocked("Подготовка допускается только в черновике без групп.")
 
-    def _preparation_budget(self, campaign: dict[str, Any]) -> int:
+    def _preparation_budget(self, campaign: dict[str, Any], *, observe_only: bool = False) -> int:
         cap = self._budget_minor(campaign)
+        self._require_placement(campaign, observe_only=observe_only)
         self._check_budget(campaign, cap, cap, expected_state="OFF")
         if campaign.get("Status") != "DRAFT":
             raise CampaignBlocked("Группу можно подготовить только в выключенном черновике.")
@@ -313,7 +327,7 @@ class YandexCampaigns:
         name = campaign.get("Name")
         return {"account": self.account, "campaign_id": campaign_id, "weekly_budget_minor": cap,
                 "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "",
-                "landing_url": self.preparation_landing(campaign_id, create=True)}
+                "landing_url": self.preparation_landing(campaign_id, create=True), **self._require_placement(campaign)}
 
     def _read_campaign(self, campaign_id: int, *, draft_fields: bool = False) -> dict[str, Any]:
         result = self._call("get", {
@@ -329,7 +343,8 @@ class YandexCampaigns:
             raise CampaignBlocked("Ответ не соответствует выбранной кампании.")
         return row
 
-    def validate_draft(self, name: Any, start_date: Any, weekly_minor: Any) -> dict[str, Any]:
+    def validate_draft(self, name: Any, start_date: Any, weekly_minor: Any, *,
+                       placement: str | None = None, bid_ceiling_minor: Any = None) -> dict[str, Any]:
         text = " ".join(str(name or "").split())
         if not 1 <= len(text) <= 120:
             raise CampaignBlocked("Название черновика должно быть от 1 до 120 символов.")
@@ -343,18 +358,28 @@ class YandexCampaigns:
         minor = bounded_int(weekly_minor)
         if minor > min(self.max_weekly_minor, 10**12):
             raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
-        return {"draft_name": text, "start_date": start.isoformat(), "weekly_budget_minor": minor}
+        binding: dict[str, Any] = {}
+        if placement == "network":
+            if not direct_network_drafts_enabled():
+                raise CampaignBlocked("Черновики для РСЯ отключены.")
+            ceiling = bounded_int(bid_ceiling_minor)
+            if ceiling > minor:
+                raise CampaignBlocked("Максимум за клик не может превышать недельный бюджет.")
+            binding = {"placement": "network", "bid_ceiling_minor": ceiling}
+        elif placement not in (None, "search") or bid_ceiling_minor is not None:
+            raise CampaignBlocked("Недопустимый режим размещения или лимит клика.")
+        return {"draft_name": text, "start_date": start.isoformat(), "weekly_budget_minor": minor, **binding}
 
     def create_draft(
         self, request_id: int, payload: dict[str, Any], *, authorize: Callable[[], None],
     ) -> dict[str, Any]:
-        draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"))
+        draft = self.validate_draft(payload.get("draft_name"), payload.get("start_date"), payload.get("weekly_budget_minor"), **placement_payload(payload))
         name = f"{draft['draft_name']} [Metro #{request_id}]"
         authorize()
         try:
             reply = self._call("add", {"Campaigns": [{
                 "Name": name, "StartDate": draft["start_date"], "TimeZone": "Europe/Moscow",
-                "UnifiedCampaign": self._bidding_strategy(draft["weekly_budget_minor"]),
+                "UnifiedCampaign": self._bidding_strategy(draft["weekly_budget_minor"], **placement_payload(draft)),
             }]})
         except CampaignUnconfirmed as exc:
             raise CampaignReadbackUnconfirmed(
@@ -389,9 +414,10 @@ class YandexCampaigns:
             or observed.get("Name") != f"{payload['draft_name']} [Metro #{request_id}]"
             or observed.get("StartDate") != payload["start_date"] or observed.get("TimeZone") != "Europe/Moscow"
             or observed.get("Currency") != "RUB" or self._budget_minor(observed) != budget
+            or self._placement_binding(observed) != placement_payload(payload)
         ):
             raise CampaignUnconfirmed("Директ не подтвердил выключенный черновик с заданными датой и бюджетом.")
-        return {"campaign_id": campaign_id, "state": "OFF", "weekly_budget_minor": budget, "draft": True}
+        return {"campaign_id": campaign_id, "state": "OFF", "weekly_budget_minor": budget, "draft": True, **placement_payload(payload)}
 
     def reconcile_created_draft(self, request_id: int, campaign_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         # A past start date does not prevent verifying an already created draft.
@@ -605,7 +631,7 @@ class YandexCampaigns:
         self._check_budget(current, cap, check_cap, expected_state="SUSPENDED")
         if action == "campaign_resume":
             self._require_resumable(current)
-        return {**snapshot, "weekly_budget_minor": cap}
+        return {**snapshot, "weekly_budget_minor": cap, **self._require_placement(current)}
 
     @staticmethod
     def _require_resumable(record: dict[str, Any]) -> None:
@@ -614,6 +640,7 @@ class YandexCampaigns:
 
     def reconcile_campaign_state(
         self, campaign_id: int, *, resumed: bool, expected_weekly_minor: int | None,
+        expected_placement: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         row = self.read(campaign_id)
         desired = "ON" if resumed else "SUSPENDED"
@@ -629,7 +656,9 @@ class YandexCampaigns:
         if expected_weekly_minor is not None:
             if row.get("Currency") != "RUB" or self._budget_minor(row) != expected_weekly_minor:
                 raise CampaignUnconfirmed("Состояние видно, но согласованный бюджет не подтверждён.")
-            evidence["weekly_budget_minor"] = expected_weekly_minor
+            if self._placement_binding(row) != (expected_placement or {}):
+                raise CampaignUnconfirmed("Состояние видно, но согласованное размещение не подтверждено.")
+            evidence.update(weekly_budget_minor=expected_weekly_minor, **(expected_placement or {}))
         return evidence
 
     def execute(
@@ -650,6 +679,9 @@ class YandexCampaigns:
             previous_minor = bounded_int(payload.get("previous_weekly_minor"))
             desired_minor = bounded_int(payload.get("weekly_budget_minor"))
             self._check_budget(before, previous_minor, desired_minor, expected_state="SUSPENDED")
+            binding = self._require_placement(before, payload)
+            if binding and desired_minor < binding["bid_ceiling_minor"]:
+                raise CampaignBlocked("Новый недельный бюджет не покрывает согласованный максимум за клик.")
             if action == "campaign_resume":
                 if previous_minor != desired_minor:
                     raise CampaignBlocked("Возобновление не меняет согласованный бюджет.")
@@ -658,7 +690,7 @@ class YandexCampaigns:
             else:
                 method = "update"
                 params = {"Campaigns": [{"Id": campaign_id,
-                                         "UnifiedCampaign": self._bidding_strategy(desired_minor)}]}
+                                         "UnifiedCampaign": self._bidding_strategy(desired_minor, **binding)}]}
                 desired = "SUSPENDED"
         else:
             raise CampaignBlocked("Действие не поддерживается Директом в этом контуре.")
@@ -678,11 +710,12 @@ class YandexCampaigns:
         except CampaignBlocked as exc:
             raise CampaignUnconfirmed("Повторное чтение кампании не подтвердилось.") from exc
         if after.get("State") != desired or (
-            action != "campaign_pause" and self._budget_minor(after) != desired_minor
+            action != "campaign_pause" and (self._budget_minor(after) != desired_minor
+                                             or self._placement_binding(after) != binding)
         ):
             raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
-                **({"weekly_budget_minor": desired_minor} if action != "campaign_pause" else {})}
+                **({"weekly_budget_minor": desired_minor, **binding} if action != "campaign_pause" else {})}
 
     def moderation_candidate(
         self, campaign_id: int, *, approved_video: Callable[[int, int], int | None],
@@ -701,11 +734,15 @@ class YandexCampaigns:
 
     def moderation_snapshot(
         self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
-        approved_video_creative_id: int | None = None, observe_submitted: bool = False,
+        approved_video_creative_id: int | None = None, observe_submitted: bool = False, resuming: bool = False,
+        observe_only: bool = False,
     ) -> dict[str, Any]:
         before = self.read(campaign_id) if campaign is None else campaign
-        self._check_budget(before, cap, cap, expected_state="OFF")
-        allowed_status = ("MODERATION", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        self._check_budget(before, cap, cap, expected_state="SUSPENDED" if resuming else "OFF")
+        binding = self._require_placement(before, observe_only=observe_submitted or observe_only)
+        if resuming:
+            self._require_resumable(before)
+        allowed_status = ("ACCEPTED",) if resuming else ("MODERATION", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
         if before.get("Status") not in allowed_status:
             raise CampaignBlocked("Кампания ещё не прошла отправку на модерацию." if observe_submitted
                                   else "Первая отправка возможна только из выключенного черновика.")
@@ -731,8 +768,10 @@ class YandexCampaigns:
             "FieldNames": ["Id", "AdGroupId", "CampaignId", "Status", "Keyword", "Bid"],
             "Page": {"Limit": 2},
         }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
-        bid = phrase.get("Bid")
-        keyword_statuses = ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        # Automatic network placement uses the immutable campaign-level CPC ceiling;
+        # a provider keyword bid, if present, is not that strategy's governing limit.
+        bid = binding["bid_ceiling_minor"] * _DIRECT_MINOR_RATIO if binding else phrase.get("Bid")
+        keyword_statuses = ("ACCEPTED",) if resuming else ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
         if (phrase.get("CampaignId") != campaign_id or phrase.get("AdGroupId") != group_id
                 or phrase.get("Status") not in keyword_statuses or type(bid) is not int
                 or bid <= 0 or bid % _DIRECT_MINOR_RATIO or bid // _DIRECT_MINOR_RATIO > cap):
@@ -744,15 +783,17 @@ class YandexCampaigns:
         expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
         if self._video_extensions(creative) != expected_videos:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
-        if not observe_submitted:
+        if not observe_submitted and not binding:
             require_direct_moderation_placement(approved_video_creative_id)
+        if resuming and approved_video_creative_id is not None and creative["VideoExtensions"]["Items"][0].get("Status") != "ACCEPTED":
+            raise CampaignBlocked("Видеодополнение ещё не принято модерацией.")
         copy = self._campaign_ad_copy(creative)
         title, text = copy["ad_title"], copy["ad_text"]
         snapshot = validate_ad_draft(region_id=regions[0], bid_minor=bid // _DIRECT_MINOR_RATIO,
                                      keyword=phrase.get("Keyword"), title=title, text=text)
         if snapshot["ad_title"] != title or snapshot["ad_text"] != text or snapshot["keyword"] != phrase["Keyword"]:
             raise CampaignBlocked("Текст объявления или ключевая фраза не в согласуемом формате.")
-        return {**snapshot, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
+        return {**snapshot, **binding, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
                 "landing_url": creative["Href"], "image_hash": copy["image_hash"],
                 **({"moderation": ad["Status"]} if observe_submitted else {}),
                 **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
@@ -850,10 +891,14 @@ class YandexCampaigns:
         region, keyword = prepared["region_id"], prepared["keyword"]
         bid = prepared["bid_minor"] * _DIRECT_MINOR_RATIO
         group_query = self._preparation_group_query(campaign_id)
+        binding = placement_payload(payload)
 
         def check_campaign() -> None:
-            if self._preparation_budget(self.read(campaign_id)) != cap:
+            record = self.read(campaign_id)
+            if self._preparation_budget(record) != cap or self._require_placement(record, payload) != binding:
                 raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")
+            if binding and prepared["bid_minor"] != binding["bid_ceiling_minor"]:
+                raise CampaignBlocked("Максимум за клик изменился. Нужно новое согласование.")
 
         def group_is_exact(row: dict[str, Any], group_id: int) -> bool:
             return (row.get("Id") == group_id and row.get("CampaignId") == campaign_id
@@ -876,7 +921,7 @@ class YandexCampaigns:
             check_campaign()
             authorize()
             keyword_id = self._added_id(self._call("add", {"Keywords": [{
-                "AdGroupId": group_id, "Keyword": keyword, "Bid": bid,
+                "AdGroupId": group_id, "Keyword": keyword, **({"Bid": bid} if not binding else {}),
             }]}, endpoint=_KEYWORDS_ENDPOINT))
             row = self._one_provider_row(self._call("get", {
                 "SelectionCriteria": {"AdGroupIds": [group_id]},
@@ -885,7 +930,7 @@ class YandexCampaigns:
             }, endpoint=_KEYWORDS_ENDPOINT), "Keywords")
             if any(row.get(k) != v for k, v in {"Id": keyword_id, "CampaignId": campaign_id,
                                                "AdGroupId": group_id, "Keyword": keyword,
-                                               "Bid": bid, "Status": "DRAFT"}.items()):
+                                               **({"Bid": bid} if not binding else {}), "Status": "DRAFT"}.items()):
                 raise CampaignUnconfirmed("Ключевая фраза не подтверждена.")
             check_campaign()
             authorize()
@@ -919,17 +964,17 @@ class YandexCampaigns:
     ) -> dict[str, Any]:
         cap = bounded_int(payload.get("weekly_budget_minor"))
         campaign = self.read(campaign_id)
-        if self._preparation_budget(campaign) != cap:
+        if self._preparation_budget(campaign, observe_only=True) != cap or self._require_placement(campaign, payload, observe_only=True) != placement_payload(payload):
             raise CampaignBlocked("Кампания, бюджет или страница изменились после подготовки.")
         self._require_campaign_landing(campaign_id, payload.get("landing_url"))
         # The group and keyword were already verified before Ads.add. Only
         # observe the single ad in that exact approved draft; never re-add it.
         if ad_id is None:
             ad_id = bounded_int(self._single_ad(campaign_id, None)["Id"])
-        observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign)
+        observed = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, observe_only=True)
         expected = {key: payload.get(key) for key in ("region_id", "bid_minor", "keyword", "ad_title", "ad_text", "landing_url")}
-        expected.update(group_id=group_id, keyword_id=keyword_id, image_hash="none")
-        if observed != expected or self._preparation_budget(self.read(campaign_id)) != cap:
+        expected.update(group_id=group_id, keyword_id=keyword_id, image_hash="none", **placement_payload(payload))
+        if observed != expected or self._preparation_budget(self.read(campaign_id), observe_only=True) != cap:
             raise CampaignUnconfirmed("Выключенный черновик не совпадает с согласованной заявкой. Повтора не будет.")
         return {"campaign_id": campaign_id, "group_id": group_id, "ad_id": ad_id,
                 "ad_draft_ready": True, "observed_only": True}
@@ -972,14 +1017,16 @@ class YandexCampaigns:
 
     def upload_draft_video(
         self, campaign_id: int, ad_id: int, video: bytes, *, authorize: Callable[[], None],
-        record_upload: Callable[[dict[str, Any]], None],
+        record_upload: Callable[[dict[str, Any]], None], placement: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Upload only. A later, separate approved attachment may use its ID."""
         from services.metrotherapy_visual_creatives import DIRECT_VIDEO_MAX_BYTES
 
         if not video or len(video) > DIRECT_VIDEO_MAX_BYTES:
             raise CampaignBlocked("Видео превышает допустимый размер.")
-        self._read_video_draft(campaign_id, ad_id, [])
+        campaign, _ = self._read_video_draft(campaign_id, ad_id, [])
+        if placement or self._strategy(campaign)[1]:
+            self._require_placement(campaign, placement or {})
         identity = sha256(video).hexdigest()
         authorize()
         # Official AdVideos.add accepts exactly one base64 binary with Name.
@@ -1049,21 +1096,28 @@ class YandexCampaigns:
     def video_attachment_candidate(self, campaign_id: int) -> dict[str, Any]:
         campaign, ad = self._read_video_draft(campaign_id, None, [])
         name = campaign.get("Name")
+        binding = self._require_placement(campaign) if self._strategy(campaign)[1] else {}
         return {"account": self.account, "campaign_id": campaign_id, "ad_id": bounded_int(ad["Id"]),
-                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else ""}
+                "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "", **binding}
 
     def attach_draft_video(
-        self, campaign_id: int, ad_id: int, video_id: str, *, authorize: Callable[[], None],
+        self, campaign_id: int, ad_id: int, video_id: str, *, authorize: Callable[[], None], placement: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         video_id = normalized_video_id(video_id)
-        self._read_video_draft(campaign_id, ad_id, [])
+
+        def check_video_draft(expected: list[int]) -> None:
+            campaign, _ = self._read_video_draft(campaign_id, ad_id, expected)
+            if placement or self._strategy(campaign)[1]:
+                self._require_placement(campaign, placement or {})
+
+        check_video_draft([])
         self.require_ready_video(video_id)
         authorize()
         creative_id = self._added_id(self._call("add", {"Creatives": [
             {"VideoExtensionCreative": {"VideoId": video_id}},
         ]}, endpoint=_CREATIVES_ENDPOINT))
         try:
-            self._read_video_draft(campaign_id, ad_id, [])
+            check_video_draft([])
             authorize()
             result = self._call("update", {"Ads": [{
                 "Id": ad_id, "ResponsiveAd": {"VideoExtensionIds": {"Items": [creative_id]}},
@@ -1071,7 +1125,7 @@ class YandexCampaigns:
             attached = self._one_provider_row(result, "UpdateResults")
             if attached.get("Errors") or type(attached.get("Id")) is not int or attached["Id"] != ad_id:
                 raise CampaignUnconfirmed("Директ не подтвердил прикрепление.")
-            self._read_video_draft(campaign_id, ad_id, [creative_id])
+            check_video_draft([creative_id])
         except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
             raise CampaignReadbackUnconfirmed(
                 f"Видеорасширение #{creative_id} создано, но прикрепление не подтверждено. Повтора не будет.",
@@ -1175,7 +1229,16 @@ class YandexCampaigns:
         return rows[0]
 
     @staticmethod
-    def _bidding_strategy(minor: int) -> dict[str, Any]:
+    def _bidding_strategy(minor: int, *, placement: str | None = None, bid_ceiling_minor: int | None = None) -> dict[str, Any]:
+        if placement == "network" and type(bid_ceiling_minor) is int and 0 < bid_ceiling_minor <= minor:
+            return {"BiddingStrategy": {
+                "Search": {"BiddingStrategyType": "SERVING_OFF"},
+                "Network": {"BiddingStrategyType": "WB_MAXIMUM_CLICKS", "PlacementTypes": {"Network": "YES", "Maps": "NO"},
+                            "WbMaximumClicks": {"WeeklySpendLimit": minor * _DIRECT_MINOR_RATIO,
+                                                "BidCeiling": bid_ceiling_minor * _DIRECT_MINOR_RATIO}},
+            }}
+        if placement is not None or bid_ceiling_minor is not None:
+            raise CampaignBlocked("Стратегия не соответствует согласованному размещению.")
         return {"BiddingStrategy": {
             "Search": {"BiddingStrategyType": "HIGHEST_POSITION",
                        "HighestPosition": {"WeeklySpendLimit": minor * _DIRECT_MINOR_RATIO}},
@@ -1183,23 +1246,55 @@ class YandexCampaigns:
         }}
 
     @staticmethod
-    def _budget_minor(record: dict[str, Any]) -> int:
+    def _strategy(record: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         unified = record.get("UnifiedCampaign")
         if (not isinstance(unified, dict) or unified.get("PackageBiddingStrategy") is not None
                 or "WeeklyBudgetRollover" not in unified
                 or (unified["WeeklyBudgetRollover"] is not None
                     and (type(unified["WeeklyBudgetRollover"]) is not int or unified["WeeklyBudgetRollover"] != 0))):
-            return 0
+            return 0, {}
         strategy = unified.get("BiddingStrategy")
         if not isinstance(strategy, dict):
-            return 0
+            return 0, {}
         search, network = strategy.get("Search"), strategy.get("Network")
-        if (not isinstance(search, dict) or search.get("BiddingStrategyType") != "HIGHEST_POSITION"
-                or not isinstance(network, dict) or network.get("BiddingStrategyType") != "SERVING_OFF"):
-            return 0
-        limit = search.get("HighestPosition")
-        value = limit.get("WeeklySpendLimit") if isinstance(limit, dict) else None
-        return value // _DIRECT_MINOR_RATIO if type(value) is int and value > 0 and value % _DIRECT_MINOR_RATIO == 0 else 0
+        if not isinstance(search, dict) or not isinstance(network, dict):
+            return 0, {}
+        if search.get("BiddingStrategyType") == "HIGHEST_POSITION" and network.get("BiddingStrategyType") == "SERVING_OFF":
+            limit = search.get("HighestPosition")
+            return _minor_units(limit.get("WeeklySpendLimit") if isinstance(limit, dict) else None), {}
+        if search.get("BiddingStrategyType") != "SERVING_OFF" or network.get("BiddingStrategyType") != "WB_MAXIMUM_CLICKS":
+            return 0, {}
+        if network.get("PlacementTypes") != {"Network": "YES", "Maps": "NO"}:
+            return 0, {}
+        limits = network.get("WbMaximumClicks")
+        if (not isinstance(limits, dict) or limits.get("CustomPeriodBudget") is not None
+                or set(limits) - {"WeeklySpendLimit", "BidCeiling", "CustomPeriodBudget"}):
+            return 0, {}
+        budget, ceiling = _minor_units(limits.get("WeeklySpendLimit")), _minor_units(limits.get("BidCeiling"))
+        if not 0 < ceiling <= budget:
+            return 0, {}
+        return budget, {"placement": "network", "bid_ceiling_minor": ceiling}
+
+    @classmethod
+    def _budget_minor(cls, record: dict[str, Any]) -> int:
+        return cls._strategy(record)[0]
+
+    @classmethod
+    def _placement_binding(cls, record: dict[str, Any]) -> dict[str, Any]:
+        budget, binding = cls._strategy(record)
+        if not budget:
+            raise CampaignBlocked("Не подтверждены стратегия и недельный бюджет кампании.")
+        return binding
+
+    @classmethod
+    def _require_placement(cls, record: dict[str, Any], payload: dict[str, Any] | None = None,
+                           *, observe_only: bool = False) -> dict[str, Any]:
+        binding = cls._placement_binding(record)
+        if payload is not None and binding != placement_payload(payload):
+            raise CampaignBlocked("Место показов или максимум за клик изменились. Нужно новое согласование.")
+        if binding and not observe_only and not direct_network_drafts_enabled():
+            raise CampaignBlocked("Управление кампаниями РСЯ отключено.")
+        return binding
 
     def _check_budget(
         self, record: dict[str, Any], previous: int, desired: int, *, expected_state: str,

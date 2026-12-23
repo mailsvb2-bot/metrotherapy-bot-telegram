@@ -111,7 +111,7 @@ async def _show_review(
         *(["Цена изменилась. Проверьте новый текст и подтвердите ещё раз."] if refreshed else []),
         f"Кампания: {candidate['campaign_name'] or candidate['campaign_id']}",
         f"Регион: {flow['region_label']}",
-        f"Ставка: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
+        f"{'РСЯ · максимум за клик' if candidate.get('placement') == 'network' else 'Ставка'}: {_rubles(flow['bid_minor'])} · Недельный бюджет: {_rubles(candidate['weekly_budget_minor'])}",
         f"Ключевая фраза: {shown['keyword']}", f"Заголовок: {shown['ad_title']}", f"Текст: {shown['ad_text']}",
         f"Ссылка: {candidate['landing_url']}",
         *(["Посадочная страница предлагает добровольный учёт перехода. Данные не отправляются в рекламный кабинет."]
@@ -180,7 +180,14 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             label = flow["regions"].get(args[1])
             if not label:
                 raise ValueError("Регион не из последнего списка. Повторите поиск.")
-            await _prompt(message, state, {**flow, "region_id": bounded_int(args[1]), "region_label": label}, "bid")
+            flow = {**flow, "region_id": bounded_int(args[1]), "region_label": label}
+            if flow["candidate"].get("placement") == "network":
+                bid = flow["candidate"]["bid_ceiling_minor"]
+                await state.update_data({_KEY: {**flow, "step": "copy", "bid_minor": bid, "reply_to": None}})
+                await message.answer(f"РСЯ: согласованный максимум за клик {_rubles(bid)}. Выберите текст объявления.",
+                    reply_markup=_copy_choice(token, has_draft_idea=bool(flow.get("draft_idea"))))
+            else:
+                await _prompt(message, state, flow, "bid")
         elif len(args) == 2 and action == "manual" and flow["step"] in {"copy", "ideas_loading", "ideas", "review"}:
             await _prompt(message, state, {**flow, "ideas": None, "using_draft_idea": False}, "keyword")
         elif len(args) == 2 and action == "brief" and flow["step"] == "copy" and flow.get("draft_idea"):

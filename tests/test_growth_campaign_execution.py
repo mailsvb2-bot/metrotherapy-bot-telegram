@@ -3777,3 +3777,298 @@ def test_spend_request_rejects_missing_cap_before_ad_review_or_any_provider_call
                                        previous_weekly_minor=50000, weekly_budget_minor=after, ad_id=27)
     assert calls == []
     assert not gateway.apply_gateway_snapshot()["latest"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "price_drift", "drift_after_admission"])
+def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(test_provider, monkeypatch, outcome):
+    import base64
+    from datetime import date, timedelta
+    from hashlib import sha256
+
+    from services import metrotherapy_visual_creatives as studio
+    from services.practice_package_prices import change_price, current_price
+
+    campaign, _ = test_provider
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICE_PRACTICE_START_7", "1500")
+    for key in ('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED', 'GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE',
+                'GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH', 'GROWTH_APPLY_ALLOW_CREATIVE_ROTATE'):
+        monkeypatch.setenv(key, 'true')
+    monkeypatch.setenv('GROWTH_YANDEX_LANDING_URL', 'https://metrotherapy.ru/listen')
+    binary = b'synthetic already validated studio video'
+    monkeypatch.setattr(studio, 'read_metrotherapy_ad_video', lambda **_: binary)
+    pricing = current_price("practice_start_7")
+    rendered = {"pack_id":"network-pack", "format_id":"story", "mime_type":"video/mp4", "sha256":sha256(binary).hexdigest(),
+                "price":{"concept":"Пакет [[price:practice_start_7:rub]]", "body":f"Пакет {pricing.rub} ₽"}}
+    observed = {'groups': [], 'keywords': [], 'ads': []}
+    mutations = []
+    drift_on_report = False
+    original = direct.requests.post
+
+    def provider(url, *, json, **kwargs):
+        surface = url.rsplit('/',1)[-1]
+        if surface == 'reports':
+            if drift_on_report:
+                observed['ads'][0]['ResponsiveAd']['Titles']=[{'Title':'Изменено во время расчёта'}]
+            return original(url, json=json, **kwargs)
+        method, params = json['method'], json['params']
+        if method != 'get':
+            mutations.append(f'{method}:{surface}')
+        if surface == 'campaigns':
+            if method == 'add':
+                item, = params['Campaigns']
+                strategy = item['UnifiedCampaign']['BiddingStrategy']
+                assert strategy == {'Search':{'BiddingStrategyType':'SERVING_OFF'}, 'Network':{
+                    'BiddingStrategyType':'WB_MAXIMUM_CLICKS','PlacementTypes':{'Network':'YES','Maps':'NO'},
+                    'WbMaximumClicks':{'WeeklySpendLimit':500_000_000,'BidCeiling':25_000_000}}}
+                campaign.update(**item, State='OFF', Status='DRAFT', StatusPayment='ALLOWED')
+                campaign['UnifiedCampaign'].update(PackageBiddingStrategy=None, WeeklyBudgetRollover=0)
+                data = {'AddResults':[{'Id':765}]}
+            else:
+                return original(url,json=json,**kwargs)
+        elif surface == 'adgroups':
+            if method == 'add':
+                item,=params['AdGroups']; observed['groups']=[{**item,'Id':25,'Type':'UNIFIED_AD_GROUP'}]
+                data={'AddResults':[{'Id':25}]}
+            else:
+                data={'AdGroups':observed['groups']}
+        elif surface == 'keywords':
+            if method == 'add':
+                item,=params['Keywords']; assert 'Bid' not in item and item['AdGroupId']==25
+                observed['keywords']=[{**item, 'Id':56,'CampaignId':765,'Status':'DRAFT'}]
+                data={'AddResults':[{'Id':56}]}
+            else:
+                data={'Keywords':observed['keywords']}
+        elif surface == 'ads':
+            if method == 'add':
+                item,=params['Ads']; copy=item['ResponsiveAd']
+                observed['ads']=[{'Id':27,'CampaignId':765,'AdGroupId':25,'Status':'DRAFT','State':'OFF','Type':'RESPONSIVE_AD',
+                    'ResponsiveAd':{'Titles':[{'Title':v} for v in copy['Titles']], 'Texts':[{'Text':v} for v in copy['Texts']],
+                                    'Href':copy['Href'],'AdImages':None,'VideoExtensions':None}}]
+                data={'AddResults':[{'Id':27}]}
+            elif method == 'update':
+                assert params=={'Ads':[{'Id':27,'ResponsiveAd':{'VideoExtensionIds':{'Items':[311]}}}]}
+                observed['ads'][0]['ResponsiveAd']['VideoExtensions']={'Items':[{'CreativeId':311,'Status':'DRAFT'}]}
+                data={'UpdateResults':[{'Id':27}]}
+            elif method == 'moderate':
+                assert params['SelectionCriteria']=={'Ids':[27]}
+                campaign['Status']='MODERATION'; observed['ads'][0]['Status']='MODERATION'
+                data={'ModerateResults':[{'Id':27}]}
+            else:
+                data={'Ads':observed['ads']}
+        elif surface == 'advideos':
+            if method == 'add':
+                item,=params['AdVideos']; assert base64.b64decode(item['VideoData'])==binary
+                data={'AddResults':[{'Id':'studio-video-network'}]}
+            else:
+                assert params['SelectionCriteria']['Ids']==['studio-video-network']
+                data={'AdVideos':[{'Id':'studio-video-network','Status':'READY'}]}
+        elif surface == 'creatives':
+            assert method=='add' and params=={'Creatives':[{'VideoExtensionCreative':{'VideoId':'studio-video-network'}}]}
+            data={'AddResults':[{'Id':311}]}
+        else:
+            pytest.fail(f'Unexpected surface {surface}')
+        return SimpleNamespace(status_code=200,json=lambda: {'result':data})
+
+    monkeypatch.setattr(direct.requests,'post',provider)
+    def execute(row):
+        last=list(mutations)
+        _approve(row)
+        view=gateway.preview_campaign_execution(request_id=row['id'],actor=1)
+        assert view['placement']=='network' and view['bid_ceiling_minor']==2500
+        assert mutations==last
+        result=gateway.execute_campaign_change(request_id=row['id'],actor=1)
+        assert result['status']=='verified',result
+        return result
+
+    draft=gateway.create_campaign_change(action='campaign_create',campaign_id=0,actor=1,draft_name='РСЯ видео',
+        start_date=(date.today()+timedelta(days=2)).isoformat(),weekly_budget_minor=50000,placement='network',bid_ceiling_minor=2500)
+    assert mutations==[]
+    assert execute(draft)['state']=='OFF'
+    candidate=gateway.preview_ad_preparation(actor=1,campaign_id=765)
+    assert candidate['placement']=='network' and candidate['bid_ceiling_minor']==2500
+    details={'region_id':47,'bid_minor':2500,'keyword':'аудио для отдыха','title':'Метротерапия','text':'Спокойный вечер'}
+    with pytest.raises(direct.CampaignBlocked,match='Максимум за клик'):
+        gateway.create_campaign_change(action='ad_draft_prepare',campaign_id=765,actor=1,weekly_budget_minor=50000,
+            reviewed_preparation=candidate,ad_draft={**details,'bid_minor':2600})
+    prepared=gateway.create_campaign_change(action='ad_draft_prepare',campaign_id=765,actor=1,weekly_budget_minor=50000,
+        reviewed_preparation=candidate,ad_draft=details,reviewed_copy=gateway.preview_ad_draft_copy(**details))
+    assert execute(prepared)['ad_id']==27
+    candidate=gateway.preview_video_attachment(actor=1,campaign_id=765)
+    upload=gateway.create_campaign_change(action='creative_upload_video',campaign_id=765,actor=1,ad_id=27,
+        creative_job_id='studio-job',rendered_video=rendered,reviewed_video={**candidate,'creative_sha256':sha256(binary).hexdigest()})
+    assert execute(upload)['video_uploaded'] is True
+    candidate=gateway.preview_video_attachment(actor=1,campaign_id=765)
+    attachment=gateway.create_campaign_change(action='creative_attach',campaign_id=765,actor=1,ad_id=27,
+        video_id='studio-video-network',reviewed_video=candidate)
+    assert execute(attachment)['video_attached'] is True
+    candidate=gateway.preview_moderation_candidate(actor=1,campaign_id=765)
+    assert candidate['snapshot']['video_creative_id']==311 and candidate['snapshot']['placement']=='network'
+    launch=gateway.create_campaign_change(action='campaign_launch',campaign_id=765,actor=1,ad_id=27,
+        previous_weekly_minor=50000,weekly_budget_minor=50000,reviewed_moderation=candidate)
+    if outcome == "drift_after_admission":
+        drift_on_report = True
+        _approve(launch)
+        result = gateway.execute_campaign_change(request_id=launch['id'],actor=1)
+        assert result['status']=='blocked' and mutations[-1]=='update:ads'
+        assert campaign['State']=='OFF' and campaign['Status']=='DRAFT'
+        return
+    assert execute(launch)['moderation']=='MODERATION'
+    assert mutations==['add:campaigns','add:adgroups','add:keywords','add:ads','add:advideos','add:creatives','update:ads','moderate:ads']
+    assert campaign['State']=='OFF'
+    campaign.update(State='SUSPENDED',Status='ACCEPTED')
+    ad=observed['ads'][0]; ad['Status']='ACCEPTED'; observed['keywords'][0]['Status']='ACCEPTED'
+    video=ad['ResponsiveAd']['VideoExtensions']['Items'][0]
+    video['Status']='REJECTED'
+    with pytest.raises(direct.CampaignBlocked,match='Видеодополнение'):
+        gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+    video['Status']='ACCEPTED'
+    if outcome == "price_drift":
+        assert change_price("practice_start_7", expected=pricing, rub=pricing.rub+100,xtr=1500,changed_by=1)
+        with pytest.raises(direct.CampaignBlocked,match="Тариф изменился"):
+            gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+        assert campaign['State']=='SUSPENDED' and mutations[-1]=='moderate:ads'
+        return
+    preview=gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+    assert preview['placement']=='network'
+    resume=_approve(gateway.create_campaign_change(action='campaign_resume',campaign_id=765,actor=1,
+        previous_weekly_minor=50000,weekly_budget_minor=50000,reviewed_control=preview))
+    # An external edit to a placement or CPC cannot reuse the approval, even with the same weekly cap.
+    strategy=campaign['UnifiedCampaign']['BiddingStrategy']['Network']['WbMaximumClicks']
+    strategy['BidCeiling']=30_000_000
+    assert gateway.execute_campaign_change(request_id=resume['id'],actor=1)['status']=='blocked'
+    assert 'resume' not in [method.split(':')[0] for method in mutations]
+    strategy['BidCeiling']=25_000_000
+    preview=gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+    resume=gateway.create_campaign_change(action='campaign_resume',campaign_id=765,actor=1,
+        previous_weekly_minor=50000,weekly_budget_minor=50000,reviewed_control=preview)
+    assert execute(resume)['state']=='ON'
+    # Pause succeeds regardless of new placement creation feature being disabled.
+    monkeypatch.delenv('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED')
+    pause=_approve(gateway.create_campaign_change(action='campaign_pause',campaign_id=765,actor=1))
+    assert gateway.execute_campaign_change(request_id=pause['id'],actor=1)['state']=='SUSPENDED'
+    with pytest.raises(direct.CampaignBlocked,match='отключено'):
+        gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+
+
+@pytest.mark.parametrize('bad_mode', ['maps', 'rollover', 'period', 'missing_ceiling', 'search_on', 'unknown_strategy_option'])
+def test_network_budget_inventory_requires_exact_placement_and_cap(test_provider, monkeypatch, bad_mode):
+    campaign, _ = test_provider
+    strategy = direct.YandexCampaigns._bidding_strategy(50000, placement='network', bid_ceiling_minor=2500)
+    campaign['UnifiedCampaign'] = {**strategy, 'WeeklyBudgetRollover':0,'PackageBiddingStrategy':None}
+    network = campaign['UnifiedCampaign']['BiddingStrategy']['Network']
+    limits = network['WbMaximumClicks']
+    if bad_mode == 'maps': network['PlacementTypes']['Maps']='YES'
+    elif bad_mode == 'rollover': campaign['UnifiedCampaign']['WeeklyBudgetRollover']=100
+    elif bad_mode == 'period': limits['CustomPeriodBudget']={'AutoContinue':'YES'}
+    elif bad_mode == 'missing_ceiling': del limits['BidCeiling']
+    elif bad_mode == 'search_on': campaign['UnifiedCampaign']['BiddingStrategy']['Search']['BiddingStrategyType']='HIGHEST_POSITION'
+    elif bad_mode == 'unknown_strategy_option': limits['BudgetIncreasePercent']=50
+    assert direct.YandexCampaigns._budget_minor(campaign)==0
+    with pytest.raises(direct.CampaignBlocked):
+        direct.YandexCampaigns._placement_binding(campaign)
+
+
+@pytest.mark.asyncio
+async def test_network_draft_ui_explicitly_binds_scope_weekly_budget_and_click_ceiling(test_provider, monkeypatch):
+    import json
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_draft as form, admin_inline
+
+    _, calls = test_provider
+    monkeypatch.setenv('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED','true')
+    monkeypatch.setenv('GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE','true')
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(form,'safe_edit',edit)
+    monkeypatch.setattr(form,'safe_answer_callback',answer)
+    monkeypatch.setattr(growth_autopilot,'safe_edit',edit)
+    ctx = AdminCtx(uid=1,roles={'marketing'},staff_kb=None,is_superadmin=False,
+        allowed_perms={'admin:growth:autopilot',gateway.campaign_action_permission('campaign_create')})
+    monkeypatch.setattr(admin_inline,'_load_admin_ctx',lambda uid:ctx)
+    state=FSMContext(MemoryStorage(),StorageKey(bot_id=10,chat_id=1,user_id=1))
+    chat=SimpleNamespace(type='private')
+    sent=AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100,110)])
+    cb=SimpleNamespace(data='admin:growth:autopilot:campaigns',from_user=SimpleNamespace(id=1),message=SimpleNamespace(chat=chat,answer=sent))
+    await admin_inline.admin_gate(cb,state)
+    cb.data=_find_button(edit,'Новый черновик Директа'); await admin_inline.admin_gate(cb,state)
+    assert 'Где размещать' in edit.await_args.args[1] and sent.await_count==0
+    cb.data=_find_button(edit,'РСЯ · видео и изображения'); await admin_inline.admin_gate(cb,state)
+    async def reply(text, message_id):
+        await admin_inline.admin_campaign_draft_input(SimpleNamespace(chat=chat,text=text,from_user=SimpleNamespace(id=1),
+            answer=sent,reply_to_message=SimpleNamespace(message_id=message_id)),state)
+    await reply('Вечерние практики РСЯ',100)
+    await reply('500',101)
+    assert 'максимальной ценой' in sent.await_args.args[0]
+    await reply('600',102)
+    assert 'не выше' in sent.await_args.args[0]
+    await reply('25,50',103)
+    cb.data=_find_button(sent,'Завтра'); await admin_inline.admin_gate(cb,state)
+    assert 'РСЯ, только сети' in edit.await_args.args[1] and '25.50 ₽' in edit.await_args.args[1]
+    assert '500.00 ₽' in edit.await_args.args[1] and calls==[]
+    cb.data=_find_button(edit,'Подать заявку'); await admin_inline.admin_gate(cb,state)
+    row,=gateway.apply_gateway_snapshot()['latest']
+    with gateway.db() as conn:
+        payload=json.loads(conn.execute('SELECT payload_json FROM growth_apply_requests WHERE id=?',(row['id'],)).fetchone()['payload_json'])
+    assert row['status']=='pending_review' and payload['placement']=='network' and payload['bid_ceiling_minor']==2550
+    assert payload['weekly_budget_minor']==50000 and calls==[]
+
+
+def test_legacy_search_approval_cannot_resume_network_with_same_weekly_budget(test_provider, monkeypatch):
+    campaign, calls = test_provider
+    monkeypatch.setenv('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED','true')
+    campaign['State']='SUSPENDED'
+    row=_approve(gateway.create_campaign_change(action='campaign_resume',campaign_id=765,actor=1,
+        previous_weekly_minor=50000,weekly_budget_minor=50000))
+    campaign['UnifiedCampaign']={**direct.YandexCampaigns._bidding_strategy(50000,placement='network',bid_ceiling_minor=2500),
+                                 'WeeklyBudgetRollover':0,'PackageBiddingStrategy':None}
+    result=gateway.execute_campaign_change(request_id=row['id'],actor=1)
+    assert result['status']=='blocked' and campaign['State']=='SUSPENDED' and calls==['get']
+
+
+def test_network_creation_default_off_and_no_legacy_origin(test_provider, monkeypatch):
+    from datetime import date, timedelta
+    campaign, calls = test_provider
+    monkeypatch.setenv('GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE','true')
+    monkeypatch.delenv('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED',raising=False)
+    with pytest.raises(direct.CampaignBlocked,match='отключены'):
+        gateway.create_campaign_change(action='campaign_create',campaign_id=0,actor=1,draft_name='РСЯ',
+            start_date=(date.today()+timedelta(days=2)).isoformat(),weekly_budget_minor=50000,placement='network',bid_ceiling_minor=2500)
+    assert calls==[]
+    monkeypatch.setenv('GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED','true')
+    campaign['State']='SUSPENDED'
+    campaign['UnifiedCampaign']={**direct.YandexCampaigns._bidding_strategy(50000,placement='network',bid_ceiling_minor=2500),
+                                 'WeeklyBudgetRollover':0,'PackageBiddingStrategy':None}
+    with pytest.raises(direct.CampaignBlocked,match='созданный через этот бот'):
+        gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
+    assert calls==['get']
+
+
+@pytest.mark.asyncio
+async def test_network_preparation_ui_uses_campaign_ceiling_not_manual_keyword_bid(monkeypatch):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from handlers import admin_campaign_prepare as form
+
+    candidate={'account':'test-agency','campaign_id':765,'campaign_name':'РСЯ видео','weekly_budget_minor':50000,
+               'placement':'network','bid_ceiling_minor':2500,'landing_url':'https://metrotherapy.ru/listen'}
+    monkeypatch.setattr(form,'require_campaign_operator',lambda *_:None)
+    monkeypatch.setattr(form,'preview_ad_preparation',lambda **_:dict(candidate))
+    monkeypatch.setattr(form,'search_preparation_regions',lambda **_:[(47,'Нижний Новгород')])
+    monkeypatch.setattr(form,'safe_edit',AsyncMock())
+    monkeypatch.setattr(form,'safe_answer_callback',AsyncMock())
+    state=FSMContext(MemoryStorage(),StorageKey(bot_id=10,chat_id=1,user_id=1))
+    sent=AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in range(100,120)])
+    chat=SimpleNamespace(type='private')
+    cb=SimpleNamespace(data=form.PREFIX+':pick:765',from_user=SimpleNamespace(id=1),message=SimpleNamespace(chat=chat,answer=sent))
+    ctx=AdminCtx(uid=1,roles={'marketing'},staff_kb=None,is_superadmin=False,allowed_perms=None)
+    await form.run(cb,state,ctx)
+    await form.handle_text(SimpleNamespace(chat=chat,text='Нижний Новгород',from_user=SimpleNamespace(id=1),answer=sent,
+        reply_to_message=SimpleNamespace(message_id=100)),state)
+    cb.data=_find_button(sent,'Нижний Новгород'); await form.run(cb,state,ctx)
+    assert 'максимум за клик 25.00 ₽' in sent.await_args.args[0]
+    flow=await form._flow(state)
+    assert flow['step']=='copy' and flow['bid_minor']==2500 and flow['reply_to'] is None
+    assert 'Ответьте ставкой' not in ''.join(str(call.args[0]) for call in sent.await_args_list)
