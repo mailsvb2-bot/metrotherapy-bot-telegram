@@ -11,7 +11,7 @@ from typing import Any
 from services.admin import is_staff, is_superadmin
 from services.admin_permissions import GROWTH_APPLY_REVIEW_PERMISSION, has_explicit_allowed_perm
 from services.db import db, tx
-from services.growth_apply_gateway import current_apply_policy, decide_apply_request
+from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, current_apply_policy, decide_apply_request
 from services.growth_apply_gateway_core import evaluate_apply_policy
 from services.migrations._helpers import table_exists
 
@@ -109,11 +109,23 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
         policy=current_apply_policy(),
     )
     status = str(request.get("status") or "")
+    can_execute = False
+    if status == "approved" and payload.get("intent") == "direct_campaign_weekly_v2":
+        try:
+            from services.growth_apply_gateway import preview_campaign_execution
+
+            preview_campaign_execution(request_id=request_id, actor=reviewer_id)
+            can_execute = True
+        except (ValueError, PermissionError):
+            pass
+        except (GrowthApplyGatewayUnavailable, sqlite3.Error):
+            log.exception("Campaign execution preview unavailable: request=%s", request_id)
     return {
         "request": request,
         "evaluation": evaluation,
         "can_approve": status == "pending_review" and bool(evaluation.get("policy_passed")),
         "can_reject": status == "pending_review",
+        "can_execute_campaign": can_execute,
     }
 
 

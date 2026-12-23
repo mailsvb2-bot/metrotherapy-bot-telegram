@@ -13,9 +13,8 @@ from services.messenger.audio_progress import (
 )
 from services.messenger.entrypoints import register_user_entry
 from services.messenger.release_probe import candidate_probe_payload, candidate_probe_response
-from services.messenger.package_payment_ui import package_payment_text
 from services.messenger import text_ui as legacy_text_ui
-from services.messenger.text_ui import MessengerReply
+from services.messenger.text_ui import MessengerReply, package_tariff_reply
 from services.mood import create_session, get_session
 from services.mood_text_flow import find_pending_post_session_id, implicit_mood_context_cutoff_iso
 from services.practice_journey import start_or_resume_paid_practice
@@ -241,13 +240,7 @@ def _demo_pre_score_replies(
                     "Для продолжения выберите пакет."
                 )
             ),
-            MessengerReply(
-                text=package_payment_text(
-                    user_id=int(user_id),
-                    platform=platform,
-                    external_user_id=external_user_id,
-                )
-            ),
+            package_tariff_reply(int(user_id), platform=platform, external_user_id=external_user_id),
         ]
     if not can_repeat_demo_for_user(int(user_id)) and {"work", "home"}.issubset(sent):
         return [
@@ -257,13 +250,7 @@ def _demo_pre_score_replies(
                     "Для продолжения выберите пакет."
                 )
             ),
-            MessengerReply(
-                text=package_payment_text(
-                    user_id=int(user_id),
-                    platform=platform,
-                    external_user_id=external_user_id,
-                )
-            ),
+            package_tariff_reply(int(user_id), platform=platform, external_user_id=external_user_id),
         ]
 
     session_id = _get_or_create_demo_session(int(user_id), kind)

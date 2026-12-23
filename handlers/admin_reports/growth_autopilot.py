@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from secrets import token_hex
 from typing import Any, Callable
+from time import time
 
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
-from handlers.admin_inline_common import AdminCtx, safe_edit
-from services.admin_permissions import GROWTH_APPLY_REVIEW_PERMISSION
+from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_report
+from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION
 
 _PERIODS = {"today", "week", "month", "all"}
 
@@ -95,10 +97,10 @@ def _report_builder() -> Callable[[str], str]:
     return build_growth_autopilot_report
 
 
-def _inbox_builder() -> Callable[[str], str]:
-    from services.growth_autopilot import build_growth_action_inbox_report
+def _inbox_builder() -> Callable[[str], tuple[str, list[dict[str, Any]]]]:
+    from services.growth_autopilot import build_growth_action_inbox_view
 
-    return build_growth_action_inbox_report
+    return build_growth_action_inbox_view
 
 
 def _card_builder() -> Callable[[str, str | None], str]:
@@ -184,15 +186,22 @@ def _home_row() -> list[InlineKeyboardButton]:
 def _kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="report")
     rows.extend(_growth_nav(active)[:3])
+    rows.append([InlineKeyboardButton(text="📊 Фактические расходы · Директ",
+                                      callback_data="admin:growth:autopilot:direct:7")])
+    rows.append([_direct_report_button("📊 Расход с начала месяца", "month")])
     rows.append([InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")])
     rows.append([InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _inbox_kb(active: str) -> InlineKeyboardMarkup:
+def _inbox_kb(active: str, cards: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="inbox")
-    rows.append([InlineKeyboardButton(text="🔎 Открыть первую карточку", callback_data=f"admin:growth:autopilot:action:ga:1:{active}")])
+    for card in cards[:10]:
+        rows.append([InlineKeyboardButton(
+            text=f"{card['idx']}. {str(card['title'])[:52]}",
+            callback_data=f"admin:growth:autopilot:action:{card['view_id']}:{active}",
+        )])
     rows.extend(_growth_nav(active)[1:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -224,7 +233,7 @@ def _apply_kb(
     rows: list[list[InlineKeyboardButton]] = []
     for item in list((snapshot or {}).get("latest") or [])[:8]:
         request_id = int(item.get("id") or 0)
-        status = str(item.get("status") or "unknown")
+        status = str(item.get("execution_status") or item.get("status") or "unknown")
         action_type = str(item.get("action_type") or "action")
         rows.append([
             InlineKeyboardButton(
@@ -241,6 +250,7 @@ def _request_text(preview: dict[str, Any]) -> str:
     request = dict(preview.get("request") or {})
     evaluation = dict(preview.get("evaluation") or {})
     violations = list(evaluation.get("violations") or [])
+    payload = dict(evaluation.get("payload") or {})
     return "\n".join([
         f"🛡 Guarded Apply · заявка #{request.get('id')}",
         "",
@@ -256,8 +266,25 @@ def _request_text(preview: dict[str, Any]) -> str:
         f"Нарушения: {', '.join(str(item) for item in violations) if violations else 'нет'}",
         "",
         "dispatch_allowed=False",
-        "Одобрение означает только review. Исполняющего adapter нет.",
+        "Одобрение не отправляет запрос в рекламный кабинет.",
+        *([f"Черновик: {payload['draft_name']}, дата: {payload['start_date']}"] if payload.get("draft_name") else []),
+        *([f"Объявление Директа: #{payload['ad_id']}"] if payload.get("ad_id") else []),
+        *([_prepared_ad_summary(payload)] if request.get("action_type") in {"ad_draft_prepare", "campaign_launch"} and payload.get("ad_title") else []),
+        *([f"Задача студии: {payload['creative_job_id']}"] if payload.get("creative_job_id") else []),
+        *([f"Готовое видео Директа: {payload['video_id']}"] if payload.get("video_id") else []),
+        *([f"Видеорасширение Директа: #{payload['video_creative_id']}"] if payload.get("video_creative_id") else []),
+        *([f"Кабинет: {payload.get('account')}",
+           f"Недельный лимит в копейках: {payload.get('previous_weekly_minor') or '—'} → {payload.get('weekly_budget_minor') or '—'}"]
+          if payload.get("intent") == "direct_campaign_weekly_v2" else []),
     ])
+
+
+def _prepared_ad_summary(payload: dict[str, Any]) -> str:
+    image = payload.get("image_hash")
+    return (f"Регион Директа: {payload['region_id']}; ставка: {payload['bid_minor']} коп.\n"
+            f"Фраза: {payload['keyword']}\nЗаголовок: {payload['ad_title']}\n"
+            f"Текст: {payload['ad_text']}\nСсылка: {payload['landing_url']}"
+            + (f"\nИзображение Директа: {image if image != 'none' else 'нет'}" if image else ""))
 
 
 def _request_kb(
@@ -281,6 +308,11 @@ def _request_kb(
                 text="⛔ Подготовить отклонение",
                 callback_data=f"admin:growth:autopilot:apply:prep:reject:{request_id}:{active}",
             )
+        ])
+    if preview.get("can_execute_campaign"):
+        rows.append([
+            InlineKeyboardButton(text="Проверить перед исполнением",
+                                 callback_data=f"admin:growth:autopilot:apply:run:{request_id}")
         ])
     rows.append([InlineKeyboardButton(text="⬅️ К Guarded Apply", callback_data=f"admin:growth:autopilot:apply:{active}")])
     rows.append(_home_row())
@@ -352,24 +384,354 @@ async def _alert_failure(cb: CallbackQuery, exc: BaseException) -> None:
     await safe_answer_callback(cb, str(exc), show_alert=True)
 
 
+_CAMPAIGN_EXECUTION_KEY = "admin_campaign_execution_pending"
+_CAMPAIGN_CANCEL = "admin:growth:autopilot:apply:cancel_execution"
+
+
+async def _handle_campaign_execution(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_apply_gateway import (
+        GrowthApplyGatewayUnavailable,
+        execute_campaign_change,
+        preview_campaign_execution,
+    )
+
+    from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE
+
+    message = cb.message
+    if not isinstance(message, Message) or message.chat.type != "private":
+        await safe_answer_callback(cb, "Доступно только в личном чате.", show_alert=True)
+        return True
+    try:
+        if ":run:" in data:
+            request_id = int(data.rsplit(":", 1)[-1])
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
+            view = await asyncio.to_thread(preview_campaign_execution, request_id=request_id, actor=ctx.uid)
+            nonce = token_hex(5)
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: [
+                ctx.uid, request_id, message.message_id, nonce, int(time()) + 120,
+            ]})
+            target = f"кампания #{view['campaign_id']}" if view["campaign_id"] else (
+                f"черновик «{view['draft_name']}», дата {view['start_date']}"
+            )
+            if view["ad_id"]:
+                target += f", объявление #{view['ad_id']}"
+            if view.get("ad_draft"):
+                target += "\n" + _prepared_ad_summary(view["ad_draft"])
+            if view["creative_job_id"]:
+                target += f", креатив {view['creative_job_id']}"
+            if view.get("video_id"):
+                target += f", видео {view['video_id']}"
+            await safe_edit(
+                cb, f"Директ, кабинет {view['account']}, {target}\n"
+                    f"Действие: {view['action']}\n"
+                    f"Недельный бюджет (коп.): {view['previous_weekly_minor'] or '—'} → {view['weekly_budget_minor'] or '—'}\n\n"
+                    "Подтверждение отправит запрос в Директ. После одобрения Директом показы могут начаться автоматически и привести к расходам.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Подтвердить действие в Директе",
+                                          callback_data=f"admin:growth:autopilot:apply:go:{request_id}:{nonce}")],
+                    [InlineKeyboardButton(text="Не исполнять", callback_data=_CAMPAIGN_CANCEL)],
+                ]),
+            )
+        else:
+            _, raw_id, nonce = data.rsplit(":", 2)
+            pending = (await state.get_data()).get(_CAMPAIGN_EXECUTION_KEY)
+            if (not raw_id.isascii() or not raw_id.isdecimal() or not isinstance(pending, list) or len(pending) != 5
+                    or pending[:4] != [ctx.uid, int(raw_id), message.message_id, nonce] or pending[4] <= int(time())):
+                raise ValueError("Подтверждение отсутствует или истекло.")
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
+            await safe_answer_callback(cb, "Проверяю состояние в Директе.")
+            request_id = int(raw_id)
+            result = await asyncio.to_thread(execute_campaign_change, request_id=request_id, actor=ctx.uid)
+            label = {"verified": "Состояние подтверждено", "blocked": "Изменение не выполнено",
+                     "unknown": "Не подтверждено. Проверьте кабинет вручную"}[result["status"]]
+            detail = result.get("reason") or result.get("state", "")
+            if result.get("moderation"):
+                label = "Статус объявления подтверждён"
+                detail = {"MODERATION": "На модерации", "ACCEPTED": "Модерация пройдена",
+                          "REJECTED": "Отклонено модерацией"}[result["moderation"]]
+                detail += ". Показы не подтверждены."
+            if result.get("ad_draft_ready"):
+                detail = (f"Группа #{result['group_id']}, фраза и объявление #{result['ad_id']} сохранены. "
+                          "Модерация и показы не запускались.")
+            if result.get("video_attached"):
+                detail = (f"Видео прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены. "
+                          f"{DIRECT_VIDEO_SEARCH_NOTE}")
+            if result.get("image_attached"):
+                detail = f"Изображение прикреплено к черновику объявления #{result['ad_id']}. Показы не запущены."
+            if result.get("draft"):
+                detail = f"Создан выключенный черновик #{result['campaign_id']}. Объявления не опубликованы."
+            await safe_edit(cb, f"Заявка #{request_id}: {label}.\n{detail}")
+    except (ValueError, PermissionError) as exc:
+        await _alert_failure(cb, exc)
+    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+        await safe_answer_callback(cb, "Исполнение не подтверждено. Проверьте кабинет.", show_alert=True)
+    return True
+
+
+_DIRECT_REPORT = "admin:growth:autopilot:direct"
+_DIRECT_REPORT_BACK = "admin:growth:autopilot:report:today"
+
+
+def _direct_report_button(text: str, suffix: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=f"{_DIRECT_REPORT}:{suffix}")
+
+
+async def _show_direct_choices(
+    cb: CallbackQuery, ctx: AdminCtx, days: str, offset: int,
+) -> None:
+    from services.growth_autopilot import list_provider_report_campaigns
+    from services.growth_yandex_campaigns import CampaignUnconfirmed
+
+    rows = []
+    try:
+        choices, has_next = await asyncio.to_thread(list_provider_report_campaigns, staff_id=ctx.uid, offset=offset)
+        rows = [[_direct_report_button(f"{name or 'Без названия'} · #{campaign_id}", f"{days}:{campaign_id}")]
+                for campaign_id, name in choices]
+        text = f"Выберите кампанию Директа · {days} дн." if choices else "На этой странице нет доступных кампаний."
+        pages = []
+        if offset:
+            pages.append(_direct_report_button("← Назад", f"list:{days}:{offset - 8}"))
+        if has_next:
+            pages.append(_direct_report_button("Далее →", f"list:{days}:{offset + 8}"))
+        if pages:
+            rows.append(pages)
+    except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
+        text = str(exc)
+    rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+    await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def _private_callback(cb: CallbackQuery) -> bool:
+    return getattr(getattr(getattr(cb, "message", None), "chat", None), "type", None) == "private"
+
+
+async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_autopilot import build_provider_campaign_report
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, CampaignUnconfirmed, bounded_int
+
+    if not _private_callback(cb):
+        await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+        return True
+    if data == f"{_DIRECT_REPORT}:month":
+        from services.growth_autopilot import build_provider_monthly_spend_report
+
+        rows = [[InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)]]
+        try:
+            text, threshold_reached = await asyncio.to_thread(build_provider_monthly_spend_report, staff_id=ctx.uid)
+            if threshold_reached and (ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set())):
+                rows.insert(0, [_pause_campaign_button()])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
+    parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
+    if parts[0] == "compare" and len(parts) in (2, 3) and parts[1] in {"7", "30"}:
+        from services.growth_autopilot import build_provider_campaign_review
+        days = parts[1]
+        rows = [[_direct_report_button("К отчёту", ":".join(parts[1:]))]]
+        try:
+            cid = bounded_int(parts[2]) if len(parts) == 3 else None
+            text, pause_id = await asyncio.to_thread(build_provider_campaign_review, staff_id=ctx.uid,
+                                                      campaign_id=cid, days=int(days))
+            if pause_id and (ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set())):
+                rows.insert(0, [InlineKeyboardButton(text="Проверить заявку на остановку",
+                    callback_data=f"admin:growth:autopilot:pause:pick:{pause_id}")])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+        rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
+    if len(parts) == 3 and parts[0] == "list" and parts[1] in {"1", "7", "30"} and parts[2].isascii() and parts[2].isdigit():
+        await _show_direct_choices(cb, ctx, parts[1], int(parts[2]))
+        return True
+    days = parts[0]
+    if len(parts) > 2 or days not in {"1", "7", "30"}:
+        await safe_answer_callback(cb, "Выберите 1, 7 или 30 завершённых дней.", show_alert=True)
+        return True
+    campaign_id = None
+    can_compare = False
+    try:
+        campaign_id = bounded_int(parts[1]) if len(parts) == 2 else None
+        text = await asyncio.to_thread(build_provider_campaign_report, staff_id=ctx.uid, days=int(days), campaign_id=campaign_id)
+        can_compare = days in {"7", "30"}
+    except CampaignSelectionRequired:
+        await _show_direct_choices(cb, ctx, days, 0)
+        return True
+    except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+        text = str(exc)
+    rows = [[_direct_report_button(f"{n} дн.", f"{n}:{campaign_id}" if campaign_id else str(n)) for n in (1, 7, 30)]]
+    if can_compare:
+        rows.append([_direct_report_button("Сравнить с предыдущим периодом", f"compare:{days}:{campaign_id}" if campaign_id else f"compare:{days}")])
+    if campaign_id:
+        rows.append([_direct_report_button("Выбрать другую кампанию", f"list:{days}:0")])
+    rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
+    await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    return True
+
+
+def _pause_campaign_button() -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="Заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")
+
+
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
-    del state, log
+    del log
     data = str(getattr(cb, "data", "") or "")
     period = _period_from_callback(data)
 
+    if data.startswith(("admin:growth:autopilot:apply:run:", "admin:growth:autopilot:apply:go:")):
+        return await _handle_campaign_execution(cb, state, ctx, data)
+    if data == _CAMPAIGN_CANCEL:
+        await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
+        await safe_edit(cb, "Действие отменено. Запрос в Директ не отправлен.", reply_markup=_kb(period))
+        return True
+    if data.startswith(_DIRECT_REPORT + ":"):
+        return await _show_direct_report(cb, ctx, data)
+    if data.startswith("admin:growth:autopilot:apply:recheck:"):
+        if not _private_callback(cb):
+            await safe_answer_callback(cb, "Сверка доступна только в личном чате с ботом.", show_alert=True)
+            return True
+        from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, reconcile_campaign_change
+        from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
+
+        try:
+            request_id = bounded_int(data.rsplit(":", 1)[-1])
+            evidence = await asyncio.to_thread(reconcile_campaign_change, request_id=request_id, actor=ctx.uid)
+        except (ValueError, CampaignUnconfirmed, PermissionError) as exc:
+            await _alert_failure(cb, exc)
+        except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось записать сверку. Повтора не будет.", show_alert=True)
+        else:
+            detail = ""
+            if "weekly_budget_minor" in evidence:
+                rubles, kopecks = divmod(evidence["weekly_budget_minor"], 100)
+                detail = f" Недельный бюджет: {rubles}.{kopecks:02d} ₽."
+            if evidence.get("draft"):
+                subject = f"выключенный черновик кампании #{evidence['campaign_id']} найден.{detail}"
+            elif evidence.get("ad_draft_ready"):
+                subject = (f"выключенный черновик объявления #{evidence['ad_id']} в группе #{evidence['group_id']} найден. "
+                           "Сверка не отправляет черновик на модерацию.")
+            elif evidence.get("video_attached"):
+                subject = f"видео прикреплено к черновику объявления #{evidence['ad_id']}. {DIRECT_VIDEO_SEARCH_NOTE}"
+            elif evidence.get("image_attached"):
+                subject = f"изображение прикреплено к черновику объявления #{evidence['ad_id']}."
+            elif evidence.get("moderation"):
+                status = {"MODERATION": "на модерации", "ACCEPTED": "принято модерацией",
+                          "REJECTED": "отклонено модерацией"}[evidence["moderation"]]
+                subject = f"объявление #{evidence['ad_id']} {status}. Фактические показы не подтверждены."
+            elif evidence.get("state") == "ON":
+                subject = (f"кампания #{evidence['campaign_id']} сейчас включена.{detail} "
+                           "Фактические показы этой сверкой не подтверждены.")
+            else:
+                subject = f"кампания #{evidence['campaign_id']} остановлена.{detail}"
+            await safe_edit(
+                cb, f"Директ подтвердил: {subject} Это сверка текущего состояния. Повторное действие не отправлялось.",
+                reply_markup=_kb(period),
+            )
+        return True
+    if data.startswith("admin:growth:autopilot:draft:"):
+        from handlers.admin_campaign_draft import run as run_draft
+
+        return await run_draft(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:launch:"):
+        from handlers.admin_campaign_launch import run as run_launch
+
+        return await run_launch(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:video:"):
+        from handlers.admin_campaign_video import run as run_video
+
+        return await run_video(cb, state, ctx)
+    if data.startswith("admin:growth:autopilot:prep:"):
+        from handlers.admin_campaign_prepare import run as run_prepare
+
+        return await run_prepare(cb, state, ctx)
+    if data.startswith(("admin:growth:autopilot:pause:", "admin:growth:autopilot:resume:", "admin:growth:autopilot:budget:")):
+        from handlers.admin_campaign_controls import run as run_controls
+
+        return await run_controls(cb, state, ctx)
+    if data == "admin:growth:autopilot:campaigns":
+        from services.growth_apply_gateway import CAMPAIGN_STATE_RECONCILIATION_ACTIONS, campaign_action_permission
+
+        snapshot = await asyncio.to_thread(_apply_snapshot_builder())
+        keyboard = _kb(period)
+        create_perm = campaign_action_permission("campaign_create")
+        if ctx.is_superadmin or create_perm in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Новый черновик Директа", callback_data="admin:growth:autopilot:draft:start")
+            ])
+        prepare_perm = campaign_action_permission("ad_draft_prepare")
+        if ctx.is_superadmin or prepare_perm in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Подготовить объявление", callback_data="admin:growth:autopilot:prep:list:0")
+            ])
+        launch_perm = campaign_action_permission("campaign_launch")
+        if ctx.is_superadmin or launch_perm in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [
+                InlineKeyboardButton(text="Заявка на модерацию", callback_data="admin:growth:autopilot:launch:list:0")
+            ])
+        if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
+            keyboard.inline_keyboard.insert(0, [_pause_campaign_button()])
+        for action_key, action, label in [
+            ("resume", "campaign_resume", "Заявка на возобновление"),
+            ("budget", "budget_change", "Изменить недельный бюджет"),
+            ("video", "creative_attach", "Прикрепить готовое видео"),
+        ]:
+            if ctx.is_superadmin or campaign_action_permission(action) in (ctx.allowed_perms or set()):
+                keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                    text=label, callback_data=f"admin:growth:autopilot:{action_key}:list:0",
+                )])
+        for row in reversed(snapshot.get("latest", [])):
+            right = campaign_action_permission(row["action_type"])
+            if (
+                row.get("execution_status") == "unknown" and row["target_platform"] == "yandex_direct"
+                and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
+                     or row.get("attachment_reconciliation") or row.get("draft_reconciliation")
+                     or row.get("prepared_ad_reconciliation")
+                     or (ctx.is_superadmin and row.get("owner_draft_lookup")))
+                and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
+            ):
+                keyboard.inline_keyboard.insert(0, [
+                    InlineKeyboardButton(text=f"Сверить в Директе #{row['id']}",
+                                         callback_data=f"admin:growth:autopilot:apply:recheck:{row['id']}")
+                ])
+            if (
+                row["status"] == "approved" and row["target_platform"] == "yandex_direct"
+                and not row.get("execution_status") and right
+                and (ctx.is_superadmin or right in (ctx.allowed_perms or set()))
+            ):
+                keyboard.inline_keyboard.insert(0, [
+                    InlineKeyboardButton(text=f"Проверить заявку #{row['id']}",
+                                         callback_data=f"admin:growth:autopilot:apply:run:{row['id']}")
+                ])
+        await safe_edit(
+            cb,
+            "📣 Управление рекламой · Яндекс Директ\n\n"
+            "/ad_request draft ГГГГ-ММ-ДД БЮДЖЕТ НАЗВАНИЕ — создать выключенный черновик\n\n"
+            "Для существующих кампаний из списка разрешённых:\n"
+            "/ad_request prepare ID РЕГИОН БЮДЖЕТ СТАВКА ФРАЗА | ЗАГОЛОВОК | ТЕКСТ — создать группу и объявление без показов\n"
+            "/ad_request pause ID — остановить показы\n"
+            "/ad_request launch ID БЮДЖЕТ ID_ОБЪЯВЛЕНИЯ — отправить готовый черновик на модерацию\n"
+            "/ad_request resume ID БЮДЖЕТ — возобновить показы\n"
+            "/ad_request budget ID СТАРЫЙ НОВЫЙ — изменить недельный бюджет остановленной кампании\n"
+            "/creative_attach ID ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — прикрепить изображение из студии к черновику\n"
+            "/ad_results ID [1|7|30] — расходы, показы и клики за завершённые дни (по умолчанию 7)\n\n"
+            "Суммы в копейках. Сначала заявка и согласование, потом отдельное подтверждение исполнения.",
+            reply_markup=keyboard,
+        )
+        return True
+
     if data.startswith("admin:growth:autopilot:inbox"):
-        text = await asyncio.to_thread(_inbox_builder(), period)
-        await safe_edit(cb, text, reply_markup=_inbox_kb(period))
+        text, cards = await asyncio.to_thread(_inbox_builder(), period)
+        await safe_edit_report(cb, text, reply_markup=_inbox_kb(period, cards))
         return True
 
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
-        await safe_edit(cb, text, reply_markup=_card_kb(period))
+        await safe_edit_report(cb, text, reply_markup=_card_kb(period))
         return True
 
     if data.startswith("admin:growth:autopilot:conversions"):
         text = await asyncio.to_thread(_conversion_builder(), period)
-        await safe_edit(cb, text, reply_markup=_conversion_kb(period))
+        await safe_edit_report(cb, text, reply_markup=_conversion_kb(period))
         return True
 
     if data.startswith("admin:growth:autopilot:apply:req:"):
@@ -468,9 +830,11 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
 
     if data.startswith("admin:growth:autopilot:apply"):
+        if state is not None:
+            await state.update_data({_CAMPAIGN_EXECUTION_KEY: None})
         await _show_apply_overview(cb, period)
         return True
 
     text = await asyncio.to_thread(_report_builder(), period)
-    await safe_edit(cb, text, reply_markup=_kb(period))
+    await safe_edit_report(cb, text, reply_markup=_kb(period))
     return True

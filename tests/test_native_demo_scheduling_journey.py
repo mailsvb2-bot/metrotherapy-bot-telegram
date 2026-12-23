@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -137,6 +138,16 @@ async def test_native_scheduled_demo_full_path_retry_and_matching_recipient(monk
         assert completed is not None
         assert (completed.pre_score, completed.post_score, completed.audio_sent) == (0, 2, 1)
         assert get_wallet(uid).used_tokens == 0
+        # The existing admin report exposes the same scheduled and accepted
+        # prompt facts, never confusing a failed transport attempt with a send.
+        from handlers.admin_reports import demo_brief
+        reports = []
+        async def edit(_cb, text, **_kwargs):
+            reports.append(text)
+        monkeypatch.setattr(demo_brief, "safe_edit", edit)
+        assert await demo_brief.run(None, None, SimpleNamespace(staff_kb=None), None)
+        assert "выбрали время (уник.): 1" in reports[0]
+        assert "получили шкалу ДО по расписанию (уник.): 1" in reports[0]
     finally:
         clear_pending(uid)
 

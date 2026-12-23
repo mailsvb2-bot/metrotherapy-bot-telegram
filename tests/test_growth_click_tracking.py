@@ -29,7 +29,7 @@ def test_record_click_redirect_logs_sanitized_non_user_event(monkeypatch):
 
     meta = growth_click_tracking.record_click_redirect(
         "src_telegram_ads__camp_may__creative_reels1\n",
-        request_meta={"user_agent": "pytest", "referer": "https://example.test", "ip": "127.0.0.1"},
+        first_party_opt_in=True,
     )
 
     assert captured["user_id"] == 0
@@ -39,6 +39,6 @@ def test_record_click_redirect_logs_sanitized_non_user_event(monkeypatch):
     assert captured["payload"]["source"] == "telegram_ads"
     assert captured["payload"]["campaign"] == "may"
     assert captured["payload"]["creative"] == "reels1"
-    assert captured["payload"]["user_agent"] == "pytest"
-    assert "ip" not in captured["payload"]
+    assert captured["payload"]["measurement_scope"] == "first_party_link_v1"
+    assert not ({"ip", "user_agent", "referer"} & captured["payload"].keys())
     assert meta == captured["payload"]

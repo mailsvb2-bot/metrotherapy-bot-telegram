@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import time
 import sqlite3
@@ -12,16 +11,15 @@ from zoneinfo import ZoneInfo
 from aiogram import Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
+from aiogram.types import CallbackQuery, Message
 
 from config.settings import settings
 from core.callback_utils import safe_answer_callback
-from keyboards.inline import kb_back_main, kb_demo_kind, kb_main
+from keyboards.inline import kb_back_main, kb_demo_kind, kb_main_async
 from services.db import db
 from services.events import log_event
 from services.jobs import add_job, cancel_jobs
 from services.personalization import get_preface, set_funnel_stage
-from services.admin import is_staff
 
 router = Router()
 
@@ -87,37 +85,10 @@ async def safe_edit(message: Message, text: str, reply_markup=None, parse_mode=N
         raise
 
 
-def _is_admin(uid: int) -> bool:
-    """Backward-compatible immutable superadmin helper."""
-    try:
-        return int(uid) in set(settings.admin_id_list)
-    except (TypeError, ValueError):
-        logging.getLogger(__name__).exception("Unhandled exception")
-        return False
-
-
-def _main_menu_keyboard(user_id: int):
-    """Return an isolated menu and expose the panel to every delegated staff role."""
-
-    markup = copy.deepcopy(kb_main(user_id=int(user_id)))
-    if not hasattr(markup, "inline_keyboard"):
-        return markup
-    has_panel = any(
-        getattr(button, "callback_data", None) == "admin:menu"
-        for row in markup.inline_keyboard
-        for button in row
-    )
-    if not has_panel and is_staff(int(user_id)):
-        markup.inline_keyboard.append(
-            [InlineKeyboardButton(text="🛠 Панель", callback_data="admin:menu")]
-        )
-    return markup
-
-
 async def _main_menu_keyboard_nonblocking(user_id: int):
     """Resolve delegated staff permissions without blocking Telegram's event loop."""
     started = time.monotonic()
-    keyboard = await asyncio.to_thread(_main_menu_keyboard, user_id)
+    keyboard = await kb_main_async(user_id)
     elapsed_ms = round((time.monotonic() - started) * 1000)
     if elapsed_ms > 1500:
         logging.getLogger(__name__).warning(

@@ -54,3 +54,80 @@ async def users(message: Message):
         return
     count = await asyncio.to_thread(_users_count)
     await message.answer(f"👤 Пользователей: {count}")
+
+
+@router.message(Command("ad_request"))
+async def ad_request_cmd(message: Message) -> None:
+    """Create a review request through the existing guarded gateway."""
+    from services.growth_apply_gateway import create_campaign_change
+    from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private":
+        return
+    parts = (message.text or "").split()
+    try:
+        if len(parts) >= 5 and parts[1] == "draft":
+            row = await asyncio.to_thread(
+                create_campaign_change, action="campaign_create", campaign_id=0, actor=uid,
+                submission_id=str(message.message_id), start_date=parts[2],
+                weekly_budget_minor=bounded_int(parts[3]), draft_name=" ".join(parts[4:]),
+            )
+        elif len(parts) >= 2 and parts[1] == "prepare":
+            command = (message.text or "").split(maxsplit=6)
+            values = [value.strip() for value in command[-1].split("|")]
+            if len(command) != 7 or len(values) != 3:
+                raise ValueError("Формат: /ad_request prepare КАМПАНИЯ РЕГИОН БЮДЖЕТ СТАВКА ФРАЗА | ЗАГОЛОВОК | ТЕКСТ")
+            keyword, title, text = values
+            row = await asyncio.to_thread(
+                create_campaign_change, action="ad_draft_prepare", campaign_id=bounded_int(command[2]), actor=uid,
+                submission_id=str(message.message_id), weekly_budget_minor=bounded_int(command[4]),
+                ad_draft={"region_id": command[3], "bid_minor": command[5], "keyword": keyword,
+                          "title": title, "text": text},
+            )
+        elif len(parts) == 3 and parts[1] == "pause":
+            row = await asyncio.to_thread(create_campaign_change, action="campaign_pause",
+                                          campaign_id=bounded_int(parts[2]), actor=uid, submission_id=str(message.message_id))
+        elif (len(parts) == 4 and parts[1] == "resume") or (len(parts) == 5 and parts[1] == "launch"):
+            cap = bounded_int(parts[3])
+            row = await asyncio.to_thread(
+                create_campaign_change, action=f"campaign_{parts[1]}", campaign_id=bounded_int(parts[2]),
+                actor=uid, submission_id=str(message.message_id), previous_weekly_minor=cap, weekly_budget_minor=cap,
+                ad_id=bounded_int(parts[4]) if parts[1] == "launch" else 0,
+            )
+        elif len(parts) == 5 and parts[1] == "budget":
+            row = await asyncio.to_thread(
+                create_campaign_change, action="budget_change", campaign_id=bounded_int(parts[2]),
+                actor=uid, submission_id=str(message.message_id), previous_weekly_minor=bounded_int(parts[3]), weekly_budget_minor=bounded_int(parts[4]),
+            )
+        else:
+            await message.answer("Откройте «Управление рекламой» в панели: там формат команд и заявки.")
+            return
+    except PermissionError:
+        await message.answer("Нет права на это рекламное действие.")
+        return
+    except (ValueError, CampaignUnconfirmed) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"Заявка #{row['id']}. Статус: {row['status']}. Команда не выполняет действие в кабинете.")
+
+
+@router.message(Command("ad_results"))
+async def ad_results_cmd(message: Message) -> None:
+    from services.growth_autopilot import build_provider_campaign_report
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private":
+        return
+    parts = (message.text or "").split()
+    if len(parts) not in {2, 3} or (len(parts) == 3 and parts[2] not in {"1", "7", "30"}):
+        await message.answer("Использование: /ad_results ID [1|7|30], по умолчанию 7 дней")
+        return
+    try:
+        text = await asyncio.to_thread(build_provider_campaign_report,
+                                       campaign_id=bounded_int(parts[1]), staff_id=uid,
+                                       days=int(parts[2]) if len(parts) == 3 else 7)
+    except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+        text = str(exc)
+    await message.answer(text)

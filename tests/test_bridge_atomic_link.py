@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -78,3 +80,42 @@ def test_concurrent_bridge_link_has_one_identity_winner(tmp_path, monkeypatch) -
     max_identities = [item for item in snapshot["identities"] if item["platform"] == "max"]
     assert len(max_identities) == 1
     assert max_identities[0]["external_user_id"] in {"max-a", "max-b"}
+
+
+def test_bridge_does_not_link_when_database_updates_no_rows(tmp_path, monkeypatch) -> None:
+    modules = _fresh_modules(tmp_path, monkeypatch)
+    bridge = modules["services.messenger.bridge"]
+    identity = modules["services.accounts.identity"]
+    identity.link_channel_to_account(810021, "telegram", "tg-owner-3")
+    token = bridge.issue_bridge_token(810021, target_platform="max")
+    real_db = bridge.db
+    attempts: list[str] = []
+
+    class NoUpdateConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def execute(self, query, parameters=()):
+            if query.lstrip().startswith("UPDATE user_channel_bridge_tokens"):
+                attempts.append("consume")
+                return SimpleNamespace(rowcount=0)
+            return self._conn.execute(query, parameters)
+
+    @contextmanager
+    def no_update_db():
+        with real_db() as conn:
+            yield NoUpdateConnection(conn)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge, "db", no_update_db)
+        assert bridge.consume_bridge_token_and_link(
+            token, platform="max", external_user_id="max-local",
+        ) is None
+
+    assert attempts == ["consume"]
+    snapshot = identity.get_account_snapshot(810021)
+    assert [item["platform"] for item in snapshot["identities"]] == ["telegram"]
+    assert bridge.resolve_bridge_token(token).consumed is False

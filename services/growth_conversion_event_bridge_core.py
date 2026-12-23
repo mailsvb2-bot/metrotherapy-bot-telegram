@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 _EVENT_TO_CONVERSION = {
     "demo_ack": "demo_ack",
+    "audio_listened": "demo_ack",
     "sub_menu_open": "tariff_open",
 }
+
+# Campaign labels used for internal aggregate analysis. Neither event details,
+# advertising click identifiers nor free-form start payloads belong in the outbox.
+_LOCAL_ATTRIBUTION_KEYS = frozenset({
+    "source", "campaign", "creative", "utm_source", "utm_campaign", "utm_creative", "utm_content", "measurement_scope", "measurement_receipt",
+})
+
 
 
 def safe_int(value: Any) -> int:
@@ -29,6 +38,19 @@ def parse_event_meta(value: Any) -> dict[str, Any]:
     return dict(parsed) if isinstance(parsed, dict) else {}
 
 
+def trusted_start_attribution(meta: Any, *, source: Any, correlation_id: Any) -> dict[str, Any]:
+    """Only the canonical one-shot receipt can mark local consent as verified."""
+    data = parse_event_meta(meta)
+    result = {key: value for key, value in data.items() if key in _LOCAL_ATTRIBUTION_KEYS}
+    result.pop("measurement_receipt", None)
+    if (source not in {"telegram", "vk", "max"} or result.get("measurement_scope") != "first_party_link_v2" or
+        not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str(correlation_id or ""))):
+        result.pop("measurement_scope", None)
+    else:
+        result["measurement_receipt"] = str(correlation_id)
+    return result
+
+
 def supported_event_names() -> tuple[str, ...]:
     return tuple(sorted(_EVENT_TO_CONVERSION))
 
@@ -43,21 +65,29 @@ def map_event_to_conversion(
     conversion_type = _EVENT_TO_CONVERSION.get(name)
     if event_id <= 0 or conversion_type is None:
         return None
+    source = str(event_row.get("source") or "").strip().lower()
+    if name == "audio_listened":
+        meta = parse_event_meta(event_row.get("meta"))
+        if meta.get("sequence_key") != "demo" or meta.get("source") != "manual_confirmed":
+            return None
+        platform = source if source in {"telegram", "vk", "max"} else "unknown"
+    elif name == "sub_menu_open":
+        platform = source if source in {"telegram", "vk", "max"} else "unknown" if source else "telegram"
+    else:
+        platform = "telegram"  # historical Telegram-only demo acknowledgement
 
-    meta = parse_event_meta(event_row.get("meta") or event_row.get("payload"))
     return {
         "conversion_type": conversion_type,
-        "source_platform": "telegram",
+        "source_platform": platform,
         "source_event": name,
         "external_event_id": f"events:{event_id}",
         "user_id": safe_int(event_row.get("user_id")),
         "amount_minor": 0,
         "currency": "RUB",
-        "attribution": dict(attribution or {}),
+        "attribution": {key: value for key, value in (attribution or {}).items() if key in _LOCAL_ATTRIBUTION_KEYS},
         "payload": {
             "event_id": event_id,
             "event_created_at": str(event_row.get("created_at") or event_row.get("ts") or ""),
-            "event_meta": meta,
         },
         "target_provider": "none",
     }

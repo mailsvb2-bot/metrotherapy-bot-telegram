@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +32,7 @@ async def test_cancel_clears_only_active_gift_flow(monkeypatch) -> None:
     monkeypatch.setattr(gift, "peek_pending", lambda _uid: SimpleNamespace(kind="gift_target"))
     monkeypatch.setattr(gift, "pop_pending", lambda uid: calls.append(("pending", uid)))
     monkeypatch.setattr(gift, "clear_target", lambda uid: calls.append(("target", uid)))
-    monkeypatch.setattr(gift, "kb_main", lambda *, user_id: ("main", user_id))
+    monkeypatch.setattr(gift, "kb_main_async", AsyncMock(side_effect=lambda *, user_id: ("main", user_id)))
 
     message = _Message()
     await gift.gift_pick_cancel(message)

@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from core.time_utils import normalize_utc_iso
 from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
     map_event_to_conversion,
-    parse_event_meta,
+    trusted_start_attribution,
     supported_event_names,
 )
 from services.growth_conversion_hub import enqueue_conversion_dry_run_tx
@@ -17,7 +18,9 @@ from services.migrations._helpers import table_exists
 
 log = logging.getLogger(__name__)
 
-BRIDGE_NAME = "events_to_growth_conversions_v1"
+# Replay pre-existing rows through stable event IDs; old acknowledgements
+# remain idempotent while previously omitted canonical listen events enter.
+BRIDGE_NAME = "events_to_growth_conversions_v2"
 
 
 class GrowthBridgeUnavailable(RuntimeError):
@@ -71,9 +74,11 @@ def _last_event_id(conn: Any) -> int:
 def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, Any]]:
     names = supported_event_names()
     placeholders = ",".join("?" for _ in names)
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    source_column = "source" if "source" in columns else "NULL AS source"
     rows = conn.execute(
         f"""
-        SELECT id, user_id, name, event, meta, created_at, ts
+        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}
         FROM events
         WHERE id > ?
           AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
@@ -85,22 +90,33 @@ def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, 
     return [_rowdict(row) for row in rows]
 
 
-def _latest_start_attribution(conn: Any, *, user_id: int, event_id: int) -> dict[str, Any]:
+def _latest_start_attribution(
+    conn: Any, *, user_id: int, event_id: int, platform: str, occurred_at: Any,
+) -> dict[str, Any]:
     if int(user_id) <= 0:
         return {}
-    row = conn.execute(
-        """
-        SELECT meta
-        FROM events
-        WHERE user_id=?
-          AND id<=?
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    source_column = "source" if "source" in columns else "NULL AS source"
+    correlation_column = "correlation_id" if "correlation_id" in columns else "NULL AS correlation_id"
+    row = _rowdict(conn.execute(
+        f"""SELECT meta, {source_column}, {correlation_column}, created_at
+        FROM events WHERE user_id=? AND id<=?
           AND COALESCE(NULLIF(name, ''), event, '')='funnel_start_command'
-        ORDER BY id DESC
-        LIMIT 1
-        """.strip(),
-        (int(user_id), int(event_id)),
-    ).fetchone()
-    return parse_event_meta(_rowdict(row).get("meta"))
+        ORDER BY id DESC LIMIT 1""", (int(user_id), int(event_id)),
+    ).fetchone())
+    attribution = trusted_start_attribution(row.get("meta"), source=row.get("source"), correlation_id=row.get("correlation_id"))
+    if attribution.get("measurement_scope") == "first_party_link_v2":
+        # Consent covers the selected channel and a bounded acquisition window,
+        # not all future use of an account linked across messengers.
+        if row.get("source") != platform:
+            return {}
+        try:
+            age = datetime.fromisoformat(normalize_utc_iso(occurred_at)) - datetime.fromisoformat(normalize_utc_iso(row.get("created_at")))
+        except (TypeError, ValueError):
+            return {}
+        if not timedelta(0) <= age <= timedelta(days=30):
+            return {}
+    return attribution
 
 
 def _save_state(
@@ -153,20 +169,22 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
             last_event_id = cursor
             for row in rows:
                 event_id = int(row.get("id") or 0)
-                attribution = _latest_start_attribution(
+                mapped = map_event_to_conversion(row)
+                last_event_id = max(last_event_id, event_id)
+                if mapped is None:
+                    continue
+                mapped["attribution"] = _latest_start_attribution(
                     conn,
                     user_id=int(row.get("user_id") or 0),
                     event_id=event_id,
+                    platform=mapped["source_platform"],
+                    occurred_at=row.get("created_at") or row.get("ts"),
                 )
-                mapped = map_event_to_conversion(row, attribution=attribution)
-                if mapped is None:
-                    continue
                 result = enqueue_conversion_dry_run_tx(conn, **mapped)
                 if result.inserted:
                     inserted += 1
                 else:
                     duplicates += 1
-                last_event_id = max(last_event_id, event_id)
 
             _save_state(
                 conn,

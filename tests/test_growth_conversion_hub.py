@@ -8,6 +8,8 @@ import pytest
 from services import growth_conversion_hub
 from services.growth_conversion_hub_core import build_dry_run_conversion
 from services.migrations.growth_conversion_outbox_v1 import apply as apply_growth_conversion_outbox_v1
+from services.migrations.growth_measurement_cohort_v1 import apply as apply_measurement_cohort
+from services.migrations.growth_measurement_ticket_v1 import apply as apply_measurement_ticket
 from services.payments.reconciliation import ReconciliationResult
 
 
@@ -36,6 +38,8 @@ def _fake_db(path: Path):
 def _prepare(path: Path) -> None:
     with _fake_db(path) as conn:
         apply_growth_conversion_outbox_v1(conn)
+        apply_measurement_ticket(conn)
+        apply_measurement_cohort(conn)
 
 
 def test_dry_run_conversion_core_hard_locks_dispatch():
@@ -271,3 +275,21 @@ def test_verified_yookassa_wrapper_does_not_enqueue_problem_result(monkeypatch):
     )
 
     assert called is False
+
+
+
+def test_local_event_without_provider_id_has_bounded_stable_fallback_identity():
+    from services.growth_conversion_hub_core import normalize_payload
+    # A legacy local event can use a fallback identity, but the limit and
+    # normalization must be deterministic and the dry-run lock still applies.
+    payload={" ": "ignored", "active": True, "count":2, "ratio":0.123456789, "missing":None, "empty":" ", "long":"x"*400}
+    normalized=normalize_payload(payload)
+    assert normalized == {"active":True,"count":2,"ratio":0.123457,"long":"x"*320}
+    assert len(normalize_payload({f"field{i}":i for i in range(40)})) == 24
+    base=dict(conversion_type="demo_ack",source_platform="vk",source_event="local_legacy",external_event_id="",user_id=321)
+    one=build_dry_run_conversion(**base,payload=payload)
+    two=build_dry_run_conversion(**base,payload=dict(reversed(list(payload.items()))))
+    assert one["idempotency_key"]==two["idempotency_key"]
+    assert one["dispatch_allowed"] is two["dispatch_allowed"] is False
+    distinct=build_dry_run_conversion(**{**base,"user_id":322},payload=payload)
+    assert distinct["idempotency_key"]!=one["idempotency_key"]

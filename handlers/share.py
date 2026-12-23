@@ -31,7 +31,7 @@ try:
 except (ImportError, AttributeError):  # pragma: no cover
     KeyboardButtonRequestUser = None
 
-from keyboards.inline import kb_main
+from keyboards.inline import kb_main_async
 from services.bg import tm
 from services.events import log_event
 from services.messenger.links import build_share_targets
@@ -191,13 +191,13 @@ async def users_shared(message: Message) -> None:
             + (link or "(ссылка недоступна — проверьте username бота)"),
             reply_markup=ReplyKeyboardRemove(),
         )
-        await message.answer("Главное меню:", reply_markup=kb_main(user_id=uid))
+        await message.answer("Главное меню:", reply_markup=await kb_main_async(user_id=uid))
         log_event(uid, "share_pick_empty", {"picked": 0})
         return
 
     tm().create(_finalize_share_delivery(message, uid, picked_ids[:1], final, link), name="share-delivery")
     await message.answer("✅ Друг выбран. Возвращаю в меню.", reply_markup=ReplyKeyboardRemove())
-    await message.answer("Главное меню:", reply_markup=kb_main(user_id=uid))
+    await message.answer("Главное меню:", reply_markup=await kb_main_async(user_id=uid))
 
 
 @router.message(F.text == "❌ Отмена")
@@ -211,5 +211,5 @@ async def cancel(message: Message) -> None:
     await message.answer("Ок.", reply_markup=ReplyKeyboardRemove())
     await message.answer(
         "Главное меню:",
-        reply_markup=kb_main(user_id=uid),
+        reply_markup=await kb_main_async(user_id=uid),
     )

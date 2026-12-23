@@ -20,7 +20,12 @@ from services.growth_autopilot_core import (
     pct,
     safe_int,
 )
-from services.growth_creative_diagnostics import build_creative_diagnostics, format_creative_diagnostics
+from services.growth_creative_diagnostics import (
+    build_creative_diagnostics,
+    build_verified_acquisition_cohorts,
+    format_creative_diagnostics,
+    format_verified_acquisition_cohorts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -174,6 +179,48 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
     except (sqlite3.Error, OSError, TypeError):
         log.debug("creative event rows unavailable", exc_info=True)
         return []
+
+
+def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Exact bounded acquisition receipts from the existing event and conversion owners."""
+    start = start_utc.isoformat() if start_utc else _period_start(period)
+    clauses = ["e.correlation_id LIKE ?", "e.created_at>=?"]
+    params: list[Any] = ["growth-measurement:%", start or ""]
+    if end_utc is not None:
+        clauses.append("e.created_at<?")
+        params.append(end_utc.isoformat())
+    if link is not None:
+        # Receipt creation has one canonical JSON serializer; the reducer
+        # subsequently checks every exact field (not a label or substring).
+        clauses.append("e.meta LIKE ? ESCAPE '!'")
+        params.append('%"payload": "' + str(link["payload"]).replace("_", "!_") + '"%')
+    where = " AND ".join(clauses)
+    sql = f"""
+        WITH choices AS (
+          SELECT id,correlation_id,meta,created_at FROM events e
+           WHERE e.name='messenger_choice' AND e.source='growth_redirect' AND e.user_id=0
+             AND {where}
+           ORDER BY id DESC LIMIT 2001
+        )
+        SELECT c.correlation_id,c.meta,c.created_at,
+           EXISTS(SELECT 1 FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
+                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid
+        FROM choices c ORDER BY c.id DESC
+    """
+    try:
+        with db() as conn:
+            rows = _rows(conn.execute(sql, params).fetchall())
+        return build_verified_acquisition_cohorts(rows[:2000], complete=len(rows)<=2000, now=_utc_now(), link=link)
+    except (sqlite3.Error, OSError, TypeError):
+        log.debug("verified acquisition receipts unavailable", exc_info=True)
+        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
 
 
 def _demo_counts(period: str) -> dict[str, int]:
@@ -344,6 +391,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
+    acquisition = _verified_acquisition_snapshot(period)
     access_alert_rows = _safe_access_alerts(period)
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
@@ -364,7 +412,10 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "tariff_open_users": tariff_open,
         "payment_started_users": pay_click,
         "paid_users": paid,
-        "click_to_start_pct": pct(start_users, ad_clicks),
+        # All starts include organic and returning users, unlike the ad-click
+        # counter. Only the same-receipt cohort supports an acquisition rate.
+        "click_to_start_pct": None,
+        "verified_choice_to_start_pct": pct(acquisition["starts"], acquisition["choices"]) if acquisition["complete"] else None,
         "start_to_demo_pct": pct(demo_sent, start_users),
         "demo_to_ack_pct": pct(demo_ack, demo_sent),
         "ack_to_tariff_pct": pct(tariff_open, demo_ack),
@@ -381,6 +432,9 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "gaps": data_gaps(ad_links=ad_links, payments=payments, funnel=funnel),
     }
 
+    if not acquisition["complete"] or not acquisition["choices"]:
+        quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
+        quality["confidence"] = "low" if not acquisition["complete"] else "medium" if quality["confidence"] == "high" else quality["confidence"]
     snapshot = {
         "ok": True,
         "period": period,
@@ -389,6 +443,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "data_quality": quality,
         "ad_links": ad_links,
         "creative_diagnostics": creative_diagnostics,
+        "verified_acquisition": acquisition,
         "funnel": funnel,
         "payments": payments,
         "access_alerts": {"count": len(access_alert_rows), "rows": access_alert_rows[:5]},
@@ -403,13 +458,19 @@ def build_growth_autopilot_report(period: str = "today") -> str:
     snapshot = build_growth_autopilot_snapshot(period)
     base = format_growth_autopilot_report(snapshot)
     creative_lines = format_creative_diagnostics(dict(snapshot.get("creative_diagnostics") or {}))
-    return base + "\n\n" + "\n".join(creative_lines)
+    return base + "\n\n" + "\n".join(creative_lines) + "\n\n" + "\n".join(
+        format_verified_acquisition_cohorts(dict(snapshot.get("verified_acquisition") or {})))
+
+
+def build_growth_action_inbox_view(period: str = "today") -> tuple[str, list[dict[str, Any]]]:
+    snapshot = build_growth_autopilot_snapshot(period)
+    cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
+    text = format_growth_action_inbox(cards, period=str(snapshot.get("period") or normalize_period(period)))
+    return text, cards[:10]
 
 
 def build_growth_action_inbox_report(period: str = "today") -> str:
-    snapshot = build_growth_autopilot_snapshot(period)
-    cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
-    return format_growth_action_inbox(cards, period=str(snapshot.get("period") or normalize_period(period)))
+    return build_growth_action_inbox_view(period)[0]
 
 
 def build_growth_action_card_report(period: str = "today", card_id: str | None = None) -> str:
@@ -417,3 +478,242 @@ def build_growth_action_card_report(period: str = "today", card_id: str | None =
     period_value = str(snapshot.get("period") or normalize_period(period))
     cards = build_growth_action_cards(list(snapshot.get("recommendations") or []))
     return format_growth_action_card(find_growth_action_card(cards, card_id), period=period_value)
+
+
+def _require_provider_report(staff_id: int) -> bool:
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import admin_callback_allowed, get_allowed_perms
+
+    owner = is_superadmin(staff_id)
+    if not admin_callback_allowed(
+        callback_data="admin:growth:autopilot",
+        roles=staff_roles(staff_id),
+        is_superadmin=owner,
+        allowed_perms=None if owner else get_allowed_perms(staff_id),
+    ):
+        raise PermissionError("Нет доступа к рекламным отчётам.")
+    return owner
+
+
+def list_provider_report_campaigns(*, staff_id: int, offset: int = 0) -> tuple[list[tuple[int, str]], bool]:
+    from services.growth_yandex_campaigns import YandexCampaigns
+
+    scope = _require_provider_report(staff_id)
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise ValueError("Некорректная страница списка кампаний.")
+    cabinet = YandexCampaigns.from_env()
+    choices = cabinet.campaign_choices(offset)
+    _check_report_scope(staff_id, scope, cabinet)
+    return choices
+
+
+def _check_report_scope(staff_id: int, owner: bool, cabinet: Any) -> None:
+    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns
+
+    if _require_provider_report(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки. Откройте отчёт заново.")
+    if YandexCampaigns.from_env() != cabinet:
+        raise CampaignBlocked("Кабинет изменился во время проверки. Откройте отчёт заново.")
+
+
+def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any) -> list[str]:
+    """First-party opt-in receipts only; current ad binding is confirmed by provider readback."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    try:
+        link = cabinet.observed_measurement_link(campaign_id)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        link = None
+    if not link:
+        return ["Учёт переходов по ссылке этой кампании не подтверждён."]
+    zone = ZoneInfo("Europe/Moscow")
+    start = datetime.combine(since, datetime.min.time(), zone).astimezone(timezone.utc)
+    end = datetime.combine(until + timedelta(days=1), datetime.min.time(), zone).astimezone(timezone.utc)
+    try:
+        created = datetime.fromisoformat(link["created_at"])
+        if created.tzinfo is None:
+            raise ValueError
+        start = max(start, created)
+    except (TypeError, ValueError):
+        return ["Дата привязки ссылки не подтверждена; учёт не сопоставим с периодом."]
+    if start >= end:
+        return ["Ссылка этой кампании создана после выбранного периода."]
+    cohort = _verified_acquisition_snapshot("all", start_utc=start, end_utc=end, link=link)
+    if not cohort["complete"]:
+        return ["Учёт переходов по ссылке: доказательства неполны; не использовать для оптимизации."]
+    return [
+        f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",
+        f"Выбрали канал: {cohort['choices']}; вошли в бот: {cohort['starts']}; "
+        f"открыли тариф: {cohort['tariff_open']}; оплатили: {cohort['paid']}.",
+        "Это переходы с согласием, а не все клики Директа. Результаты входов учтены на момент отчёта. "
+        "Ссылка может быть переслана. Не подтверждает рекламный источник каждого платежа; "
+        "данные не передаются Директу.",
+    ]
+
+
+def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
+    """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
+    from zoneinfo import ZoneInfo
+
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, YandexCampaigns
+
+    scope = _require_provider_report(staff_id)
+    if type(days) is not int or days not in {1, 7, 30}:
+        raise CampaignBlocked("Выберите 1, 7 или 30 завершённых дней.")
+    today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    since, until = today - timedelta(days=days), today - timedelta(days=1)
+    cabinet = YandexCampaigns.from_env()
+    if campaign_id is None:
+        if len(cabinet.allowed_ids) != 1:
+            raise CampaignSelectionRequired("Выберите кампанию.")
+        campaign_id, = cabinet.allowed_ids
+    report = cabinet.results(campaign_id, since, until)
+    _check_report_scope(staff_id, scope, cabinet)
+    link_report = _provider_link_report(cabinet, campaign_id, since, until)
+    _check_report_scope(staff_id, scope, cabinet)
+    if not report["row_count"]:
+        return (f"Яндекс Директ · кампания #{campaign_id}\n"
+                f"Период (МСК): {since} — {until}\n"
+                "В отчёте нет строк. Расходы, показы и клики не подтверждены.\n" + "\n".join(link_report))
+    spend_minor = int(report["spend_minor"])
+    spend = f"{spend_minor // 100}.{spend_minor % 100:02d}"
+    state = {"OFF": "выключена", "ON": "активна (это не подтверждает показы)",
+             "SUSPENDED": "остановлена", "ENDED": "завершена", "ARCHIVED": "в архиве"}
+    moderation = {"DRAFT": "черновик", "MODERATION": "на модерации",
+                  "ACCEPTED": "есть принятые объявления", "REJECTED": "отклонена"}
+    return "\n".join((
+        f"Яндекс Директ · кампания #{campaign_id}", f"Период (МСК): {since} — {until}",
+        f"Кампания: {state.get(str(report['state']), 'статус неизвестен')}",
+        f"Модерация: {moderation.get(str(report['moderation']), 'статус неизвестен')}",
+        f"Расход по отчёту с НДС и с учётом абонемента: {spend} ₽",
+        f"Показы: {report['impressions']}", f"Клики: {report['clicks']}",
+        "", "Источник: отчёт рекламного кабинета, не оценка по рекламным ссылкам.",
+        "", *link_report,
+    ))
+
+
+
+def build_provider_campaign_review(*, staff_id: int, campaign_id: int | None, days: int) -> tuple[str, int | None]:
+    """Two equal, completed Direct report periods; only a human-review proposal."""
+    from zoneinfo import ZoneInfo
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignSelectionRequired, YandexCampaigns
+
+    owner = _require_provider_report(staff_id)
+    if type(days) is not int or days not in {7, 30}:
+        raise CampaignBlocked("Выберите 7 или 30 завершённых дней.")
+    cabinet = YandexCampaigns.from_env()
+    if campaign_id is None:
+        if len(cabinet.allowed_ids) != 1:
+            raise CampaignSelectionRequired("Выберите кампанию.")
+        campaign_id, = cabinet.allowed_ids
+    today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    since, until = today - timedelta(days=days), today - timedelta(days=1)
+    previous_since, previous_until = since - timedelta(days=days), since - timedelta(days=1)
+    current = cabinet.results(campaign_id, since, until)
+    _check_report_scope(staff_id, owner, cabinet)
+    previous = cabinet.results(campaign_id, previous_since, previous_until)
+    _check_report_scope(staff_id, owner, cabinet)
+    lines = [f"Сравнение кампании Директа #{campaign_id}", f"МСК: {previous_since} — {previous_until} / {since} — {until}."]
+    if not current["row_count"] or not previous["row_count"]:
+        return "\n".join([*lines, "В одном из периодов нет подтверждённых строк. Выводы об эффективности и заявка на остановку не предлагаются."]), None
+    def metrics(row: dict[str, Any]) -> str:
+        from services.growth_autopilot_core import money_rub_from_minor
+        impressions, clicks, spent = int(row["impressions"]), int(row["clicks"]), int(row["spend_minor"])
+        ctr = f"{100 * clicks / impressions:.2f}%" if impressions else "нет данных"
+        cpc = money_rub_from_minor(round(spent / clicks)) if clicks else "нет данных"
+        return f"расход {money_rub_from_minor(spent)}, показы {impressions}, клики {clicks}, CTR {ctr}, CPC {cpc}."
+    lines.extend(["Ранее: " + metrics(previous), "Сейчас: " + metrics(current)])
+    # Conservative heuristic, not a significance test or proof of conversion.
+    comparable = (min(int(current["impressions"]), int(previous["impressions"])) >= 100
+                  and int(previous["clicks"]) >= 20 and int(previous["spend_minor"]) > 0
+                  and (current["state"], current["moderation"]) == (previous["state"], previous["moderation"]))
+    deterioration = (comparable and int(current["spend_minor"]) * 4 >= int(previous["spend_minor"]) * 5
+                     and int(current["clicks"]) * 4 <= int(previous["clicks"]) * 3)
+    if deterioration:
+        lines.append("Сигнал для проверки: расход вырос не менее чем на 25%, а кликов стало не менее чем на 25% меньше. Проверьте объявление и посадочную страницу.")
+    elif comparable:
+        lines.append("Выраженное ухудшение по этому правилу не подтверждено. Повышать бюджет по этому сравнению нельзя.")
+    else:
+        lines.append("Недостаточно сопоставимых данных или изменился статус кампании. Продолжайте наблюдение.")
+    lines.append("Это сравнение кликов, не доказательство продаж или ROMI. Данные могут уточняться. Бюджет и показы не менялись.")
+    return "\n".join(lines), campaign_id if deterioration and current["state"] == "ON" else None
+
+
+def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
+    """Observe the calendar month, without treating delayed reporting as a spending cap."""
+    from os import getenv
+    from zoneinfo import ZoneInfo
+
+    from services.growth_yandex_campaigns import CampaignBlocked, YandexCampaigns, bounded_int, monthly_spend_envelope
+
+    account_scope = _require_provider_report(staff_id)
+    today = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    # Only the owner sees the same account-wide period as the write guard.
+    # Delegated viewers keep the configured campaign scope and completed days.
+    since, until = today.replace(day=1), today if account_scope else today - timedelta(days=1)
+    if since > until:
+        return "Яндекс Директ · с начала месяца\nВ текущем месяце ещё нет завершённых дней по МСК.", False
+    cabinet = YandexCampaigns.from_env()
+    raw_limit = getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
+    if account_scope:
+        amounts, expected, weekly = cabinet.monthly_spend_overview(since, until)
+    else:
+        amounts, expected = cabinet.monthly_spend(since, until, account_scope=False)
+        weekly = None
+    _check_report_scope(staff_id, account_scope, cabinet)
+    if (getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != raw_limit
+            or _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != today):
+        raise CampaignBlocked("Порог или период изменился. Откройте отчёт заново.")
+    try:
+        threshold = bounded_int(raw_limit) if raw_limit else None
+    except CampaignBlocked:
+        threshold = None
+
+    def money(minor: int) -> str:
+        rubles, kopecks = divmod(minor, 100)
+        return f"{rubles}.{kopecks:02d} ₽"
+
+    confirmed = sum(amounts.values())
+    complete = bool(expected) and set(amounts) == set(expected)
+    scope = "Кабинет целиком, включая архивные кампании." if account_scope else "Это не весь кабинет."
+    lines = ["Яндекс Директ · с начала месяца", f"Период (МСК): {since} — {until}",
+             f"Кампании со строками: {len(amounts)} из {len(expected)}. {scope}"]
+    if amounts:
+        display = "Расход по отчёту" if complete else "Только подтверждённая часть расходов"
+        lines.append(f"{display} с НДС и с учётом абонемента: {money(confirmed)}.")
+    else:
+        lines.append("Расход не подтверждён: в отчёте нет строк.")
+    envelope = monthly_spend_envelope(today=today, spent_minor=confirmed, other_net_weekly_minor=weekly) if weekly is not None else None
+    if account_scope:
+        if envelope is None:
+            lines.append("Будущие расходы не подтверждены: не удалось проверить все активные недельные лимиты.")
+        else:
+            lines.append(f"Недельный резерв с НДС (22%): {money(envelope.gross_weekly_minor)}.")
+            if complete:
+                lines.append(f"Расход и резерв до конца месяца ({envelope.weeks_remaining} нед.): {money(envelope.current_month_minor)}.")
+            lines.append(f"Резерв на будущий месяц с 6 неполными/полными неделями: {money(envelope.future_month_minor)}.")
+    risk = threshold is not None and (confirmed >= threshold or (envelope is not None and envelope.required_minor > threshold))
+    if threshold is not None:
+        lines.append(f"Порог наблюдения: {money(threshold)}.")
+        if confirmed >= threshold:
+            lines.append("Подтверждённый расход достиг порога. Сверьте кабинет и рассмотрите остановку активных кампаний.")
+        elif risk:
+            lines.append("Месячного порога не хватает на текущие недельные лимиты. Проверьте и при необходимости остановите кампании.")
+        elif not complete:
+            lines.append("Нельзя определить, достигнут ли порог: данные неполные.")
+        elif account_scope and envelope is None:
+            lines.append("Текущий расход ниже порога, но будущий резерв не подтверждён. Повышение расходов будет заблокировано без полной проверки.")
+        elif account_scope:
+            lines.append("По отчёту и рассчитанному резерву порог не превышен. Перед повышением расходов бот повторно сверит весь кабинет.")
+        else:
+            lines.append("По выбранным кампаниям порог не достигнут. Перед повышением расходов бот отдельно проверит весь кабинет.")
+    elif raw_limit:
+        lines.append("Порог наблюдения задан некорректно.")
+    else:
+        lines.append("Порог наблюдения не настроен.")
+    if account_scope:
+        lines.append("Сегодняшние расходы могут поступить с задержкой. Это не остаток бюджета и не автоостановка.")
+    else:
+        lines.append("Сегодняшних и ещё не загруженных расходов здесь нет. Это не остаток бюджета и не автоостановка.")
+    return "\n".join(lines), risk

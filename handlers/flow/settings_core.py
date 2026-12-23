@@ -15,7 +15,7 @@ from core.time_utils import today_tz
 from keyboards.inline import (
     kb_settings_menu,
     kb_back_main,
-    kb_main,
+    kb_main_async,
     kb_ref_bonus_actions,
     kb_settings_locked,
     kb_messenger_platforms,
@@ -449,7 +449,7 @@ async def settings_time_input(message: Message):
         await _prompt_after_time_set(message, slot)
         return
 
-    await message.answer(f"✅ Сохранил время: {hhmm}", reply_markup=kb_main(user_id=uid))
+    await message.answer(f"✅ Сохранил время: {hhmm}", reply_markup=await kb_main_async(user_id=uid))
     await _prompt_after_time_set(message, slot)
 
 

@@ -15,6 +15,7 @@ from services.payments.yookassa_provider import (
     verify_yookassa_refund_webhook_with_provider,
     verify_yookassa_webhook_with_provider,
 )
+from services.payments.yookassa_quotes import QUOTE_PENDING
 from services.payments.yookassa_refunds import record_yookassa_refund
 
 _REFUND_TERMINAL_PROCESSING_STATUSES = {
@@ -241,7 +242,7 @@ def is_retryable_yookassa_result(result: ReconciliationResult) -> bool:
     """Return whether YooKassa should retry this notification later."""
 
     problem = str(result.problem or "")
-    if problem.startswith(_RETRYABLE_BUSINESS_PROBLEM_PREFIXES):
+    if problem == QUOTE_PENDING or problem.startswith(_RETRYABLE_BUSINESS_PROBLEM_PREFIXES):
         return True
     if problem.startswith(_RETRYABLE_PROVIDER_PROBLEM_PREFIXES):
         return True

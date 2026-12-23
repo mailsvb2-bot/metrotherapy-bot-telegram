@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 DRY_RUN_MODE = "dry_run"
@@ -30,6 +31,7 @@ _ATTRIBUTION_KEYS = (
     "utm_campaign",
     "utm_creative",
     "utm_content",
+    "measurement_scope",
     "ad_spend",
     "payload",
 )
@@ -61,7 +63,7 @@ def normalize_attribution(value: dict[str, Any] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for key in _ATTRIBUTION_KEYS:
         cleaned = _clean(source.get(key), limit=240 if key == "payload" else 120)
-        if cleaned:
+        if cleaned and (key != "measurement_scope" or cleaned == "first_party_link_v2"):
             out[key] = cleaned
     if "source" not in out and "utm_source" in out:
         out["source"] = out["utm_source"]
@@ -163,6 +165,13 @@ def build_dry_run_conversion(
         "amount_minor": max(0, safe_int(amount_minor)),
         "currency": (_clean(currency, limit=12) or "RUB").upper(),
         "attribution": normalize_attribution(attribution),
+        # Opaque internal receipt, never included in the exported attribution JSON.
+        "measurement_receipt": (
+            str((attribution or {}).get("measurement_receipt"))
+            if (attribution or {}).get("measurement_scope") == "first_party_link_v2"
+            and re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str((attribution or {}).get("measurement_receipt") or ""))
+            else ""
+        ),
         "payload": normalized_payload,
         "target_provider": _clean(target_provider, limit=64).lower() or "none",
         "mode": DRY_RUN_MODE,
@@ -188,17 +197,22 @@ def payment_conversion_type(*, gift: bool = False) -> str:
 
 def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
-    latest = list(snapshot.get("latest") or [])
+    by_messenger = dict(snapshot.get("messenger_counts") or {})
+    consent_counts = dict(snapshot.get("consent_counts") or {})
     lines = [
         "🧪 Conversion Hub",
-        "dry-run outbox: фиксирует конверсии, но ничего не отправляет наружу",
+        "Локальный подсчёт. События не отправляются в рекламные кабинеты.",
         "",
         f"Период: {snapshot.get('period')}",
-        f"Всего planned: {safe_int(snapshot.get('total'))}",
+        f"Всего подготовлено локально: {safe_int(snapshot.get('total'))}",
         f"Payment success: {safe_int(counts.get('payment_success'))}",
         f"Gift paid: {safe_int(counts.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
+        f"С подтверждённым согласием на локальный учёт: демо {safe_int(consent_counts.get('demo_ack'))}, тарифы {safe_int(consent_counts.get('tariff_open'))}, покупки {safe_int(consent_counts.get('payment_success'))}, подарки {safe_int(consent_counts.get('gift_paid'))}.",
+        "Прослушивания демо / открытие тарифов, по мессенджеру (события, не уникальные пользователи):",
+        *[f"— {label}: {safe_int((by_messenger.get(key) or {}).get('demo_ack'))} / {safe_int((by_messenger.get(key) or {}).get('tariff_open'))}"
+          for key, label in (("telegram", "Telegram"), ("vk", "VK"), ("max", "MAX"), ("unknown", "Источник не подтверждён"))],
         "",
         "Safety lock:",
         f"— mode={DRY_RUN_MODE}",
@@ -206,11 +220,4 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         "— sender/flush наружу отсутствует;",
         "— ошибки Growth-контура не влияют на оплату и выдачу доступа.",
     ]
-    if latest:
-        lines += ["", "Последние конверсии:"]
-        for item in latest[:8]:
-            lines.append(
-                f"#{safe_int(item.get('id'))} {item.get('conversion_type')} / {item.get('source_platform')} "
-                f"/ user={safe_int(item.get('user_id'))} / amount={safe_int(item.get('amount_minor'))} {item.get('currency')}"
-            )
     return "\n".join(lines)

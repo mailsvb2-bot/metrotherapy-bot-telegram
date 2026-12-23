@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
@@ -160,7 +162,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             kind="start_to_demo_drop",
             title="Много входов, мало демо",
             evidence=[f"/start: {start_users}", f"demo_sent: {demo_sent}", f"start→demo: {start_to_demo}%"],
-            action="Проверить первый экран, кнопку демо и обещание в рекламном креативе.",
+            action="Проверить первый экран и кнопку демо; общие события не доказывают проблему конкретного креатива.",
             confidence=confidence,
         ))
 
@@ -170,7 +172,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             kind="creative_offer_mismatch",
             title="Демо слушают, но оплат нет",
             evidence=[f"demo_ack: {demo_ack}", f"paid_users: {paid}"],
-            action="Не увеличивать бюджет. Сгенерировать новые креативы и post-demo оффер, запустить A/B только с тестовым лимитом.",
+            action="Не увеличивать бюджет. Проверить post-demo оффер и когорты до изменения креативов.",
             confidence=confidence,
             risk="medium",
         ))
@@ -208,15 +210,35 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             risk="medium",
         ))
 
+    # Aggregate checkout activity is not a measured acquisition cohort.
+    # Only mature, same-receipt campaigns may support campaign-specific advice.
+    verified = dict(snapshot.get("verified_acquisition") or {})
+    if verified.get("complete") and not access_count:
+        for cohort in list(verified.get("items") or [])[:5]:
+            choices = safe_int(cohort.get("mature_choices"))
+            starts = safe_int(cohort.get("mature_starts"))
+            conversions = safe_int(cohort.get("mature_paid"))
+            if choices < 20 or not 0 <= conversions <= starts <= choices:
+                continue
+            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']}"
+            evidence = [f"Подтверждённая когорта старше 24 ч: {choices}",
+                        f"Входы: {starts}; оплаты: {conversions}"]
+            if starts * 100 < choices * 35:
+                recs.append(recommendation(priority="yellow", kind="verified_entry_drop",
+                    title=f"Проверить переход: {label}", evidence=evidence,
+                    action="Проверить кнопку входа, запуск мессенджера и обещание креатива. Бюджет не менять.",
+                    confidence="medium"))
+            elif starts >= 10 and conversions >= 3:
+                recs.append(recommendation(priority="yellow", kind="verified_cost_review",
+                    title=f"Сверить расходы: {label}", evidence=evidence,
+                    action="Сверить фактический расход кабинета и CAC этой когорты; не увеличивать бюджет по одним конверсиям.",
+                    confidence="medium", risk="medium"))
     if paid >= 3 and revenue_minor > 0 and access_count == 0:
-        recs.append(recommendation(
-            priority="green",
-            kind="scale_candidate",
-            title="Есть оплаты — можно искать масштабирование",
-            evidence=[f"paid_users: {paid}", f"revenue: {money_rub_from_minor(revenue_minor)}", f"access_alerts: {access_count}"],
-            action="Показать лучшие источники/креативы, проверить CAC и только затем предложить +10–15% бюджета в каналах с высокой достоверностью данных.",
-            confidence=confidence,
-        ))
+        recs.append(recommendation(priority="white", kind="observed_payments",
+            title="Есть оплаты, источник расходов требует проверки",
+            evidence=[f"paid_users: {paid}", f"revenue: {money_rub_from_minor(revenue_minor)}"],
+            action="Общие оплаты не доказывают эффективность конкретной кампании. Сверить подтверждённые переходы и расходы.",
+            confidence=confidence))
 
     if not recs:
         recs.append(recommendation(
@@ -270,6 +292,12 @@ def build_growth_action_cards(recommendations: list[dict[str, Any]]) -> list[dic
             "apply_mode": "manual_review_required",
             "autopilot_can_apply_now": False,
         }
+        # A read-only button must not silently open a different recommendation
+        # when new evidence reorders the list between opening and clicking.
+        identity = {k: v for k, v in card.items() if k not in {"id", "idx"}}
+        card["view_id"] = "ga:h" + hashlib.sha256(
+            json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()[:16]
         cards.append(card)
     return cards
 
@@ -281,7 +309,7 @@ def find_growth_action_card(cards: list[dict[str, Any]], card_id: str | None) ->
     if match:
         wanted_idx = safe_int(match.group(1))
     for card in cards or []:
-        if str(card.get("id")) == wanted:
+        if str(card.get("id")) == wanted or str(card.get("view_id")) == wanted:
             return card
         if wanted_idx is not None and safe_int(card.get("idx")) == wanted_idx:
             return card
@@ -381,9 +409,9 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         f"Режим: {snapshot.get('autopilot_mode')}",
         f"Достоверность данных: {dq.get('confidence', 'low')}",
         "",
-        "📊 Воронка",
+        "📊 Общие события за период (отношения объёмов, не когортная конверсия)",
         f"— рекламные клики: {safe_int(funnel.get('ad_clicks'))}",
-        f"— /start: {safe_int(funnel.get('start_users'))} ({fmt_pct(funnel.get('click_to_start_pct'))} от кликов)",
+        f"— /start: {safe_int(funnel.get('start_users'))}; общие входы не относятся к одной рекламной когорте",
         f"— демо отправлено: {safe_int(funnel.get('demo_sent_users'))} ({fmt_pct(funnel.get('start_to_demo_pct'))} от /start)",
         f"— демо подтверждено: {safe_int(funnel.get('demo_ack_users'))} ({fmt_pct(funnel.get('demo_to_ack_pct'))} от demo)",
         f"— тарифы открыли: {safe_int(funnel.get('tariff_open_users'))} ({fmt_pct(funnel.get('ack_to_tariff_pct'))} от ack)",

@@ -12,7 +12,8 @@ from services.migrations._helpers import table_exists
 from services.gift_claims import is_gift_token, mark_gift_paid, normalize_gift_token
 from services.messenger.platforms import normalize_platform
 from services.probe_ledger import SYNTHETIC_USER_ID_MAX, SYNTHETIC_USER_ID_MIN
-from services.practice_token_contract import package_by_id
+from services.payments.yookassa_quotes import checkout_payment_problem
+from services.practice_token_contract import ALL_PRACTICE_PACKAGES
 from services.practice_tokens import grant_tokens_for_payment
 from services.premium_entitlements import grant_premium_entitlements_for_payment
 
@@ -177,9 +178,10 @@ def _final_processing_status(
 
 
 def _practice_package_payment_problem(*, package_id: str, amount_minor: int, currency: str) -> str:
-    try:
-        package = package_by_id(package_id)
-    except ValueError:
+    # Unquoted invoices predate editable prices; do not compare them with
+    # today's catalog once it becomes configurable.
+    package = next((item for item in ALL_PRACTICE_PACKAGES if item.package_id == package_id.strip()), None)
+    if package is None:
         return "unknown_package_id_for_practice_grant"
     if str(currency or "").strip().upper() != "RUB":
         return "currency_mismatch_for_practice_grant"
@@ -232,6 +234,7 @@ def _grant_practices_if_needed(
     metadata: dict[str, Any],
     amount_minor: int,
     currency: str,
+    checkout_quoted: bool = False,
 ) -> str:
     kind = str(metadata.get("kind") or "").strip().lower()
     package_id = str(metadata.get("package_id") or "").strip()
@@ -244,7 +247,7 @@ def _grant_practices_if_needed(
         return "missing_user_id_for_practice_grant"
     if not package_id:
         return "missing_package_id_for_practice_grant"
-    payment_problem = _practice_package_payment_problem(
+    payment_problem = "" if checkout_quoted else _practice_package_payment_problem(
         package_id=package_id,
         amount_minor=amount_minor,
         currency=currency,
@@ -507,6 +510,14 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
             side_effects_done=False,
         )
 
+    quote_problem = checkout_payment_problem(payment_id=payment_id, metadata=metadata, amount=amount_obj or {})
+    if quote_problem:
+        log.warning("YooKassa invoice did not match checkout: payment_id=%s problem=%s", payment_id, quote_problem)
+        return ReconciliationResult(
+            ok=False, provider="yookassa", provider_payment_id=payment_id, status=status,
+            event=event, inserted=False, problem=quote_problem, processing_status="action_required",
+        )
+
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000]
     provider_event_id = f"yookassa:{payment_id}:{event or status}"
     synthetic_charge_id = f"yookassa:{payment_id}"
@@ -555,6 +566,7 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
         metadata=metadata,
         amount_minor=amount_minor,
         currency=currency,
+        checkout_quoted=quote_problem == "",
     )
     problem = _problem_join(preliminary_problem, grant_problem)
     final_processing_status = _final_processing_status(

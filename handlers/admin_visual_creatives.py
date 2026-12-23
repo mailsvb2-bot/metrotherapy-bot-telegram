@@ -5,10 +5,17 @@ import hashlib
 import logging
 import re
 from pathlib import Path
+from secrets import token_hex
+from time import time
+from html import escape
 
 from aiogram import Router
 from aiogram.filters import Command
-from aiogram.types import FSInputFile, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from core.callback_utils import safe_answer_callback
+from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_admin
 
 from services.admin import (
     can_use_scoped_admin_permission,
@@ -16,6 +23,11 @@ from services.admin import (
     staff_roles,
 )
 from services.admin_permissions import VISUAL_CREATIVE_PERMISSION
+from services.growth_apply_gateway import (
+    GrowthApplyGatewayUnavailable, create_campaign_change, list_creative_attachment_campaigns,
+    preview_image_attachment, require_campaign_operator,
+)
+from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
@@ -27,6 +39,7 @@ from services.metrotherapy_visual_creatives import (
     visual_wait_seconds,
 )
 from services.visual_creative_capability import (
+    visual_creative_configuration_snapshot,
     visual_creative_country_code,
     visual_creative_enabled,
     visual_creative_studio_enabled,
@@ -76,6 +89,32 @@ def _can_use_creative_studio(user_id: int) -> bool:
     return bool(visual_creative_studio_enabled() and _can_use_visual_creatives(user_id))
 
 
+async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) -> bool:
+    status = visual_creative_configuration_snapshot()
+    lines = ["🎨 Visual Creative Engine", ""]
+    if not status["visual_creative_enabled"]:
+        lines.append("Генерация отключена. Для включения обратитесь к администратору.")
+    elif not status["visual_creative_ready"]:
+        lines.append("Генерация включена, но подключение не настроено. Обратитесь к администратору.")
+    else:
+        lines.extend((
+            "/creative_image — создать изображение по описанию",
+            "/creative_video — создать видео по описанию",
+            "/creative_status — проверить готовность по номеру задачи",
+            "/creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — оформить прикрепление готового изображения в Директе",
+            "/creative_attach_video ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ВИДЕО — оформить прикрепление подготовленного в Директе видео",
+        ))
+        if status["visual_creative_studio_enabled"]:
+            lines.extend((
+                "/creative_concepts — подобрать варианты по идее",
+                "/creative_pack — создать материал из выбранного варианта",
+                "Актуальная цена на макете: [[price:practice_start_7:rub]] или [[price:practice_start_7:xtr]].",
+                "Коды пакетов: Панель → Тарифы. Готовые и опубликованные материалы не обновляются автоматически.",
+            ))
+    await safe_edit_admin(cb, state, "\n".join(lines))
+    return True
+
+
 def _parse_pack_payload(raw: str) -> tuple[str, int, str]:
     parts = str(raw or "").strip().split(maxsplit=2)
     if len(parts) != 3:
@@ -116,7 +155,120 @@ def _remove_local_materialization(path: Path) -> None:
         log.warning("Unable to remove materialized visual creative", extra={"path": str(path)})
 
 
-async def _send_job(message: Message, job) -> None:
+_DIRECT_IMAGE_PREFIX = VISUAL_CREATIVE_PERMISSION + ":image:"
+_DIRECT_IMAGE_KEY = "admin_direct_image"
+
+
+def _image_button(label: str, action: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=label, callback_data=_DIRECT_IMAGE_PREFIX + action)
+
+
+def _image_digest(path: Path) -> str | None:
+    with path.open("rb") as stream:
+        image = stream.read(6 * 1024 * 1024 + 1)
+    return hashlib.sha256(image).hexdigest() if 0 < len(image) <= 6 * 1024 * 1024 else None
+
+
+async def _offer_direct_image(message: Message, state: FSMContext, job_id: str, path: Path) -> None:
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private" or not _JOB_ID_RE.fullmatch(job_id):
+        return
+    if await state.get_state() is not None:
+        return
+    try:
+        await asyncio.to_thread(require_campaign_operator, uid, "creative_attach")
+        digest = await asyncio.to_thread(_image_digest, path)
+    except (PermissionError, OSError):
+        return
+    if not digest or await state.get_state() is not None:
+        return
+    token = token_hex(6)
+    await state.update_data({_DIRECT_IMAGE_KEY: {
+        "token": token, "actor": uid, "chat": _chat_id(message), "expires": time() + 300,
+        "job": job_id, "digest": digest,
+    }})
+    await message.answer("Изображение можно добавить к выключенному черновику Директа.",
+                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                             [_image_button("Выбрать черновик", f"{token}:list:0")],
+                         ]))
+
+
+async def direct_image_callback(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
+    try:
+        message = cb.message
+        if not isinstance(message, Message) or message.chat.type != "private":
+            raise ValueError("Заявка на изображение доступна только в личном чате.")
+        if not await asyncio.to_thread(_can_use_visual_creatives, ctx.uid):
+            raise PermissionError("Нет доступа к студии изображений.")
+        await asyncio.to_thread(require_campaign_operator, ctx.uid, "creative_attach")
+        token, action, value = (cb.data or "").removeprefix(_DIRECT_IMAGE_PREFIX).split(":", 2)
+        flow = (await state.get_data()).get(_DIRECT_IMAGE_KEY)
+        current_state = await state.get_state()
+        if (not isinstance(flow, dict) or flow["token"] != token or flow["expires"] <= time()
+                or flow["actor"] != ctx.uid or flow["chat"] != message.chat.id
+                or current_state is not None):
+            raise ValueError("Форма устарела. Снова откройте готовое изображение.")
+        rows: list[list[InlineKeyboardButton]] = []
+        if action == "list" and value.isascii() and value.isdigit() and len(value) <= 4:
+            offset = int(value)
+            choices, more = await asyncio.to_thread(list_creative_attachment_campaigns, actor=ctx.uid, offset=offset)
+            if await state.get_state() is not None or (await state.get_data()).get(_DIRECT_IMAGE_KEY) != flow:
+                raise ValueError("Форма уже изменилась. Снова откройте готовое изображение.")
+            next_token = token_hex(6)
+            rows = [[_image_button(f"{name or 'Без названия'} · #{cid}", f"{next_token}:pick:{cid}")]
+                    for cid, name in choices]
+            nav = [_image_button("← Назад", f"{next_token}:list:{offset - 8}")] if offset else []
+            if more:
+                nav.append(_image_button("Далее →", f"{next_token}:list:{offset + 8}"))
+            if nav:
+                rows.append(nav)
+            await state.update_data({_DIRECT_IMAGE_KEY: {**flow, "token": next_token, "draft": None,
+                                                          "choices": [cid for cid, _ in choices]}})
+            text = "Выберите кампанию. Принимаются только выключенные черновики без изображения."
+            token = next_token
+        elif action == "pick":
+            cid = bounded_int(value)
+            if cid not in flow.get("choices", ()):
+                raise ValueError("Сначала выберите кампанию из списка.")
+            draft = await asyncio.to_thread(preview_image_attachment, actor=ctx.uid, campaign_id=cid)
+            if await state.get_state() is not None or (await state.get_data()).get(_DIRECT_IMAGE_KEY) != flow:
+                raise ValueError("Форма уже изменилась. Снова откройте готовое изображение.")
+            next_token = token_hex(6)
+            await state.update_data({_DIRECT_IMAGE_KEY: {**flow, "token": next_token, "draft": draft}})
+            rows = [[_image_button("Подать заявку", f"{next_token}:send:")]]
+            text = (f"Кампания: {escape(draft['campaign_name'] or 'Без названия')} · #{cid}\n"
+                    f"Черновик объявления #{draft['ad_id']}.\n"
+                    "Выбранное изображение будет прикреплено только после согласования и отдельного исполнения.")
+            token = next_token
+        elif action == "send" and flow.get("draft"):
+            draft = flow["draft"]
+            row = await asyncio.to_thread(
+                create_campaign_change, action="creative_attach", actor=ctx.uid, campaign_id=draft["campaign_id"],
+                ad_id=draft["ad_id"], creative_job_id=flow["job"],
+                reviewed_image={**draft, "creative_sha256": flow["digest"]}, submission_id=f"ui-image:{token}",
+            )
+            if (await state.get_data()).get(_DIRECT_IMAGE_KEY) == flow:
+                await state.update_data({_DIRECT_IMAGE_KEY: None})
+            text = f"Заявка #{row['id']} передана на согласование. Изображение не отправлено в Директ."
+            token = ""
+        elif action == "cancel":
+            await state.update_data({_DIRECT_IMAGE_KEY: None})
+            text = "Отменено. Заявка не создана."
+            token = ""
+        else:
+            raise ValueError("Сначала выберите черновик.")
+        if token:
+            rows.append([_image_button("Отмена", f"{token}:cancel:")])
+        await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+        await safe_answer_callback(cb)
+    except (PermissionError, ValueError, CampaignUnconfirmed) as exc:
+        await safe_answer_callback(cb, str(exc), show_alert=True)
+    except GrowthApplyGatewayUnavailable:
+        await safe_answer_callback(cb, "Не удалось записать заявку. Проверьте список.", show_alert=True)
+    return True
+
+
+async def _send_job(message: Message, job, state: FSMContext | None = None) -> None:
     if job.status == "succeeded" and job.asset_ready:
         try:
             path = await asyncio.to_thread(materialize_metrotherapy_visual, job)
@@ -128,12 +280,14 @@ async def _send_job(message: Message, job) -> None:
             await message.answer("Креатив создан, но файл безопасно получить не удалось.")
             return
 
-        caption = f"Готово · {job.provider} · {job.model or 'default'}"
+        caption = f"Готово · {job.provider} · {job.model or 'default'}\nЗадача: {job.id}"
         try:
             if job.kind == "video":
                 await message.answer_video(FSInputFile(path), caption=caption)
             else:
                 await message.answer_photo(FSInputFile(path), caption=caption)
+                if state is not None:
+                    await _offer_direct_image(message, state, job.id, path)
         finally:
             await asyncio.to_thread(_remove_local_materialization, path)
         return
@@ -178,7 +332,7 @@ async def _send_render_pack(message: Message, pack, *, variant_id: str) -> None:
         await asyncio.to_thread(_remove_local_materialization, path)
 
 
-async def _generate(message: Message, *, kind: str) -> None:
+async def _generate(message: Message, *, kind: str, state: FSMContext | None = None) -> None:
     uid = _uid(message)
     if uid is None or not _can_use_visual_creatives(uid):
         await message.answer("Недоступно.")
@@ -204,12 +358,12 @@ async def _generate(message: Message, *, kind: str) -> None:
         await message.answer("Не удалось запустить генерацию. Проверьте Visual Creative Gateway.")
         return
 
-    await _send_job(message, job)
+    await _send_job(message, job, state)
 
 
 @router.message(Command("creative_image"))
-async def creative_image(message: Message) -> None:
-    await _generate(message, kind="image")
+async def creative_image(message: Message, state: FSMContext | None = None) -> None:
+    await _generate(message, kind="image", state=state)
 
 
 @router.message(Command("creative_video"))
@@ -218,7 +372,7 @@ async def creative_video(message: Message) -> None:
 
 
 @router.message(Command("creative_status"))
-async def creative_status(message: Message) -> None:
+async def creative_status(message: Message, state: FSMContext | None = None) -> None:
     uid = _uid(message)
     if uid is None or not _can_use_visual_creatives(uid):
         await message.answer("Недоступно.")
@@ -240,7 +394,59 @@ async def creative_status(message: Message) -> None:
         await message.answer("Не удалось проверить статус креатива.")
         return
 
-    await _send_job(message, job)
+    await _send_job(message, job, state)
+
+
+@router.message(Command("creative_attach"))
+async def creative_attach(message: Message) -> None:
+    from services.growth_apply_gateway import create_campaign_change
+    from services.growth_yandex_campaigns import bounded_int
+
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private":
+        return
+    if not _can_use_visual_creatives(uid):
+        await message.answer("Недоступно.")
+        return
+    parts = _command_payload(message).split()
+    if len(parts) != 3:
+        await message.answer("Использование: /creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ")
+        return
+    try:
+        row = await asyncio.to_thread(
+            create_campaign_change, action="creative_attach", campaign_id=bounded_int(parts[0]), actor=uid,
+            submission_id=f"creative:{message.message_id}", ad_id=bounded_int(parts[1]), creative_job_id=parts[2],
+        )
+    except (PermissionError, ValueError) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"Заявка #{row['id']} на прикрепление. Изображение не отправлено в Директ.")
+
+
+@router.message(Command("creative_attach_video"))
+async def creative_attach_video(message: Message) -> None:
+    from services.growth_apply_gateway import create_campaign_change
+    from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private":
+        return
+    if not _can_use_visual_creatives(uid):
+        await message.answer("Недоступно.")
+        return
+    parts = _command_payload(message).split()
+    if len(parts) != 3:
+        await message.answer("Использование: /creative_attach_video ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ГОТОВОГО_ВИДЕО_ДИРЕКТА")
+        return
+    try:
+        row = await asyncio.to_thread(
+            create_campaign_change, action="creative_attach", campaign_id=bounded_int(parts[0]), actor=uid,
+            submission_id=f"creative-video:{message.message_id}", ad_id=bounded_int(parts[1]), video_id=parts[2],
+        )
+    except (PermissionError, ValueError, CampaignUnconfirmed) as exc:
+        await message.answer(str(exc))
+        return
+    await message.answer(f"Заявка #{row['id']} на прикрепление видео. Объявление не менялось.\n{DIRECT_VIDEO_SEARCH_NOTE}")
 
 
 @router.message(Command("creative_concepts"))

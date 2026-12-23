@@ -15,7 +15,7 @@ from runtime.messenger_vk_ui import (
     with_vk_keyboard,
     keyboard_for_reply_kind,
 )
-from services.events import log_event
+from services.events import log_event, log_runtime_event
 from services.messenger.audio_delivery import send_next_audio_to_user, send_replay_audio_to_user
 from services.messenger.audio_progress import confirm_pending_audio_delivery
 from services.messenger.media_assets import media_delivery_phase
@@ -404,6 +404,17 @@ async def send_reply_bundle(
             receipt = await sender.send_text(external_user_id, text, **_vk_kwargs(platform, kwargs, canonical_user_id, text=text))
             if require_text_receipt and not _confirmed_text_receipt(platform, receipt):
                 raise MessengerTransportError("scheduled demo text receipt not confirmed", code="scheduled_demo_receipt_missing")
+            if (reply.meta or {}).get("commercial_surface") == "package_checkout" and _confirmed_text_receipt(platform, receipt):
+                # Transport accepted the canonical tariff surface, not a payment.
+                # No recipient, price, URL or practice details enter telemetry.
+                try:
+                    for event_name in ("view_tariffs", "sub_menu_open"):
+                        await asyncio.to_thread(log_runtime_event, canonical_user_id, event_type=event_name,
+                                                source=platform, payload={"surface": "package_checkout"})
+                except Exception as exc:  # validator: allow-wide-except
+                    # Provider delivery already completed: optional telemetry
+                    # failure must not trigger webhook retry or another send.
+                    log.warning("Tariff telemetry unavailable: %s", type(exc).__name__)
             continue
 
         if reply.kind == "privacy_export":

@@ -60,6 +60,20 @@ def _click_tracking_base_url() -> str:
     return raw.rstrip("/")
 
 
+def growth_measurement_origin() -> str:
+    """Canonical HTTPS origin for the opt-in form, never a request-supplied host."""
+    from urllib.parse import urlsplit
+
+    try:
+        base = urlsplit(_click_tracking_base_url())
+        if (base.scheme != "https" or not base.hostname or base.username is not None
+                or base.password is not None or base.query or base.fragment):
+            return ""
+    except ValueError:
+        return ""
+    return f"https://{base.netloc}"
+
+
 def _rowdict(row: Any | None) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -121,26 +135,21 @@ def _short_start_payload(link_id: int) -> str:
     return f"ad_{int(link_id)}"
 
 
-def resolve_ad_link_payload(payload: str) -> dict[str, str] | None:
-    """Resolve a compact Telegram start payload back to stored attribution metadata."""
-
+def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[str, str] | None:
+    """Resolve a compact ad payload; an existing transaction can bind measurement evidence."""
     match = _SHORT_PAYLOAD_RE.fullmatch(str(payload or "").strip())
-    if match is None:
+    if match is None or len(match.group(1)) > 18:
         return None
-    link_id = int(match.group(1))
-    with db() as conn:
+    if conn is None:
         try:
-            row = conn.execute(
-                """
-                SELECT source, campaign, creative, ad_spend
-                FROM admin_ad_links
-                WHERE id=?
-                LIMIT 1
-                """.strip(),
-                (link_id,),
-            ).fetchone()
+            with db() as managed:
+                return resolve_ad_link_payload(payload, conn=managed)
         except sqlite3.Error:
             return None
+    row = conn.execute(
+        "SELECT source,campaign,creative,ad_spend FROM admin_ad_links WHERE id=? LIMIT 1",
+        (int(match.group(1)),),
+    ).fetchone()
     item = _rowdict(row)
     if not item:
         return None
@@ -202,6 +211,42 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
     })
 
 
+def direct_campaign_link(account: str, campaign_id: int, *, create: bool = False) -> dict[str, Any] | None:
+    """One exact first-party link per Direct account/campaign, not a user id or a provider click id."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or type(campaign_id) is not int or campaign_id <= 0:
+        raise ValueError("Invalid Direct campaign scope")
+    # Account login must not appear in public URLs or acquisition events.
+    scope = hashlib.sha256(f"yandex_direct:{account}:{campaign_id}".encode()).hexdigest()
+    campaign = f"direct_{campaign_id}_{scope[:12]}"
+    # Reserved source: arbitrary staff-created marketing links cannot impersonate this mapping.
+    origin = growth_measurement_origin()
+    if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru", origin):
+        return None
+    with db() as conn:
+        if create:
+            conn.execute(
+                """INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at,provider_scope)
+                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                ("yandex_direct", campaign, "campaign", "", "", "", _utc_now().isoformat(), scope),
+            )
+        item = _rowdict(conn.execute(
+            "SELECT id,source,campaign,creative,start_payload,created_at FROM admin_ad_links WHERE provider_scope=?",
+            (scope,),
+        ).fetchone())
+        if not item:
+            return None
+        if (item["source"], item["campaign"], item["creative"]) != ("yandex_direct", campaign, "campaign"):
+            raise ValueError("Invalid Direct campaign link")
+        payload = _short_start_payload(int(item["id"]))
+        if create and not item["start_payload"]:
+            conn.execute("UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=? AND start_payload=''",
+                         (payload, build_start_url(payload), item["id"]))
+        elif item["start_payload"] != payload:
+            raise ValueError("Invalid Direct campaign payload")
+        return {"payload": payload, "source": item["source"], "campaign": item["campaign"], "creative": item["creative"],
+                "created_at": item["created_at"], "tracking_url": build_click_tracking_url(payload, base_url=origin)}
+
+
 def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
     with db() as conn:
         try:
@@ -220,7 +265,7 @@ def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
     for row in rows or []:
         item = _rowdict(row)
         if item:
-            item["source_label"] = _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
+            item["source_label"] = "Яндекс Директ (кампания)" if item.get("source") == "yandex_direct" else _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
             out.append(_attach_tracking_url(item))
     return out
 

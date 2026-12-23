@@ -10,8 +10,9 @@ on:
 permissions:
   contents: read
 
+# A later same-tree deploy audit must not cancel the required material SHA checks.
 concurrency:
-  group: pre-deploy-release-gate-${{ github.workflow }}-${{ github.ref }}
+  group: pre-deploy-release-gate-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || 'branch' }}
   cancel-in-progress: true
 
 jobs:

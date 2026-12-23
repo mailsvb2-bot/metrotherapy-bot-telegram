@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
@@ -107,8 +109,8 @@ def test_log_funnel_safe_success_and_failure(monkeypatch: pytest.MonkeyPatch) ->
     menu._log_funnel_safe(7, "event")
 
 
-def test_timezone_parse_and_admin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(menu, "settings", SimpleNamespace(TIMEZONE="UTC", admin_id_list=[1, "2"]))
+def test_timezone_and_time_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(menu, "settings", SimpleNamespace(TIMEZONE="UTC"))
     assert menu._tz().key == "UTC"
     assert menu._parse_hhmm("") is None
     assert menu._parse_hhmm("8") is None
@@ -116,12 +118,6 @@ def test_timezone_parse_and_admin_helpers(monkeypatch: pytest.MonkeyPatch) -> No
     assert menu._parse_hhmm("24:00") is None
     assert menu._parse_hhmm("23:60") is None
     assert menu._parse_hhmm("08:05") == (8, 5)
-    assert menu._is_admin(1) is True
-    assert menu._is_admin(3) is False
-
-    monkeypatch.setattr(menu, "settings", SimpleNamespace(admin_id_list=object()))
-    assert menu._is_admin(1) is False
-
 
 @contextmanager
 def fake_db(row: Any) -> Iterator[Any]:
@@ -171,7 +167,7 @@ async def test_send_main_menu_message_and_missing_user(monkeypatch: pytest.Monke
     install_types(monkeypatch)
     monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(menu, "get_preface", lambda uid, surface: f"preface:{uid}:{surface}\n")
-    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(menu, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     events: list[tuple[Any, ...]] = []
     monkeypatch.setattr(menu, "_log_funnel_safe", lambda *args: events.append(args))
 
@@ -191,7 +187,7 @@ async def test_send_main_menu_callback_paths(monkeypatch: pytest.MonkeyPatch) ->
     install_types(monkeypatch)
     monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
-    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(menu, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     monkeypatch.setattr(menu, "_log_funnel_safe", lambda *_args: None)
     edits: list[tuple[Any, ...]] = []
 
@@ -355,7 +351,7 @@ async def test_main_menu_replies_before_noncritical_funnel_log(monkeypatch: pyte
     install_types(monkeypatch)
     monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
-    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(menu, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     message = FakeMessage(7)
     seen: list[int] = []
 
@@ -374,7 +370,7 @@ async def test_main_menu_attributes_slow_telegram_stage_without_user_data(monkey
     install_types(monkeypatch)
     monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(menu, "get_preface", lambda *_args: "")
-    monkeypatch.setattr(menu, "kb_main", lambda user_id: ("main", user_id))
+    monkeypatch.setattr(menu, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     monkeypatch.setattr(menu, "_log_funnel_safe", lambda *_args: None)
 
     # The clock sequence models quick preface, slow outbound delivery, quick analytics.
@@ -410,14 +406,16 @@ async def test_main_menu_builds_staff_keyboard_off_event_loop(monkeypatch: pytes
     def _log_funnel_safe(*_args: Any) -> None:
         return None
 
-    def _main_menu_keyboard(uid: int):
+    from keyboards import inline
+
+    def kb_main(uid: int):
         return ("kb", uid)
 
     monkeypatch.setattr(menu, "_log_funnel_safe", _log_funnel_safe)
-    monkeypatch.setattr(menu, "_main_menu_keyboard", _main_menu_keyboard)
+    monkeypatch.setattr(inline, "kb_main", kb_main)
 
     message = FakeMessage(7)
     await menu.send_main_menu(message)
     assert message.answers[0][1]["reply_markup"] == ("kb", 7)
-    assert "_main_menu_keyboard" in calls
-    assert calls.index("_main_menu_keyboard") < calls.index("_log_funnel_safe")
+    assert "kb_main" in calls
+    assert calls.index("kb_main") < calls.index("_log_funnel_safe")
