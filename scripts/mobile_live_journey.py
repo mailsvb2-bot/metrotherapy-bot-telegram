@@ -45,6 +45,54 @@ def _load_config(target: str) -> dict[str, Any]:
     return data
 
 
+def appium_device_assignments(config: dict[str, Any]) -> dict[str, str]:
+    """Bind every messenger to a declared physical device, not Appium's default."""
+    default = config.get("device_udid")
+    if not isinstance(default, str) or not default.strip():
+        raise RuntimeError("mobile live config requires device_udid")
+    android = config.get("target") in {"android-phone", "android-tablet"}
+    if android and str(config.get("platform_name", "Android")).casefold() != "android":
+        raise RuntimeError("Android device acceptance requires Android platform_name")
+    assignments = {}
+    for name in MESSENGERS:
+        messenger = config["messengers"][name]
+        udid = messenger.get("device_udid", default)
+        capabilities = messenger.get("capabilities")
+        if not isinstance(udid, str) or not udid.strip():
+            raise RuntimeError(f"{name} requires a physical device_udid")
+        if not isinstance(capabilities, dict) or not capabilities:
+            raise RuntimeError(f"{name} requires non-empty Appium capabilities")
+        if android and str(capabilities.get("platformName", "")).casefold() != "android":
+            raise RuntimeError(f"{name} requires Android Appium capabilities")
+        for key in ("udid", "appium:udid"):
+            if key in capabilities and capabilities[key] != udid:
+                raise RuntimeError(f"{name} Appium capability does not match declared physical device")
+        assignments[name] = udid
+    if len(set(assignments.values())) > 1 and config.get("target") != "android-phone":
+        raise RuntimeError("multi-device assignments are supported only for Android phone acceptance")
+    return assignments
+
+
+def assigned_device_checks(config: dict[str, Any], name: str, udid: str) -> dict[str, Any]:
+    """Scope device-specific command probes to the phone used by this messenger."""
+    checks = config.get("device_checks")
+    if not isinstance(checks, dict):
+        raise RuntimeError("device_checks missing")
+    multiple = len(set(appium_device_assignments(config).values())) > 1
+    scoped: dict[str, Any] = {}
+    for check, spec in checks.items():
+        if isinstance(spec, dict) and isinstance(spec.get("command"), list):
+            command = spec["command"]
+            if not all(isinstance(arg, str) for arg in command):
+                raise RuntimeError(f"{name} device check {check} must contain string arguments")
+            if multiple and "{device_udid}" not in command:
+                raise RuntimeError(f"{name} device check {check} must explicitly target {{device_udid}}")
+            scoped[check] = {**spec, "command": [udid if arg == "{device_udid}" else arg for arg in command]}
+        else:
+            scoped[check] = spec
+    return scoped
+
+
 def _safe_command(command: list[str]) -> None:
     if not command or not all(isinstance(part, str) and part for part in command):
         raise RuntimeError("device check command must be a non-empty string array")
@@ -86,7 +134,7 @@ class Appium:
             return decoded["value"]
         return decoded
 
-    def start(self, capabilities: dict[str, Any]) -> None:
+    def start(self, capabilities: dict[str, Any], *, expected_android_udid: str | None = None) -> None:
         value = self.request("POST", "/session", {"capabilities": {"alwaysMatch": capabilities}})
         if isinstance(value, dict):
             session_id = value.get("sessionId")
@@ -95,6 +143,14 @@ class Appium:
         if not session_id:
             raise RuntimeError("Appium did not return sessionId")
         self.session_id = str(session_id)
+        if expected_android_udid is not None:
+            actual = value.get("capabilities")
+            reported = [actual.get(key) for key in ("deviceUDID", "appium:deviceUDID", "udid", "appium:udid")
+                        if isinstance(actual, dict) and actual.get(key)]
+            actual_device = (actual.get("deviceUDID") or actual.get("appium:deviceUDID")) if isinstance(actual, dict) else None
+            if actual_device != expected_android_udid or any(item != expected_android_udid for item in reported):
+                self.stop()
+                raise RuntimeError("Appium session did not confirm the intended physical Android device")
 
     def stop(self) -> None:
         if self.session_id:
@@ -539,6 +595,7 @@ def _run_appium(config: dict[str, Any], exercise_audio: bool) -> None:
     appium_url = str(config["appium_url"])
     platform_name = str(config.get("platform_name", "Android"))
     driver = Appium(appium_url)
+    assignments = appium_device_assignments(config)
     if exercise_audio:
         for messenger_name in MESSENGERS:
             playback_config(config["messengers"][messenger_name])
@@ -546,10 +603,14 @@ def _run_appium(config: dict[str, Any], exercise_audio: bool) -> None:
     for messenger_name in MESSENGERS:
         messenger = config["messengers"][messenger_name]
         capabilities = dict(messenger["capabilities"])
+        udid = assignments[messenger_name]
+        capabilities.pop("udid", None)
+        capabilities["appium:udid"] = udid
+        scoped_checks = assigned_device_checks(config, messenger_name, udid)
         capabilities.setdefault("appium:noReset", True)
         capabilities.setdefault("appium:newCommandTimeout", 600)
 
-        driver.start(capabilities)
+        driver.start(capabilities, expected_android_udid=udid if platform_name.casefold() == "android" else None)
         try:
             _composer(driver, messenger, platform_name)
             if candidate:
@@ -557,7 +618,7 @@ def _run_appium(config: dict[str, Any], exercise_audio: bool) -> None:
             _safe_public_journey(driver, messenger, platform_name)
             if exercise_audio:
                 _audio_journey(driver, messenger, platform_name, messenger_name)
-            _run_device_checks(driver, config)
+            _run_device_checks(driver, {**config, "device_checks": scoped_checks})
             if candidate:
                 _prove_candidate_chat(driver, messenger, platform_name, candidate)
                 print(f"MOBILE_CANDIDATE_CHAT_PROOF messenger={messenger_name} sha={candidate}")

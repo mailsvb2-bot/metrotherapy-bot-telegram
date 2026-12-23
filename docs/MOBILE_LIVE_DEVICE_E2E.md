@@ -157,6 +157,20 @@ Minimal Appium example:
 }
 ```
 
+For Android phone acceptance, the same runner may test Telegram and VK on
+one physical phone and MAX on another. Set a messenger's optional
+`device_udid` to that phone's local ADB serial, and set its
+`appium:udid` capability to the same value. Unspecified messenger devices
+inherit the top-level `device_udid`. Every distinct serial must be attached,
+authorized, non-emulated, and confirmed by the Appium session before any UI
+action. For two phones, every command-based device check must include the
+literal argument `{device_udid}`, replaced by the appropriate serial for
+each messenger; the probe itself must use that serial, for instance with
+`adb -s`. Built-in device checks run in the current bound session. The
+same three messenger journeys, exact candidate nonce checks, audio playback,
+and device checks are still required; the split does not waive any evidence.
+Keep serials and authentication data in runner-local configuration only.
+
 For every Appium messenger, configure an `audio_attachment_locator` selecting
 one complete audio message container, and three **relative** XPath locators
 inside that exact container. Example schema (replace the illustrative selectors

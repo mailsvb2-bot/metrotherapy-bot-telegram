@@ -152,3 +152,147 @@ def test_native_menu_proof_uses_shared_specific_headings(monkeypatch) -> None:
         assert results[platform, "progress"] == ("Мой прогресс и анализ состояния",)
         assert results[platform, "pay"] == ("Тарифы Метротерапии",)
         assert results[platform, "gift"] == ("Подарить Метротерапию",)
+
+
+def _two_phone_config():
+    return {
+        "target": "android-phone",
+        "device_udid": "phone-a",
+        "platform_name": "Android",
+        "appium_url": "http://127.0.0.1:4723",
+        "messengers": {
+            name: {"device_udid": udid, "capabilities": {
+                "platformName": "Android", "appium:automationName": "UiAutomator2",
+                "appium:udid": udid,
+            }}
+            for name, udid in (("telegram", "phone-a"), ("vk", "phone-a"), ("max", "phone-b"))
+        },
+        "device_checks": {"notifications": {"command": ["python", "notifications.py", "{device_udid}"]}},
+    }
+
+
+def test_two_physical_phone_journeys_bind_each_messenger_and_device_check(monkeypatch, capsys):
+    from scripts import mobile_live_journey as journey
+
+    config = _two_phone_config()
+    sessions, checks, steps = [], [], []
+
+    class Driver:
+        def __init__(self, _url):
+            pass
+
+        def start(self, capabilities, *, expected_android_udid):
+            sessions.append((capabilities["appium:udid"], expected_android_udid))
+
+        def stop(self):
+            steps.append("stop")
+
+    monkeypatch.setattr(journey, "Appium", Driver)
+    monkeypatch.setattr(journey, "expected_candidate_sha", lambda *_: "a" * 40)
+    monkeypatch.setattr(journey, "playback_config", lambda *_: None)
+    monkeypatch.setattr(journey, "_composer", lambda *_: None)
+    monkeypatch.setattr(journey, "_prove_candidate_chat", lambda *_: steps.append("proof"))
+    monkeypatch.setattr(journey, "_safe_public_journey", lambda *_: steps.append("menu"))
+    monkeypatch.setattr(journey, "_audio_journey", lambda *args: steps.append(args[-1]))
+    monkeypatch.setattr(journey, "_safe_command", lambda args: checks.append(args[-1]))
+    journey._run_appium(config, True)
+    assert sessions == [("phone-a", "phone-a"), ("phone-a", "phone-a"), ("phone-b", "phone-b")]
+    assert checks == ["phone-a", "phone-a", "phone-b"]
+    assert steps == ["proof", "menu", "telegram", "proof", "stop",
+                     "proof", "menu", "vk", "proof", "stop",
+                     "proof", "menu", "max", "proof", "stop"]
+    assert capsys.readouterr().out.count("MOBILE_MESSENGER_OK") == 3
+
+
+def test_preflight_probes_every_distinct_declared_phone(monkeypatch, capsys):
+    import sys
+    from scripts import mobile_live_preflight as preflight
+    config = _two_phone_config()
+    probes = []
+    monkeypatch.setattr(sys, "argv", ["preflight", "--target", "android-phone"])
+    monkeypatch.setattr(preflight, "_load_config", lambda _: (Path("phone.json"), config))
+    monkeypatch.setattr(preflight, "_probe_appium", lambda _: None)
+    monkeypatch.setattr(preflight, "_probe_adb", probes.append)
+    monkeypatch.setattr(preflight, "playback_config", lambda _: None)
+    monkeypatch.setattr(preflight, "_validate_checks", lambda *_: None)
+    assert preflight.main() == 0
+    assert probes == ["phone-a", "phone-b"]
+    assert "physical_devices=2" in capsys.readouterr().out
+
+
+def test_device_assignment_rejects_mismatch_and_unscoped_probes():
+    import pytest
+    from scripts.mobile_live_journey import appium_device_assignments, assigned_device_checks
+    config = _two_phone_config()
+    config["messengers"]["max"]["capabilities"]["appium:udid"] = "phone-a"
+    with pytest.raises(RuntimeError, match="does not match"):
+        appium_device_assignments(config)
+    config["messengers"]["max"]["capabilities"]["appium:udid"] = "phone-b"
+    config["device_checks"]["notifications"]["command"] = ["python", "probe.py"]
+    with pytest.raises(RuntimeError, match="explicitly target"):
+        assigned_device_checks(config, "max", "phone-b")
+    config["messengers"]["max"].pop("device_udid")
+    config["messengers"]["max"]["capabilities"]["appium:udid"] = "phone-a"
+    assert appium_device_assignments(config) == dict.fromkeys(("telegram", "vk", "max"), "phone-a")
+    assert assigned_device_checks(config, "max", "phone-a") == config["device_checks"]
+
+
+def test_appium_session_rejects_a_different_device_before_any_ui_action(monkeypatch):
+    import pytest
+    from scripts.mobile_live_journey import Appium
+    driver = Appium("http://127.0.0.1:4723")
+    calls = []
+
+    def request(method, path, *_args, **_kwargs):
+        calls.append((method, path))
+        if path == "/session":
+            return {"sessionId": "session", "capabilities": {"deviceUDID": "different"}}
+        return {}
+
+    monkeypatch.setattr(driver, "request", request)
+    with pytest.raises(RuntimeError, match="intended physical"):
+        driver.start({"appium:udid": "phone-a"}, expected_android_udid="phone-a")
+    assert calls == [("POST", "/session"), ("DELETE", "/session/session")]
+    assert not driver.session_id
+
+
+def test_android_target_cannot_select_non_android_session():
+    import pytest
+    from scripts.mobile_live_journey import appium_device_assignments
+    config = _two_phone_config()
+    config["platform_name"] = "iOS"
+    with pytest.raises(RuntimeError, match="Android platform"):
+        appium_device_assignments(config)
+    config["platform_name"] = "Android"
+    config["messengers"]["max"]["capabilities"]["platformName"] = "iOS"
+    with pytest.raises(RuntimeError, match="Android Appium"):
+        appium_device_assignments(config)
+
+
+def test_second_phone_unavailable_preflight_fails_before_success(monkeypatch, capsys):
+    import pytest
+    import sys
+    from scripts import mobile_live_preflight as preflight
+    config = _two_phone_config()
+    monkeypatch.setattr(sys, "argv", ["preflight", "--target", "android-phone"])
+    monkeypatch.setattr(preflight, "_load_config", lambda _: (Path("phone.json"), config))
+
+    def probe(udid):
+        if udid == "phone-b":
+            raise RuntimeError("configured physical device is not online in adb")
+
+    monkeypatch.setattr(preflight, "_probe_adb", probe)
+    with pytest.raises(RuntimeError, match="not online"):
+        preflight.main()
+    assert "MOBILE_LIVE_PREFLIGHT_OK" not in capsys.readouterr().out
+
+
+def test_appium_echoed_request_is_not_actual_physical_identity(monkeypatch):
+    import pytest
+    from scripts.mobile_live_journey import Appium
+    driver = Appium("http://127.0.0.1:4723")
+    monkeypatch.setattr(driver, "request", lambda method, path, *_args, **_kwargs:
+                        {"sessionId": "session", "capabilities": {"appium:udid": "phone-a"}} if path == "/session" else {})
+    with pytest.raises(RuntimeError, match="intended physical"):
+        driver.start({"appium:udid": "phone-a"}, expected_android_udid="phone-a")
+    assert not driver.session_id

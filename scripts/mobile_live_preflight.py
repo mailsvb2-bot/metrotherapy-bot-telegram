@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.mobile_live_journey import playback_config
+    from scripts.mobile_live_journey import appium_device_assignments, assigned_device_checks, playback_config
 except ModuleNotFoundError:  # direct script invocation on a runner
-    from mobile_live_journey import playback_config  # type: ignore[no-redef]
+    from mobile_live_journey import appium_device_assignments, assigned_device_checks, playback_config  # type: ignore[no-redef]
 
 
 TARGETS: dict[str, dict[str, Any]] = {
@@ -252,19 +252,19 @@ def main() -> int:
     definition = TARGETS[target]
 
     path, data = _load_config(target)
-    udid = data["device_udid"].strip()
     transport = definition["transport"]
-
-    if transport == "adb":
-        _probe_adb(udid)
-    elif transport == "hdc":
-        _probe_hdc(udid)
-    elif transport == "xctrace":
-        _probe_xctrace(udid)
-    else:
-        raise RuntimeError(f"unsupported transport: {transport}")
-
     driver = str(data.get("driver", "appium")).strip().lower()
+    assignments = appium_device_assignments(data) if driver == "appium" else {}
+    devices = sorted(set(assignments.values())) if assignments else [data["device_udid"].strip()]
+    for udid in devices:
+        if transport == "adb":
+            _probe_adb(udid)
+        elif transport == "hdc":
+            _probe_hdc(udid)
+        elif transport == "xctrace":
+            _probe_xctrace(udid)
+        else:
+            raise RuntimeError(f"unsupported transport: {transport}")
     # Required Android/iOS proof must inspect the actual UI. The command
     # driver is reserved for optional native-platform contours.
     if target in ("android-phone", "android-tablet", "ios-iphone", "ipados-ipad") and driver != "appium":
@@ -279,6 +279,7 @@ def main() -> int:
             if not isinstance(capabilities, dict) or not capabilities:
                 raise RuntimeError(f"{name} requires non-empty Appium capabilities")
             playback_config(data["messengers"][name])
+            assigned_device_checks(data, name, assignments[name])
     elif driver == "command":
         command = data.get("journey_command")
         if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
@@ -293,7 +294,7 @@ def main() -> int:
     print(
         "MOBILE_LIVE_PREFLIGHT_OK "
         f"target={target} transport={transport} form_factor={definition['form_factor']} "
-        f"messengers=3 config={path.name}"
+        f"messengers=3 physical_devices={len(devices)} config={path.name}"
     )
     return 0
 
