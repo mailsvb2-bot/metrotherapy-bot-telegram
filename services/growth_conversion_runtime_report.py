@@ -48,7 +48,7 @@ def build_growth_conversion_runtime_report(period: str = "today") -> str:
     )
 
 
-def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
+def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: int | None = None) -> bytes:
     """Download only mature, non-withdrawn first-party aggregate counts.
 
     This is not a provider import format. The existing cohort read model is
@@ -66,7 +66,8 @@ def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
     owner = _require_provider_report(staff_id)
     if period != normalize_period(period):
         raise ValueError("Некорректный период отчёта.")
-    summary = _verified_acquisition_snapshot(period)
+    summary = (_verified_acquisition_snapshot(period, horizon_hours=horizon_hours)
+               if horizon_hours is not None else _verified_acquisition_snapshot(period))
     if not summary["complete"]:
         if summary.get("bridge_pending_choices"):
             raise ValueError("Ещё не обработаны события согласованных переходов. Повторите выгрузку после фоновой сверки.")
@@ -77,7 +78,7 @@ def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
         raise PermissionError("Права изменились во время проверки.")
     eligible = [row for row in summary["items"] if row["mature_choices"]]
     if not eligible:
-        raise ValueError("Нет подтверждённых переходов старше 24 ч без отзыва согласия.")
+        raise ValueError(f"Нет подтверждённых переходов старше {horizon_hours or 24} ч без отзыва согласия.")
 
     def cell(value: Any) -> str:
         # Legacy imports could carry spreadsheet-formula characters even though
@@ -87,18 +88,19 @@ def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
 
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
-    writer.writerow(["scope", "period_choice_utc", "source", "campaign", "creative", "messenger",
+    window_header = ["first_hours_from_choice"] if horizon_hours is not None else []
+    writer.writerow(["scope", "period_choice_utc", *window_header, "source", "campaign", "creative", "messenger",
                      "choices", "starts", "demo_ack", "tariff_open", "gross_paid_visits",
                      "gross_yookassa_visits_rub", "gross_stars_visits_xtr", "provider_import_allowed"])
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars")
     for row in eligible:
-        writer.writerow(["local_first_party_only", period,
+        writer.writerow(["local_first_party_only", period, *([horizon_hours] if horizon_hours is not None else []),
                          *[cell(row[key]) for key in ("source", "campaign", "creative", "platform")],
                          *[row["mature_" + key] for key in fields], "false"])
     return stream.getvalue().encode("utf-8-sig")
 
 
-def build_local_creative_review(period: str, *, staff_id: int, page: int = 0) -> tuple[str, bool]:
+def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, horizon_hours: int | None = None) -> tuple[str, bool]:
     """Read the same verified cohort owner as local CSV, never a provider report."""
     from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period
     from services.growth_creative_diagnostics import format_local_creative_review
@@ -106,7 +108,8 @@ def build_local_creative_review(period: str, *, staff_id: int, page: int = 0) ->
     owner = _require_provider_report(staff_id)
     if period != normalize_period(period):
         raise ValueError("Некорректный период отчёта.")
-    summary = _verified_acquisition_snapshot(period)
+    summary = (_verified_acquisition_snapshot(period, horizon_hours=horizon_hours)
+               if horizon_hours is not None else _verified_acquisition_snapshot(period))
     result = format_local_creative_review(summary, period=period, page=page)
     if _require_provider_report(staff_id) != owner:
         raise PermissionError("Права изменились во время проверки.")

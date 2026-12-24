@@ -183,13 +183,17 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
 
 def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                                  tracking_payload: str | None = None,
-                                 attribution: dict[str, str] | None = None) -> dict[str, Any]:
+                                 attribution: dict[str, str] | None = None,
+                                 horizon_hours: int | None = None) -> dict[str, Any]:
     """Exact bounded acquisition receipts from the existing event and conversion owners.
 
     A campaign label is not a link identity.  Only the registered short
     payload stored in the consent receipt may identify an individual link.
     """
     from services.growth_conversion_event_bridge_core import parse_event_meta, supported_event_names
+
+    if horizon_hours is not None and horizon_hours not in (24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
 
     # Match the complete JSON string value before the bounded scan, not a
     # substring of another ad id. The canonical reducer verifies the actual
@@ -215,6 +219,8 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
            (SELECT s.meta FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_meta,
+           (SELECT s.created_at FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_at,
            (SELECT s.source FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_source,
            EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id
@@ -231,7 +237,7 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                           AND newer.id>s.id AND newer.id<=t.id
                           AND COALESCE(NULLIF(newer.name,''),newer.event,'') IN ('funnel_start_command','growth_measurement_withdrawn'))
                   ) AS bridge_pending,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
                   JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
                     AND t.user_id=o.user_id AND t.id>s.id
@@ -240,8 +246,8 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                   AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack'
                   AND ((o.source_event='audio_listened' AND t.source=o.source_platform)
                        OR (o.source_event='demo_ack' AND o.source_platform='telegram'
-                           AND COALESCE(t.source,'') IN ('','telegram')))) AS demo_ack,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                           AND COALESCE(t.source,'') IN ('','telegram')))) AS demo_ack_at,
+           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
                   JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
                     AND t.user_id=o.user_id AND t.id>s.id
@@ -249,20 +255,20 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                     AND (t.source=o.source_platform OR (COALESCE(t.source,'')='' AND o.source_platform='telegram'))
                   WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
                   AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
-                  AND o.conversion_type='tariff_open' AND o.source_event='sub_menu_open') AS tariff_open,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND o.conversion_type='tariff_open' AND o.source_event='sub_menu_open') AS tariff_open_at,
+           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   JOIN yookassa_checkout_quotes q ON q.provider_payment_id=o.external_event_id
                     AND q.user_id=o.user_id AND q.source=s.source AND q.amount_minor=o.amount_minor AND q.currency=o.currency
                   WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
                   AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.source_platform='yookassa'
-                  AND o.currency='RUB' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_yookassa,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND o.currency='RUB' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_yookassa_at,
+           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source='telegram'
                   WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
                   AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
                   AND o.source_platform='telegram_stars' AND o.currency='XTR'
-                  AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_stars
+                  AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_stars_at
         FROM choices c ORDER BY c.id DESC
     """
     try:
@@ -285,12 +291,14 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 complete = False
             link = {**(attribution or {}), "payload": tracking_payload}
             if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
-                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
         else:
             link = None
         # A receipt is not enough on its own: a joined start must be the same
         # channel and the exact label/payload recorded by the anonymous choice.
         for row in selected:
+            for field in ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars"):
+                row[field] = row[field+"_at"] is not None
             if row["starts"] != 1:
                 continue
             choice = parse_event_meta(row["meta"])
@@ -304,19 +312,21 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 # Preserve the anonymous choice count, but never let corrupt
                 # attribution produce an authenticated start or paid cohort.
                 row["starts"] = 2
-        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link)
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link, horizon_hours=horizon_hours)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
-        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
 
 
 
 def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
-                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None,
+                                   horizon_hours: int | None = None) -> dict[str, Any]:
     return _verified_acquisition_window(
         start=start_utc.isoformat() if start_utc else _period_start(period),
         end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
         attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
+        horizon_hours=horizon_hours,
     )
 
 

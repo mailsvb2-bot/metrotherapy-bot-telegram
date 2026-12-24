@@ -783,6 +783,42 @@ def _exercise_direct_campaign_measurement() -> None:
         complete = _verified_acquisition_snapshot("all", link=link)
         if recovered.inserted != 1 or recovered.last_event_id != ahead.last_event_id or not complete["complete"] or complete["demo_ack"] != 1:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED lower committed event must project exactly once without retreating cursor")
+        # Compare the same choice at a fixed age; a late conversion must not
+        # outperform a newer cohort merely by having longer follow-up.
+        from datetime import datetime, timedelta, timezone
+        from services.growth_creative_diagnostics import format_local_creative_review
+
+        old = datetime.now(timezone.utc).replace(microsecond=0)-timedelta(days=10)
+        with db() as conn:
+            receipt = conn.execute("SELECT correlation_id FROM events WHERE user_id=? AND name='funnel_start_command'", (user_id,)).fetchone()[0]
+            conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='messenger_choice'", (old.isoformat(), receipt))
+            conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='funnel_start_command'",
+                         ((old+timedelta(minutes=1)).isoformat(), receipt))
+            conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='sub_menu_open'",
+                         ((old+timedelta(hours=24)).isoformat(), user_id))
+            conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='audio_listened'",
+                         ((old+timedelta(hours=25)).isoformat(), user_id))
+            before = [tuple(row) for row in conn.execute(
+                "SELECT id,measurement_receipt,created_at,status,dispatch_allowed FROM growth_conversion_outbox "
+                "WHERE measurement_receipt=? ORDER BY id", (receipt,)).fetchall()]
+        day = _verified_acquisition_snapshot("all", link=link, horizon_hours=24)
+        week = _verified_acquisition_snapshot("all", link=link, horizon_hours=168)
+        if not day["complete"] or not week["complete"] or len(day["items"]) != 1 or len(week["items"]) != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon evidence")
+        if tuple(day["items"][0][k] for k in ("mature_choices", "mature_starts", "mature_tariff_open", "mature_demo_ack")) != (1,1,1,0):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED 24h inclusive boundary")
+        if week["items"][0]["mature_demo_ack"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED 7d late engagement")
+        report, _ = format_local_creative_review(day, period="all", page=0)
+        if "Равное окно первых 24 ч" not in report or receipt in report:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon privacy")
+        with db() as conn:
+            after = [tuple(row) for row in conn.execute(
+                "SELECT id,measurement_receipt,created_at,status,dispatch_allowed FROM growth_conversion_outbox "
+                "WHERE measurement_receipt=? ORDER BY id", (receipt,)).fetchall()]
+        if after != before:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon report changed original receipts")
+        print("POSTGRES_CI_FIXED_WINDOW_OK")
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 

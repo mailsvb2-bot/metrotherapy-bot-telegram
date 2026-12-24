@@ -162,16 +162,29 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
     return lines
 
 def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime,
-                                       link: dict[str, Any] | None = None) -> dict[str, Any]:
+                                       link: dict[str, Any] | None = None, horizon_hours: int | None = None) -> dict[str, Any]:
     """Reduce only one-shot consent receipts, never merge unrelated users or campaigns.
 
     The receipt is deliberately removed at this boundary; admin reports receive
     aggregate counters and campaign labels, not journey/user identifiers.
     """
+    if horizon_hours is not None and horizon_hours not in (24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
+    horizon = timedelta(hours=horizon_hours or 24)
+
+    def utc(raw: Any) -> datetime:
+        # Receipt and event owners record UTC. A missing, non-UTC or
+        # noncanonical time must not silently become an early conversion.
+        value = datetime.fromisoformat(str(raw or ""))
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("missing canonical UTC evidence")
+        return value
+
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars", "withdrawn")
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     seen: set[str] = set()
     bridge_pending_choices = 0
+    pending_maturity = 0
     for row in rows:
         meta = _meta_from_row(row)
         if link is not None and any(meta.get(key) != link[key] for key in ("payload", "source", "campaign", "creative")):
@@ -194,7 +207,9 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
                                          **dict.fromkeys(fields, 0), **{"mature_"+f:0 for f in fields}})
         try:
             created = datetime.fromisoformat(str(row.get("created_at") or ""))
-            if created.tzinfo is None:
+            if horizon_hours is not None:
+                created = utc(row["created_at"])
+            elif created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             age = now-created
         except ValueError:
@@ -217,16 +232,38 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         if row.get("bridge_pending") and flags["starts"] and not flags["withdrawn"]:
             bridge_pending_choices += 1
             complete = False
+        fixed = flags
+        if horizon_hours is not None:
+            fixed = dict(flags)
+            if age < horizon:
+                pending_maturity += int(not flags["withdrawn"])
+            elif not flags["withdrawn"]:
+                try:
+                    choice_at = created
+                    start_at = utc(row.get("start_at")) if flags["starts"] else None
+                    if start_at is not None and not choice_at <= start_at <= now:
+                        raise ValueError("start outside causal interval")
+                    fixed["starts"] = bool(start_at and start_at <= choice_at+horizon)
+                    for stage in ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars"):
+                        if flags[stage]:
+                            stage_at = utc(row.get(stage+"_at"))
+                            if start_at is None or not start_at <= stage_at <= now:
+                                raise ValueError("stage outside causal interval")
+                            fixed[stage] = stage_at <= choice_at+horizon
+                    fixed["paid"] = fixed["paid_yookassa"] or fixed["paid_stars"]
+                except (ValueError, KeyError, TypeError):
+                    complete = False
         for field in fields:
             bucket[field] += int(flags[field])
             # Keep already-observed historical counts, but do not use a
             # withdrawn (or ambiguous) receipt for recommendations.
-            if age >= timedelta(hours=24) and not flags["withdrawn"]:
-                bucket["mature_"+field] += int(flags[field])
+            if age >= horizon and not flags["withdrawn"]:
+                bucket["mature_"+field] += int(fixed[field])
     items = sorted(buckets.values(), key=lambda b: (-b["mature_choices"], -b["choices"], b["campaign"], b["creative"], b["platform"]))
     return {"complete": complete, "items": items, **{field: sum(row[field] for row in items) for field in fields},
             "mature_choices": sum(row["mature_choices"] for row in items),
-            "bridge_pending_choices": bridge_pending_choices}
+            "bridge_pending_choices": bridge_pending_choices,
+            "horizon_hours": horizon_hours, "pending_maturity": pending_maturity}
 
 
 def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
@@ -293,11 +330,18 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
     """
     if type(page) is not int or not 0 <= page < 2000:
         raise ValueError("Некорректная страница анализа креативов.")
+    horizon = summary.get("horizon_hours")
+    if horizon not in (None, 24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
+    window = (f"Равное окно первых {horizon} ч от выбора; незрелых переходов: {safe_int(summary.get('pending_maturity'))}."
+              if horizon else "Накопительный анализ: зрелые переходы ≥24 ч без отзыва согласия; время наблюдения неодинаково.")
     header = ("🎯 Анализ креативов · только локальные согласованные переходы\n"
-              f"Период выбора (UTC): {period}. Зрелые переходы ≥24 ч без отзыва согласия.\n"
+              f"Период выбора (UTC): {period}. {window}\n"
               "Сравнение только внутри одинаковых меток источника, кампании и мессенджера.")
+    payment_scope = ("Оплаты — подтверждённые локальным исполнением в этом окне, не время списания у провайдера и не прибыль. "
+                     if horizon else "Оплаты — валовые оплаченные переходы на момент отчёта, не прибыль. ")
     footer = ("Это не случайный A/B-тест и не атрибуция рекламного кабинета. "
-              "Оплаты — валовые оплаченные переходы на момент отчёта, не прибыль. "
+              + payment_scope +
               "Нет данных о полной аудитории или расходах; CAC/ROMI не рассчитываются. "
               "Никаких отправок и изменений бюджета.")
     if summary.get("complete") is not True:

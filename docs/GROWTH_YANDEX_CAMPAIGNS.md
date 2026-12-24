@@ -258,3 +258,26 @@ PostgreSQL CI now exercises the actual two-person Growth request/confirmation/mo
 From the private Growth Autopilot menu or a campaign report, use `История модерации`. The selected cabinet is scoped by configured campaign IDs; local history is available even when the provider is unavailable. The page lists confirmed moderation receipts by request ID (eight per page, keyset navigation); incomplete receipts never offer a provider action. `Проверить в Директе` follows an exact approved/verified material, including the pending, rejected and accepted statuses and accepted campaigns that are already active or suspended. It checks the provider twice, verifies the same creative/targeting/placement and current permissions/cabinet/receipt, and records the sample in the existing Growth audit. A changed weekly limit is reported separately, not misclassified as unauthorized or as a different approved creative. Rejected materials are never resubmitted by this screen. The owner sees the initial provider receipt and the last separately observed status with UTC time; a recorded sample is not a continuous monitor, proof of actual impression, or proof of the same provider moderation operation. A new approved request remains necessary for edits and external writes.
 
 History reads use indexes on verified execution targets and request/audit event identity, installed by the bounded `growth_moderation_history_indexes_v1` migration. No new lifecycle table, background provider polling, payment/conversion export or real financial action. The PostgreSQL smoke exercises the full local request, approval, initial submission, then synthetic pending/rejected/accepted readbacks; the original execution receipt remains byte-identical and a separate audit sample retains the actor and status.
+
+### Равное окно первых результатов креатива (локальный Conversion Hub)
+
+В Conversion Hub → «Равные окна 24 ч / 7 дней» доступны фильтры по периоду
+выбора мессенджера и одинаковая длительность наблюдения от каждого
+подтверждённого согласованного перехода. В первые 24/168 часов (включая
+граничную секунду) считаются вход в бот, подтверждённое демо, открытие
+тарифов и оплаченный переход. Если несколько подтверждений относятся к
+одному этапу, учитывается самое раннее; оплаченный переход не является
+временем списания у провайдера — используется время локального исполнения
+подтверждённой оплаты.
+
+Недостигшие выбранного возраста переходы не участвуют в сравнении, как и
+отозвавшие согласие. Необработанное или противоречивое свидетельство
+блокирует выдачу; неполные данные не превращаются в нулевую конверсию.
+На той же странице есть CSV выбранного окна с явным столбцом
+`first_hours_from_choice`; обычный накопительный отчёт и прежняя CSV
+остаются доступны отдельно. Равный горизонт уменьшает смещение по
+возрасту когорт, но не делает сравнение случайным экспериментом и не
+доказывает причинность, доход или прибыль. Все операции локальны и
+доступны только с действующим правом отчётов в личном чате; идентификаторы
+пользователей, согласий, платежей и данные о состоянии не выгружаются.
+Никакой отправки конверсий, изменения кампаний или расхода бюджета нет.
