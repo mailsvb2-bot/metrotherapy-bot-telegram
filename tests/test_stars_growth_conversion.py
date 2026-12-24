@@ -313,7 +313,7 @@ def test_v2_stars_invoice_contract_fits_every_public_package_and_default_is_back
         stars.parse_stars_payload("xtr:v2:p:123:practice_start_7:1500:invalid")
 
 
-@pytest.mark.parametrize("failure", ["storage", "invalid_evidence", "duplicate", "erased", "other_channel", "relinked", "withdrawn"])
+@pytest.mark.parametrize("failure", ["storage", "invalid_evidence", "duplicate", "erased", "other_channel", "relinked", "withdrawn", "withdrawn_command"])
 def test_stars_invoice_ambiguous_measurement_never_blocks_or_misattributes_payment(monkeypatch, failure):
     from services import growth_click_tracking as growth
     from services.admin_ad_links import create_ad_link
@@ -345,8 +345,11 @@ def test_stars_invoice_ambiguous_measurement_never_blocks_or_misattributes_payme
         stars.reserve_invoice_measurement(order)
     if failure == "duplicate":
         stars.reserve_invoice_measurement(order)
-    if failure == "withdrawn":
-        assert growth.record_measured_start_safe(buyer, platform="telegram", payload="acq_none")
+    if failure in {"withdrawn", "withdrawn_command"}:
+        if failure == "withdrawn":
+            assert growth.record_measured_start_safe(buyer, platform="telegram", payload="acq_none")
+        else:
+            growth.withdraw_local_measurement(buyer, platform="max")
         assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
     if failure == "relinked":
         from services.accounts.identity import link_channel_to_account

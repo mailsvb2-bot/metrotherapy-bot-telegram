@@ -211,9 +211,10 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_meta,
            (SELECT s.source FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_source,
-           EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id AND d.source=s.source
+           EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id
                   WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                    AND d.name='funnel_start_command' AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
+                    AND ((d.name='funnel_start_command' AND d.source=s.source) OR d.name='growth_measurement_withdrawn')
+                    AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
            EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
                   JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))

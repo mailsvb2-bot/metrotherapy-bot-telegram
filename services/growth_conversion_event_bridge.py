@@ -100,7 +100,7 @@ def _latest_start_attribution(
     row = _rowdict(conn.execute(
         f"""SELECT meta, {source_column}, {correlation_column}, created_at
         FROM events WHERE user_id=? AND id<=?
-          AND COALESCE(NULLIF(name, ''), event, '')='funnel_start_command'
+          AND COALESCE(NULLIF(name, ''), event, '') IN ('funnel_start_command','growth_measurement_withdrawn')
         ORDER BY id DESC LIMIT 1""", (int(user_id), int(event_id)),
     ).fetchone())
     return bounded_start_attribution(

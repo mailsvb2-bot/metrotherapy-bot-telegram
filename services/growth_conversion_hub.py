@@ -264,7 +264,7 @@ def _measurement_declined_since(
     # Older generic/unverified starts cannot be interpreted as explicit resets.
     if after_event_id is not None:
         rows = conn.execute(
-            "SELECT meta FROM events WHERE user_id=? AND source=? AND name='funnel_start_command' "
+            "SELECT meta FROM events WHERE user_id=? AND ((source=? AND name='funnel_start_command') OR name='growth_measurement_withdrawn') "
             "AND id>? AND meta LIKE ? LIMIT 1001",
             (user_id, platform, after_event_id, '%"measurement_declined"%'),
         ).fetchall()
@@ -272,7 +272,7 @@ def _measurement_declined_since(
         # A YooKassa quote has only second precision; an explicit reset in that
         # same second is ambiguous and therefore vetoes later attribution.
         rows = conn.execute(
-            "SELECT meta FROM events WHERE user_id=? AND source=? AND name='funnel_start_command' "
+            "SELECT meta FROM events WHERE user_id=? AND ((source=? AND name='funnel_start_command') OR name='growth_measurement_withdrawn') "
             "AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=? "
             "AND meta LIKE ? LIMIT 1001",
             (user_id, platform, issued.isoformat()[:19], '%"measurement_declined"%'),
@@ -311,7 +311,7 @@ def _quote_attribution(conn: Any, *, payment_id: str, user_id: int) -> dict[str,
         return {}
     latest = conn.execute(
         """SELECT meta, source, correlation_id, created_at FROM events
-           WHERE user_id=? AND COALESCE(NULLIF(name,''), event,'')='funnel_start_command'
+           WHERE user_id=? AND COALESCE(NULLIF(name,''), event,'') IN ('funnel_start_command','growth_measurement_withdrawn')
            AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')<=?
            AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=?
            ORDER BY id DESC LIMIT 1""",
@@ -361,7 +361,7 @@ def reserve_stars_invoice_measurement(*, user_id: int, invoice_reference: str) -
             now = _utc_now()
             latest = conn.execute(
                 """SELECT meta,source,correlation_id,created_at FROM events
-                   WHERE user_id=? AND COALESCE(NULLIF(name,''),event,'')='funnel_start_command'
+                   WHERE user_id=? AND COALESCE(NULLIF(name,''),event,'') IN ('funnel_start_command','growth_measurement_withdrawn')
                    ORDER BY id DESC LIMIT 1""",
                 (user_id,),
             ).fetchone()

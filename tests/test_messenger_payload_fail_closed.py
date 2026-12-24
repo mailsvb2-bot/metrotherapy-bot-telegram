@@ -32,3 +32,12 @@ def test_vk_payload_helpers_fail_closed_on_non_dict_message():
 
     assert vk_event_key(payload) == "vk-bad-1"
     assert extract_vk_message(payload) is None
+
+
+def test_measurement_withdrawal_requires_actual_provider_actor():
+    command = "/measurementoff"
+    assert extract_vk_message({"object":{"message":{"peer_id":9,"text":command}}}) is None
+    assert extract_vk_message({"object":{"message":{"from_id":9,"peer_id":10,"text":command}}}) is None
+    assert extract_vk_message({"object":{"message":{"from_id":9,"peer_id":9,"text":command}}})["user_id"] == 9
+    assert extract_max_message({"chat_id":9,"text":command}) is None
+    assert extract_max_message({"message":{"sender":{"user_id":9},"body":{"text":command}}})["user_id"] == 9

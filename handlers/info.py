@@ -12,6 +12,10 @@ from aiogram.types import CallbackQuery, Message
 from core.callback_utils import safe_answer_callback
 from keyboards.inline import kb_back_main
 from services.privacy_controls import erase_user_behavioral_data
+from services.accounts.identity import AccountIdentityConflict, resolve_account_for_identity
+from services.growth_click_tracking import (
+    MEASUREMENT_WITHDRAWAL_FAILED, MEASUREMENT_WITHDRAWAL_TEXT, MeasurementWithdrawalError, withdraw_local_measurement,
+)
 from services.privacy_export_links import issue_privacy_export_url, privacy_export_ttl_minutes
 
 router = Router()
@@ -75,9 +79,39 @@ async def cb_policy(cb: CallbackQuery):
     await message.answer(
         f"🔐 Политика конфиденциальности:\n{POLICY_URL}\n\n"
         "Получить копию своих данных: /mydata — затем /mydata CONFIRM\n"
-        "Удалить поведенческие данные: /deletemydata",
+        "Удалить поведенческие данные: /deletemydata\n"
+        "Отключить локальный рекламный учёт: /measurementoff",
         reply_markup=kb_back_main(),
     )
+
+
+def _withdraw_telegram_measurement(user_id: int) -> None:
+    try:
+        account = resolve_account_for_identity("telegram", str(user_id), proposed_user_id=user_id)
+    except AccountIdentityConflict as exc:
+        raise MeasurementWithdrawalError("measurement_actor_conflict") from exc
+    if account is None:
+        raise MeasurementWithdrawalError("measurement_actor_not_resolved")
+    withdraw_local_measurement(account, platform="telegram")
+
+
+@router.message(Command("measurementoff"))
+async def cmd_measurement_off(message: Message) -> None:
+    user_id = _message_user_id(message)
+    if user_id is None:
+        return
+    if not _is_private_chat(message):
+        await message.answer("Отключение учёта доступно только в личном чате с ботом.")
+        return
+    if len(str(message.text or "").split()) != 1:
+        await message.answer("Отправьте /measurementoff без дополнительных слов.")
+        return
+    try:
+        await asyncio.to_thread(_withdraw_telegram_measurement, user_id)
+    except (sqlite3.Error, OSError, MeasurementWithdrawalError):
+        await message.answer(MEASUREMENT_WITHDRAWAL_FAILED)
+        return
+    await message.answer(MEASUREMENT_WITHDRAWAL_TEXT)
 
 
 async def _answer_export_failure(message: Message) -> None:

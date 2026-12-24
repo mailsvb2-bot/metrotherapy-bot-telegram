@@ -88,7 +88,7 @@ def render_messenger_choice_html(payload: Any, *, allow_measurement: bool = Fals
         "<p>Если выберете кнопку с учётом перехода, Метротерапия запишет источник "
         "и выбранный мессенджер, а бот сможет локально связать с этой ссылкой вход, открытие тарифов и оплату. "
         "Мы не отправляем эти сведения рекламной площадке. Ссылка для учёта действует 20 минут; "
-        "без учёта доступны те же практики.</p>"
+        "без учёта доступны те же практики. Отключить учёт позже можно командой /measurementoff в боте.</p>"
         if allow_measurement else ""
     )
     return (
@@ -215,6 +215,44 @@ def issue_measurement_ticket(payload: str, *, platform: str, now_epoch: int | No
     return token
 
 
+MEASUREMENT_WITHDRAWAL_TEXT = (
+    "✅ Локальный рекламный учёт отключён для Вашего аккаунта. "
+    "Новые действия не будут связаны с прежними рекламными переходами; "
+    "они исключены из рекомендаций. Исторические записи и оплаченный доступ сохранены. "
+    "Учёт возобновится только после нового явного выбора на странице перехода. "
+    "Рекламным площадкам данные не передаются."
+)
+MEASUREMENT_WITHDRAWAL_FAILED = "Не удалось подтвердить отключение учёта. Повторите /measurementoff позже."
+
+
+def is_measurement_withdrawal_command(text: str) -> bool:
+    normalized = " ".join(str(text or "").casefold().replace("ё", "е").split())
+    return normalized in {"measurementoff", "/measurementoff", "отключить рекламный учет"}
+
+
+class MeasurementWithdrawalError(RuntimeError):
+    """An authenticated consent marker could not be committed."""
+
+
+def withdraw_local_measurement(user_id: int, *, platform: str) -> None:
+    """Append a strict account-level consent revocation, not a synthetic start."""
+    from services.db import db, tx
+
+    if int(user_id) <= 0 or platform not in _PLATFORM_ORDER:
+        raise MeasurementWithdrawalError("invalid_measurement_actor")
+    with db() as conn, tx(conn):
+        # Serialize against redemption for a real canonical account. The same
+        # row is already owned by account entry; no new state or identity.
+        conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=?", (int(user_id),))
+        try:
+            log_runtime_event(int(user_id), event_type="growth_measurement_withdrawn", source=platform,
+                              payload={"measurement_declined": True}, conn=conn, strict=True)
+        except RuntimeError as exc:
+            # The strict receipt contract signals an unavailable event schema.
+            # Raising rolls back the transaction instead of acknowledging withdrawal.
+            raise MeasurementWithdrawalError("measurement_receipt_unavailable") from exc
+
+
 def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_epoch: int | None = None) -> bool:
     """Consume once and attach the canonical user's entry event atomically."""
     import json
@@ -226,6 +264,7 @@ def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_ep
     now = int(time()) if now_epoch is None else int(now_epoch)
     receipt = "growth-measurement:" + _ticket_hash(token)
     with db() as conn, tx(conn):
+        conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=?", (int(user_id),))
         row = conn.execute(
             """DELETE FROM growth_measurement_tickets
                WHERE token_hash=? AND platform=? AND expires_at>?
@@ -240,6 +279,16 @@ def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_ep
                 "SELECT 1 FROM events WHERE user_id=? AND name='funnel_start_command' AND source=? AND correlation_id=? LIMIT 1",
                 (int(user_id), platform, receipt),
             ).fetchone() is not None
+        # A ticket issued before a later explicit account withdrawal cannot
+        # restore consent, even if it is still within its original expiry.
+        if conn.execute(
+            """SELECT 1 FROM events w WHERE w.user_id=? AND w.name='growth_measurement_withdrawn'
+               AND NOT EXISTS(SELECT 1 FROM events c WHERE c.user_id=0
+                   AND c.name='messenger_choice' AND c.source='growth_redirect'
+                   AND c.correlation_id=? AND c.id>w.id) LIMIT 1""",
+            (int(user_id), receipt),
+        ).fetchone() is not None:
+            return False
         metadata = json.loads(row[0])
         if not isinstance(metadata, dict) or metadata.get("measurement_scope") != "first_party_link_v2":
             raise ValueError("invalid_measurement_ticket")
