@@ -99,6 +99,33 @@ def test_two_writers_from_same_preview_log_one_change():
     assert row["n"] == 1
 
 
+
+def test_stale_admin_preview_and_noop_cannot_create_catalog_revision():
+    first = current_price(PACKAGE)
+    # A repeated confirmation of the displayed price is not a change.
+    assert not change_price(PACKAGE, expected=first, rub=first.rub, xtr=first.xtr, changed_by=USER)
+    assert current_price(PACKAGE) == first
+    with get_db_ro() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM practice_package_price_history").fetchone()["n"] == 0
+
+    # A second admin's preview was obtained before the first admin saved.
+    assert change_price(PACKAGE, expected=first, rub=3100, xtr=1900, changed_by=USER)
+    winner = current_price(PACKAGE)
+    assert winner.revision == first.revision + 1
+    assert (winner.rub, winner.xtr) == (3100, 1900)
+    assert not change_price(PACKAGE, expected=first, rub=3200, xtr=2000, changed_by=USER + 1)
+    assert current_price(PACKAGE) == winner
+    with get_db_ro() as conn:
+        rows = conn.execute(
+            "SELECT revision, price_rub, price_xtr, changed_by FROM practice_package_price_history"
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [(winner.revision, 3100, 1900, USER)]
+    # Only the accepted new price is visible on the next public checkout.
+    link = package_payment_links(user_id=USER + 1, platform="vk")[0]
+    assert link.price_rub == 3100
+    assert parse_qs(urlsplit(link.url).query)["amount_minor"] == ["310000"]
+
+
 def test_new_links_stars_and_ads_agree_while_already_paid_keeps_its_quote():
     old_payload = build_stars_payload(buyer_user_id=USER, package_id=PACKAGE)
     old_link = package_payment_links(user_id=USER, platform="vk")[0]
