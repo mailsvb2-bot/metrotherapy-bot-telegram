@@ -331,14 +331,24 @@ validate_candidate_and_expand_schema() {
 verify_previous_release_on_expanded_schema() {
   local release="$1"
   local command
-  command="from services.schema import init_db; init_db(); "
+  # The old interpreter alone does not select old modules: run in its actual
+  # immutable root, with no inherited PYTHONPATH. Perform the same strict
+  # validator as runtime startup, including the privacy ownership manifest.
+  command="from pathlib import Path; from core.startup_checks import run_startup_checks; "
+  command+="from services.validator import validate_prod_guardrails, validate_all; "
+  command+="validate_prod_guardrails(strict=True); run_startup_checks(Path.cwd()); "
+  command+="from services.schema import init_db; init_db(); validate_all(strict=True); "
   command+="from services.db.schema.readiness import schema_readiness; "
   command+="ok,error=schema_readiness(); "
   command+="assert ok, error; print('PREVIOUS_RELEASE_EXPANDED_SCHEMA_OK')"
-  run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" \
-    "previous release compatibility on expanded schema" \
-    env PYTHONDONTWRITEBYTECODE=1 \
-      "$release/.venv/bin/python" -c "$command"
+  (
+    cd "$release"
+    run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" \
+      "previous release compatibility on expanded schema" \
+      env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 LOAD_DOTENV=0 VALIDATOR_RELEASE_MODE=1 \
+        VALIDATOR_STRICT=1 VALIDATOR_GUARDRAILS_STRICT=1 \
+        "$release/.venv/bin/python" -c "$command"
+  )
   validate_release "$release"
 }
 
@@ -364,9 +374,14 @@ verify_running_release() {
     echo "IMMUTABLE_DEPLOY_FAILED running process release directory mismatch" >&2
     return 1
   fi
-  actual_sha="$(release_sha_from_link "$actual_dir")" || return 1
+  # /proc/PID/cwd resolves to the actual release directory, not a symlink.
+  # The canonical validate command verifies the sealed directory/manifest/audio.
+  actual_sha="$("$SYSTEM_PYTHON" "$RELEASE_MANAGER" validate "$actual_dir" \
+    | "$SYSTEM_PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["sha"])')" || return 1
   checked_pid="$(systemctl show "$SERVICE_NAME" -p MainPID --value)" || return 1
-  if [ "$checked_pid" != "$pid" ] || [ "$actual_sha" != "$expected_sha" ]; then
+  if [ "$checked_pid" != "$pid" ] || [ "$actual_sha" != "$expected_sha" ] ||
+      [ "$(readlink -f "/proc/$checked_pid/cwd")" != "$expected_dir" ] ||
+      [ "$(readlink -f "$CURRENT_LINK")" != "$expected_dir" ]; then
     echo "IMMUTABLE_DEPLOY_FAILED running process SHA or PID mismatch" >&2
     return 1
   fi
@@ -380,6 +395,16 @@ rollback() {
   if [ "$SWITCHED" -eq 1 ]; then
     echo "=== atomically roll current back to previous release ===" >&2
     local rollback_release_dir=""
+    rollback_release_dir="$(release_path_from_link "$PREVIOUS_LINK" 2>/dev/null || true)"
+    if [ -z "$rollback_release_dir" ] || ! (
+      cd "$rollback_release_dir"
+      run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" "previous release read-only rollback privacy gate" \
+        env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 LOAD_DOTENV=0 \
+          "$rollback_release_dir/.venv/bin/python" -c 'from services.validators.privacy import validate_privacy_schema; validate_privacy_schema(strict=True)'
+    ); then
+      echo "IMMUTABLE_DEPLOY_ROLLBACK_FAILED previous runtime privacy compatibility not verified; current link unchanged; recovery required" >&2
+      exit "$code"
+    fi
     if "$SYSTEM_PYTHON" "$RELEASE_MANAGER" rollback \
       --current-link "$CURRENT_LINK" \
       --previous-link "$PREVIOUS_LINK"; then
@@ -508,7 +533,13 @@ fi
 # No GitHub flag, skip, synthetic test or stale evidence establishes proof.
 # The separate local one-shot owner policy records NOT_PROVEN device evidence
 # and requires exact software gates and the consumed operator receipt.
-if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+RELEASE_NEEDS_ADMISSION=1
+if [ "$NEW_SHA" = "$OLD_RUNTIME_SHA" ] &&
+    "$SYSTEM_PYTHON" "$RELEASE_MANAGER" is-finalized --current-link "$CURRENT_LINK" \
+      --proof-file "$DEPLOYMENT_PROOF_FILE" --deployed-sha-file "$DEPLOYED_SHA_FILE" --expected-sha "$NEW_SHA"; then
+  RELEASE_NEEDS_ADMISSION=0
+fi
+if [ "$RELEASE_NEEDS_ADMISSION" -eq 1 ]; then
   if [ -n "$MANUAL_RECEIPT" ]; then
     verify_manual_release_receipt
   else
@@ -519,13 +550,35 @@ fi
 sync_deploy_webhook_service
 build_release "$NEW_SHA"
 CANDIDATE_DIR="$RELEASES_DIR/$NEW_SHA"
+if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+  # Only these deployment-only paths cannot change the application/schema.
+  # Every other change (including an unknown file) requires the disposable PG
+  # old -> new -> old rehearsal. The actual prior validator still runs below
+  # in both cases; this keeps a narrowly scoped deployment repair deployable.
+  if git diff --quiet "$OLD_RUNTIME_SHA" "$NEW_SHA" -- . \
+      ':(exclude)deploy.sh' ':(exclude)scripts/immutable_deploy.sh' \
+      ':(exclude)scripts/immutable_release.py' ':(exclude)scripts/rehearse_rollback_schema.py' \
+      ':(exclude)tests/test_immutable_deploy_contract.py' ':(exclude)tests/test_release_rollback_rehearsal.py' \
+      ':(exclude)tests/test_manual_release_admission.py'; then
+    echo "ROLLBACK_REHEARSAL_DEPLOYMENT_ONLY source runtime tree unchanged"
+    verify_previous_release_on_expanded_schema "$CURRENT_RELEASE_DIR"
+  else
+    diff_code="$?"
+    [ "$diff_code" -eq 1 ] || { echo "IMMUTABLE_DEPLOY_FAILED rollback rehearsal source comparison failed" >&2; exit 1; }
+    run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" "isolated expanded-schema rollback rehearsal" \
+      "$CANDIDATE_DIR/.venv/bin/python" -B "$CANDIDATE_DIR/scripts/rehearse_rollback_schema.py" \
+      --previous "$CURRENT_RELEASE_DIR" --candidate "$CANDIDATE_DIR"
+    validate_release "$CANDIDATE_DIR"
+    validate_release "$CURRENT_RELEASE_DIR"
+  fi
+fi
 validate_candidate_and_expand_schema "$CANDIDATE_DIR"
 verify_previous_release_on_expanded_schema "$CURRENT_RELEASE_DIR"
 
+if [ "$RELEASE_NEEDS_ADMISSION" -eq 1 ] && [ -n "$MANUAL_RECEIPT" ]; then
+  verify_manual_release_receipt
+fi
 if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
-  if [ -n "$MANUAL_RECEIPT" ]; then
-    verify_manual_release_receipt
-  fi
   "$SYSTEM_PYTHON" "$RELEASE_MANAGER" switch \
     --release-dir "$CANDIDATE_DIR" \
     --current-link "$CURRENT_LINK" \
@@ -551,7 +604,7 @@ if [ -L "$PREVIOUS_LINK" ]; then
 fi
 
 RELEASE_ADMISSION=unchanged
-if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+if [ "$RELEASE_NEEDS_ADMISSION" -eq 1 ]; then
   RELEASE_ADMISSION=physical_device_verified
   if [ -n "$MANUAL_RECEIPT" ]; then
     RELEASE_ADMISSION=owner_approved_manual

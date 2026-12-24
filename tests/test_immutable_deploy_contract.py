@@ -399,6 +399,7 @@ def test_candidate_with_pending_gate_is_checked_before_production_repair(tmp_pat
     py.write_text("#!/bin/sh\n"
                   "test \"$METRO_GITHUB_READ_TOKEN\" = fixture-only || exit 9\n"
                   "if [ \"$4\" = --resolve-source-dir ]; then printf '%s\\n' \"$CANDIDATE\"; exit 0; fi\n"
+                  "if [ \"$2\" = is-finalized ]; then test \"${FINALIZED:-0}\" = 1; exit $?; fi\n"
                   "printf 'GATE_CALL=%s\\n' \"$3\" >> \"$CALL_LOG\"\n"
                   "printf 'LIVE_E2E_GATE_FAILED workflow_pending live-messenger-e2e\\n' >&2\nexit 1\n")
     py.chmod(0o755)
@@ -415,11 +416,36 @@ def test_candidate_with_pending_gate_is_checked_before_production_repair(tmp_pat
     assert "REPAIR_WOULD_HAVE_RUN" not in blocked.stdout
     assert current.resolve() == prior
     assert log.read_text().strip() == "GATE_CALL=" + "c" * 40
-    # Repair of the exact previously installed release isn't a new switch.
+    # Serving but not finalized is not a recorded successful release.
+    unfinished = subprocess.run(["bash", "-ec", helper + "\nrequire_candidate_admission_before_recovery"],
+                                env={**env, "CANDIDATE": "b" * 40}, text=True,
+                                capture_output=True, check=False, timeout=10)
+    assert unfinished.returncode == 1 and log.read_text().count("GATE_CALL") == 2
+    # Repair of a verified installed release isn't a new switch.
     same = subprocess.run(["bash", "-ec", helper + "\nrequire_candidate_admission_before_recovery"],
-                          env={**env, "CANDIDATE": "b" * 40}, text=True,
+                          env={**env, "CANDIDATE": "b" * 40, "FINALIZED": "1"}, text=True,
                           capture_output=True, check=False, timeout=10)
-    assert same.returncode == 0 and log.read_text().count("GATE_CALL") == 1
+    assert same.returncode == 0 and log.read_text().count("GATE_CALL") == 2
+
+
+def _sealed_fixture(folder: Path, sha: str) -> Path:
+    import hashlib
+    import json
+    from scripts.immutable_release import release_tree_sha256
+    release = folder / sha
+    release.mkdir()
+    (release / ".venv/bin").mkdir(parents=True)
+    python = release / ".venv/bin/python"
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    (release / "main.py").write_text("pass\n")
+    lock = release / "requirements.txt"
+    lock.write_text("fixture\n")
+    marker = {"sha":sha, "lock_file":lock.name,
+              "lock_sha256":hashlib.sha256(lock.read_bytes()).hexdigest(),
+              "tree_sha256":release_tree_sha256(release), "built_at_utc":"2026-12-24T00:00:00Z"}
+    (release / ".release.json").write_text(json.dumps(marker))
+    return release
 
 
 def test_running_release_verification_distinguishes_current_link_from_actual_process(tmp_path: Path) -> None:
@@ -427,47 +453,90 @@ def test_running_release_verification_distinguishes_current_link_from_actual_pro
     import sys
 
     source = _text("scripts/immutable_deploy.sh")
+    start = source.index("release_path_from_link() {")
+    end = source.index("\n}\n", start) + len("\n}\n")
+    path_helper = source[start:end]
     start = source.index("verify_running_release() {")
     end = source.index("\n}\n", start) + len("\n}\n")
     helper = source[start:end]
     expected = "a" * 40
-    candidate = tmp_path / "candidate"
-    previous = tmp_path / "previous"
-    candidate.mkdir()
-    previous.mkdir()
+    candidate = _sealed_fixture(tmp_path, expected)
+    previous = _sealed_fixture(tmp_path, "b" * 40)
+    current = tmp_path / "current"
+    current.symlink_to(candidate, target_is_directory=True)
     children = [
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], cwd=folder)
         for folder in (candidate, previous)
     ]
     try:
-        # The real /proc/<pid>/cwd is inspected. Stub only systemd and the
-        # manifest reader: healthy previous process cannot prove new SHA.
+        # Real /proc cwd, real symlink inspection and real sealed direct
+        # directory validation. Only systemd's PID response is substituted.
         script = """
-systemctl() { printf '%s\\n' "$TEST_PID"; }
+systemctl() {
+  if [ -f "$PID_COUNTER" ]; then printf '%s\\n' "$SECOND_PID";
+  else touch "$PID_COUNTER"; printf '%s\\n' "$TEST_PID"; fi
+}
 is_valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
-release_path_from_link() { printf '%s\\n' "$EXPECTED_DIR"; }
-release_sha_from_link() { printf '%s\\n' "$MANIFEST_SHA"; }
-CURRENT_LINK="$EXPECTED_DIR"; SERVICE_NAME=fixture
-""" + helper + '\nverify_running_release "$EXPECTED_SHA"'
-        for pid, sha, ok in (
-            (children[0].pid, expected, True),
-            (children[1].pid, expected, False),
-            (children[0].pid, "b" * 40, False),
-            (0, expected, False),
+SERVICE_NAME=fixture
+set -o pipefail
+""" + path_helper + helper + '\nverify_running_release "$EXPECTED_SHA"'
+        for pid, next_pid, sha, ok in (
+            (children[0].pid, children[0].pid, expected, True),
+            (children[1].pid, children[1].pid, expected, False),
+            (children[0].pid, children[0].pid, "b" * 40, False),
+            (children[0].pid, children[1].pid, expected, False),
+            (0, 0, expected, False),
         ):
+            counter=tmp_path/"pid-counter"
+            counter.unlink(missing_ok=True)
             result = subprocess.run(
                 ["bash", "-c", script], cwd=ROOT,
                 env=os.environ | {
-                    "TEST_PID": str(pid), "EXPECTED_DIR": str(candidate),
-                    "MANIFEST_SHA": sha, "EXPECTED_SHA": expected,
+                    "TEST_PID": str(pid), "SECOND_PID":str(next_pid), "PID_COUNTER":str(counter),
+                    "CURRENT_LINK":str(current), "SYSTEM_PYTHON":sys.executable,
+                    "RELEASE_MANAGER":str(ROOT/"scripts/immutable_release.py"), "EXPECTED_SHA":sha,
                 }, capture_output=True, text=True, timeout=5,
             )
             assert (result.returncode == 0) is ok, result.stderr
             assert ("IMMUTABLE_RUNNING_SHA_OK" in result.stdout) is ok
+        # A corrupt sealed runtime cannot be made healthy by a matching PID.
+        (candidate/"main.py").write_text("changed")
+        counter.unlink()
+        result=subprocess.run(["bash","-c",script],cwd=ROOT,
+            env=os.environ | {"TEST_PID":str(children[0].pid),"SECOND_PID":str(children[0].pid),
+              "PID_COUNTER":str(counter),"CURRENT_LINK":str(current),"SYSTEM_PYTHON":sys.executable,
+              "RELEASE_MANAGER":str(ROOT/"scripts/immutable_release.py"),"EXPECTED_SHA":expected},
+            capture_output=True,text=True,timeout=5)
+        assert result.returncode != 0 and "IMMUTABLE_RUNNING_SHA_OK" not in result.stdout
     finally:
         for child in children:
             child.terminate()
             child.wait(timeout=5)
+
+
+def test_running_but_unfinalized_release_needs_real_admission(tmp_path: Path) -> None:
+    import json
+    from scripts.immutable_release import is_release_finalized, write_deployment_proof
+
+    sha="a"*40
+    release=_sealed_fixture(tmp_path,sha)
+    current=tmp_path/"current"
+    current.symlink_to(release,target_is_directory=True)
+    proof,marker=tmp_path/"proof.json",tmp_path/"deployed_sha"
+    args=dict(current_link=current,proof_file=proof,deployed_sha_file=marker,expected_sha=sha)
+    assert not is_release_finalized(**args)
+    write_deployment_proof(proof_file=proof,current_link=current,previous_link=tmp_path/"previous",
+        production_gate="PRODUCTION_GATE_OK",health_url="http://local/healthz",readiness_url="http://local/readyz",
+        release_admission="owner_approved_manual",manual_approval_id="c"*32)
+    assert not is_release_finalized(**args)
+    marker.write_text("b"*40)
+    assert not is_release_finalized(**args)
+    marker.write_text(sha)
+    assert is_release_finalized(**args)
+    payload=json.loads(proof.read_text())
+    payload["release_tree_sha256"]="wrong"
+    proof.write_text(json.dumps(payload))
+    assert not is_release_finalized(**args)
 
 
 def test_running_release_check_precedes_success_record_and_validates_rollback() -> None:

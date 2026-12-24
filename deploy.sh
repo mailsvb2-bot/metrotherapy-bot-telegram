@@ -151,7 +151,11 @@ require_candidate_admission_before_recovery() (
     --sha "$AFTER_SHA" --resolve-source-dir "$SOURCE_DIR")" || return "$?"
   current_path="$(readlink -f "$CURRENT_LINK" 2>/dev/null || true)"
   current_sha="$(basename "$current_path")"
-  if [ "$candidate" = "$current_sha" ]; then
+  if [ "$candidate" = "$current_sha" ] &&
+      "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/immutable_release.py" is-finalized \
+        --current-link "$CURRENT_LINK" --expected-sha "$candidate" \
+        --proof-file "${DEPLOYMENT_PROOF_FILE:-${DEPLOY_STATE_DIR:-/var/lib/metrotherapy/deploy-state}/deployment-proof.json}" \
+        --deployed-sha-file "${DEPLOYED_SHA_FILE:-${DEPLOY_STATE_DIR:-/var/lib/metrotherapy/deploy-state}/deployed_sha}"; then
     return 0
   fi
   if /usr/bin/timeout --signal=TERM --kill-after=30s 120 \
@@ -227,7 +231,13 @@ if [ "$MANUAL_RELEASE" -eq 1 ]; then
     . "$ENV_FILE"
     set +a
     candidate="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$AFTER_SHA" --resolve-source-dir "$SOURCE_DIR")"
-    [ "$candidate" != "$(basename "$(readlink -f "$CURRENT_LINK")")" ] || exit 25
+    if "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/immutable_release.py" is-finalized \
+        --current-link "$CURRENT_LINK" --expected-sha "$candidate" \
+        --proof-file "${DEPLOYMENT_PROOF_FILE:-${DEPLOY_STATE_DIR:-/var/lib/metrotherapy/deploy-state}/deployment-proof.json}" \
+        --deployed-sha-file "${DEPLOYED_SHA_FILE:-${DEPLOY_STATE_DIR:-/var/lib/metrotherapy/deploy-state}/deployed_sha}"; then
+      echo "OWNER_APPROVED_MANUAL_RELEASE_BLOCKED reason=already_finalized" >&2
+      exit 25
+    fi
     /usr/bin/timeout --signal=TERM --kill-after=30s 120 "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
       --sha "$candidate" --expected-main-tip "$AFTER_SHA" --manual-consume \
       --manual-source-dir "$SOURCE_DIR" --manual-operator-pid "$$"

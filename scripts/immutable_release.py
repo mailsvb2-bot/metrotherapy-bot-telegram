@@ -356,6 +356,24 @@ def write_deployment_proof(
     return payload
 
 
+def is_release_finalized(*, current_link: str | Path, proof_file: str | Path,
+                         deployed_sha_file: str | Path, expected_sha: str) -> bool:
+    """A serving directory is not a completed release without both durable markers."""
+    try:
+        current = resolve_link(current_link, required=True)
+        proof = json.loads(Path(proof_file).read_text(encoding="utf-8"))
+        recorded = Path(deployed_sha_file).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return False
+    if current is None or not isinstance(proof, dict):
+        return False
+    return (current.sha == expected_sha == recorded == proof.get("deployed_sha")
+            and proof.get("release_dir") == current.path
+            and proof.get("release_tree_sha256") == current.tree_sha256
+            and proof.get("audio_asset_sha256") == current.audio_asset_sha256
+            and proof.get("production_gate") == "PRODUCTION_GATE_OK")
+
+
 def _print(value: Any) -> None:
     if is_dataclass(value) and not isinstance(value, type):
         value = asdict(value)
@@ -384,6 +402,12 @@ def main() -> int:
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--current-link", required=True)
     rollback.add_argument("--previous-link", required=True)
+
+    finalized = sub.add_parser("is-finalized")
+    finalized.add_argument("--current-link", required=True)
+    finalized.add_argument("--proof-file", required=True)
+    finalized.add_argument("--deployed-sha-file", required=True)
+    finalized.add_argument("--expected-sha", required=True)
 
     proof = sub.add_parser("write-proof")
     proof.add_argument("--proof-file", required=True)
@@ -417,6 +441,9 @@ def main() -> int:
                 previous_link=args.previous_link,
             )
         )
+    elif args.command == "is-finalized":
+        return 0 if is_release_finalized(current_link=args.current_link, proof_file=args.proof_file,
+                                         deployed_sha_file=args.deployed_sha_file, expected_sha=args.expected_sha) else 1
     elif args.command == "write-proof":
         _print(
             write_deployment_proof(
