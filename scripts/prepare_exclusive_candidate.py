@@ -7,13 +7,17 @@ database snapshot. Does not stop services, contact providers, change prod,
 create databases, or print credentials/identities.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
+import stat
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import token_urlsafe
+from time import time
 from typing import Any
 
 # An operator can use the sealed candidate venv to read production identity.
@@ -31,6 +35,108 @@ _COPIED = (
 )
 
 
+
+@dataclass(frozen=True)
+class OwnerVKReplayApproval:
+    """One operator-confirmed historical replay, never an ingress actor."""
+
+    actor: int
+    event_ids: tuple[int, ...]
+    event_key_hash: str
+    payload_sha256: str
+
+
+def _approval_from_payload(payload: Any, *, production_pid: int, sha: str | None,
+                           now: int) -> OwnerVKReplayApproval:
+    keys = {"mode", "production_pid", "candidate_sha", "issued_at", "expires_at",
+            "actor", "event_ids", "event_key_hash", "payload_sha256"}
+    if not isinstance(payload, dict) or set(payload) != keys:
+        raise IsolationError("invalid owner VK replay approval")
+    issued, expires = payload["issued_at"], payload["expires_at"]
+    actor, ids = payload["actor"], payload["event_ids"]
+    event_hash, digest = payload["event_key_hash"], payload["payload_sha256"]
+    if (payload["mode"] != "owner-vk-replay-history" or not sha
+            or payload["candidate_sha"] != sha
+            or type(payload["production_pid"]) is not int or payload["production_pid"] != production_pid
+            or production_pid <= 1 or type(issued) is not int or type(expires) is not int
+            or not issued <= now < expires <= issued + 1800
+            or type(actor) is not int or not 0 < actor <= 9223372036854775807
+            or not isinstance(ids, list) or not 2 <= len(ids) <= 16
+            or not all(type(i) is int and 0 < i <= 9223372036854775807 for i in ids)
+            or ids != sorted(set(ids))
+            or not isinstance(event_hash, str) or not re.fullmatch(r"[0-9a-f]{16}", event_hash)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise IsolationError("expired or mismatched owner VK replay approval")
+    return OwnerVKReplayApproval(actor, tuple(ids), event_hash, digest)
+
+
+def read_owner_vk_replay(path: Path, *, root: Path, production_pid: int) -> OwnerVKReplayApproval:
+    from core.release_identity import read_release_identity
+
+    # Both preparation and immediately-before-stop preflight independently
+    # read this short-lived, root-controlled approval. It is never copied
+    # into the candidate environment or used for provider ingress admission.
+    parent = root.resolve() / "guard"
+    if path != parent / "owner-vk-replay-approval.json":
+        raise IsolationError("owner VK replay approval must be in the private candidate guard")
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise IsolationError("owner VK replay approval directory must be root controlled")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size > 4096):
+                raise IsolationError("owner VK replay approval must be a private root-owned regular file")
+            raw = file.read(4097)
+        if len(raw) > 4096:
+            raise IsolationError("owner VK replay approval is too large")
+    finally:
+        os.close(directory)
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise IsolationError("duplicate owner VK replay approval field")
+            fields[key] = value
+        return fields
+
+    sha = read_release_identity(Path(__file__).resolve().parents[1])
+    return _approval_from_payload(json.loads(raw, object_pairs_hook=unique_fields),
+                                  production_pid=production_pid, sha=sha, now=int(time()))
+
+
+def _verified_replay_ids(cur: Any, approval: OwnerVKReplayApproval, primary: int,
+                         actors: dict[str, list[str]]) -> list[int]:
+    if approval.actor == primary or str(approval.actor) == actors["vk"][0]:
+        raise IsolationError("owner VK replay approval must identify a separate test profile")
+    cur.execute("SELECT EXISTS(SELECT 1 FROM account_channel_identities WHERE platform='vk' AND external_user_id=%s)",
+                (str(approval.actor),))
+    if cur.fetchone()[0]:
+        raise IsolationError("owner VK replay approval does not cover a linked account")
+    cur.execute("SELECT id,user_id,name,event_type,source,payload,meta FROM events WHERE id=ANY(%s) ORDER BY id",
+                (list(approval.event_ids),))
+    rows = list(cur.fetchall())
+    if tuple(row[0] for row in rows) != approval.event_ids:
+        raise IsolationError("owner VK replay history has changed")
+    for _, actor, name, event_type, source, payload, meta in rows:
+        try:
+            data = json.loads(payload) if isinstance(payload, str) else payload
+            metadata = json.loads(meta) if isinstance(meta, str) else meta
+            digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        except (ValueError, TypeError) as exc:
+            raise IsolationError("owner VK replay history is invalid") from exc
+        if (actor != approval.actor or name != "messenger_payload_normalized"
+                or event_type != name or source != "vk" or not isinstance(data, dict)
+                or set(data) != {"action", "changed", "event_key_hash", "normalized_len", "raw_len"}
+                or data != metadata or data["event_key_hash"] != approval.event_key_hash
+                or digest != approval.payload_sha256):
+            raise IsolationError("owner VK replay history does not exactly match approved normalization records")
+    return list(approval.event_ids)
+
 def select_actor(rows: list[tuple[int, str, str]]) -> tuple[int, dict[str, list[str]]]:
     candidates: dict[int, dict[str, list[str]]] = {}
     for primary, platform, external in rows:
@@ -44,7 +150,7 @@ def select_actor(rows: list[tuple[int, str, str]]) -> tuple[int, dict[str, list[
     return complete[0]
 
 
-def read_designated_actor(prod: dict[str, str]) -> dict[str, list[str]]:
+def read_designated_actor(prod: dict[str, str], approval: OwnerVKReplayApproval | None = None) -> dict[str, list[str]]:
     import psycopg
 
     admins = [int(value) for value in re.findall(r"[0-9]+", prod.get("ADMIN_IDS") or prod.get("ADMIN_ID", ""))]
@@ -55,10 +161,11 @@ def read_designated_actor(prod: dict[str, str]) -> dict[str, list[str]]:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()[:19]
-            return read_actor_scope(cur, admins, cutoff)
+            return read_actor_scope(cur, admins, cutoff, approval)
 
 
-def read_actor_scope(cur: Any, admins: list[int], cutoff: str) -> dict[str, list[str]]:
+def read_actor_scope(cur: Any, admins: list[int], cutoff: str,
+                     approval: OwnerVKReplayApproval | None = None) -> dict[str, list[str]]:
     cur.execute("""SELECT a.primary_user_id,i.platform,i.external_user_id
         FROM accounts a JOIN account_channel_identities i ON i.account_id=a.account_id
         WHERE a.primary_user_id=ANY(%s) AND a.status='active'
@@ -68,14 +175,19 @@ def read_actor_scope(cur: Any, admins: list[int], cutoff: str) -> dict[str, list
     # resolving it to a canonical account. All other event types use
     # the canonical account ID. Never compare provider IDs across
     # channels or treat an unlinked raw event as the administrator.
-    cur.execute("""SELECT EXISTS(SELECT 1 FROM events
+    approved_ids = _verified_replay_ids(cur, approval, primary, actors) if approval else []
+    query = """SELECT EXISTS(SELECT 1 FROM events
         WHERE user_id>0
           AND LEFT(REPLACE(COALESCE(created_at::text,' '),' ','T'),19)>=%s
           AND CASE WHEN name='messenger_payload_normalized' THEN
               user_id::text IS DISTINCT FROM CASE source
                   WHEN 'telegram' THEN %s WHEN 'vk' THEN %s WHEN 'max' THEN %s END
-             ELSE user_id IS DISTINCT FROM %s END)""",
-        (cutoff, actors["telegram"][0], actors["vk"][0], actors["max"][0], primary))
+             ELSE user_id IS DISTINCT FROM %s END"""
+    params: tuple[Any, ...] = (cutoff, actors["telegram"][0], actors["vk"][0], actors["max"][0], primary)
+    if approved_ids:
+        query += " AND (id IS NULL OR id <> ALL(%s))"
+        params += (approved_ids,)
+    cur.execute(query + ")", params)
     if cur.fetchone()[0]:
         raise IsolationError("another account has been active during the last 24 hours")
     return actors
@@ -135,10 +247,13 @@ def main() -> int:
     parser.add_argument("--vk-confirmation-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--health-port", type=int, default=18082)
+    parser.add_argument("--owner-vk-replay-approval", type=Path, help="exact root-approved historical VK replay records only")
     args = parser.parse_args()
     try:
         prod = _process_environment(args.production_pid)
-        actors = read_designated_actor(prod)
+        approval = (read_owner_vk_replay(args.owner_vk_replay_approval, root=args.candidate_root,
+                                         production_pid=args.production_pid) if args.owner_vk_replay_approval else None)
+        actors = read_designated_actor(prod, approval) if approval else read_designated_actor(prod)
         env = make_environment(prod, root=args.candidate_root, database_url=_read_private(args.database_url_file),
                                actors=actors, vk_confirmation=_read_private(args.vk_confirmation_file),
                                health_port=args.health_port)

@@ -184,3 +184,30 @@ new separately authorized lease for the same SHA for the other job. The
 Telegram scheduled audio journey requires the approved restricted demo
 scheduler during its lease; without it the timed path fails, not passes.
 Do not use the test lease to publish permanent provider settings.
+
+### Exact owner-approved historical VK replay
+
+If a second owner-controlled test VK profile generated repeated normalization
+records, the owner may separately approve the **specific historical records**
+for a single preparation/preflight window. This does not register that profile
+as an administrator, alter any production record, extend the runtime lease,
+accept its incoming callbacks, or permit a new replay. The default 24-hour
+foreign-account check is unchanged. Read the actual production snapshot first;
+require the same VK actor, exact record IDs, identical normalization payload and
+metadata, identical event-key digest, no linked VK identity, and no other
+activity. Separate approval is required; do not infer ownership from a numeric ID.
+
+Write `guard/owner-vk-replay-approval.json` under the exact candidate root as a
+private root-owned regular file (0600; root-owned non-writable guard directory).
+The JSON has exactly these keys: `mode` (`owner-vk-replay-history`),
+`production_pid`, `candidate_sha`, `issued_at`, `expires_at` (integer epoch seconds,
+maximum 30 minutes), `actor`, `event_ids` (2–16 sorted distinct positive record
+IDs), `event_key_hash` (16 lowercase hex), `payload_sha256` (64 lowercase hex of
+canonical sorted-key UTF-8 normalization JSON). Never commit the approval or
+print its contents. Use `--owner-vk-replay-approval /absolute/candidate/root/guard/owner-vk-replay-approval.json`
+both when preparing and when validating immediately before stopping production.
+The immutable release identity and live production PID must match, every
+approved record is independently re-read on the same read-only repeatable-read
+snapshot, and any unapproved activity still blocks, including a new delivery of
+the same replay. The candidate actor mapping retains only one verified actor per
+channel. All other release checks, rollback and data isolation remain mandatory.

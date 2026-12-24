@@ -274,8 +274,11 @@ def main() -> int:
     parser.add_argument("--candidate-env", type=Path, required=True)
     parser.add_argument("--candidate-root", type=Path, required=True)
     parser.add_argument("--exclusive-reuse", action="store_true", help="configuration check only; separate maintenance lease required")
+    parser.add_argument("--owner-vk-replay-approval", type=Path, help="same exact root-approved historical records as preparation")
     args = parser.parse_args()
     try:
+        if args.owner_vk_replay_approval and not args.exclusive_reuse:
+            raise IsolationError("owner VK replay approval is restricted to exclusive candidate preparation")
         stage = _parse_candidate(args.candidate_env)
         prod = _process_environment(args.production_pid)
         validate_isolation(stage, prod, args.candidate_root, exclusive_reuse=args.exclusive_reuse)
@@ -283,10 +286,12 @@ def main() -> int:
             # Preparation may precede launch by hours. Re-read the same
             # authoritative identity and activity scope immediately before the
             # operator stops production, not just the saved environment.
-            from scripts.prepare_exclusive_candidate import read_designated_actor
+            from scripts.prepare_exclusive_candidate import read_designated_actor, read_owner_vk_replay
 
             try:
-                current_actors = read_designated_actor(prod)
+                approval = (read_owner_vk_replay(args.owner_vk_replay_approval, root=args.candidate_root,
+                                                 production_pid=args.production_pid) if args.owner_vk_replay_approval else None)
+                current_actors = read_designated_actor(prod, approval) if approval else read_designated_actor(prod)
             except IsolationError:
                 raise
             except Exception as exc:  # validator: allow-wide-except
