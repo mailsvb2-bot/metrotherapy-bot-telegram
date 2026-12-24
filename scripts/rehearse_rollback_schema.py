@@ -121,12 +121,18 @@ def main() -> int:
     signal.signal(signal.SIGINT, interrupted)
     try:
         rehearse(args.previous, args.candidate)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except RuntimeError as exc:
         # Suppress arbitrary subprocess error text/credentials from operator logs.
-        if isinstance(exc, RuntimeError) and str(exc).startswith("rollback rehearsal"):
+        if str(exc).startswith("rollback rehearsal"):
             print(f"ROLLBACK_REHEARSAL_BLOCKED {exc}", file=sys.stderr)
         else:
             print("ROLLBACK_REHEARSAL_BLOCKED local rehearsal unavailable", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("ROLLBACK_REHEARSAL_BLOCKED local rehearsal unavailable", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        print("ROLLBACK_REHEARSAL_BLOCKED local rehearsal timeout", file=sys.stderr)
         return 1
     return 0
 
