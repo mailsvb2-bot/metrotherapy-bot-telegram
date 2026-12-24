@@ -132,3 +132,22 @@ def validate_all(strict):
     readiness=run(FAIL_READINESS="1")
     assert readiness.returncode!=0 and "schema readiness failed" in readiness.stderr
     assert "RELEASE_RUNTIME_COMPATIBILITY_OK" not in readiness.stdout
+
+def test_previous_schema_success_marker_requires_checker_and_seal_validation(tmp_path):
+    import os
+    import subprocess
+
+    src=(Path(__file__).resolve().parents[1]/"scripts/immutable_deploy.sh").read_text()
+    start=src.index("verify_previous_release_on_expanded_schema() {")
+    end=src.index("\n}\n",start)+3
+    helper=src[start:end]
+    fixture="""
+run_bounded() { return "$CHECKER_RC"; }
+validate_release() { return "$SEAL_RC"; }
+SOURCE_DIR=/fixture; RUNTIME_ROOT=/fixture/runtime; ENV_FILE=/fixture/env; SCHEMA_COMPAT_TIMEOUT_SECONDS=5
+"""+helper+'verify_previous_release_on_expanded_schema "/fixture/old"'
+    for checker,seal,expected in ((0,0,0),(1,0,1),(0,2,2)):
+        result=subprocess.run(["bash","-c",fixture],env=os.environ|{"CHECKER_RC":str(checker),"SEAL_RC":str(seal)},
+                              capture_output=True,text=True,timeout=5)
+        assert result.returncode==expected
+        assert ("PREVIOUS_RELEASE_EXPANDED_SCHEMA_OK" in result.stdout)==(expected==0)

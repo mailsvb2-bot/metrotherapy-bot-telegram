@@ -337,8 +337,9 @@ verify_previous_release_on_expanded_schema() {
     "previous release compatibility on expanded schema" \
     env METROTHERAPY_ENV_FILE="$ENV_FILE" METRO_RUNTIME_ROOT="$RUNTIME_ROOT" \
       METRO_WRITABLE_ROOT="${METRO_WRITABLE_ROOT:-$(dirname "$RUNTIME_ROOT")/state}" \
-      bash "$SOURCE_DIR/scripts/check_release_runtime_compatibility.sh" "$release"
-  validate_release "$release"
+      bash "$SOURCE_DIR/scripts/check_release_runtime_compatibility.sh" "$release" || return "$?"
+  validate_release "$release" || return "$?"
+  echo "PREVIOUS_RELEASE_EXPANDED_SCHEMA_OK"
 }
 
 restart_runtime_and_wait() {
