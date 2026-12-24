@@ -204,3 +204,147 @@ def build_tariff_dynamics_images(plans: list[dict]) -> list[tuple[str, bytes]]:
         out.append((f"{title} — цена и оплаты", render_chart(chart)))
 
     return out
+
+# Owner inspection over the canonical payment ledger and immutable invoice
+# terms. No provider requests, price mutations, or second accounting ledger.
+def _require_package_sales(staff_id: int) -> bool:
+    from core.callbacks import ADMIN_TARIFFS
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import admin_callback_allowed, get_allowed_perms
+
+    owner = is_superadmin(staff_id)
+    if not admin_callback_allowed(
+        callback_data=ADMIN_TARIFFS,
+        roles=staff_roles(staff_id),
+        is_superadmin=owner,
+        allowed_perms=None if owner else get_allowed_perms(staff_id),
+    ):
+        raise PermissionError("Нет доступа к отчёту по тарифам.")
+    return owner
+
+
+def _package_payment_terms(row: Any) -> tuple[str, str, int] | None:
+    """Return only exact proven package/denomination/price, never today's price."""
+    from services.payments.telegram_stars import parse_stars_payload
+    from services.practice_token_contract import package_by_id
+
+    amount = _safe_int(row["amount"])
+    if amount is None or amount <= 0:
+        return None
+    if row["currency"] == "XTR":
+        try:
+            order = parse_stars_payload(row["payload"])
+        except ValueError:
+            return None
+        if (row["telegram_charge_id"] and not row["telegram_charge_id"].startswith("yookassa:")
+                and order.buyer_user_id == row["user_id"] and order.amount_xtr == amount):
+            return order.package_id, "XTR", amount
+        return None
+    # YooKassa stores a payment with a deterministic charge key. A mere
+    # provider_charge_id (shared field with Stars) is not sufficient proof.
+    if (row["currency"] != "RUB" or not row["provider_charge_id"]
+            or row["telegram_charge_id"] != "yookassa:" + row["provider_charge_id"]
+            or row["payload"] != "yookassa:tokens"
+            or row["quote_user_id"] != row["user_id"]
+            or row["quote_amount_minor"] != amount or row["quote_currency"] != "RUB"):
+        return None
+    try:
+        package = package_by_id(row["quote_package_id"])
+    except ValueError:
+        return None
+    return (package.package_id, "RUB", amount) if package.public else None
+
+
+def _package_sales_rows(*, days: int) -> list[Any]:
+    from datetime import timedelta, timezone
+    from services.db import get_db_ro
+    from services.probe_ledger import SYNTHETIC_USER_ID_MAX, SYNTHETIC_USER_ID_MIN
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    start = now - timedelta(days=days)
+    with get_db_ro() as conn:
+        return conn.execute(
+            """
+            SELECT p.user_id,p.telegram_charge_id,p.provider_charge_id,p.payload,p.amount,p.currency,
+                   p.provider_status,p.processing_status,p.side_effects_done_at_utc,p.problem,p.processing_error,
+                   q.user_id AS quote_user_id,q.package_id AS quote_package_id,
+                   q.amount_minor AS quote_amount_minor,q.currency AS quote_currency
+            FROM payments p
+            LEFT JOIN yookassa_checkout_quotes q ON p.provider_charge_id=q.provider_payment_id
+            WHERE (p.payload='yookassa:tokens' OR p.currency='XTR' OR q.intent_id IS NOT NULL)
+              AND p.user_id NOT BETWEEN ? AND ?
+              AND p.created_at>=? AND p.created_at<=?
+            ORDER BY p.id LIMIT 5001
+            """,
+            (SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, start.isoformat(), now.isoformat()),
+        ).fetchall()
+
+
+def build_public_package_sales_report(package_id: str, *, days: int, staff_id: int) -> str:
+    """Read-only aggregate inspection of fulfilled purchases at charged prices.
+
+    The ledger's first observation time selects the cohort. Pending/refunded
+    rows are not counted as current sales. Historical unbound invoices cannot
+    be classified by public package; report them as unknown, never guess.
+    """
+    from services.practice_package_prices import current_price
+    from services.practice_token_contract import package_by_id
+
+    owner = _require_package_sales(staff_id)
+    package = package_by_id(package_id)
+    if not package.public or type(days) is not int or days not in (7, 30, 90):
+        raise ValueError("Некорректный пакет или период.")
+    rows = _package_sales_rows(days=days)
+    if len(rows) > 5000:
+        raise ValueError("Слишком много платежей. Выберите более короткий период.")
+    actual: dict[tuple[str, int], int] = defaultdict(int)
+    # Counts of excluded rows are not revenues or attributed conversions.
+    unknown = waiting = refunded = 0
+    for row in rows:
+        terms = _package_payment_terms(row)
+        if terms is None:
+            unknown += 1
+            continue
+        pid, currency, amount = terms
+        if pid != package.package_id:
+            continue
+        provider = str(row["provider_status"] or "").lower()
+        processing = str(row["processing_status"] or "").lower()
+        if provider == "refunded" or processing.startswith("refund"):
+            refunded += 1
+        elif (provider == "succeeded" and processing == "side_effects_done"
+              and row["side_effects_done_at_utc"] and not row["problem"] and not row["processing_error"]):
+            actual[currency, amount] += 1
+        else:
+            waiting += 1
+    price = current_price(package.package_id)
+    if _require_package_sales(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки.")
+    lines = [
+        f"📊 Продажи пакета · {package.title}",
+        f"Последние {days} дней по дате первой записи платежа (UTC).",
+        f"Текущая цена: {price.rub} ₽ / {price.xtr} Stars.",
+        "Оплаты по фактически выставленным ценам, не по текущему тарифу.",
+    ]
+    for currency, current in (("RUB", price.rub * 100), ("XTR", price.xtr)):
+        def units(value: int) -> str:
+            return f"{value // 100}.{value % 100:02d} ₽" if currency == "RUB" else f"{value} Stars"
+
+        values = sorted(((amount, count) for (cur, amount), count in actual.items() if cur == currency),
+                        key=lambda item: (-item[1], item[0]))
+        total = sum(count for _, count in values)
+        gross = sum(amount * count for amount, count in values)
+        lines.append(f"\n{currency}: {total} выполненных покупок · {units(gross)} валовая сумма; по текущей цене {actual.get((currency, current), 0)}.")
+        if not values:
+            lines.append("Нет подтверждённых выполненных покупок.")
+        for amount, count in values[:8]:
+            lines.append(f"• {units(amount)} × {count}")
+        if len(values) > 8:
+            lines.append(f"… ещё {len(values)-8} цен (включены в итог).")
+    lines.extend((
+        f"\nИсключены по этому пакету: не подтверждены/не выполнены {waiting}; возврат или сверка возврата {refunded}.",
+        f"Без точной привязки к пакету во всём выбранном периоде: {unknown} (включая старые записи).",
+        "Подарки входят как выполненная выдача подарка, не число слушателей. "
+        "Суммы не являются прибылью или оценкой эффекта изменения цены; RUB и XTR не складываются.",
+    ))
+    return "\n".join(lines)

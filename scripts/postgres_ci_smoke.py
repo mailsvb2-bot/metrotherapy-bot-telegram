@@ -786,6 +786,60 @@ def _exercise_direct_campaign_measurement() -> None:
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 
+
+def _exercise_public_package_sales_report() -> None:
+    from services.admin_tariffs import build_public_package_sales_report
+    from services.payments.yookassa_refunds import record_yookassa_refund
+    from services.roles import grant_role, revoke_role
+
+    suffix = uuid.uuid4().hex
+    user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    admin = user_id + 1
+    sku = "practice_60"
+    initial = current_price(sku)
+    grant_role(admin, "admin")
+    old_payload = build_stars_payload(buyer_user_id=user_id, package_id=sku)
+    quote = CheckoutQuote("report-"+suffix, user_id, sku, initial.rub*100, "RUB", "max", "")
+    payment_id = "report-payment-"+suffix
+    obj = {"id": payment_id, "status": "succeeded", "amount":{"currency":"RUB", "value":f"{initial.rub}.00"},
+           "metadata":{"quote_version":QUOTE_VERSION, "intent_id":quote.intent_id, "kind":"tokens", "package_id":sku,
+                       "user_id":str(user_id), "external_user_id":str(user_id), "source":"max"}}
+    if not reserve_checkout_quote(quote) or not bind_checkout_payment(quote, obj):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report invoice binding")
+    if not change_price(sku, expected=initial, rub=initial.rub+19, xtr=initial.xtr+5, changed_by=admin):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report catalog edit")
+    event = {"event":"payment.succeeded", "object":obj}
+    if not all(record_yookassa_webhook(event).side_effects_done for _ in range(2)):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report quote settlement")
+    stars_id = "report-stars-"+suffix
+    for _ in range(2):
+        result = record_successful_stars_payment(user_id=user_id, payload=old_payload, total_amount=initial.xtr,
+                                                currency="XTR", telegram_charge_id=stars_id)
+        if not result.completed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report Stars settlement")
+    report = build_public_package_sales_report(sku, days=30, staff_id=admin)
+    if (f"RUB: 1 выполненных покупок · {initial.rub}.00 ₽" not in report
+            or f"XTR: 1 выполненных покупок · {initial.xtr} Stars" not in report
+            or report.count("по текущей цене 0") != 2 or suffix in report or str(user_id) in report):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED public package report historical prices or privacy")
+    refund = record_yookassa_refund({"event":"refund.succeeded", "object":{
+        "id":"report-refund-"+suffix, "status":"succeeded", "payment_id":payment_id,
+        "amount":{"currency":"RUB", "value":f"{initial.rub}.00"}}})
+    if refund.processing_status != "refunded":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report refund")
+    report = build_public_package_sales_report(sku, days=30, staff_id=admin)
+    if "RUB: 0 выполненных покупок" not in report or "возврат или сверка возврата 1" not in report:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment remained in package report")
+    revoke_role(admin, "admin")
+    try:
+        build_public_package_sales_report(sku, days=30, staff_id=admin)
+    except PermissionError:
+        pass
+    else:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report stale role")
+    print("POSTGRES_CI_PUBLIC_PACKAGE_SALES_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -803,6 +857,7 @@ def main() -> int:
     _exercise_yookassa_checkout_quote()
     _exercise_concurrent_catalog_edit()
     _exercise_direct_campaign_measurement()
+    _exercise_public_package_sales_report()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 
