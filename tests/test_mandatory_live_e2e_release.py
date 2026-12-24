@@ -61,6 +61,22 @@ def test_exact_sha_real_browser_and_mobile_jobs_succeed() -> None:
                         "required live / Android Phone / Telegram VK MAX"]
 
 
+def test_mobile_gate_requires_successful_android_platform_tool_resolution() -> None:
+    module = _module()
+    fixture = _fixture_fetch(module)
+
+    def fetch(path):
+        result = fixture(path)
+        if "/runs/98/" in path and "jobs" in result:
+            for job in result["jobs"]:
+                job["steps"] = [step for step in job["steps"]
+                                if step["name"] != "Resolve installed Android platform tools"]
+        return result
+
+    with pytest.raises(module.LiveReleaseBlocked):
+        module.evaluate(SHA, fetch=fetch)
+
+
 @pytest.mark.parametrize("change", ("changed_sha", "skipped", "pending", "absent"))
 def test_gate_fails_closed_without_exact_live_proof(change: str) -> None:
     module = _module()

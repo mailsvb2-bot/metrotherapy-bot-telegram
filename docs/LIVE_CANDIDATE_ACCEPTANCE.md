@@ -160,7 +160,7 @@ URLs, filenames, tokens or user payload.
 
 ### Проверка доставки по выбранному времени в ограниченном same-bot trial
 
-Прежние временные сессии по умолчанию не запускают планировщик. Если владелец отдельно согласовал живую проверку доставки на тех же ботах, в **новом** root-controlled lease точного кандидата допускается явно указать `"scheduled_demo": true` до запуска процесса. Это не продление старого lease и не разрешение на переключение само по себе. Допустим только один заданный Telegram actor, только `demo_send` и `demo_reminder`, только время внутри lease с защитным запасом 10 секунд. Канонический Engine обрабатывает их через обычную очередь; остальные фоновые владельцы и precise scheduler не запускаются. После истечения или отзыва lease тот же guard блокирует новые внешние вызовы; уже принятый провайдером запрос отозвать нельзя. Нельзя обещать отправку за пределами lease либо при неработающем или зависшем тестовом worker. `scheduler_profile=exclusive_demo` — диагностическое свидетельство ограниченного тестового режима, не признак production readiness. Результат подтверждается фактическим PRE → аудио → Прослушал → POST на точном SHA; оба обязательных exact candidate device checks и программные проверки остаются обязательными.
+Прежние временные сессии по умолчанию не запускают планировщик. Если владелец отдельно согласовал живую проверку доставки на тех же ботах, в **новом** root-controlled lease точного кандидата допускается явно указать `"scheduled_demo": true` до запуска процесса. Это не продление старого lease и не разрешение на переключение само по себе. Допустим только один заданный Telegram actor, только `demo_send`, `demo_reminder` и `post_prompt` для собственной уже доставленной демо-сессии с оценкой ДО без оценки ПОСЛЕ, только время внутри lease с защитным запасом 10 секунд. Канонический Engine обрабатывает их через обычную очередь; остальные фоновые владельцы и precise scheduler не запускаются. После истечения или отзыва lease тот же guard блокирует новые внешние вызовы; уже принятый провайдером запрос отозвать нельзя. Нельзя обещать отправку за пределами lease либо при неработающем или зависшем тестовом worker. `scheduler_profile=exclusive_demo` — диагностическое свидетельство ограниченного тестового режима, не признак production readiness. Результат подтверждается фактическим PRE → аудио → Прослушал → POST на точном SHA; оба обязательных exact candidate device checks и программные проверки остаются обязательными.
 
 ### One Windows PC and one physical Android phone
 
@@ -172,10 +172,42 @@ and run the two real jobs serially. The two workflows use
 `C:\metrotherapy-candidate-e2e\android-phone.json`. Both files must name
 the exact same tested main material SHA; the actual nonce responses bind
 the running bot to that SHA. Configure the files and isolated backend before
-allowing jobs to start. Rerun the original exact main push job if it fails.
+allowing jobs to start. On the connected Windows runner, first run
+`python scripts/mobile_live_preflight.py --target android-phone` against the
+real local configuration, outside the maintenance lease: the installed
+messengers must retain authenticated state, and each physical phone must
+allow Android UI input. If that check fails, leave production running and
+resolve the device capability before requesting the temporary switch. Rerun the original exact main push job if it fails.
 Do not start a longer maintenance trial than its independently enforced lease.
 If the two jobs cannot fit in one lease, stop/restore production and use a
 new separately authorized lease for the same SHA for the other job. The
 Telegram scheduled audio journey requires the approved restricted demo
 scheduler during its lease; without it the timed path fails, not passes.
 Do not use the test lease to publish permanent provider settings.
+
+### Exact owner-approved historical VK replay
+
+If a second owner-controlled test VK profile generated repeated normalization
+records, the owner may separately approve the **specific historical records**
+for a single preparation/preflight window. This does not register that profile
+as an administrator, alter any production record, extend the runtime lease,
+accept its incoming callbacks, or permit a new replay. The default 24-hour
+foreign-account check is unchanged. Read the actual production snapshot first;
+require the same VK actor, exact record IDs, identical normalization payload and
+metadata, identical event-key digest, no linked VK identity, and no other
+activity. Separate approval is required; do not infer ownership from a numeric ID.
+
+Write `guard/owner-vk-replay-approval.json` under the exact candidate root as a
+private root-owned regular file (0600; root-owned non-writable guard directory).
+The JSON has exactly these keys: `mode` (`owner-vk-replay-history`),
+`production_pid`, `candidate_sha`, `issued_at`, `expires_at` (integer epoch seconds,
+maximum 30 minutes), `actor`, `event_ids` (2–16 sorted distinct positive record
+IDs), `event_key_hash` (16 lowercase hex), `payload_sha256` (64 lowercase hex of
+canonical sorted-key UTF-8 normalization JSON). Never commit the approval or
+print its contents. Use `--owner-vk-replay-approval /absolute/candidate/root/guard/owner-vk-replay-approval.json`
+both when preparing and when validating immediately before stopping production.
+The immutable release identity and live production PID must match, every
+approved record is independently re-read on the same read-only repeatable-read
+snapshot, and any unapproved activity still blocks, including a new delivery of
+the same replay. The candidate actor mapping retains only one verified actor per
+channel. All other release checks, rollback and data isolation remain mandatory.

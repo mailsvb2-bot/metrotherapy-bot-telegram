@@ -83,7 +83,12 @@ attached. Provision `METRO_MOBILE_LIVE_CONFIG` or the standard
 outside the checkout. This configuration requires real Telegram/VK/MAX
 authenticated accounts, nonempty Appium capabilities and audio attachment
 locators, plus real device-check probes. A successful bare Appium session
-does not meet this prerequisite.
+does not meet this prerequisite. Required Android preflight checks an exact
+installed appPackage for each messenger, refuses reset/install capabilities,
+and tries a no-action KEYCODE_UNKNOWN on each distinct physical device. A
+phone that is visible to ADB but denies input injection (including HyperOS
+USB debugging security settings) is not ready. Run this before authorizing
+or starting a same-bot maintenance lease; the live UI proof remains mandatory.
 
 **Security:** a self-hosted runner executes workflow-controlled code with
 the permissions of its Windows account. A special label and manual trigger
@@ -116,6 +121,7 @@ Minimal Appium example:
         "platformName": "Android",
         "appium:automationName": "UiAutomator2",
         "appium:udid": "LOCAL_DEVICE_UDID",
+        "appium:appPackage": "org.telegram.messenger",
         "appium:noReset": true
       },
       "composer": {
@@ -128,6 +134,7 @@ Minimal Appium example:
         "platformName": "Android",
         "appium:automationName": "UiAutomator2",
         "appium:udid": "LOCAL_DEVICE_UDID",
+        "appium:appPackage": "com.vkontakte.android",
         "appium:noReset": true
       }
     },
@@ -136,6 +143,7 @@ Minimal Appium example:
         "platformName": "Android",
         "appium:automationName": "UiAutomator2",
         "appium:udid": "LOCAL_DEVICE_UDID",
+        "appium:appPackage": "ru.oneme.app",
         "appium:noReset": true
       }
     }
@@ -156,6 +164,20 @@ Minimal Appium example:
   }
 }
 ```
+
+For Android phone acceptance, the same runner may test Telegram and VK on
+one physical phone and MAX on another. Set a messenger's optional
+`device_udid` to that phone's local ADB serial, and set its
+`appium:udid` capability to the same value. Unspecified messenger devices
+inherit the top-level `device_udid`. Every distinct serial must be attached,
+authorized, non-emulated, and confirmed by the Appium session before any UI
+action. For two phones, every command-based device check must include the
+literal argument `{device_udid}`, replaced by the appropriate serial for
+each messenger; the probe itself must use that serial, for instance with
+`adb -s`. Built-in device checks run in the current bound session. The
+same three messenger journeys, exact candidate nonce checks, audio playback,
+and device checks are still required; the split does not waive any evidence.
+Keep serials and authentication data in runner-local configuration only.
 
 For every Appium messenger, configure an `audio_attachment_locator` selecting
 one complete audio message container, and three **relative** XPath locators

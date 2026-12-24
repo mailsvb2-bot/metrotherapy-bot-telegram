@@ -77,7 +77,7 @@ container. Provide `audio_play_selector`, `audio_pause_selector` and
 `audio_elapsed_selector` as CSS selectors relative to that container, and
 `audio_elapsed_attribute` (`textContent`, `aria-label`, `aria-valuetext`,
 `title` or `value`). For example, an elapsed element should expose `0:03`, not
-an entire duration or countdown. A seed with unset selectors is not accepted;
+an entire duration or countdown. If the real player initially displays the total duration, set `audio_clock_mode` to `duration_then_elapsed` (VK/MAX single elapsed clock) or `duration_then_elapsed_total` (Telegram's elapsed / total during playback). The initial total is never credited as elapsed. A client with one toggle rather than distinct play/pause elements requires `audio_playback_mode=toggle_clock`, both selectors naming the same scoped control, `audio_clock_mode=duration_then_elapsed`; the proof requires advancing elapsed time, stable stopped time over three seconds, advancing time after resume and a second verified stop. For a MAX chat that redirects to the list, configure the verified exact `chat_title`; the actual chat URL must match before sending the nonce. A seed with unset selectors is not accepted;
 re-seeding the same URL preserves previously verified selectors only.
 
 A live run must find a newly delivered attachment by element identity, click

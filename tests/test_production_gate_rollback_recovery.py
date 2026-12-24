@@ -93,55 +93,33 @@ def test_mood_schedule_rollback_uses_narrow_exception_boundary() -> None:
     assert broad == []
 
 
-def test_mood_schedule_releases_marker_on_normalization_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_mood_schedule_does_not_leave_marker_on_normalization_failure() -> None:
     from handlers.mood_flow import body
+    from services.db import db
 
-    unmarked: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(body, "mark_delivery_once", lambda *_args: True)
-    monkeypatch.setattr(
-        body,
-        "add_job",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("invalid schedule")),
-    )
-    monkeypatch.setattr(body, "unmark_delivery", lambda *args: unmarked.append(args))
-
-    with pytest.raises(ValueError, match="invalid schedule"):
+    with pytest.raises(ValueError):
         body._persist_post_schedule_sync(
-            session_id="17",
-            user_id=84,
-            kind="home",
-            run_at_iso="invalid",
-            run_at_epoch=2,
+            session_id="17", user_id=84, kind="home", run_at_iso="invalid", run_at_epoch=2,
         )
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM idempotency WHERE user_id=?", (84,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE user_id=?", (84,)).fetchone()[0] == 0
 
-    assert unmarked == [(84, "home", "post_prompt_schedule", body.for_session("17"))]
 
-
-def test_mood_schedule_duplicate_marker_skips_enqueue(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_mood_schedule_duplicate_keeps_existing_queue() -> None:
     from handlers.mood_flow import body
+    from services.db import db
+    from services.mood import get_or_create_demo_session, mark_audio_sent, set_pre
 
-    enqueued: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    monkeypatch.setattr(body, "mark_delivery_once", lambda *_args: False)
-    monkeypatch.setattr(
-        body,
-        "add_job",
-        lambda *args, **kwargs: enqueued.append((args, kwargs)),
-    )
-
-    created = body._persist_post_schedule_sync(
-        session_id="18",
-        user_id=85,
-        kind="work",
-        run_at_iso="2026-07-22T12:00:00+00:00",
-        run_at_epoch=3,
-    )
-
-    assert created is False
-    assert enqueued == []
+    sid = get_or_create_demo_session(85, kind="work", day="2026-07-22")
+    set_pre(sid, 0)
+    mark_audio_sent(sid)
+    args = dict(session_id=str(sid), user_id=85, kind="work", run_at_epoch=3)
+    assert body._persist_post_schedule_sync(run_at_iso="2026-07-22T12:00:00+00:00", **args)
+    assert not body._persist_post_schedule_sync(run_at_iso="2026-07-22T11:00:00+00:00", **args)
+    with db() as conn:
+        rows = conn.execute("SELECT run_at_utc FROM jobs WHERE user_id=? AND job_type='post_prompt'", (85,)).fetchall()
+    assert [row["run_at_utc"] for row in rows] == ["2026-07-22T11:00:00+00:00"]
 
 
 def test_failed_switch_is_rescued_to_runtime_compatible_previous_release(tmp_path: Path) -> None:

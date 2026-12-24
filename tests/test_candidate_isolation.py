@@ -192,3 +192,184 @@ def test_recovery_generation_requires_running_current_and_full_release_proof(tmp
     else:
         with pytest.raises(IsolationError, match="canonical immutable"):
             isolation._verify_running_release(release, runtime)
+
+
+@pytest.mark.parametrize('state', ['same', 'foreign_activity', 'changed_actor', 'database_unavailable'])
+def test_exclusive_preflight_revalidates_current_actor_scope(isolated_env, tmp_path, monkeypatch, capsys, state):
+    import sys
+    from scripts import check_candidate_isolation as isolation, prepare_exclusive_candidate as prepare
+
+    _, prod, root = isolated_env
+    actors = {'telegram': ['11'], 'vk': ['12'], 'max': ['13']}
+    stage = prepare.make_environment(prod, root=root, database_url='postgresql://test:test@localhost/test_db',
+                                     actors=actors, vk_confirmation='fixture-confirmation', health_port=18082)
+    config = tmp_path / 'candidate.env'
+    prepare.write_environment(config, stage)
+    monkeypatch.setattr(isolation, '_process_environment', lambda pid: prod)
+    calls = []
+
+    def current_scope(observed_prod):
+        calls.append(observed_prod)
+        if state == 'foreign_activity':
+            raise IsolationError('another account has been active during the last 24 hours')
+        if state == 'database_unavailable':
+            raise RuntimeError('private database connection detail')
+        if state == 'changed_actor':
+            return {**actors, 'vk': ['99']}
+        return actors
+
+    monkeypatch.setattr(prepare, 'read_designated_actor', current_scope)
+    monkeypatch.setattr(sys, 'argv', ['check_candidate_isolation', '--production-pid', '123',
+                                    '--candidate-env', str(config), '--candidate-root', str(root), '--exclusive-reuse'])
+    assert isolation.main() == (0 if state == 'same' else 2)
+    assert calls == [prod]
+    result = capsys.readouterr().out
+    assert 'private database connection detail' not in result
+    assert ('EXCLUSIVE_CANDIDATE_CONFIGURATION_OK' in result) == (state == 'same')
+
+
+@pytest.mark.parametrize('foreign_activity', [False, True])
+def test_prepare_actor_scope_is_read_only_and_exact(monkeypatch, foreign_activity):
+    from unittest.mock import MagicMock
+    import psycopg
+    from scripts.prepare_exclusive_candidate import read_designated_actor
+
+    conn = MagicMock()
+    curs = conn.__enter__.return_value.cursor.return_value.__enter__.return_value
+    curs.fetchall.return_value = [(101,'telegram','11'), (101,'vk','12'), (101,'max','13')]
+    curs.fetchone.return_value = (foreign_activity,)
+    connect = MagicMock(return_value=conn)
+    monkeypatch.setattr(psycopg,'connect',connect)
+    prod = {'DATABASE_URL':'postgresql://test:test@localhost/test_db','ADMIN_IDS':'101'}
+    if foreign_activity:
+        with pytest.raises(IsolationError, match='another account'):
+            read_designated_actor(prod)
+    else:
+        assert read_designated_actor(prod) == {'telegram':['11'],'vk':['12'],'max':['13']}
+    assert 'default_transaction_read_only=on' in connect.call_args.kwargs['options']
+    assert curs.execute.call_args_list[0].args[0] == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'
+    assert curs.execute.call_args_list[-1].args[1][1:] == ('11','12','13',101)
+
+
+def _replay_approval_payload():
+    import hashlib
+    import json
+
+    record = {"action": "message_new", "changed": False, "event_key_hash": "a" * 16,
+              "normalized_len": 5, "raw_len": 5}
+    digest = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    return {"mode": "owner-vk-replay-history", "production_pid": 123,
+            "candidate_sha": "b" * 40, "issued_at": 1000, "expires_at": 1400,
+            "actor": 99, "event_ids": [5, 6, 7], "event_key_hash": "a" * 16,
+            "payload_sha256": digest}, record
+
+
+@pytest.mark.parametrize("field,value", [("production_pid", 124), ("candidate_sha", "c" * 40),
+    ("issued_at", 1101), ("expires_at", 1100), ("expires_at", 2801), ("actor", True),
+    ("event_ids", [5, 5]), ("event_ids", [5]), ("event_ids", [6, 5]),
+    ("event_key_hash", "short"), ("payload_sha256", "d" * 16), ("extra", True)])
+def test_exact_owner_vk_replay_approval_rejects_wrong_scope(field, value):
+    from scripts.prepare_exclusive_candidate import _approval_from_payload
+    approval, _ = _replay_approval_payload()
+    assert _approval_from_payload(approval, production_pid=123, sha="b" * 40, now=1100).event_ids == (5, 6, 7)
+    with pytest.raises(IsolationError):
+        _approval_from_payload({**approval, field: value}, production_pid=123, sha="b" * 40, now=1100)
+
+
+@pytest.mark.parametrize("kind", ["matching", "missing", "wrong-user", "wrong-source", "wrong-type",
+    "wrong-name", "different-payload", "different-meta", "linked", "new-unapproved-event"])
+def test_owner_vk_replay_approval_only_excludes_exact_historical_ingress_rows(kind):
+    from unittest.mock import MagicMock
+    from scripts.prepare_exclusive_candidate import _approval_from_payload, read_actor_scope
+
+    data, record = _replay_approval_payload()
+    approval = _approval_from_payload(data, production_pid=123, sha="b" * 40, now=1100)
+    actors = [(101, "telegram", "11"), (101, "vk", "12"), (101, "max", "13")]
+    event = "messenger_payload_normalized"
+    rows = [(i, 99, event, event, "vk", record, record) for i in [5, 6, 7]]
+    if kind == "missing":
+        rows.pop()
+    mutations = {"wrong-user": (1, 100), "wrong-source": (4, "max"), "wrong-type": (3, "payment"),
+                 "wrong-name": (2, "payment"), "different-payload": (5, {**record, "raw_len": 6}),
+                 "different-meta": (6, {**record, "raw_len": 7})}
+    if kind in mutations:
+        col, value = mutations[kind]
+        row = list(rows[-1]); row[col] = value; rows[-1] = tuple(row)
+    cur = MagicMock()
+    cur.fetchall.side_effect = [actors, rows]
+    cur.fetchone.side_effect = [(kind == "linked",), (kind == "new-unapproved-event",)]
+    if kind == "matching":
+        assert read_actor_scope(cur, [101], "2026-01-02T00:00:00", approval) == {"telegram": ["11"], "vk": ["12"], "max": ["13"]}
+        assert cur.execute.call_args.args[1][-1] == [5, 6, 7]
+        assert "id <> ALL(%s)" in cur.execute.call_args.args[0]
+    else:
+        with pytest.raises(IsolationError):
+            read_actor_scope(cur, [101], "2026-01-02T00:00:00", approval)
+
+
+@pytest.mark.skipif(__import__('os').name != 'posix', reason='root-controlled maintenance is a Linux server operation')
+@pytest.mark.parametrize('kind', ['valid', 'world-readable', 'not-root', 'symlink', 'wrong-path', 'duplicate', 'expired', 'wrong-release'])
+def test_root_controlled_owner_replay_file(tmp_path, monkeypatch, kind):
+    import json
+    import os
+    from types import SimpleNamespace
+    from core import release_identity
+    from scripts import prepare_exclusive_candidate as prepare
+
+    guard = tmp_path / 'guard'; guard.mkdir(mode=0o700)
+    path = guard / 'owner-vk-replay-approval.json'
+    data, _ = _replay_approval_payload()
+    if kind == 'expired':
+        data['expires_at'] = 1100
+    raw = json.dumps(data)
+    if kind == 'duplicate':
+        raw = raw[:-1] + ', "actor":99}'
+    if kind == 'symlink':
+        other = guard / 'other.json'; other.write_text(raw); other.chmod(0o600); path.symlink_to(other)
+    else:
+        path.write_text(raw); path.chmod(0o644 if kind == 'world-readable' else 0o600)
+    real_fstat = os.fstat
+    def fstat(fd):
+        info = real_fstat(fd)
+        return SimpleNamespace(st_uid=1000 if kind == 'not-root' else 0, st_mode=info.st_mode,
+                               st_size=info.st_size, st_nlink=info.st_nlink)
+    monkeypatch.setattr(prepare.os, 'fstat', fstat)
+    monkeypatch.setattr(prepare, 'time', lambda:1100)
+    monkeypatch.setattr(release_identity, 'read_release_identity', lambda p: 'c'*40 if kind == 'wrong-release' else 'b'*40)
+    if kind == 'valid':
+        assert prepare.read_owner_vk_replay(path, root=tmp_path, production_pid=123).event_ids == (5,6,7)
+    else:
+        with pytest.raises((IsolationError, OSError)):
+            prepare.read_owner_vk_replay(path if kind != 'wrong-path' else guard/'other.json', root=tmp_path, production_pid=123)
+
+
+def test_pre_stop_preflight_reloads_the_same_exact_approval_without_expanding_ingress(isolated_env, tmp_path, monkeypatch, capsys):
+    import sys
+    from scripts import check_candidate_isolation as isolation, prepare_exclusive_candidate as prepare
+
+    _, prod, root = isolated_env
+    actors = {'telegram':['11'], 'vk':['12'], 'max':['13']}
+    data, _ = _replay_approval_payload()
+    approval = prepare._approval_from_payload(data, production_pid=123, sha='b'*40, now=1100)
+    env = prepare.make_environment(prod, root=root, database_url='postgresql://test:test@localhost/test_db',
+                                   actors=actors, vk_confirmation='fixture-confirmation', health_port=18082)
+    config = tmp_path/'candidate.env'; prepare.write_environment(config, env)
+    path = root/'guard'/'owner-vk-replay-approval.json'
+    monkeypatch.setattr(isolation, '_process_environment', lambda pid:prod)
+    seen = []
+    def read(path_seen, *, root, production_pid):
+        seen.append((path_seen, root, production_pid)); return approval
+    def scope(observed, acknowledged):
+        assert observed == prod and acknowledged is approval; return actors
+    monkeypatch.setattr(prepare, 'read_owner_vk_replay', read)
+    monkeypatch.setattr(prepare,'read_designated_actor',scope)
+    arguments = ['check_candidate_isolation','--production-pid','123','--candidate-env',str(config),
+                 '--candidate-root',str(root),'--exclusive-reuse','--owner-vk-replay-approval',str(path)]
+    monkeypatch.setattr(sys,'argv',arguments)
+    assert isolation.main() == 0
+    assert seen == [(path,root,123)]
+    assert isolation._parse_candidate(config)['METRO_CANDIDATE_PROOF_ACTORS'] == '{"telegram":["11"],"vk":["12"],"max":["13"]}'
+    assert '99' not in capsys.readouterr().out
+    monkeypatch.setattr(sys,'argv',[v for v in arguments if v != '--exclusive-reuse'])
+    assert isolation.main() == 2

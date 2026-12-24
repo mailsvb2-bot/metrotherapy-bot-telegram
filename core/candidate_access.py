@@ -129,7 +129,7 @@ def candidate_demo_scope() -> CandidateDemoScope | None:
     """The root-owned, exact-release lease must explicitly permit scheduled demo proof.
 
     This is not a general scheduler authorization. Missing/old leases default off.
-    Only the designated Telegram actor can receive a scheduled PRE/reminder.
+    Only the designated Telegram actor can receive a scheduled PRE/reminder or the POST prompt for that delivered demo.
     """
     if not exclusive_candidate_enabled():
         return None

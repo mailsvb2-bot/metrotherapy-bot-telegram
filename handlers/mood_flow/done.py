@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -8,12 +9,11 @@ from aiogram.types import CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
 from core.time_utils import utc_now
-from services.db import mark_delivery_once
 from services.events import log_event
-from services.idempotency_keys import for_session
-from services.jobs import add_job, cancel_post_prompt
+from services.jobs import enqueue_post_prompt
 from services.messenger.audio_progress import confirm_pending_audio_delivery
 from services.mood import get_session
+from services.mood_text_flow import find_pending_post_session_id
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -38,7 +38,7 @@ async def mood_done(cb: CallbackQuery) -> None:
         return
 
     user_id = int(cb.from_user.id)
-    session = get_session(session_id)
+    session = await asyncio.to_thread(get_session, session_id)
     if session is None:
         if message is not None:
             await message.answer("ℹ️ Эта кнопка устарела. Откройте текущий маршрут заново.")
@@ -57,28 +57,22 @@ async def mood_done(cb: CallbackQuery) -> None:
             await message.answer("ℹ️ Аудио по этой сессии ещё не было отправлено.")
         return
 
+    if session.post_score is not None:
+        if message is not None:
+            await message.answer("ℹ️ Оценка ПОСЛЕ уже сохранена.")
+        return
+    if await asyncio.to_thread(find_pending_post_session_id, user_id) != session_id:
+        if message is not None:
+            await message.answer("ℹ️ Эта кнопка устарела. Откройте текущую практику.")
+        return
+
     sequence_key = "demo" if str(session.source or "") == "demo" else "full_series"
-    confirm_pending_audio_delivery(
-        user_id,
+    await asyncio.to_thread(
+        confirm_pending_audio_delivery, user_id,
         platform="telegram",
         sequence_key=sequence_key,
     )
 
-    cancel_post_prompt(user_id, session_id)
     run_at_dt = utc_now().replace(microsecond=0) + timedelta(seconds=1)
-    run_at_iso = run_at_dt.isoformat()
-    if not mark_delivery_once(
-        user_id,
-        str(session.kind or ""),
-        "post_prompt_schedule",
-        for_session(session_id),
-    ):
-        return
-
-    add_job(
-        user_id,
-        "post_prompt",
-        run_at_iso,
-        {"session_id": str(session_id), "run_at": int(run_at_dt.timestamp())},
-    )
-    log.debug("post prompt scheduled user_id=%s session_id=%s", user_id, session_id)
+    await asyncio.to_thread(enqueue_post_prompt, user_id, session_id, run_at_dt.isoformat())
+    log.debug("post prompt queued or already present user_id=%s session_id=%s", user_id, session_id)

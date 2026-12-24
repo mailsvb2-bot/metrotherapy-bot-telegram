@@ -36,10 +36,10 @@ from services.funnel_texts import funnel_text, funnel_text_ab
 from services.events import has_event_since
 from services.state_log import recent_hour_local, first_hour_today_local
 from services.engine_state import acquire_lock, release_lock
-from services.idempotency_keys import for_session, for_job_run_at
+from services.idempotency_keys import for_session
 
 # ЭТАП 2: самооценка до/после + графики
-from services.mood import get_or_create_demo_session
+from services.mood import get_or_create_demo_session, get_session
 from keyboards.inline import kb_mood_scale
 
 # Funnel 2.0 (сценарии)
@@ -127,14 +127,17 @@ def _paid_setup_already_configured_sync(user_id: int) -> bool:
     return bool(row and ((row["work_time"] if "work_time" in row.keys() else None) or (row["home_time"] if "home_time" in row.keys() else None)))
 
 
-def _post_prompt_idem_kind_sync(session_id: str) -> str:
+def _eligible_post_session_sync(user_id: int, session_id: object, *, demo_only: bool = False):
     try:
-        from services.mood import get_session
-
-        s = get_session(int(session_id))
-        return str(getattr(s, "kind", "") or "") if s else ""
-    except (ImportError, sqlite3.Error, ValueError, AttributeError, KeyError, TypeError):  # validator: allow-wide-except
-        return ""
+        sid = int(str(session_id))
+    except (TypeError, ValueError):
+        return None
+    session = get_session(sid)
+    if (session is None or int(session.user_id) != int(user_id) or
+            int(session.audio_sent or 0) != 1 or session.pre_score is None or
+            session.post_score is not None or (demo_only and session.source != "demo")):
+        return None
+    return session
 
 
 def _funnel2_demo_nopay_guard_sync(user_id: int, payload: dict) -> str:
@@ -238,7 +241,7 @@ class Engine:
             scope = candidate_demo_scope()
             scheduled = _parse_dt(job.run_at_utc)
             if (scope is None or scheduled.tzinfo is None or not scope.accepts(job.user_id, scheduled.timestamp()) or
-                    job.job_type not in {"demo_send", "demo_reminder"}):
+                    job.job_type not in {"demo_send", "demo_reminder", "post_prompt"}):
                 raise CandidateAccessBlocked("scheduled demo proof does not authorize this job")
         handler = self._job_handlers().get(job.job_type)
         if handler is None:
@@ -674,34 +677,26 @@ class Engine:
           - не дублировать (idempotency)
           - при сетевых сбоях допускается retry (Engine.tick уже умеет ретраить network)
         """
-        session_id = str(payload.get("session_id") or "").strip()
-        if not session_id:
+        exclusive = exclusive_candidate_enabled()
+        session = await asyncio.to_thread(
+            _eligible_post_session_sync, user_id, payload.get("session_id"), demo_only=exclusive,
+        )
+        if session is None:
+            if exclusive:
+                raise CandidateAccessBlocked("scheduled demo proof does not authorize this POST session")
             return
-
-        # Единый замок: post_prompt должен отправляться ровно один раз,
-        # независимо от того, что его триггернуло (job, кнопка, рестарт, ...).
-        idem_kind = await asyncio.to_thread(_post_prompt_idem_kind_sync, session_id)
-
-        # Ключ идемпотентности: для сессии канонично sid:<id>,
-        # но если передали run_at — добавляем wall_key, чтобы различать редкие кейсы.
-        run_at = payload.get("run_at")
-        try:
-            wall_key = for_job_run_at(str("post_prompt"), f"post:{session_id}", int(run_at)) if run_at is not None else ""
-        except (TypeError, ValueError):
-            wall_key = ""
-
-        idem_scheduled_at = for_session(session_id) if session_id else (wall_key or "")
-        if await asyncio.to_thread(was_delivered, int(user_id), idem_kind, "post_prompt_sent", str(idem_scheduled_at)):
+        session_id = int(session.id)
+        idem_kind = str(session.kind or "")
+        scheduled = for_session(session_id)
+        if await asyncio.to_thread(was_delivered, int(user_id), idem_kind, "post_prompt_sent", scheduled):
             return
 
         await bot.send_message(
             int(user_id),
             "Оцени состояние после прослушивания:",
-            reply_markup=kb_mood_scale(int(session_id), stage="post"),
+            reply_markup=kb_mood_scale(session_id, stage="post"),
         )
-
-        # Маркер ставим ПОСЛЕ успешной отправки, чтобы при Telegram-ошибках был retry.
-        await asyncio.to_thread(mark_delivery_once, int(user_id), idem_kind, "post_prompt_sent", str(idem_scheduled_at))
+        await asyncio.to_thread(mark_delivery_once, int(user_id), idem_kind, "post_prompt_sent", scheduled)
 
     async def _sub_expiring_soon(self, bot: Bot, user_id: int, payload: dict):
         """Напоминание о продлении (за 3 дня до конца).

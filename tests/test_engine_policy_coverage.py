@@ -65,13 +65,18 @@ def test_engine_sync_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(engine_module, "get_db", lambda: DbContext(Conn({"work_time": "08:00", "home_time": None})))
     assert engine_module._paid_setup_already_configured_sync(1) is True
 
-    import services.mood
-
-    monkeypatch.setattr(services.mood, "get_session", lambda sid: SimpleNamespace(kind="home"))
-    assert engine_module._post_prompt_idem_kind_sync("3") == "home"
-    monkeypatch.setattr(services.mood, "get_session", lambda sid: None)
-    assert engine_module._post_prompt_idem_kind_sync("3") == ""
-    assert engine_module._post_prompt_idem_kind_sync("bad") == ""
+    session = SimpleNamespace(id=3, user_id=1, kind="home", source="demo", audio_sent=1, pre_score=0, post_score=None)
+    monkeypatch.setattr(engine_module, "get_session", lambda sid: session)
+    assert engine_module._eligible_post_session_sync(1, "3", demo_only=True) is session
+    assert engine_module._eligible_post_session_sync(2, "3") is None
+    session.source = "auto"
+    assert engine_module._eligible_post_session_sync(1, "3", demo_only=True) is None
+    assert engine_module._eligible_post_session_sync(1, "3") is session
+    session.post_score = 0
+    assert engine_module._eligible_post_session_sync(1, "3") is None
+    monkeypatch.setattr(engine_module, "get_session", lambda sid: None)
+    assert engine_module._eligible_post_session_sync(1, "3") is None
+    assert engine_module._eligible_post_session_sync(1, "bad") is None
 
 
 def test_funnel_guards(monkeypatch: pytest.MonkeyPatch) -> None:
