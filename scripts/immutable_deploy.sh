@@ -330,25 +330,14 @@ validate_candidate_and_expand_schema() {
 
 verify_previous_release_on_expanded_schema() {
   local release="$1"
-  local command
-  # The old interpreter alone does not select old modules: run in its actual
-  # immutable root, with no inherited PYTHONPATH. Perform the same strict
-  # validator as runtime startup, including the privacy ownership manifest.
-  command="from pathlib import Path; from core.startup_checks import run_startup_checks; "
-  command+="from services.validator import validate_prod_guardrails, validate_all; "
-  command+="validate_prod_guardrails(strict=True); run_startup_checks(Path.cwd()); "
-  command+="from services.schema import init_db; init_db(); validate_all(strict=True); "
-  command+="from services.db.schema.readiness import schema_readiness; "
-  command+="ok,error=schema_readiness(); "
-  command+="assert ok, error; print('PREVIOUS_RELEASE_EXPANDED_SCHEMA_OK')"
-  (
-    cd "$release"
-    run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" \
-      "previous release compatibility on expanded schema" \
-      env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 LOAD_DOTENV=0 VALIDATOR_RELEASE_MODE=1 \
-        VALIDATOR_STRICT=1 VALIDATOR_GUARDRAILS_STRICT=1 \
-        "$release/.venv/bin/python" -c "$command"
-  )
+  # The same canonical compatibility owner selects safe rollback targets
+  # during recovery. It sources the authoritative environment and imports the
+  # exact previous immutable release from its own working directory.
+  run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" \
+    "previous release compatibility on expanded schema" \
+    env METROTHERAPY_ENV_FILE="$ENV_FILE" METRO_RUNTIME_ROOT="$RUNTIME_ROOT" \
+      METRO_WRITABLE_ROOT="${METRO_WRITABLE_ROOT:-$(dirname "$RUNTIME_ROOT")/state}" \
+      bash "$SOURCE_DIR/scripts/check_release_runtime_compatibility.sh" "$release"
   validate_release "$release"
 }
 
@@ -558,6 +547,7 @@ if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
   if git diff --quiet "$OLD_RUNTIME_SHA" "$NEW_SHA" -- . \
       ':(exclude)deploy.sh' ':(exclude)scripts/immutable_deploy.sh' \
       ':(exclude)scripts/immutable_release.py' ':(exclude)scripts/rehearse_rollback_schema.py' \
+      ':(exclude)scripts/check_release_runtime_compatibility.sh' \
       ':(exclude)tests/test_immutable_deploy_contract.py' ':(exclude)tests/test_release_rollback_rehearsal.py' \
       ':(exclude)tests/test_manual_release_admission.py'; then
     echo "ROLLBACK_REHEARSAL_DEPLOYMENT_ONLY source runtime tree unchanged"

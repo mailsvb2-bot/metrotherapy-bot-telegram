@@ -70,5 +70,65 @@ def test_rehearsal_identity_precedes_init_and_strict_previous_validator():
     src=(Path(__file__).resolve().parents[1]/"scripts/immutable_deploy.sh").read_text()
     stage=src.index('CANDIDATE_DIR="$RELEASES_DIR/$NEW_SHA"')
     assert src.index("isolated expanded-schema rollback rehearsal",stage)<src.index('validate_candidate_and_expand_schema "$CANDIDATE_DIR"',stage)
-    assert "cd \"$release\"" in src
+    assert 'bash "$SOURCE_DIR/scripts/check_release_runtime_compatibility.sh" "$release"' in src
+    assert ":(exclude)scripts/check_release_runtime_compatibility.sh" in src
     assert src.index("previous release read-only rollback privacy gate")<src.index('"$RELEASE_MANAGER" rollback')
+
+def test_canonical_checker_loads_authoritative_env_and_exact_previous_modules(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    release=tmp_path/"old-release"
+    for folder in (".venv/bin","core","services/db/schema"):
+        (release/folder).mkdir(parents=True,exist_ok=True)
+    (release/".venv/bin/python").symlink_to(sys.executable)
+    event=tmp_path/"events"
+    common="import os; from pathlib import Path; log=Path(os.environ['TEST_EVENTS'])\n"
+    def module(path, body):
+        (release/path).write_text(common+body)
+    module("main.py",'with log.open("a") as out: out.write("main\\n")\n')
+    module("core/startup_checks.py","""def run_startup_checks(root):
+    assert root == Path.cwd()
+    assert os.environ["LOAD_DOTENV"]=="0"
+    assert "PYTHONPATH" not in os.environ
+    with log.open("a") as out: out.write("startup\\n")
+""")
+    module("services/schema.py","""def init_db():
+    with log.open("a") as out: out.write("migration\\n")
+""")
+    module("services/validator.py","""def validate_prod_guardrails(strict):
+    assert strict and os.environ["APP_ENV"]=="prod"
+    assert all(os.environ[k]=="1" for k in ("VALIDATOR_RELEASE_MODE","VALIDATOR_STRICT","VALIDATOR_GUARDRAILS_STRICT"))
+    with log.open("a") as out: out.write("guard\\n")
+def validate_all(strict):
+    assert strict
+    if os.environ.get("FAIL_PRIVACY")=="1":
+        raise RuntimeError("privacy_manifest_invalid")
+    with log.open("a") as out: out.write("strict\\n")
+""")
+    module("services/db/schema/readiness.py","""def schema_readiness():
+    with log.open("a") as out: out.write("ready\\n")
+    return os.environ.get("FAIL_READINESS")!="1", "fixture"
+""")
+    poison=tmp_path/"poison"
+    poison.mkdir()
+    (poison/"main.py").write_text("raise RuntimeError('wrong source imported')")
+    envfile=tmp_path/"metro.env"
+    envfile.write_text(f"APP_ENV=prod\nPYTHONPATH={poison}\nLOAD_DOTENV=1\nVALIDATOR_RELEASE_MODE=0\n")
+    checker=Path(__file__).resolve().parents[1]/"scripts/check_release_runtime_compatibility.sh"
+    env=os.environ | {"METROTHERAPY_ENV_FILE":str(envfile),"METRO_WRITABLE_ROOT":str(tmp_path/"state"),
+        "TEST_EVENTS":str(event),"PYTHONPATH":str(poison)}
+    def run(**changes):
+        return subprocess.run(["bash",str(checker),str(release)],env=env|changes,
+            capture_output=True,text=True,timeout=10)
+    success=run()
+    assert success.returncode==0,success.stderr
+    assert "RELEASE_RUNTIME_COMPATIBILITY_OK" in success.stdout
+    assert event.read_text().splitlines()==["main","guard","startup","migration","strict","ready"]
+    privacy=run(FAIL_PRIVACY="1")
+    assert privacy.returncode!=0 and "privacy_manifest_invalid" in privacy.stderr
+    assert "RELEASE_RUNTIME_COMPATIBILITY_OK" not in privacy.stdout
+    readiness=run(FAIL_READINESS="1")
+    assert readiness.returncode!=0 and "schema readiness failed" in readiness.stderr
+    assert "RELEASE_RUNTIME_COMPATIBILITY_OK" not in readiness.stdout

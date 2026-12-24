@@ -34,6 +34,11 @@ mkdir -p \
   . "$ENV_FILE"
   set +a
 
+  # Never import modules through a production-env or inherited PYTHONPATH.
+  # Use only the exact immutable release being checked.
+  unset PYTHONPATH
+  export LOAD_DOTENV=0
+  export VALIDATOR_RELEASE_MODE=1 VALIDATOR_STRICT=1 VALIDATOR_GUARDRAILS_STRICT=1
   export PYTHONDONTWRITEBYTECODE=1
   export PYTHONPYCACHEPREFIX="$STATE_ROOT/python-cache"
   export XDG_CACHE_HOME="$STATE_ROOT/xdg-cache"
@@ -45,12 +50,21 @@ mkdir -p \
 
   cd "$RELEASE_DIR"
   "$RELEASE_DIR/.venv/bin/python" - <<'PY'
+from pathlib import Path
 import main  # noqa: F401 - prove the real entrypoint before data migration
+from core.startup_checks import run_startup_checks
 from services.schema import init_db
-from services.validator import validate_all
+from services.validator import validate_prod_guardrails, validate_all
+from services.db.schema.readiness import schema_readiness
 
+# Match the startup sequence before any scheduled/messenger runtime is started.
+validate_prod_guardrails(strict=True)
+run_startup_checks(Path.cwd())
 init_db()
 validate_all(strict=True)
+ok, error = schema_readiness()
+if not ok:
+    raise RuntimeError(f"release runtime schema readiness failed: {error}")
 print("RELEASE_RUNTIME_COMPATIBILITY_OK")
 PY
 )
