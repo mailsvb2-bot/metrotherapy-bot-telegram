@@ -32,6 +32,7 @@ from services.migrations.growth_conversion_bridge_event_marker_v3 import apply a
 from services.migrations.growth_apply_gateway_v3 import apply as _apply_growth_apply_gateway_v3
 from services.migrations.growth_apply_review_confirmations_v4 import apply as _apply_growth_apply_review_confirmations_v4
 from services.migrations.growth_apply_execution_v1 import apply as _apply_growth_apply_execution_v1
+from services.migrations.growth_moderation_history_indexes_v1 import apply as _apply_growth_moderation_history_indexes_v1
 from services.migrations.sales_desk_v5 import apply as _apply_sales_desk_v5
 from services.migrations.sales_desk_revenue_v6 import apply as _apply_sales_desk_revenue_v6
 from services.migrations.practice_token_economy_v1 import apply as _apply_practice_token_economy_v1
@@ -85,6 +86,7 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_growth_apply_gateway_v3(conn)
     _apply_growth_apply_review_confirmations_v4(conn)
     _apply_growth_apply_execution_v1(conn)
+    _apply_growth_moderation_history_indexes_v1(conn)
     _apply_sales_desk_v5(conn)
     _apply_sales_desk_revenue_v6(conn)
     _apply_practice_token_economy_v1(conn)

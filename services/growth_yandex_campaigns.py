@@ -56,6 +56,13 @@ class CampaignSelectionRequired(CampaignBlocked):
     """The operator must pick one of the configured campaigns."""
 
 
+MODERATION_MATERIAL_FIELDS = (
+    "ad_id", "group_id", "keyword_id", "region_id", "keyword", "bid_minor", "placement", "bid_ceiling_minor",
+    "targeting", "ad_title", "ad_text", "landing_url", "image_hash", "video_creative_id", "weekly_budget_minor",
+)
+OPTIONAL_MODERATION_FIELDS = frozenset({"placement", "bid_ceiling_minor", "video_creative_id"})
+
+
 def direct_network_drafts_enabled() -> bool:
     """Explicit opt-in to verified, network-only click-budget drafts."""
     return os.getenv("GROWTH_YANDEX_NETWORK_DRAFTS_ENABLED", "").lower() in {"true", "1"}
@@ -1011,6 +1018,37 @@ class YandexCampaigns:
         if any(payload.get(key) != value for key, value in observed.items()):
             raise CampaignUnconfirmed("Объявление в Директе не совпадает с согласованным.")
         return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status, "observed_only": True}
+
+    def observe_moderated_material(self, campaign_id: int, approved: dict[str, Any]) -> dict[str, Any]:
+        """Follow a submitted exact ad through moderation, including after activation.
+
+        This is a read path, not admission to any write operation. A later
+        authorized weekly limit can differ, but text, targeting, placement and
+        creative identity must remain identical to the approved material.
+        """
+        ad_id = bounded_int(approved.get("ad_id"))
+        campaign = self.read(campaign_id)
+        status = campaign.get("Status")
+        cap = self._budget_minor(campaign)
+        if status == "ACCEPTED":
+            snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, audit_live=True)
+            ad_state = snapshot["ad_state"]
+        elif status in ("MODERATION", "REJECTED"):
+            video_id = approved.get("video_creative_id")
+            snapshot = self.moderation_snapshot(campaign_id, ad_id, cap, campaign=campaign, observe_submitted=True,
+                                                approved_video_creative_id=bounded_int(video_id) if video_id else None)
+            ad_state = "OFF"
+            snapshot.update(ad_id=ad_id, weekly_budget_minor=cap)
+        else:
+            raise CampaignUnconfirmed("Текущий статус модерации согласованного объявления не подтверждён.")
+        if any(type(approved.get(key)) is not type(snapshot.get(key)) or approved.get(key) != snapshot.get(key)
+               for key in MODERATION_MATERIAL_FIELDS if key != "weekly_budget_minor"):
+            raise CampaignUnconfirmed("Согласованный материал или условия показа изменились. Статус этой версии не подтверждён.")
+        return {"campaign_id": campaign_id, "ad_id": ad_id, "moderation": status,
+                "campaign_state": campaign["State"], "ad_state": ad_state, "weekly_budget_minor": cap,
+                "weekly_budget_changed": cap != approved.get("weekly_budget_minor"),
+                **({"video_moderation_confirmed": snapshot.get("video_status") == "ACCEPTED"}
+                   if status == "ACCEPTED" and approved.get("video_creative_id") else {})}
 
     @staticmethod
     def _single_copy(rows: Any, key: str) -> str:

@@ -598,9 +598,7 @@ def build_provider_configuration_review(*, staff_id: int, campaign_id: int) -> s
     Compare two provider reads and the same approved/verified local evidence;
     observation neither grants approval nor changes campaign state or money.
     """
-    import json
-    from services.growth_apply_gateway import reviewed_moderation_rows, _check_moderation_prices
-    from services.growth_apply_gateway_core import normalize_direct_targeting
+    from services.growth_apply_gateway import reviewed_moderation_rows, _check_moderation_prices, verified_moderation_receipt
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, YandexCampaigns, targeting_summary
     from services.growth_autopilot_core import money_rub_from_minor
     from services.practice_package_prices import price_snapshot
@@ -643,21 +641,8 @@ def build_provider_configuration_review(*, staff_id: int, campaign_id: int) -> s
               "bid_ceiling_minor": "максимум за клик", "targeting": "автотаргетинг/сегменты",
               "ad_title": "заголовок", "ad_text": "текст", "landing_url": "посадочная",
               "image_hash": "изображение", "video_creative_id": "видео", "weekly_budget_minor": "недельный лимит"}
-    approved = None
-    if baseline is not None and len(baseline) == 1:
-        try:
-            saved, receipt = (json.loads(baseline[0][key]) for key in ("payload_json", "evidence_json"))
-            if (isinstance(saved, dict) and isinstance(receipt, dict) and saved.get("moderation_review") == "bound_v1"
-                    and saved.get("intent") == "direct_campaign_weekly_v2" and saved.get("account") == cabinet.account
-                    and type(saved.get("ad_id")) is int and saved['ad_id'] > 0
-                    and type(receipt.get("ad_id")) is int and receipt['ad_id'] == saved['ad_id']
-                    and type(receipt.get("campaign_id")) is int and receipt['campaign_id'] == campaign_id
-                    and receipt.get("moderation") in ("MODERATION", "ACCEPTED", "REJECTED")
-                    and normalize_direct_targeting(saved.get("targeting")) == saved.get("targeting")
-                    and all(key in saved for key in fields if key not in ("placement", "bid_ceiling_minor", "video_creative_id"))):
-                approved = saved
-        except (ValueError, KeyError, TypeError):
-            pass
+    bound = verified_moderation_receipt(baseline[0], cabinet.account, campaign_id) if baseline is not None and len(baseline) == 1 else None
+    approved = bound[0] if bound else None
     if approved is None:
         lines.append("Локальная сверка: нет единственной полной подтверждённой заявки на модерацию. Совпадение не доказано.")
     else:

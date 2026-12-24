@@ -847,6 +847,8 @@ def _exercise_direct_configuration_review() -> None:
     """
     from services.migrations.postgres_growth_identity_width_v1 import GROWTH_REFERENCES
     with db() as conn:
+        names = {row["indexname"] for row in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()").fetchall()}
+        assert {"idx_growth_apply_verified_target", "idx_growth_apply_audit_request_event"} <= names
         for table, columns in GROWTH_REFERENCES.items():
             rows = conn.execute("SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?", (table,)).fetchall()
             types = {row["column_name"]: row["data_type"] for row in rows}
@@ -934,16 +936,37 @@ def _exercise_direct_configuration_review() -> None:
         with db() as conn:
             request = conn.execute("SELECT requested_by,decided_by FROM growth_apply_requests WHERE id=?", (row["id"],)).fetchone()
             audit_rows = conn.execute("SELECT actor_id FROM growth_apply_audit WHERE request_id=?", (row["id"],)).fetchall()
-            execution = conn.execute("SELECT executor_id FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
+            execution = conn.execute("SELECT executor_id,evidence_json FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
             confirmation = conn.execute("SELECT admin_id FROM growth_apply_confirmations WHERE request_id=?", (row["id"],)).fetchone()
             assert request["requested_by"] == actor and request["decided_by"] == reviewer
             assert {actor, reviewer} <= {r["actor_id"] for r in audit_rows}
             assert execution["executor_id"] == actor and confirmation["admin_id"] == reviewer
         audit = True
         methods.clear()
+        campaign["Status"] = "MODERATION"
+        page, cursor = gateway.moderation_history_page(staff_id=actor, campaign_id=cid)
+        assert cursor is None and len(page) == 1 and page[0]["initial"] == "MODERATION" and page[0]["last"] is None
+        assert not methods
+        first = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert first["moderation"] == "MODERATION" and methods == ["get"] * 10
+        campaign["Status"] = ad["Status"] = "REJECTED"
+        second = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert second["moderation"] == "REJECTED" and methods == ["get"] * 20
         for item in (campaign, ad, manual, auto):
             item["Status"] = "ACCEPTED"
         campaign["State"] = ad["State"] = "ON"
+        third = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert third["moderation"] == "ACCEPTED" and methods == ["get"] * 30
+        page, cursor = gateway.moderation_history_page(staff_id=actor, campaign_id=cid)
+        assert cursor is None and page[0]["initial"] == "MODERATION" and page[0]["last"]["moderation"] == "ACCEPTED"
+        with db() as conn:
+            preserved = conn.execute("SELECT evidence_json FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
+            observations = conn.execute("SELECT details_json,actor_id FROM growth_apply_audit WHERE request_id=? AND event_type='moderation_observed' ORDER BY id", (row["id"],)).fetchall()
+            assert preserved["evidence_json"] == execution["evidence_json"]
+            assert [json.loads(item["details_json"])["moderation"] for item in observations] == ["MODERATION", "REJECTED", "ACCEPTED"]
+            assert all(item["actor_id"] == actor for item in observations)
+        print("POSTGRES_CI_MODERATION_FOLLOWUP_OK")
+        methods.clear()
         observed = build_provider_configuration_review(staff_id=actor, campaign_id=cid)
         if "совпали с сохранённой заявкой" not in observed or "аудио для отдыха" not in observed or account in observed:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration matching or privacy")

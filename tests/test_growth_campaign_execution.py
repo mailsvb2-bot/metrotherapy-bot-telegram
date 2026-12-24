@@ -4008,9 +4008,14 @@ def test_network_video_draft_to_moderation_and_resume_uses_one_guarded_gateway(t
     ad=observed['ads'][0]; ad['Status']='ACCEPTED'; observed['keywords'][0]['Status']='ACCEPTED'; observed['keywords'][1]['Status']='ACCEPTED'
     video=ad['ResponsiveAd']['VideoExtensions']['Items'][0]
     video['Status']='REJECTED'
+    observed_status = gateway.observe_reviewed_moderation(staff_id=3, request_id=launch['id'])
+    assert observed_status['moderation'] == 'ACCEPTED' and observed_status['video_moderation_confirmed'] is False
+    assert mutations[-1] == 'moderate:ads'
     with pytest.raises(direct.CampaignBlocked,match='Видеодополнение'):
         gateway.preview_campaign_control(actor=1,action='campaign_resume',campaign_id=765)
     video['Status']='ACCEPTED'
+    assert gateway.observe_reviewed_moderation(staff_id=3, request_id=launch['id'])['video_moderation_confirmed'] is True
+    assert mutations[-1] == 'moderate:ads'
     if outcome == "price_drift":
         assert change_price("practice_start_7", expected=pricing, rub=pricing.rub+100,xtr=1500,changed_by=1)
         with pytest.raises(direct.CampaignBlocked,match="Тариф изменился"):
@@ -4477,3 +4482,232 @@ async def test_current_configuration_review_ui_hides_internal_read_errors(monkey
     assert await growth_autopilot.run(cb, None, SimpleNamespace(uid=3), None)
     text = editor.await_args.args[1]
     assert "Никаких изменений" in text and "private diagnostics" not in text and "Заголовок:" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["journey", "material_drift", "status_race", "revoked", "receipt_race", "foreign_cabinet",
+                                  "unexecuted", "pagination", "group", "foreign_actor", "read_error", "draft_replaced", "corrupt_receipt"])
+async def test_moderation_history_followup_is_exact_private_and_never_resubmits(test_provider, monkeypatch, case):
+    from copy import deepcopy
+    import json as jsonlib
+
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    responsive = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+                  "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": responsive}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP", "RegionIds": [47],
+             "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+    old_http = direct.requests.post
+    observing = False
+    reads = 0
+
+    def provider(url, *, json, **kwargs):
+        nonlocal reads
+        if url.endswith("/reports"):
+            assert not observing
+            return old_http(url, json=json, **kwargs)
+        method = json["method"]
+        if observing:
+            assert method == "get"
+            if case == "read_error":
+                raise requests.Timeout("private provider diagnostic")
+        if url.endswith("/campaigns"):
+            if observing:
+                reads += 1
+                if case == "status_race" and reads == 2:
+                    campaign["Status"] = ad["Status"] = "REJECTED"
+                if case == "revoked":
+                    monkeypatch.setattr("services.admin.is_superadmin", lambda _: False)
+                if case == "receipt_race":
+                    with gateway.db() as conn:
+                        conn.execute("UPDATE growth_apply_executions SET evidence_json='{}' WHERE request_id=?", (request_id,))
+            return old_http(url, json=json, **kwargs)
+        resource = url.rsplit("/", 1)[-1]
+        calls.append((resource, method))
+        if resource == "adgroups":
+            assert method == "get"
+            result = {"AdGroups": [deepcopy(group)]}
+        elif resource == "keywords":
+            assert method == "get"
+            result = {"Keywords": _search_keyword_rows(phrase)}
+        elif resource == "audiencetargets":
+            assert method == "get"
+            result = {"AudienceTargets": []}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            result = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert resource == "ads" and method == "get"
+            result = {"Ads": [deepcopy(ad)]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    row = _approve(gateway.create_campaign_change(action="campaign_launch", campaign_id=765, actor=1,
+                   ad_id=27, weekly_budget_minor=50000, previous_weekly_minor=50000))
+    request_id = row["id"]
+    if case != "unexecuted":
+        assert gateway.execute_campaign_change(request_id=request_id, actor=1)["status"] == "verified"
+        assert calls.count(("ads", "moderate")) == 1
+    observing = True
+    campaign["Status"] = "MODERATION"
+    calls.clear()
+    if case == "material_drift":
+        responsive["Texts"] = [{"Text": "Другой текст"}]
+    elif case == "draft_replaced":
+        campaign["Status"] = ad["Status"] = "DRAFT"
+    elif case == "corrupt_receipt":
+        with gateway.db() as conn:
+            conn.execute("UPDATE growth_apply_executions SET evidence_json='{}' WHERE request_id=?", (request_id,))
+
+    def receipt():
+        with gateway.db() as conn:
+            exists = conn.execute("SELECT evidence_json,status FROM growth_apply_executions WHERE request_id=?", (request_id,)).fetchone()
+            return dict(exists) if exists else None
+
+    def observations():
+        with gateway.db() as conn:
+            return [jsonlib.loads(r["details_json"]) for r in conn.execute(
+                "SELECT details_json FROM growth_apply_audit WHERE request_id=? AND event_type='moderation_observed' ORDER BY id", (request_id,)).fetchall()]
+
+    original_receipt = receipt()
+    if case == "pagination":
+        # Synthetic prior approvals with the same exact receipt, plus an
+        # unrelated cabinet entry; no more provider writes during listing.
+        with gateway.db() as conn:
+            for i in range(10):
+                conn.execute("""INSERT INTO growth_apply_requests (request_key,action_type,target_platform,target_ref,payload_json,policy_json,status,requested_by,requested_at)
+                                SELECT ?,action_type,target_platform,target_ref,payload_json,policy_json,status,requested_by,requested_at
+                                FROM growth_apply_requests WHERE id=?""", (f"synthetic-history-{i}", request_id))
+                historical = conn.execute("SELECT id FROM growth_apply_requests WHERE request_key=?", (f"synthetic-history-{i}",)).fetchone()["id"]
+                conn.execute("""INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at,finished_at)
+                                SELECT ?,executor_id,?,status,evidence_json,claimed_at,finished_at FROM growth_apply_executions WHERE request_id=?""",
+                             (historical, "yandex_direct:foreign-account:765" if i == 9 else "yandex_direct:test-agency:765", request_id))
+    report, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", report)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=3, roles=set(), staff_kb=None, is_superadmin=True, allowed_perms=None)
+    cb = SimpleNamespace(data="", from_user=SimpleNamespace(id=3), message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+
+    def button(label):
+        return next(b.callback_data for buttons in report.await_args.kwargs["reply_markup"].inline_keyboard
+                    for b in buttons if b.text.startswith(label))
+
+    async def click(data):
+        cb.data = data
+        acknowledgements = answer.await_count
+        assert await growth_autopilot.run(cb, None, ctx, None)
+        assert answer.await_count == acknowledgements + 1
+        if report.await_count:
+            assert all(len(b.callback_data.encode()) <= 64 for buttons in report.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons)
+
+    menu = next(b.callback_data for buttons in growth_autopilot._kb("week").inline_keyboard for b in buttons if "История модерации" in b.text)
+    if case == "group":
+        cb.message.chat.type = "group"
+    elif case == "foreign_actor":
+        cb.from_user.id = 4
+    await click(menu)
+    if case in {"group", "foreign_actor"}:
+        assert answer.await_count == 1 and not report.await_count and not calls and not observations()
+        return
+    await click(button("Кампания #765"))
+    assert not calls and "Сохранённые ответы, не текущие статусы" in report.await_args.args[1]
+    if case == "pagination":
+        first = [b.callback_data for buttons in report.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons if ":mr:" in b.callback_data]
+        assert len(first) == 8 and f"admin:growth:autopilot:mr:{request_id}" not in first
+        await click(button("Далее"))
+        second = [b.callback_data for buttons in report.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons if ":mr:" in b.callback_data]
+        assert len(second) == 2 and f"admin:growth:autopilot:mr:{request_id}" in second and not set(first) & set(second)
+        assert not calls and not observations()
+        return
+    if case == "corrupt_receipt":
+        assert "доказательство неполное" in report.await_args.args[1]
+        assert not any(":mr:" in b.callback_data for buttons in report.await_args.kwargs["reply_markup"].inline_keyboard for b in buttons)
+        await click(f"admin:growth:autopilot:mr:{request_id}")
+    elif case == "unexecuted":
+        assert "Подтверждённых заявок на этой странице нет" in report.await_args.args[1]
+        await click(f"admin:growth:autopilot:mr:{request_id}")
+    else:
+        assert "первоначально На модерации" in report.await_args.args[1]
+        verify_button = button("Проверить в Директе")
+        if case == "foreign_cabinet":
+            monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-account")
+        await click(verify_button)
+    text = report.await_args.args[1]
+    if case != "journey":
+        assert "Исходная заявка и квитанция не изменены" not in text and not observations()
+        assert "private provider diagnostic" not in text and ("Повторной отправки" in text or "повторно" in text)
+        if case in {"foreign_cabinet", "unexecuted", "corrupt_receipt"}:
+            assert not calls
+        if case != "receipt_race":
+            assert receipt() == original_receipt
+        return
+    assert "Сейчас: На модерации" in text and "Дождитесь решения" in text
+    assert observations()[0]["moderation"] == "MODERATION"
+    await click(button("К истории кампании"))
+    assert "Последняя запись: На модерации" in report.await_args.args[1]
+    campaign["Status"] = ad["Status"] = "REJECTED"
+    await click(button("Проверить в Директе"))
+    assert "Сейчас: Отклонено" in report.await_args.args[1] and "Проверьте причины отклонения" in report.await_args.args[1]
+    campaign.update(State="ON", Status="ACCEPTED")
+    ad.update(State="ON", Status="ACCEPTED")
+    phrase["Status"] = "ACCEPTED"
+    campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 600_000_000
+    await click(button("Обновить проверку"))
+    assert "Сейчас: Принято" in report.await_args.args[1] and "Лимит отличается" in report.await_args.args[1]
+    assert "не доказывает фактические показы" in report.await_args.args[1]
+    assert [sample["moderation"] for sample in observations()] == ["MODERATION", "REJECTED", "ACCEPTED"]
+    assert all(sample["ad_id"] == 27 and sample["campaign_id"] == 765 for sample in observations())
+    assert receipt() == original_receipt and len(calls) == 30
+    await click(button("К истории кампании"))
+    assert "первоначально На модерации" in report.await_args.args[1] and "Последняя запись: Принято" in report.await_args.args[1]
+    assert len(calls) == 30
+
+
+def test_moderation_history_selection_and_keyset_callback_bounds(test_provider, monkeypatch):
+    from services.db import db
+
+    _, calls = test_provider
+    monkeypatch.setenv("GROWTH_YANDEX_CAMPAIGN_IDS", ",".join(str(i) for i in range(1, 11)))
+    assert gateway.moderation_history_campaigns(staff_id=3) == (list(range(1, 9)), True)
+    assert gateway.moderation_history_campaigns(staff_id=3, offset=8) == ([9, 10], False)
+    assert not calls
+    with pytest.raises(direct.CampaignBlocked):
+        gateway.moderation_history_campaigns(staff_id=3, offset=3)
+    with pytest.raises(direct.CampaignBlocked):
+        gateway.moderation_history_page(staff_id=3, campaign_id=1, before_id=-1)
+    assert len(growth_autopilot._moderation_page_button("Далее", "999999999999999999:999999999999999999").callback_data.encode()) == 64
+    with db() as conn:
+        names = {row["name"] for row in conn.execute("PRAGMA index_list('growth_apply_executions')").fetchall()}
+        assert "idx_growth_apply_verified_target" in names
+        names = {row["name"] for row in conn.execute("PRAGMA index_list('growth_apply_audit')").fetchall()}
+        assert "idx_growth_apply_audit_request_event" in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["io", "sqlite", "runtime", "malformed"])
+async def test_moderation_history_ui_reports_read_failure_without_internal_details(monkeypatch, kind):
+    import sqlite3
+
+    errors = {"io": OSError("private diagnostics"), "sqlite": sqlite3.Error("private diagnostics"),
+              "runtime": RuntimeError("private diagnostics")}
+
+    def fail(**_):
+        raise errors[kind]
+
+    monkeypatch.setattr(gateway, "moderation_history_page", fail)
+    editor, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", editor)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    data = "admin:growth:autopilot:mod:765:0" if kind != "malformed" else "admin:growth:autopilot:mod:765:-1"
+    cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=3), message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    assert await growth_autopilot.run(cb, None, SimpleNamespace(uid=3), None)
+    assert answer.await_count == 1
+    text = editor.await_args.args[1]
+    assert ("Повторной отправки не было" in text or "повторно" in text) and "private diagnostics" not in text

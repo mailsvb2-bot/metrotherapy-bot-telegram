@@ -850,19 +850,170 @@ def _check_network_video(account: str, campaign_id: int, ad_id: int, creative_id
     raise CampaignBlocked("Нужна подтверждённая загрузка и прикрепление видео студии именно к этому объявлению.")
 
 
+def verified_moderation_receipt(row: dict[str, Any], account: str, campaign_id: int) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The same bound moderation proof for all operator observations."""
+    from services.growth_apply_gateway_core import normalize_direct_targeting
+    from services.growth_yandex_campaigns import MODERATION_MATERIAL_FIELDS, OPTIONAL_MODERATION_FIELDS
+
+    try:
+        saved, receipt = (json.loads(row[key]) for key in ("payload_json", "evidence_json"))
+        if (row.get("target_ref") == str(campaign_id) and isinstance(saved, dict) and isinstance(receipt, dict)
+                and saved.get("moderation_review") == "bound_v1"
+                and saved.get("intent") == "direct_campaign_weekly_v2" and saved.get("account") == account
+                and type(saved.get("ad_id")) is int and saved['ad_id'] > 0
+                and type(receipt.get("ad_id")) is int and receipt['ad_id'] == saved['ad_id']
+                and type(receipt.get("campaign_id")) is int and receipt['campaign_id'] == campaign_id
+                and receipt.get("moderation") in ("MODERATION", "ACCEPTED", "REJECTED")
+                and normalize_direct_targeting(saved.get("targeting")) == saved.get("targeting")
+                and all(key in saved for key in MODERATION_MATERIAL_FIELDS if key not in OPTIONAL_MODERATION_FIELDS)):
+            return saved, receipt
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _reviewed_moderation_rows(conn: Any, account: str, campaign_id: int, *, before_id: int = 0,
+                              page: bool = False) -> list[dict[str, Any]] | None:
+    if not table_exists(conn, "growth_apply_executions"):
+        return None
+    rows = conn.execute(
+        """SELECT r.id AS request_id,r.target_ref,r.payload_json,e.evidence_json,e.finished_at
+           FROM growth_apply_executions e JOIN growth_apply_requests r ON r.id=e.request_id
+           WHERE e.target_key=? AND e.status='verified' AND r.action_type='campaign_launch'
+             AND r.target_platform='yandex_direct' AND r.status='approved' AND (?=0 OR r.id<?)
+             AND (?=0 OR (r.id>0 AND r.id<1000000000000000000))
+           ORDER BY r.id DESC LIMIT ?""",
+        (f"yandex_direct:{account}:{campaign_id}", before_id, before_id, int(page), 9 if page else 2**31-1),
+    ).fetchall()
+    return [_rowdict(row) for row in rows]
+
+
 def reviewed_moderation_rows(account: str, campaign_id: int) -> list[dict[str, Any]] | None:
     """One read owner for resume admission and operator comparison evidence."""
     with db() as conn:
-        if not table_exists(conn, "growth_apply_executions"):
+        return _reviewed_moderation_rows(conn, account, campaign_id)
+
+
+def _latest_moderation_observation(conn: Any, request_id: int, campaign_id: int, ad_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        """SELECT details_json FROM growth_apply_audit
+           WHERE request_id=? AND event_type='moderation_observed' ORDER BY id DESC LIMIT 1""",
+        (request_id,),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        evidence = json.loads(row["details_json"])
+        if (not isinstance(evidence, dict) or type(evidence.get("campaign_id")) is not int or evidence["campaign_id"] != campaign_id
+                or type(evidence.get("ad_id")) is not int or evidence["ad_id"] != ad_id
+                or evidence.get("moderation") not in ("MODERATION", "ACCEPTED", "REJECTED")
+                or evidence.get("campaign_state") not in ("ON", "OFF", "SUSPENDED")
+                or evidence.get("ad_state") not in ("ON", "OFF", "SUSPENDED")):
             return None
-        rows = conn.execute(
-            """SELECT r.payload_json,e.evidence_json FROM growth_apply_executions e
-               JOIN growth_apply_requests r ON r.id=e.request_id
-               WHERE e.target_key=? AND e.status='verified' AND r.action_type='campaign_launch'
-                 AND r.target_platform='yandex_direct' AND r.status='approved'""",
-            (f"yandex_direct:{account}:{campaign_id}",),
-        ).fetchall()
-        return [_rowdict(row) for row in rows]
+        at = datetime.fromisoformat(str(evidence.get("observed_at") or ""))
+        if at.tzinfo is None or at > _utc_now():
+            return None
+        return {"moderation": evidence["moderation"], "observed_at": at.isoformat(),
+                "campaign_state": evidence["campaign_state"], "ad_state": evidence["ad_state"]}
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def moderation_history_campaigns(*, staff_id: int, offset: int = 0) -> tuple[list[int], bool]:
+    """The configured scope is sufficient to read local history when Direct is unavailable."""
+    from services.growth_autopilot import _require_provider_report, _check_report_scope
+    from services.growth_yandex_campaigns import YandexCampaigns, CampaignBlocked
+
+    owner = _require_provider_report(staff_id)
+    adapter = YandexCampaigns.from_env()
+    if type(offset) is not int or not 0 <= offset < 10000 or offset % 8:
+        raise CampaignBlocked("Некорректная страница списка кампаний.")
+    ids = sorted(adapter.allowed_ids)
+    _check_report_scope(staff_id, owner, adapter)
+    return ids[offset:offset+8], offset + 8 < len(ids)
+
+
+def moderation_history_page(*, staff_id: int, campaign_id: int, before_id: int = 0) -> tuple[list[dict[str, Any]], int | None]:
+    from services.growth_autopilot import _require_provider_report, _check_report_scope
+    from services.growth_yandex_campaigns import YandexCampaigns, CampaignBlocked, bounded_int
+
+    owner = _require_provider_report(staff_id)
+    adapter = YandexCampaigns.from_env()
+    campaign_id = bounded_int(campaign_id)
+    adapter.require_target(campaign_id)
+    if type(before_id) is not int or not 0 <= before_id < 10**18:
+        raise CampaignBlocked("Некорректная страница истории модерации.")
+    with db() as conn:
+        rows = _reviewed_moderation_rows(conn, adapter.account, campaign_id, before_id=before_id, page=True)
+        if rows is None:
+            raise GrowthApplyGatewayUnavailable("growth_apply_executions_schema_not_migrated")
+        results = []
+        for row in rows[:8]:
+            bound = verified_moderation_receipt(row, adapter.account, campaign_id)
+            if row["target_ref"] != str(campaign_id) or not bound:
+                # Preserve visibility of an ambiguous local receipt without
+                # returning its contents or offering a provider action.
+                results.append({"request_id": row["request_id"], "complete": False})
+                continue
+            payload, receipt = bound
+            results.append({"request_id": row["request_id"], "complete": True, "ad_id": payload["ad_id"],
+                            "initial": receipt["moderation"], "last": _latest_moderation_observation(conn, row["request_id"], campaign_id, payload["ad_id"])})
+    _check_report_scope(staff_id, owner, adapter)
+    return results, rows[7]["request_id"] if len(rows) > 8 else None
+
+
+def _moderation_followup_row(conn: Any, request_id: int) -> dict[str, Any]:
+    row = conn.execute(
+        """SELECT r.id AS request_id,r.target_ref,r.payload_json,e.evidence_json,e.target_key,e.finished_at
+           FROM growth_apply_executions e JOIN growth_apply_requests r ON r.id=e.request_id
+           WHERE r.id=? AND e.status='verified' AND r.action_type='campaign_launch'
+             AND r.target_platform='yandex_direct' AND r.status='approved'""", (request_id,)
+    ).fetchone()
+    return _rowdict(row)
+
+
+def observe_reviewed_moderation(*, staff_id: int, request_id: int) -> dict[str, Any]:
+    """Append a current exact-material observation, never replay the provider write.
+
+    The previous execution proof is immutable. A manual observation is a
+    timestamped sample in the existing audit owner, not a lifecycle claim or
+    an authorization. Each distinct button read can leave its own sample.
+    """
+    from services.growth_autopilot import _require_provider_report, _check_report_scope
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, YandexCampaigns, bounded_int
+
+    owner = _require_provider_report(staff_id)
+    request_id = bounded_int(request_id)
+    adapter = YandexCampaigns.from_env()
+    with db() as conn:
+        ensure_schema(conn)
+        row = _moderation_followup_row(conn, request_id)
+    try:
+        campaign_id = bounded_int(row.get("target_ref"))
+        adapter.require_target(campaign_id)
+        bound = verified_moderation_receipt(row, adapter.account, campaign_id)
+        if row.get("target_key") != f"yandex_direct:{adapter.account}:{campaign_id}" or bound is None:
+            raise CampaignBlocked("Нет подтверждённой заявки в текущем кабинете.")
+    except CampaignBlocked as exc:
+        raise CampaignBlocked("Нет подтверждённой заявки в текущем кабинете.") from exc
+    payload, initial = bound
+    observed = adapter.observe_moderated_material(campaign_id, payload)
+    _check_report_scope(staff_id, owner, adapter)
+    if observed != adapter.observe_moderated_material(campaign_id, payload):
+        raise CampaignUnconfirmed("Статус изменился во время чтения. Откройте проверку заново.")
+    _check_report_scope(staff_id, owner, adapter)
+    with db() as conn, tx(conn):
+        if _moderation_followup_row(conn, request_id) != row:
+            raise CampaignUnconfirmed("Подтверждённая заявка изменилась во время чтения.")
+        # No write has occurred before this fresh role check (permission
+        # reads may reuse the thread's PostgreSQL connection).
+        _check_report_scope(staff_id, owner, adapter)
+        if _moderation_followup_row(conn, request_id) != row:
+            raise CampaignUnconfirmed("Подтверждённая заявка изменилась во время чтения.")
+        observed_at = _utc_now().isoformat()
+        _audit(conn, request_id=request_id, event_type="moderation_observed", actor_id=staff_id,
+               before_status="approved", after_status="approved", details={**observed, "observed_at": observed_at})
+    return {**observed, "request_id": request_id, "initial": initial["moderation"], "observed_at": observed_at}
 
 
 def _check_reviewed_resume(adapter: Any, campaign_id: int, placement: dict[str, Any]) -> bool:
