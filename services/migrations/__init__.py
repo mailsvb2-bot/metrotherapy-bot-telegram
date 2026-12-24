@@ -49,6 +49,7 @@ from services.migrations.yookassa_refunds_v1 import apply as _apply_yookassa_ref
 from services.migrations.payment_reconciliation_retry_v1 import apply as _apply_payment_reconciliation_retry_v1
 from services.migrations.postgres_identity_bigint_v1 import apply as _apply_postgres_identity_bigint_v1
 from services.migrations.postgres_account_width_v1 import apply as _apply_postgres_account_width_v1
+from services.migrations.postgres_growth_identity_width_v1 import apply as _apply_postgres_growth_identity_width_v1
 
 
 def apply_all_migrations(conn: sqlite3.Connection) -> None:
@@ -101,4 +102,5 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_payment_reconciliation_retry_v1(conn)
     _apply_postgres_identity_bigint_v1(conn)
     _apply_postgres_account_width_v1(conn)
+    _apply_postgres_growth_identity_width_v1(conn)
     _apply_price(conn)

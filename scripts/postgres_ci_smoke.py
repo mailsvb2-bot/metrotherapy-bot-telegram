@@ -840,6 +840,131 @@ def _exercise_public_package_sales_report() -> None:
     print("POSTGRES_CI_PUBLIC_PACKAGE_SALES_OK")
 
 
+def _exercise_direct_configuration_review() -> None:
+    """Complete canonical moderation receipt + current readback on real PostgreSQL.
+
+    This is a provider-contract fixture, never a request to an actual cabinet.
+    """
+    from services.migrations.postgres_growth_identity_width_v1 import GROWTH_REFERENCES
+    with db() as conn:
+        for table, columns in GROWTH_REFERENCES.items():
+            rows = conn.execute("SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?", (table,)).fetchall()
+            types = {row["column_name"]: row["data_type"] for row in rows}
+            assert all(types.get(column) == "bigint" for column in columns)
+
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from services import growth_apply_gateway as gateway, growth_apply_review as review
+    from services import growth_yandex_campaigns as direct
+    from services.growth_autopilot import build_provider_configuration_review
+
+    account = f"ci-{uuid.uuid4().hex}"
+    actor = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    reviewer = actor + 1
+    cid = 765
+    landing = "https://metrotherapy.ru/listen"
+    campaign = {"Id": cid, "Type": "UNIFIED_CAMPAIGN", "Currency": "RUB", "State": "OFF", "Status": "DRAFT",
+                "StatusPayment": "ALLOWED", "TimeZone": "Europe/Moscow", "UnifiedCampaign": {**direct.YandexCampaigns._bidding_strategy(50000),
+                "PackageBiddingStrategy": None, "WeeklyBudgetRollover": 0}}
+    group = {"Id": 25, "CampaignId": cid, "Type": "UNIFIED_AD_GROUP", "RegionIds": [47],
+             "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    manual = {"Id": 56, "CampaignId": cid, "AdGroupId": 25, "Keyword": "аудио для отдыха",
+              "Status": "DRAFT", "State": "ON", "Bid": 25_000_000}
+    auto = {**manual, "Id": 57, "Keyword": "---autotargeting", "AutotargetingSettings": direct.precise_search_settings(),
+            "AutotargetingSearchBidIsAuto": "NO"}
+    ad = {"Id": 27, "CampaignId": cid, "AdGroupId": 25, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+          "ResponsiveAd": {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+                           "Href": landing, "AdImages": None, "VideoExtensions": None}}
+    env = {"GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
+           "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH": "true", "GROWTH_APPLY_KILL_SWITCH": "false",
+           "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
+           "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
+           "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
+    methods: list[str] = []
+    audit = False
+
+    def provider(url: str, *, json: dict[str, Any], **kwargs: Any) -> Any:
+        assert kwargs["headers"]["Client-Login"] == account and kwargs["allow_redirects"] is False
+        if url.endswith("/reports"):
+            assert not audit
+            return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n765\t0\t0\t0.00\n")
+        method = json["method"]
+        methods.append(method)
+        assert not audit or method == "get"
+        if url.endswith("/campaigns"):
+            result = {"Campaigns": [campaign]}
+        elif url.endswith("/adgroups"):
+            result = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            result = {"Keywords": [manual, auto]}
+        elif url.endswith("/audiencetargets"):
+            result = {"AudienceTargets": []}
+        elif url.endswith("/ads") and method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            result = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert url.endswith("/ads") and method == "get"
+            result = {"Ads": [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": deepcopy(result)})
+
+    with (patch.dict(os.environ, env), patch.object(direct.requests, "post", provider),
+          patch("services.admin.is_superadmin", side_effect=lambda uid: uid == actor),
+          patch.object(review, "is_superadmin", side_effect=lambda uid: uid == reviewer)):
+        row = gateway.create_campaign_change(action="campaign_launch", campaign_id=cid, actor=actor, ad_id=27,
+                                             weekly_budget_minor=50000, previous_weekly_minor=50000)
+        token = review.prepare_review_confirmation(request_id=row["id"], decision="approve", admin_id=reviewer)["token"]
+        barrier = Barrier(2)
+
+        def confirm(_: int) -> bool:
+            barrier.wait(timeout=10)
+            try:
+                return review.consume_review_confirmation(token=token, admin_id=reviewer)["request"]["status"] == "approved"
+            except (ValueError, RuntimeError) as exc:
+                if str(exc) not in {"review_confirmation_not_pending", "review_confirmation_concurrent_consume"}:
+                    raise
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            decisions = list(pool.map(confirm, range(2)))
+        if sum(decisions) != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED exactly-once configuration review approval")
+        if gateway.execute_campaign_change(request_id=row["id"], actor=actor)["status"] != "verified" or methods.count("moderate") != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration review execution receipt")
+        with db() as conn:
+            request = conn.execute("SELECT requested_by,decided_by FROM growth_apply_requests WHERE id=?", (row["id"],)).fetchone()
+            audit_rows = conn.execute("SELECT actor_id FROM growth_apply_audit WHERE request_id=?", (row["id"],)).fetchall()
+            execution = conn.execute("SELECT executor_id FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
+            confirmation = conn.execute("SELECT admin_id FROM growth_apply_confirmations WHERE request_id=?", (row["id"],)).fetchone()
+            assert request["requested_by"] == actor and request["decided_by"] == reviewer
+            assert {actor, reviewer} <= {r["actor_id"] for r in audit_rows}
+            assert execution["executor_id"] == actor and confirmation["admin_id"] == reviewer
+        audit = True
+        methods.clear()
+        for item in (campaign, ad, manual, auto):
+            item["Status"] = "ACCEPTED"
+        campaign["State"] = ad["State"] = "ON"
+        observed = build_provider_configuration_review(staff_id=actor, campaign_id=cid)
+        if "совпали с сохранённой заявкой" not in observed or "аудио для отдыха" not in observed or account in observed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration matching or privacy")
+        auto["AutotargetingSettings"]["Categories"]["Broader"] = "YES"
+        observed = build_provider_configuration_review(staff_id=actor, campaign_id=cid)
+        if "Отличается от сохранённой заявки: автотаргетинг/сегменты" not in observed or "широкие" not in observed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration drift")
+        assert methods == ["get"] * 20
+        assert gateway.reviewed_moderation_rows(account, cid) is not None
+        assert len(gateway.reviewed_moderation_rows(account, cid) or []) == 1
+        assert not gateway.reviewed_moderation_rows(account + "-foreign", cid)
+        try:
+            build_provider_configuration_review(staff_id=actor+2, campaign_id=cid)
+        except PermissionError:
+            pass
+        else:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration read permission")
+        assert methods == ["get"] * 20
+    print("POSTGRES_CI_DIRECT_CONFIGURATION_REVIEW_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -858,6 +983,7 @@ def main() -> int:
     _exercise_concurrent_catalog_edit()
     _exercise_direct_campaign_measurement()
     _exercise_public_package_sales_report()
+    _exercise_direct_configuration_review()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

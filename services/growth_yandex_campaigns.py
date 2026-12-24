@@ -878,22 +878,39 @@ class YandexCampaigns:
                 "campaign_name": " ".join(name.split())[:120] if isinstance(name, str) else "", "snapshot": snapshot}
 
     def moderation_snapshot(
-        self, campaign_id: int, ad_id: int, cap: int, *, campaign: dict[str, Any] | None = None,
+        self, campaign_id: int, ad_id: int | None, cap: int, *, campaign: dict[str, Any] | None = None,
         approved_video_creative_id: int | None = None, observe_submitted: bool = False, resuming: bool = False,
-        observe_only: bool = False, preparation_readback: bool = False,
+        observe_only: bool = False, preparation_readback: bool = False, audit_live: bool = False,
     ) -> dict[str, Any]:
         before = self.read(campaign_id) if campaign is None else campaign
-        self._check_budget(before, cap, cap, expected_state="SUSPENDED" if resuming else "OFF")
-        binding = self._require_placement(before, observe_only=observe_submitted or observe_only)
+        if audit_live:
+            # Read-only observation of the current accepted material. Never use
+            # this relaxed state admission for the launch/resume write gates.
+            if (resuming or observe_submitted or preparation_readback or observe_only
+                    or before.get("Type") != "UNIFIED_CAMPAIGN" or before.get("Currency") != "RUB"
+                    or before.get("State") not in ("ON", "OFF", "SUSPENDED")
+                    or not 0 < cap <= 10**12 or self._budget_minor(before) != cap):
+                raise CampaignBlocked("Текущая конфигурация кампании не поддерживается для сверки.")
+        else:
+            if type(ad_id) is not int or ad_id <= 0:
+                raise CampaignBlocked("Не подтверждён номер согласуемого объявления.")
+            self._check_budget(before, cap, cap, expected_state="SUSPENDED" if resuming else "OFF")
+        binding = self._require_placement(before, observe_only=observe_submitted or observe_only or audit_live)
         if resuming:
             self._require_resumable(before)
-        allowed_status = ("ACCEPTED",) if resuming else ("MODERATION", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        allowed_status = ("ACCEPTED",) if resuming or audit_live else ("MODERATION", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
         if before.get("Status") not in allowed_status:
+            if audit_live:
+                raise CampaignBlocked("Кампания ещё не подтверждена как принятая модерацией.")
             raise CampaignBlocked("Кампания ещё не прошла отправку на модерацию." if observe_submitted
                                   else "Первая отправка возможна только из выключенного черновика.")
         ad = self._single_ad(campaign_id, ad_id, with_copy=True)
-        if (ad.get("Type") != "RESPONSIVE_AD" or ad.get("State") != "OFF" or ad.get("Status") not in allowed_status
+        if (ad.get("Type") != "RESPONSIVE_AD"
+                or ad.get("State") not in (("ON", "OFF", "SUSPENDED") if audit_live else ("OFF",))
+                or ad.get("Status") not in allowed_status
                 or (observe_submitted and ad["Status"] != before["Status"])):
+            if audit_live:
+                raise CampaignBlocked("Единственное принятое комбинаторное объявление не подтверждено.")
             raise CampaignBlocked("Не подтверждено одинаковое состояние кампании и единственного объявления."
                                   if observe_submitted else "На согласование принимается только комбинаторный черновик.")
         group_id = bounded_int(ad.get("AdGroupId"))
@@ -908,7 +925,7 @@ class YandexCampaigns:
                 or group.get("UnifiedAdGroup") != {"OfferRetargeting": "NO"}
                 or not isinstance(regions, list) or len(regions) != 1):
             raise CampaignBlocked("Нужна одна согласуемая группа с одним регионом без ретаргетинга.")
-        keyword_statuses = ("ACCEPTED",) if resuming else ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
+        keyword_statuses = ("ACCEPTED",) if resuming or audit_live else ("DRAFT", "ACCEPTED", "REJECTED") if observe_submitted else ("DRAFT",)
         phrase, targeting = self._targeting_snapshot(campaign_id, group_id, network=bool(binding), cap=cap,
                                                        keyword_statuses=keyword_statuses, preparing=preparation_readback)
         # Automatic network placement uses the immutable campaign-level CPC ceiling;
@@ -921,10 +938,15 @@ class YandexCampaigns:
         if not isinstance(creative, dict) or "AdImages" not in creative:
             raise CampaignBlocked("Страница или изображения объявления не подтверждены.")
         self._require_campaign_landing(campaign_id, creative.get("Href"))
+        actual_videos = self._video_extensions(creative)
+        if audit_live:
+            if len(actual_videos) > 1:
+                raise CampaignBlocked("В объявлении несколько видеодополнений. Нужна ручная сверка.")
+            approved_video_creative_id = actual_videos[0] if actual_videos else None
         expected_videos = [] if approved_video_creative_id is None else [approved_video_creative_id]
-        if self._video_extensions(creative) != expected_videos:
+        if actual_videos != expected_videos:
             raise CampaignBlocked("Видео не совпадает с подтверждённым прикреплением. Нужна сверка.")
-        if not observe_submitted and not binding:
+        if not observe_submitted and not audit_live and not binding:
             require_direct_moderation_placement(approved_video_creative_id)
         if resuming and approved_video_creative_id is not None and creative["VideoExtensions"]["Items"][0].get("Status") != "ACCEPTED":
             raise CampaignBlocked("Видеодополнение ещё не принято модерацией.")
@@ -937,7 +959,17 @@ class YandexCampaigns:
         return {**snapshot, **binding, "group_id": group_id, "keyword_id": bounded_int(phrase.get("Id")),
                 "landing_url": creative["Href"], "image_hash": copy["image_hash"], "targeting": targeting,
                 **({"moderation": ad["Status"]} if observe_submitted else {}),
-                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {})}
+                **({"video_creative_id": approved_video_creative_id} if approved_video_creative_id is not None else {}),
+                **({"ad_id": bounded_int(ad["Id"]), "ad_state": ad["State"], "campaign_state": before["State"],
+                    "weekly_budget_minor": cap,
+                    "video_status": creative["VideoExtensions"]["Items"][0].get("Status") if actual_videos else None}
+                   if audit_live else {})}
+
+    def observed_configuration(self, campaign_id: int) -> dict[str, Any]:
+        """Current supported accepted campaign material, not proof of actual impressions."""
+        campaign = self.read(campaign_id)
+        return self.moderation_snapshot(campaign_id, None, self._budget_minor(campaign), campaign=campaign,
+                                        audit_live=True)
 
     def _campaign_ad_copy(self, creative: dict[str, Any]) -> dict[str, str]:
         if "AdImages" not in creative:

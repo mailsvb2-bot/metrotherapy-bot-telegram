@@ -706,7 +706,7 @@ def _verified_ad_preparations(account: str, campaign_id: int) -> list[tuple[int,
             """SELECT e.evidence_json, r.payload_json FROM growth_apply_executions e
                JOIN growth_apply_requests r ON r.id=e.request_id
                WHERE e.target_key=? AND e.status='verified' AND r.action_type='ad_draft_prepare'
-                 AND r.target_platform='yandex_direct' AND r.status='approved'""",
+                 AND r.target_platform='yandex_direct' AND r.status='approved' ORDER BY r.id""",
             (f"yandex_direct:{account}:{campaign_id}",),
         ).fetchall()
     result = []
@@ -850,24 +850,32 @@ def _check_network_video(account: str, campaign_id: int, ad_id: int, creative_id
     raise CampaignBlocked("Нужна подтверждённая загрузка и прикрепление видео студии именно к этому объявлению.")
 
 
+def reviewed_moderation_rows(account: str, campaign_id: int) -> list[dict[str, Any]] | None:
+    """One read owner for resume admission and operator comparison evidence."""
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return None
+        rows = conn.execute(
+            """SELECT r.payload_json,e.evidence_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE e.target_key=? AND e.status='verified' AND r.action_type='campaign_launch'
+                 AND r.target_platform='yandex_direct' AND r.status='approved'""",
+            (f"yandex_direct:{account}:{campaign_id}",),
+        ).fetchall()
+        return [_rowdict(row) for row in rows]
+
+
 def _check_reviewed_resume(adapter: Any, campaign_id: int, placement: dict[str, Any]) -> bool:
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, placement_payload
 
     network = placement.get("placement") == "network"
     if network:
         _require_network_origin(adapter.account, campaign_id, placement)
-    with db() as conn:
-        if not table_exists(conn, "growth_apply_executions"):
-            if network:
-                raise CampaignBlocked("Нет подтверждённой заявки на модерацию РСЯ.")
-            return False
-        rows = conn.execute(
-            """SELECT r.payload_json,e.evidence_json FROM growth_apply_executions e
-               JOIN growth_apply_requests r ON r.id=e.request_id
-               WHERE e.target_key=? AND e.status='verified' AND r.action_type='campaign_launch'
-                 AND r.target_platform='yandex_direct' AND r.status='approved'""",
-            (f"yandex_direct:{adapter.account}:{campaign_id}",),
-        ).fetchall()
+    rows = reviewed_moderation_rows(adapter.account, campaign_id)
+    if rows is None:
+        if network:
+            raise CampaignBlocked("Нет подтверждённой заявки на модерацию РСЯ.")
+        return False
     if not network:
         # Legacy manually managed Search campaigns lack a bot-bound targeting
         # snapshot. Preserve their existing controls without claiming parity.

@@ -244,3 +244,11 @@ KeywordId отключается автоставка и задаётся сог
 запросы, показы, списания и передача пользовательских данных в примерах
 и тестах отсутствуют. Фактический кабинет при вводе в эксплуатацию
 проверяется отдельно.
+
+### Read-only comparison of current campaign settings
+
+In the private admin conversation, choose `Growth Autopilot` → `Сверить объявление и таргетинг` → a permitted campaign. The same action is reachable from the actual-cost report for a campaign. The bot reads the supported accepted, single-ad/single-group configuration twice and displays the current placement (Search or RSYA), region, phrase, bids, weekly strategy limit, autotargeting categories and brands, text, registered landing page and image/video presence. It compares all material and targeting fields to one local approved and verified moderation receipt, where present. A budget difference is a reason to check the history, not proof of an unauthorized action. Provider status is not evidence that an impression was served.
+
+The report is private, requires fresh Growth report permissions, rechecks the cabinet, receipt and tariff revision, and does not create links, call a provider write method, pause/resume, moderate, or authorize spending. Additional audience segments, unsupported/ambiguous material, foreign scope or changes during read fail closed. Pending/draft and manually managed campaigns must not be presented as approved by the bot; a supported accepted campaign without a complete local receipt can be observed but not certified as matching. No user/health event, identifier, or conversion postback is sent to the provider.
+
+PostgreSQL CI now exercises the actual two-person Growth request/confirmation/moderation receipt at high (64-bit) staff IDs, then reads it from the real database and observes a simulated provider configuration drift. The new bounded `postgres_growth_identity_width_v1` migration preserves old rows and promotes only Growth actor/request references. The shared PostgreSQL adapter preserves explicit aliases of `SELECT changes()` so approval compare-and-set checks use the actual affected-row count in both SQLite and PostgreSQL. All provider responses in this smoke are synthetic; no paid or live calls.

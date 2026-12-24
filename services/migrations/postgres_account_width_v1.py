@@ -25,9 +25,19 @@ def apply(conn: sqlite3.Connection) -> None:
     if not is_postgres_enabled() or migration_applied(conn, NAME):
         return
 
+    widen_postgres_reference_columns(conn, ACCOUNT_REFERENCES)
+    mark_migration(conn, NAME)
+
+
+def widen_postgres_reference_columns(conn: sqlite3.Connection, references: dict[str, tuple[str, ...]]) -> None:
+    """Widen explicit repository-owned identifiers with a bounded schema lock.
+
+    Call only from PostgreSQL migrations with a static table/column mapping.
+    Any unexpected column type aborts the startup transaction and marker.
+    """
     previous_lock_timeout = conn.execute("SELECT current_setting('lock_timeout') AS value").fetchone()["value"]
     conn.execute("SELECT set_config('lock_timeout', '5s', true)")
-    for table, columns in ACCOUNT_REFERENCES.items():
+    for table, columns in references.items():
         rows = conn.execute(
             """SELECT column_name, data_type FROM information_schema.columns
             WHERE table_schema=current_schema() AND table_name=?""".strip(),
@@ -38,10 +48,9 @@ def apply(conn: sqlite3.Connection) -> None:
         for column in columns:
             kind = types.get(column)
             if kind not in {"smallint", "integer", "bigint"}:
-                raise RuntimeError(f"Account reference has unexpected schema: {table}.{column}")
+                raise RuntimeError(f"Identity reference has unexpected schema: {table}.{column}")
             if kind != "bigint":
                 clauses.append(f'ALTER COLUMN "{column}" TYPE BIGINT')
         if clauses:
             conn.execute(f'ALTER TABLE "{table}" ' + ", ".join(clauses))
     conn.execute("SELECT set_config('lock_timeout', ?, true)", (previous_lock_timeout,))
-    mark_migration(conn, NAME)

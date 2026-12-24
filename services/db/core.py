@@ -53,14 +53,18 @@ class PgRow(dict):
         return super().__getitem__(key)
 
 
-def _is_select_changes_sql(sql: str) -> bool:
-    """SQLite compatibility: SELECT changes() [AS c].
+def _changes_sql_alias(sql: str) -> str | None:
+    """SQLite-compatible row-count query; preserve its requested column name.
 
-    Some legacy service code uses SQLite's changes() function after INSERT OR
-    IGNORE / UPDATE to detect whether exactly one row was changed. Postgres has
-    no such SQL function; the canonical DB compatibility layer owns this bridge.
+    Historic unaliased callers receive `c`. An explicit alias (e.g. `n` for
+    Growth approval CAS) must not be silently renamed on PostgreSQL.
     """
-    return bool(re.match(r"(?is)^\s*SELECT\s+changes\s*\(\s*\)\s*(?:AS\s+\w+)?\s*$", sql or ""))
+    match = re.fullmatch(r"\s*SELECT\s+changes\s*\(\s*\)\s*(?:AS\s+(\w+))?\s*", sql or "", flags=re.IGNORECASE)
+    return (match.group(1) or "c") if match else None
+
+
+def _is_select_changes_sql(sql: str) -> bool:
+    return _changes_sql_alias(sql) is not None
 
 
 def _is_dml_sql(sql: str) -> bool:
@@ -77,8 +81,9 @@ class PostgresCompatCursor:
 
     def execute(self, sql: str, params: Sequence[Any] = ()):
         validate_sqlite_compat_statement(sql)
-        if _is_select_changes_sql(sql):
-            self._synthetic_rows = [PgRow({"c": int(getattr(self._conn, "last_rowcount", 0) or 0)})]
+        alias = _changes_sql_alias(sql)
+        if alias is not None:
+            self._synthetic_rows = [PgRow({alias: int(getattr(self._conn, "last_rowcount", 0) or 0)})]
             self.rowcount = 1
             return self
 

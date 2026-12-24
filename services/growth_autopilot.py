@@ -592,6 +592,96 @@ def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any
     ]
 
 
+def build_provider_configuration_review(*, staff_id: int, campaign_id: int) -> str:
+    """Owner can inspect the live supported configuration and local moderation drift.
+
+    Compare two provider reads and the same approved/verified local evidence;
+    observation neither grants approval nor changes campaign state or money.
+    """
+    import json
+    from services.growth_apply_gateway import reviewed_moderation_rows, _check_moderation_prices
+    from services.growth_apply_gateway_core import normalize_direct_targeting
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, YandexCampaigns, targeting_summary
+    from services.growth_autopilot_core import money_rub_from_minor
+    from services.practice_package_prices import price_snapshot
+
+    owner = _require_provider_report(staff_id)
+    cabinet = YandexCampaigns.from_env()
+    cabinet.require_target(campaign_id)
+    baseline = reviewed_moderation_rows(cabinet.account, campaign_id)
+    price_revision = price_snapshot()
+    observed = cabinet.observed_configuration(campaign_id)
+    _check_report_scope(staff_id, owner, cabinet)
+    if cabinet.observed_configuration(campaign_id) != observed:
+        raise CampaignUnconfirmed("Настройки изменились во время чтения. Откройте сверку заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    if reviewed_moderation_rows(cabinet.account, campaign_id) != baseline:
+        raise CampaignUnconfirmed("История модерации изменилась во время чтения. Откройте сверку заново.")
+
+    def plain(value: Any) -> str:
+        return str(value).translate(str.maketrans("<>&", "‹›＆"))
+
+    state = {"ON": "активна", "OFF": "выключена", "SUSPENDED": "остановлена"}
+    network = observed.get("placement") == "network"
+    lines = [f"🔎 Директ · текущая конфигурация #{campaign_id}",
+             f"Кампания: {state[observed['campaign_state']]}; объявление: {state[observed['ad_state']]}.",
+             "Объявление принято модерацией; статус не доказывает фактические показы.",
+             f"Размещение: {'РСЯ (без Поиска и Карт)' if network else 'Поиск (без РСЯ)'}.",
+             f"Недельный лимит стратегии: {money_rub_from_minor(observed['weekly_budget_minor'])} без НДС.",
+             f"{'Максимум за клик' if network else 'Ставка ручной фразы'}: {money_rub_from_minor(observed['bid_minor'])}.",
+             f"Регион: ID {observed['region_id']}; фраза: {plain(observed['keyword'])}.",
+             targeting_summary(observed), "", f"Заголовок: {plain(observed['ad_title'])}",
+             f"Текст: {plain(observed['ad_text'])}", f"Посадочная: {plain(observed['landing_url'])}",
+             "Изображение: " + ("прикреплено" if observed['image_hash'] != 'none' else "нет"),
+             "Видео: " + ("нет" if 'video_creative_id' not in observed else
+                          "принято" if observed.get('video_status') == 'ACCEPTED' else "прикреплено, приём не подтверждён"), ""]
+    # Exact presence of each field is part of the approval evidence. A current
+    # extra video/placement must not disappear merely because it was absent in
+    # the previous request. Weekly budget may legitimately change afterwards.
+    fields = {"ad_id": "объявление", "group_id": "группа", "keyword_id": "условие показа", "region_id": "регион",
+              "keyword": "ключевая фраза", "bid_minor": "ставка", "placement": "размещение",
+              "bid_ceiling_minor": "максимум за клик", "targeting": "автотаргетинг/сегменты",
+              "ad_title": "заголовок", "ad_text": "текст", "landing_url": "посадочная",
+              "image_hash": "изображение", "video_creative_id": "видео", "weekly_budget_minor": "недельный лимит"}
+    approved = None
+    if baseline is not None and len(baseline) == 1:
+        try:
+            saved, receipt = (json.loads(baseline[0][key]) for key in ("payload_json", "evidence_json"))
+            if (isinstance(saved, dict) and isinstance(receipt, dict) and saved.get("moderation_review") == "bound_v1"
+                    and saved.get("intent") == "direct_campaign_weekly_v2" and saved.get("account") == cabinet.account
+                    and type(saved.get("ad_id")) is int and saved['ad_id'] > 0
+                    and type(receipt.get("ad_id")) is int and receipt['ad_id'] == saved['ad_id']
+                    and type(receipt.get("campaign_id")) is int and receipt['campaign_id'] == campaign_id
+                    and receipt.get("moderation") in ("MODERATION", "ACCEPTED", "REJECTED")
+                    and normalize_direct_targeting(saved.get("targeting")) == saved.get("targeting")
+                    and all(key in saved for key in fields if key not in ("placement", "bid_ceiling_minor", "video_creative_id"))):
+                approved = saved
+        except (ValueError, KeyError, TypeError):
+            pass
+    if approved is None:
+        lines.append("Локальная сверка: нет единственной полной подтверждённой заявки на модерацию. Совпадение не доказано.")
+    else:
+        different = [label for key, label in fields.items()
+                     if type(approved.get(key)) is not type(observed.get(key)) or approved.get(key) != observed.get(key)]
+        if different:
+            lines.append("Отличается от сохранённой заявки: " + ", ".join(different) + ". Проверьте согласованные изменения в кабинете.")
+        else:
+            lines.append("Материалы и условия совпали с сохранённой заявкой на модерацию (на момент чтения).")
+        if approved['ad_id'] == observed['ad_id']:
+            try:
+                _check_moderation_prices(cabinet.account, campaign_id, observed['ad_id'], observed)
+            except CampaignBlocked as exc:
+                lines.append("Проверка локальных материалов: " + str(exc))
+    _check_report_scope(staff_id, owner, cabinet)
+    if reviewed_moderation_rows(cabinet.account, campaign_id) != baseline:
+        raise CampaignUnconfirmed("История модерации изменилась во время чтения. Откройте сверку заново.")
+    if price_snapshot() != price_revision:
+        raise CampaignUnconfirmed("Тарифы изменились во время сверки. Откройте её заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    lines.append("Только чтение. Не является разрешением на запуск, оценкой аудитории или гарантией расходов. Ничего не изменено.")
+    return "\n".join(lines)
+
+
 def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
     """A fresh provider result, separate from Growth's manually entered ad-spend figures."""
     from zoneinfo import ZoneInfo

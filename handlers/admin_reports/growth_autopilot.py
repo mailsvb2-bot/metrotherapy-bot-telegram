@@ -190,6 +190,7 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="📊 Фактические расходы · Директ",
                                       callback_data="admin:growth:autopilot:direct:7")])
     rows.append([_direct_report_button("📊 Расход с начала месяца", "month")])
+    rows.append([_direct_report_button("🔎 Сверить объявление и таргетинг", "list:config:0")])
     rows.append([InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")])
     rows.append([InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")])
     rows.append(_home_row())
@@ -527,7 +528,7 @@ async def _show_direct_choices(
         choices, has_next = await asyncio.to_thread(list_provider_report_campaigns, staff_id=ctx.uid, offset=offset)
         rows = [[_direct_report_button(f"{name or 'Без названия'} · #{campaign_id}", f"{days}:{campaign_id}")]
                 for campaign_id, name in choices]
-        text = f"Выберите кампанию Директа · {days} дн." if choices else "На этой странице нет доступных кампаний."
+        text = ("Выберите кампанию для сверки настроек" if days == "config" else f"Выберите кампанию Директа · {days} дн.") if choices else "На этой странице нет доступных кампаний."
         pages = []
         if offset:
             pages.append(_direct_report_button("← Назад", f"list:{days}:{offset - 8}"))
@@ -565,6 +566,32 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
+    if parts[0] == "config" or (parts[:2] == ["list", "config"]):
+        from services.growth_autopilot import build_provider_configuration_review
+
+        if getattr(getattr(cb, "from_user", None), "id", None) != ctx.uid:
+            await safe_answer_callback(cb, "Нет доступа к рекламным отчётам.", show_alert=True)
+            return True
+        if len(parts) == 3 and parts[:2] == ["list", "config"] and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 4:
+            await _show_direct_choices(cb, ctx, "config", int(parts[2]))
+            return True
+        rows = [[_direct_report_button("Выбрать кампанию", "list:config:0")],
+                [InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)]]
+        try:
+            if len(parts) != 2 or parts[0] != "config":
+                raise CampaignBlocked("Выберите кампанию для сверки настроек.")
+            cid = bounded_int(parts[1])
+            text = await asyncio.to_thread(build_provider_configuration_review, staff_id=ctx.uid, campaign_id=cid)
+            rows.insert(0, [_direct_report_button("Обновить сверку", f"config:{cid}")])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+            text += "\nСверка не подтверждена. Никаких изменений."
+        except (OSError, sqlite3.Error):
+            text = "Не удалось подтвердить рекламные настройки. Никаких изменений."
+        except RuntimeError:
+            text = "Сверка рекламных настроек временно недоступна. Никаких изменений."
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
     if parts[0] == "compare" and len(parts) in (2, 3) and parts[1] in {"7", "30"}:
         from services.growth_autopilot import build_provider_campaign_review
         days = parts[1]
@@ -602,6 +629,7 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     rows = [[_direct_report_button(f"{n} дн.", f"{n}:{campaign_id}" if campaign_id else str(n)) for n in (1, 7, 30)]]
     if can_compare:
         rows.append([_direct_report_button("Сравнить с предыдущим периодом", f"compare:{days}:{campaign_id}" if campaign_id else f"compare:{days}")])
+    rows.append([_direct_report_button("Сверить объявление и таргетинг", f"config:{campaign_id}" if campaign_id else "list:config:0")])
     if campaign_id:
         rows.append([_direct_report_button("Выбрать другую кампанию", f"list:{days}:0")])
     rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])

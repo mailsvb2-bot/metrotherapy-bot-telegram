@@ -4294,3 +4294,186 @@ def test_selected_precise_search_profile_is_applied_and_read_back_before_moderat
         candidate = gateway.preview_moderation_candidate(actor=1, campaign_id=765)
         assert candidate["snapshot"]["targeting"]["autotargeting"]["search_bid_minor"] == 2500
     assert state["State"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["matched", "drift", "unreviewed", "new_audience", "foreign_ad", "changed_during_read",
+                                 "revoked_during_read", "account_changed", "group", "foreign_actor", "outside_scope",
+                                 "pending_moderation", "missing_strategy", "network_observation", "video_changed", "corrupt_receipt", "receipt_changed_during_read"])
+async def test_private_current_configuration_review_reads_actual_provider_and_canonical_approval(test_provider, monkeypatch, case):
+    from copy import deepcopy
+    from handlers import admin_inline
+    from services.growth_autopilot import build_provider_configuration_review
+
+    campaign, calls = test_provider
+    monkeypatch.setenv("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", "true")
+    monkeypatch.setenv("GROWTH_YANDEX_LANDING_URL", "https://metrotherapy.ru/listen")
+    campaign.update(State="OFF", Status="DRAFT", Name="Метротерапия · декабрь")
+    copy = {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+            "Href": "https://metrotherapy.ru/listen", "AdImages": None, "VideoExtensions": None}
+    ad = {"Id": 27, "CampaignId": 765, "AdGroupId": 25, "Status": "DRAFT",
+          "Type": "RESPONSIVE_AD", "State": "OFF", "ResponsiveAd": copy}
+    group = {"Id": 25, "CampaignId": 765, "Type": "UNIFIED_AD_GROUP", "RegionIds": [47],
+             "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    phrase = {"Id": 56, "AdGroupId": 25, "CampaignId": 765, "Status": "DRAFT",
+              "Keyword": "аудио для отдыха", "Bid": 25_000_000}
+    categories = direct.precise_search_settings()
+    audience = []
+    old_http = direct.requests.post
+    audit = False
+    reads = 0
+
+    def provider(url, *, json, **kwargs):
+        nonlocal reads
+        if url.endswith("/reports"):
+            assert not audit
+            return old_http(url, json=json, **kwargs)
+        method = json["method"]
+        if audit:
+            assert method == "get", "observation must never mutate the provider"
+        if url.endswith("/campaigns"):
+            return old_http(url, json=json, **kwargs)
+        calls.append((url.rsplit("/", 1)[-1], method))
+        if url.endswith("/adgroups"):
+            assert method == "get"
+            result = {"AdGroups": [deepcopy(group)]}
+        elif url.endswith("/keywords"):
+            assert method == "get"
+            rows = _search_keyword_rows(phrase)
+            rows[1]["AutotargetingSettings"] = deepcopy(categories)
+            result = {"Keywords": rows}
+        elif url.endswith("/audiencetargets"):
+            assert method == "get"
+            result = {"AudienceTargets": deepcopy(audience)}
+        elif method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            result = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert url.endswith("/ads") and method == "get"
+            if audit:
+                reads += 1
+                if case == "changed_during_read" and reads == 2:
+                    copy["Texts"] = [{"Text": "Другой текст во время чтения"}]
+                if case == "revoked_during_read":
+                    monkeypatch.setattr("services.admin.is_superadmin", lambda _: False)
+                if case == "account_changed":
+                    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "other-account")
+                if case == "receipt_changed_during_read":
+                    with gateway.db() as conn:
+                        conn.execute("UPDATE growth_apply_executions SET evidence_json='{}' WHERE request_id=?", (row["id"],))
+            result = {"Ads": [deepcopy(ad)]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    if case not in {"unreviewed", "network_observation"}:
+        row = _approve(gateway.create_campaign_change(action="campaign_launch", campaign_id=765, actor=1,
+                   ad_id=27, weekly_budget_minor=50000, previous_weekly_minor=50000))
+        assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "verified"
+        assert calls.count(("ads", "moderate")) == 1
+    audit = True
+    campaign.update(State="ON", Status="ACCEPTED")
+    ad.update(State="ON", Status="ACCEPTED")
+    phrase["Status"] = "ACCEPTED"
+    if case == "drift":
+        categories["Categories"]["Broader"] = "YES"
+        copy["Texts"] = [{"Text": "Вечер дома"}]
+        group["RegionIds"] = [48]
+        campaign["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 600_000_000
+    elif case == "new_audience":
+        audience.append({"Id": 8, "AdGroupId": 25, "CampaignId": 765, "RetargetingListId": 19, "State": "ON"})
+    elif case == "foreign_ad":
+        ad["CampaignId"] = 999
+    elif case == "pending_moderation":
+        campaign["Status"] = ad["Status"] = "MODERATION"
+    elif case == "missing_strategy":
+        campaign["UnifiedCampaign"]["PackageBiddingStrategy"] = {"Id": 42}
+    elif case == "network_observation":
+        campaign["UnifiedCampaign"].update(direct.YandexCampaigns._bidding_strategy(50000, placement="network", bid_ceiling_minor=2500))
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 543, "Status": "ACCEPTED"}]}
+    elif case == "video_changed":
+        copy["VideoExtensions"] = {"Items": [{"CreativeId": 543, "Status": "NEW"}]}
+    if case == "corrupt_receipt":
+        import json
+        with gateway.db() as conn:
+            saved = json.loads(row["payload_json"])
+            saved["account"] = "foreign-account"
+            conn.execute("UPDATE growth_apply_requests SET payload_json=? WHERE id=?", (json.dumps(saved), row["id"]))
+    before = gateway.apply_gateway_snapshot()
+    calls.clear()
+    edit, report, answer = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", report)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    ctx = AdminCtx(uid=3, roles=set(), staff_kb=None, is_superadmin=True, allowed_perms=None)
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    button = next(b for row in growth_autopilot._kb("week").inline_keyboard for b in row if "list:config" in b.callback_data)
+    cb = SimpleNamespace(data=button.callback_data, from_user=SimpleNamespace(id=3),
+                         message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    if case == "group":
+        cb.message.chat.type = "group"
+    elif case == "foreign_actor":
+        cb.from_user.id = 4
+    elif case == "outside_scope":
+        cb.data = "admin:growth:autopilot:direct:config:999"
+    await growth_autopilot.run(cb, None, ctx, None)
+    if case in {"group", "foreign_actor"}:
+        assert not calls and answer.await_count == 1 and not report.await_count
+        return
+    if case != "outside_scope":
+        buttons = edit.await_args.kwargs["reply_markup"].inline_keyboard
+        assert all(len(b.callback_data.encode()) <= 64 for row in buttons for b in row)
+        cb.data = next(b.callback_data for row in buttons for b in row if "#765" in b.text)
+        await growth_autopilot.run(cb, None, ctx, None)
+    rendered = report.await_args.args[1]
+    if case in {"matched", "drift", "unreviewed", "network_observation", "video_changed", "corrupt_receipt"}:
+        assert "текущая конфигурация #765" in rendered and "Ничего не изменено" in rendered
+        assert "аудио для отдыха" in rendered and "Дополнительные сегменты: не обнаружены" in rendered
+        assert "unused-fixture" not in rendered and "test-agency" not in rendered
+        assert reads == 2
+        if case == "matched":
+            assert "совпали с сохранённой заявкой" in rendered
+        elif case == "drift":
+            assert "регион, автотаргетинг/сегменты, текст, недельный лимит" in rendered
+            assert "широкие" in rendered and "Вечер дома" in rendered
+        elif case == "video_changed":
+            assert "Отличается от сохранённой заявки: видео" in rendered
+            assert "приём не подтверждён" in rendered
+        else:
+            assert "Совпадение не доказано" in rendered
+            if case == "network_observation":
+                assert "РСЯ (без Поиска и Карт)" in rendered and "Видео: принято" in rendered
+    else:
+        assert "Сверка не подтверждена" in rendered and "Заголовок:" not in rendered
+        if case == "outside_scope":
+            assert not calls
+    assert all(call == "get" or call[1] == "get" for call in calls)
+    if case != "receipt_changed_during_read":
+        assert gateway.apply_gateway_snapshot() == before
+    if case == "matched":
+        # The same adapter still refuses direct writes to the running campaign.
+        with pytest.raises(direct.CampaignBlocked):
+            direct.YandexCampaigns.from_env().moderation_snapshot(765, 27, 50000)
+        assert "совпали" in build_provider_configuration_review(staff_id=3, campaign_id=765)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["io", "sqlite", "runtime", "malformed"])
+async def test_current_configuration_review_ui_hides_internal_read_errors(monkeypatch, kind):
+    import sqlite3
+    from services import growth_autopilot as service
+
+    errors = {"io": OSError("private diagnostics"), "sqlite": sqlite3.Error("private diagnostics"),
+              "runtime": RuntimeError("private diagnostics")}
+
+    def fail(**_):
+        raise errors[kind]
+
+    monkeypatch.setattr(service, "build_provider_configuration_review", fail)
+    editor = AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", editor)
+    data = "admin:growth:autopilot:direct:config:765" if kind != "malformed" else "admin:growth:autopilot:direct:list:config:-1"
+    cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=3), message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    assert await growth_autopilot.run(cb, None, SimpleNamespace(uid=3), None)
+    text = editor.await_args.args[1]
+    assert "Никаких изменений" in text and "private diagnostics" not in text and "Заголовок:" not in text
