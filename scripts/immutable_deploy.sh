@@ -57,6 +57,22 @@ RELEASE_RETENTION="${RELEASE_RETENTION:-1}"
 SWITCHED=0
 NEW_SHA=""
 OLD_RUNTIME_SHA=""
+MANUAL_RECEIPT=""
+MANUAL_OPERATOR_PID=""
+MANUAL_MAIN_TIP=""
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -eq 4 ] && [ "$1" = "--manual-release-receipt" ] &&
+      [[ "$2" =~ ^[0-9a-f]{32}$ ]] && [[ "$3" =~ ^[1-9][0-9]*$ ]] &&
+      [[ "$4" =~ ^[0-9a-f]{40}$ ]] && [ "$(id -u)" -eq 0 ] &&
+      [ -t 0 ] && [ -z "$TRIGGER_SHA" ]; then
+    MANUAL_RECEIPT="$2"
+    MANUAL_OPERATOR_PID="$3"
+    MANUAL_MAIN_TIP="$4"
+  else
+    echo "IMMUTABLE_DEPLOY_FAILED invalid manual receipt invocation" >&2
+    exit 25
+  fi
+fi
 
 is_valid_sha() {
   case "${1:-}" in
@@ -444,6 +460,19 @@ NEW_SHA="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
   --sha "$SOURCE_TIP" --resolve-source-dir "$SOURCE_DIR")"
 echo "=== immutable deploy source old=$OLD_SOURCE_SHA tip=$SOURCE_TIP new=$NEW_SHA ==="
 
+verify_manual_release_receipt() {
+  [ "$SOURCE_TIP" = "$MANUAL_MAIN_TIP" ] || {
+    echo "OWNER_APPROVED_MANUAL_RELEASE_BLOCKED reason=main_advanced" >&2
+    return 1
+  }
+  run_bounded 120 "owner-approved manual release evidence for $NEW_SHA" \
+    "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$NEW_SHA" \
+    --expected-main-tip "$SOURCE_TIP" --manual-recheck "$MANUAL_RECEIPT" \
+    --manual-source-dir "$SOURCE_DIR" --manual-operator-pid "$MANUAL_OPERATOR_PID"
+}
+if [ -n "$MANUAL_RECEIPT" ]; then
+  verify_manual_release_receipt
+fi
 migrate_privacy_export_environment
 mkdir -p "$RUNTIME_ROOT" "$RELEASES_DIR" "$DEPLOY_STATE_DIR"
 
@@ -476,10 +505,16 @@ fi
 # Fail closed before building or switching any new production release.
 # The exact GitHub commit must have completed authentic Telegram/VK/MAX
 # browser and physical-device journeys (including audio) on real runners.
-# No GitHub flag, skip, synthetic test or stale evidence can bypass this.
+# No GitHub flag, skip, synthetic test or stale evidence establishes proof.
+# The separate local one-shot owner policy records NOT_PROVEN device evidence
+# and requires exact software gates and the consumed operator receipt.
 if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
-  run_bounded 120 "mandatory live messenger and device evidence for $NEW_SHA" \
-    "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$NEW_SHA"
+  if [ -n "$MANUAL_RECEIPT" ]; then
+    verify_manual_release_receipt
+  else
+    run_bounded 120 "mandatory live messenger and device evidence for $NEW_SHA" \
+      "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$NEW_SHA"
+  fi
 fi
 sync_deploy_webhook_service
 build_release "$NEW_SHA"
@@ -488,6 +523,9 @@ validate_candidate_and_expand_schema "$CANDIDATE_DIR"
 verify_previous_release_on_expanded_schema "$CURRENT_RELEASE_DIR"
 
 if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+  if [ -n "$MANUAL_RECEIPT" ]; then
+    verify_manual_release_receipt
+  fi
   "$SYSTEM_PYTHON" "$RELEASE_MANAGER" switch \
     --release-dir "$CANDIDATE_DIR" \
     --current-link "$CURRENT_LINK" \
@@ -512,11 +550,20 @@ if [ -L "$PREVIOUS_LINK" ]; then
   validate_release "$(release_path_from_link "$PREVIOUS_LINK")"
 fi
 
+RELEASE_ADMISSION=unchanged
+if [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then
+  RELEASE_ADMISSION=physical_device_verified
+  if [ -n "$MANUAL_RECEIPT" ]; then
+    RELEASE_ADMISSION=owner_approved_manual
+  fi
+fi
 "$SYSTEM_PYTHON" "$RELEASE_MANAGER" write-proof \
   --proof-file "$DEPLOYMENT_PROOF_FILE" \
   --current-link "$CURRENT_LINK" \
   --previous-link "$PREVIOUS_LINK" \
   --production-gate "PRODUCTION_GATE_OK" \
+  --release-admission "$RELEASE_ADMISSION" \
+  --manual-approval-id "$MANUAL_RECEIPT" \
   --health-url "$LOCAL_HEALTH_URL" \
   --readiness-url "$LOCAL_READY_URL" >/dev/null
 record_successful_deployed_sha "$NEW_SHA"
@@ -530,4 +577,7 @@ if [ -n "${PYTHONPYCACHEPREFIX:-}" ]; then
 fi
 
 trap - ERR TERM INT HUP
+if [ -n "$MANUAL_RECEIPT" ]; then
+  echo "OWNER_APPROVED_MANUAL_RELEASE_COMPLETED sha=$NEW_SHA approval_id=$MANUAL_RECEIPT physical_device_evidence=NOT_PROVEN"
+fi
 echo "IMMUTABLE_DEPLOY_OK sha=$NEW_SHA release=$CANDIDATE_DIR previous=$OLD_RUNTIME_SHA proof=$DEPLOYMENT_PROOF_FILE"

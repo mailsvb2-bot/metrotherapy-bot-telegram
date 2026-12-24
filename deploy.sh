@@ -19,6 +19,18 @@ LOCK_FILE="${LOCK_FILE:-$SOURCE_DIR/data/deploy/metrotherapy_deploy.lock}"
 FLOCK_BIN="${FLOCK_BIN:-/usr/bin/flock}"
 LOCK_WAIT_SECONDS="${DEPLOY_LOCK_WAIT_SECONDS:-900}"
 DEPLOY_LOCK_HELD="${DEPLOY_LOCK_HELD:-0}"
+MANUAL_RELEASE=0
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = "--manual-release" ] &&
+      [ "$(id -u)" -eq 0 ] && [ -t 0 ] && [ -z "${DEPLOY_TRIGGER_SHA:-}" ] &&
+      [ "$SOURCE_DIR" = "/root/metrotherapy" ] &&
+      [ "$LOCK_FILE" = "$SOURCE_DIR/data/deploy/metrotherapy_deploy.lock" ]; then
+    MANUAL_RELEASE=1
+  else
+    echo "IMMUTABLE_DEPLOY_FAILED invalid manual operator invocation" >&2
+    exit 25
+  fi
+fi
 
 # DEPLOY_BOOTSTRAPPED_SHA is an internal one-exec sentinel, not operator
 # configuration. Accept it only when it is bound to this exact process. `exec`
@@ -207,7 +219,23 @@ if [ -n "$BOOTSTRAPPED_SHA" ] && [ "$BOOTSTRAPPED_SHA" != "$AFTER_SHA" ]; then
 fi
 
 echo "=== deploy pre-immutable stage=candidate_admission ==="
-require_candidate_admission_before_recovery
+MANUAL_RECEIPT=""
+if [ "$MANUAL_RELEASE" -eq 1 ]; then
+  MANUAL_RECEIPT="$(
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+    candidate="$("$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" --sha "$AFTER_SHA" --resolve-source-dir "$SOURCE_DIR")"
+    [ "$candidate" != "$(basename "$(readlink -f "$CURRENT_LINK")")" ] || exit 25
+    /usr/bin/timeout --signal=TERM --kill-after=30s 120 "$SYSTEM_PYTHON" "$SOURCE_DIR/scripts/e2e_release_gate.py" \
+      --sha "$candidate" --expected-main-tip "$AFTER_SHA" --manual-consume \
+      --manual-source-dir "$SOURCE_DIR" --manual-operator-pid "$$"
+  )"
+  [[ "$MANUAL_RECEIPT" =~ ^[0-9a-f]{32}$ ]] || exit 25
+else
+  require_candidate_admission_before_recovery
+fi
 
 # Repair mandatory non-secret payment flags before candidate validation. The
 # migrator is atomic, keeps an on-host backup, preserves unrelated env content,
@@ -222,7 +250,14 @@ bash "$RECOVERY_SCRIPT" repair "$SOURCE_DIR"
 echo "=== deploy pre-immutable stage=candidate_prepare ==="
 bash "$CANDIDATE_PREPARER" "$SOURCE_DIR"
 echo "=== deploy pre-immutable stage=immutable_deploy ==="
-if bash "$SOURCE_DIR/scripts/immutable_deploy.sh" "$@"; then
+run_immutable_deploy() {
+  if [ "$MANUAL_RELEASE" -eq 1 ]; then
+    bash "$SOURCE_DIR/scripts/immutable_deploy.sh" --manual-release-receipt "$MANUAL_RECEIPT" "$$" "$AFTER_SHA"
+  else
+    bash "$SOURCE_DIR/scripts/immutable_deploy.sh" "$@"
+  fi
+}
+if run_immutable_deploy "$@"; then
   bash "$RECOVERY_SCRIPT" cleanup "$SOURCE_DIR"
 else
   code="$?"

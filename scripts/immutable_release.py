@@ -289,10 +289,32 @@ def write_deployment_proof(
     production_gate: str,
     health_url: str,
     readiness_url: str,
+    release_admission: str = "not_rechecked",
+    manual_approval_id: str = "",
 ) -> dict[str, Any]:
     current = resolve_link(current_link, required=True)
     previous = resolve_link(previous_link)
     assert current is not None
+    destination = Path(proof_file)
+    if release_admission == "unchanged":
+        # A normal restart of an already-installed manual release cannot
+        # manufacture physical proof. Preserve its prior explicit admission.
+        release_admission = "not_rechecked"
+        try:
+            prior = json.loads(destination.read_text(encoding="utf-8"))
+            if prior.get("deployed_sha") == current.sha:
+                release_admission = prior.get("release_admission", "not_rechecked")
+                manual_approval_id = prior.get("manual_approval_id", "")
+        except (OSError, ValueError, AttributeError):
+            release_admission = "not_rechecked"
+            manual_approval_id = ""
+    if release_admission not in {"not_rechecked", "physical_device_verified", "owner_approved_manual"}:
+        raise ValueError("invalid release admission")
+    if release_admission == "owner_approved_manual":
+        if not isinstance(manual_approval_id, str) or not re.fullmatch(r"[0-9a-f]{32}", manual_approval_id):
+            raise ValueError("manual release approval id required")
+    elif manual_approval_id:
+        raise ValueError("manual approval id incompatible with release admission")
     payload: dict[str, Any] = {
         "proof_version": 2,
         "proved_at_utc": _utc_now_iso(),
@@ -312,10 +334,12 @@ def write_deployment_proof(
         "previous_audio_asset_sha256": previous.audio_asset_sha256 if previous is not None else "",
         "previous_audio_asset_file_count": previous.audio_asset_file_count if previous is not None else 0,
         "production_gate": str(production_gate),
+        "release_admission": release_admission,
+        "manual_approval_id": manual_approval_id,
+        "physical_device_evidence": "VERIFIED" if release_admission == "physical_device_verified" else "NOT_PROVEN",
         "health_url": str(health_url),
         "readiness_url": str(readiness_url),
     }
-    destination = Path(proof_file)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     temp = Path(temp_name)
@@ -368,6 +392,8 @@ def main() -> int:
     proof.add_argument("--production-gate", default="PRODUCTION_GATE_OK")
     proof.add_argument("--health-url", required=True)
     proof.add_argument("--readiness-url", required=True)
+    proof.add_argument("--release-admission", choices=("not_rechecked", "unchanged", "physical_device_verified", "owner_approved_manual"), default="not_rechecked")
+    proof.add_argument("--manual-approval-id", default="")
 
     args = parser.parse_args()
     if args.command == "tree-digest":
@@ -400,6 +426,8 @@ def main() -> int:
                 production_gate=args.production_gate,
                 health_url=args.health_url,
                 readiness_url=args.readiness_url,
+                release_admission=args.release_admission,
+                manual_approval_id=args.manual_approval_id,
             )
         )
     return 0
