@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from functools import partial
+from secrets import token_hex
 from typing import Any
 
 from aiogram.types import LabeledPrice, Message
@@ -45,6 +48,7 @@ class StarsOrder:
     package_id: str
     amount_xtr: int
     gift_token: str = ""
+    invoice_reference: str = ""
 
     @property
     def is_gift(self) -> bool:
@@ -67,7 +71,13 @@ def _utc_iso() -> str:
     return utc_now().replace(microsecond=0).isoformat()
 
 
-def build_stars_payload(*, buyer_user_id: int, package_id: str, gift_token: str = "") -> str:
+def stars_invoice_measurement_enabled() -> bool:
+    # v2 is readable with the feature disabled; do not emit v2 until the
+    # deployed rollback floor can also settle its outstanding invoices.
+    return os.getenv("TELEGRAM_STARS_UNIQUE_INVOICES_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def build_stars_payload(*, buyer_user_id: int, package_id: str, gift_token: str = "", unique_invoice: bool = False) -> str:
     buyer_id = int(buyer_user_id)
     if buyer_id <= 0:
         raise ValueError("stars_buyer_user_id_required")
@@ -80,9 +90,11 @@ def build_stars_payload(*, buyer_user_id: int, package_id: str, gift_token: str 
     if token and not is_gift_token(token):
         raise ValueError("stars_gift_token_invalid")
     kind = "g" if token else "p"
-    parts = [_PAYLOAD_PREFIX, kind, str(buyer_id), package.package_id, str(amount_xtr)]
+    parts = ["xtr:v2" if unique_invoice else _PAYLOAD_PREFIX, kind, str(buyer_id), package.package_id, str(amount_xtr)]
     if token:
         parts.append(token)
+    if unique_invoice:
+        parts.append(token_hex(12))
     payload = ":".join(parts)
     if len(payload.encode("utf-8")) > 128:
         raise ValueError("stars_invoice_payload_too_long")
@@ -92,7 +104,15 @@ def build_stars_payload(*, buyer_user_id: int, package_id: str, gift_token: str 
 def parse_stars_payload(payload: str | None) -> StarsOrder:
     raw = str(payload or "").strip()
     parts = raw.split(":")
-    if len(parts) not in {6, 7} or parts[0:2] != ["xtr", "v1"]:
+    if len(parts) < 2 or parts[0:2] not in (["xtr", "v1"], ["xtr", "v2"]):
+        raise ValueError("stars_invoice_payload_invalid")
+    invoice_reference = ""
+    if parts[1] == "v2":
+        if len(parts) not in {7, 8} or not re.fullmatch(r"[a-f0-9]{24}", parts[-1]):
+            raise ValueError("stars_invoice_payload_invalid")
+        invoice_reference = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        parts.pop()
+    if len(parts) not in {6, 7}:
         raise ValueError("stars_invoice_payload_invalid")
     kind = parts[2]
     if kind not in {"p", "g"}:
@@ -121,6 +141,7 @@ def parse_stars_payload(payload: str | None) -> StarsOrder:
         package_id=package.package_id,
         amount_xtr=amount_xtr,
         gift_token=token,
+        invoice_reference=invoice_reference,
     )
 
 
@@ -231,8 +252,10 @@ async def send_stars_invoice(
         buyer_user_id=int(user.id),
         package_id=package.package_id,
         gift_token=gift_token,
+        unique_invoice=stars_invoice_measurement_enabled(),
     )
     order = parse_stars_payload(payload)
+    reserve_invoice_measurement(order)
     description = package.description
     if as_gift:
         description = f"Подарок: {package.description} Получатель активирует пакет по универсальной ссылке."
@@ -257,6 +280,13 @@ async def send_stars_invoice(
         },
     )
     return gift_token
+
+
+def reserve_invoice_measurement(order: StarsOrder) -> None:
+    """Optional first-party evidence is frozen before the payable invoice leaves the bot."""
+    if order.invoice_reference:
+        from services.growth_conversion_hub import reserve_stars_invoice_measurement
+        reserve_stars_invoice_measurement(user_id=order.buyer_user_id, invoice_reference=order.invoice_reference)
 
 
 def _payment_row(charge_id: str) -> dict[str, Any]:
@@ -512,6 +542,7 @@ def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
         amount_minor=order.amount_xtr,
         currency=STARS_CURRENCY,
         gift=order.is_gift,
+        stars_invoice_reference=order.invoice_reference,
         payload={
             "package_id": order.package_id,
             "provider_status": "succeeded",

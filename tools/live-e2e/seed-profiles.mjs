@@ -81,6 +81,8 @@ try {
     for (const key of ['audio_playback_mode','audio_clock_mode','chat_title']) {
       if (previous[platform]?.url === url && typeof previous[platform]?.[key] === 'string') targets[platform][key]=previous[platform][key];
     }
+    if(previous[platform]?.url===url&&previous[platform]?.reply_evidence) targets[platform].reply_evidence=previous[platform].reply_evidence;
+    if(!targets[platform].reply_evidence)output.write('['+platform+'] configure verified chat/message evidence selectors before live testing.\n');
     if (playbackKeys.some(key => !targets[platform][key])) {
       output.write('[' + platform + '] настройте локальные селекторы нового аудиосообщения, Play/Pause и elapsed по инструкции.\n');
     }

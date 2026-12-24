@@ -10,6 +10,7 @@ from services import growth_conversion_event_bridge as bridge
 from services import growth_conversion_hub
 from services.growth_conversion_event_bridge_core import map_event_to_conversion
 from services.migrations.growth_conversion_bridge_state_v2 import apply as apply_bridge_state_v2
+from services.migrations.growth_conversion_bridge_event_marker_v3 import apply as apply_event_marker
 from services.migrations.growth_conversion_outbox_v1 import apply as apply_outbox_v1
 from services.migrations.growth_measurement_cohort_v1 import apply as apply_measurement_cohort
 from services.migrations.growth_measurement_ticket_v1 import apply as apply_measurement_ticket
@@ -56,6 +57,7 @@ def _prepare(path: Path) -> None:
         )
         apply_outbox_v1(conn)
         apply_bridge_state_v2(conn)
+        apply_event_marker(conn)
         apply_measurement_ticket(conn)
         apply_measurement_cohort(conn)
 
@@ -175,6 +177,7 @@ def test_bridge_batch_rolls_back_outbox_and_cursor_together(tmp_path, monkeypatc
     with _fake_db(path) as conn:
         outbox_count = conn.execute("SELECT COUNT(*) AS n FROM growth_conversion_outbox").fetchone()["n"]
         state_count = conn.execute("SELECT COUNT(*) AS n FROM growth_conversion_bridge_state").fetchone()["n"]
+        assert conn.execute("SELECT SUM(growth_conversion_processed) FROM events").fetchone()[0] == 0
 
     assert outbox_count == 0
     assert state_count == 0
@@ -282,4 +285,53 @@ def test_bridge_partial_migrations_report_precise_optional_blocker(tmp_path, mon
         apply_outbox_v1(conn)
     assert "growth_conversion_bridge_state_schema_not_migrated" in bridge.run_event_conversion_bridge_safe().error
     with _fake_db(path) as conn:
+        apply_bridge_state_v2(conn)
+    assert "growth_conversion_bridge_event_marker_schema_not_migrated" in bridge.run_event_conversion_bridge_safe().error
+    with _fake_db(path) as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM growth_conversion_outbox").fetchone()["n"] == 0
+
+
+def test_marker_migration_replays_legacy_rows_even_below_cursor(tmp_path, monkeypatch):
+    path = tmp_path / "legacy_marker.db"
+    with _fake_db(path) as conn:
+        conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER,name TEXT,event TEXT,ts TEXT,meta TEXT,created_at TEXT)")
+        apply_outbox_v1(conn)
+        apply_bridge_state_v2(conn)
+        apply_measurement_ticket(conn)
+        apply_measurement_cohort(conn)
+        first = _insert_event(conn, user_id=42, name="sub_menu_open")
+        second = _insert_event(conn, user_id=43, name="demo_ack")
+        ignored = _insert_event(conn, user_id=44, name="audio_listened", meta={"sequence_key":"full","source":"manual_confirmed"})
+        legacy = growth_conversion_hub.enqueue_conversion_dry_run_tx(conn, conversion_type="tariff_open", source_platform="telegram",
+                     source_event="sub_menu_open", external_event_id=f"events:{first}", user_id=42)
+        conn.execute("INSERT INTO growth_conversion_bridge_state(bridge_name,last_event_id) VALUES(?,?)", (bridge.BRIDGE_NAME,1000))
+        apply_event_marker(conn)
+        apply_event_marker(conn)
+        assert [x[0] for x in conn.execute("SELECT growth_conversion_processed FROM events ORDER BY id")] == [0,0,0]
+    monkeypatch.setattr(bridge,"db",lambda: _fake_db(path))
+    result = bridge.run_event_conversion_bridge_once(batch_size=500)
+    assert (result.processed,result.inserted,result.duplicates,result.last_event_id) == (3,1,1,1000)
+    assert bridge.run_event_conversion_bridge_once().processed == 0
+    with _fake_db(path) as conn:
+        assert [x[0] for x in conn.execute("SELECT growth_conversion_processed FROM events ORDER BY id")] == [1,1,1]
+        rows = conn.execute("SELECT id,external_event_id FROM growth_conversion_outbox ORDER BY id").fetchall()
+        assert len(rows) == 2 and tuple(rows[0]) == (legacy.row_id,f"events:{first}")
+        assert rows[1]["external_event_id"] == f"events:{second}" and rows[1]["id"] > legacy.row_id
+        assert not conn.execute("SELECT 1 FROM growth_conversion_outbox WHERE external_event_id=?",(f"events:{ignored}",)).fetchone()
+
+
+def test_forged_duplicate_cannot_confirm_projection(tmp_path, monkeypatch):
+    path = tmp_path / "wrong_account_duplicate.db"
+    _prepare(path)
+    monkeypatch.setattr(bridge,"db",lambda: _fake_db(path))
+    with _fake_db(path) as conn:
+        eid = _insert_event(conn, user_id=42,name="sub_menu_open")
+        wrong = growth_conversion_hub.enqueue_conversion_dry_run_tx(conn,conversion_type="tariff_open",source_platform="telegram",
+                         source_event="sub_menu_open",external_event_id=f"events:{eid}",user_id=43)
+    result = bridge.run_event_conversion_bridge_safe()
+    assert "conversion_projection_identity_conflict" in result.error
+    with _fake_db(path) as conn:
+        assert conn.execute("SELECT growth_conversion_processed FROM events WHERE id=?",(eid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox").fetchone()[0] == 1
+        conn.execute("DELETE FROM growth_conversion_outbox WHERE id=?",(wrong.row_id,))
+    assert bridge.run_event_conversion_bridge_once().inserted == 1

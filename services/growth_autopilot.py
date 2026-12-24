@@ -183,19 +183,29 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
 
 def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                                  tracking_payload: str | None = None,
-                                 attribution: dict[str, str] | None = None) -> dict[str, Any]:
+                                 attribution: dict[str, str] | None = None,
+                                 horizon_hours: int | None = None) -> dict[str, Any]:
     """Exact bounded acquisition receipts from the existing event and conversion owners.
 
     A campaign label is not a link identity.  Only the registered short
     payload stored in the consent receipt may identify an individual link.
     """
-    from services.growth_conversion_event_bridge_core import parse_event_meta
+    from services.growth_conversion_event_bridge_core import parse_event_meta, supported_event_names
+
+    if horizon_hours is not None and horizon_hours not in (24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
 
     # Match the complete JSON string value before the bounded scan, not a
     # substring of another ad id. The canonical reducer verifies the actual
     # payload, source, campaign and creative. JSON formatting is immaterial.
     quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
-    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
+    names = supported_event_names()
+    params = ("growth-measurement:%", start or "", end or "", end or "",
+              tracking_payload or "", quoted_payload, '%"measurement_declined"%', *names)
+    # Read the durable per-event projection proof with the receipt/outbox
+    # in the same statement. A high-water cursor cannot prove processing:
+    # PostgreSQL may make an earlier event ID visible after a later ID.
+    placeholders = ",".join("?" for _ in names)
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
@@ -205,14 +215,60 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
-           EXISTS(SELECT 1 FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+           (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid
+           (SELECT s.meta FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_meta,
+           (SELECT s.created_at FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_at,
+           (SELECT s.source FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_source,
+           EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id
+                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                    AND ((d.name='funnel_start_command' AND d.source=s.source) OR d.name='growth_measurement_withdrawn')
+                    AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
+           EXISTS(SELECT 1 FROM events s JOIN events t ON t.user_id=s.user_id
+                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                    AND s.source IN ('telegram','vk','max') AND s.user_id>0
+                    AND t.id>s.id AND t.growth_conversion_processed=0
+                    AND COALESCE(NULLIF(t.name,''),t.event,'') IN (""" + placeholders + """)
+                    AND (t.source=s.source OR (s.source='telegram' AND COALESCE(t.source,'')=''))
+                    AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.user_id=s.user_id
+                          AND newer.id>s.id AND newer.id<=t.id
+                          AND COALESCE(NULLIF(newer.name,''),newer.event,'') IN ('funnel_start_command','growth_measurement_withdrawn'))
+                  ) AS bridge_pending,
+           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
+                    AND t.user_id=o.user_id AND t.id>s.id
+                    AND COALESCE(NULLIF(t.name,''),t.event,'')=o.source_event
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack'
+                  AND ((o.source_event='audio_listened' AND t.source=o.source_platform)
+                       OR (o.source_event='demo_ack' AND o.source_platform='telegram'
+                           AND COALESCE(t.source,'') IN ('','telegram')))) AS demo_ack_at,
+           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
+                    AND t.user_id=o.user_id AND t.id>s.id
+                    AND COALESCE(NULLIF(t.name,''),t.event,'')='sub_menu_open'
+                    AND (t.source=o.source_platform OR (COALESCE(t.source,'')='' AND o.source_platform='telegram'))
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
+                  AND o.conversion_type='tariff_open' AND o.source_event='sub_menu_open') AS tariff_open_at,
+           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  JOIN yookassa_checkout_quotes q ON q.provider_payment_id=o.external_event_id
+                    AND q.user_id=o.user_id AND q.source=s.source AND q.amount_minor=o.amount_minor AND q.currency=o.currency
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.source_platform='yookassa'
+                  AND o.currency='RUB' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_yookassa_at,
+           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source='telegram'
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
+                  AND o.source_platform='telegram_stars' AND o.currency='XTR'
+                  AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_stars_at
         FROM choices c ORDER BY c.id DESC
     """
     try:
@@ -235,22 +291,42 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 complete = False
             link = {**(attribution or {}), "payload": tracking_payload}
             if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
-                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
         else:
             link = None
-        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link)
+        # A receipt is not enough on its own: a joined start must be the same
+        # channel and the exact label/payload recorded by the anonymous choice.
+        for row in selected:
+            for field in ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars"):
+                row[field] = row[field+"_at"] is not None
+            if row["starts"] != 1:
+                continue
+            choice = parse_event_meta(row["meta"])
+            entry = parse_event_meta(row["start_meta"])
+            if (not choice or not entry
+                    or row["start_source"] != choice.get("messenger")
+                    or entry.get("platform") != row["start_source"]
+                    or any(entry.get(key) != choice.get(key)
+                           for key in ("source", "campaign", "creative", "payload", "measurement_scope"))):
+                complete = False
+                # Preserve the anonymous choice count, but never let corrupt
+                # attribution produce an authenticated start or paid cohort.
+                row["starts"] = 2
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link, horizon_hours=horizon_hours)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
-        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
+        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
 
 
 
 def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
-                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None) -> dict[str, Any]:
+                                   end_utc: datetime | None = None, link: dict[str, Any] | None = None,
+                                   horizon_hours: int | None = None) -> dict[str, Any]:
     return _verified_acquisition_window(
         start=start_utc.isoformat() if start_utc else _period_start(period),
         end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
         attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
+        horizon_hours=horizon_hours,
     )
 
 
@@ -391,7 +467,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "start_to_paid_pct": pct(paid, start_users),
     }
 
-    quality = {
+    quality: dict[str, Any] = {
         "mode": SAFE_AUTOPILOT_MODE,
         "external_writes_enabled": False,
         "budget_writes_enabled": False,
@@ -400,6 +476,8 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "gaps": data_gaps(ad_links=ad_links, payments=payments, funnel=funnel),
     }
 
+    if acquisition.get("bridge_pending_choices"):
+        quality["gaps"].append("Ещё не обработаны события согласованных переходов: повторить локальный отчёт после фоновой сверки. Данные не означают, что демо или тарифы не открывали.")
     if not acquisition["complete"] or not acquisition["choices"]:
         quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
         quality["confidence"] = "low" if not acquisition["complete"] else "medium" if quality["confidence"] == "high" else quality["confidence"]
@@ -509,15 +587,94 @@ def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any
         return ["Ссылка этой кампании создана после выбранного периода."]
     cohort = _verified_acquisition_snapshot("all", start_utc=start, end_utc=end, link=link)
     if not cohort["complete"]:
+        if cohort.get("bridge_pending_choices"):
+            return ["Ещё не обработаны события переходов по ссылке. Обновите отчёт после фоновой сверки; не используйте для оптимизации."]
         return ["Учёт переходов по ссылке: доказательства неполны; не использовать для оптимизации."]
     return [
         f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",
         f"Выбрали канал: {cohort['choices']}; вошли в бот: {cohort['starts']}; "
         f"открыли тариф: {cohort['tariff_open']}; оплатили: {cohort['paid']}.",
+        f"Из них с YooKassa (RUB): {cohort['paid_yookassa']}; со Stars (XTR): {cohort['paid_stars']}; "
+        f"отказов после входа: {cohort['withdrawn']}. Один переход может иметь оба способа оплаты.",
         "Это переходы с согласием, а не все клики Директа. Результаты входов учтены на момент отчёта. "
         "Ссылка может быть переслана. Не подтверждает рекламный источник каждого платежа; "
         "данные не передаются Директу.",
     ]
+
+
+def build_provider_configuration_review(*, staff_id: int, campaign_id: int) -> str:
+    """Owner can inspect the live supported configuration and local moderation drift.
+
+    Compare two provider reads and the same approved/verified local evidence;
+    observation neither grants approval nor changes campaign state or money.
+    """
+    from services.growth_apply_gateway import reviewed_moderation_rows, _check_moderation_prices, verified_moderation_receipt
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, YandexCampaigns, targeting_summary
+    from services.growth_autopilot_core import money_rub_from_minor
+    from services.practice_package_prices import price_snapshot
+
+    owner = _require_provider_report(staff_id)
+    cabinet = YandexCampaigns.from_env()
+    cabinet.require_target(campaign_id)
+    baseline = reviewed_moderation_rows(cabinet.account, campaign_id)
+    price_revision = price_snapshot()
+    observed = cabinet.observed_configuration(campaign_id)
+    _check_report_scope(staff_id, owner, cabinet)
+    if cabinet.observed_configuration(campaign_id) != observed:
+        raise CampaignUnconfirmed("Настройки изменились во время чтения. Откройте сверку заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    if reviewed_moderation_rows(cabinet.account, campaign_id) != baseline:
+        raise CampaignUnconfirmed("История модерации изменилась во время чтения. Откройте сверку заново.")
+
+    def plain(value: Any) -> str:
+        return str(value).translate(str.maketrans("<>&", "‹›＆"))
+
+    state = {"ON": "активна", "OFF": "выключена", "SUSPENDED": "остановлена"}
+    network = observed.get("placement") == "network"
+    lines = [f"🔎 Директ · текущая конфигурация #{campaign_id}",
+             f"Кампания: {state[observed['campaign_state']]}; объявление: {state[observed['ad_state']]}.",
+             "Объявление принято модерацией; статус не доказывает фактические показы.",
+             f"Размещение: {'РСЯ (без Поиска и Карт)' if network else 'Поиск (без РСЯ)'}.",
+             f"Недельный лимит стратегии: {money_rub_from_minor(observed['weekly_budget_minor'])} без НДС.",
+             f"{'Максимум за клик' if network else 'Ставка ручной фразы'}: {money_rub_from_minor(observed['bid_minor'])}.",
+             f"Регион: ID {observed['region_id']}; фраза: {plain(observed['keyword'])}.",
+             targeting_summary(observed), "", f"Заголовок: {plain(observed['ad_title'])}",
+             f"Текст: {plain(observed['ad_text'])}", f"Посадочная: {plain(observed['landing_url'])}",
+             "Изображение: " + ("прикреплено" if observed['image_hash'] != 'none' else "нет"),
+             "Видео: " + ("нет" if 'video_creative_id' not in observed else
+                          "принято" if observed.get('video_status') == 'ACCEPTED' else "прикреплено, приём не подтверждён"), ""]
+    # Exact presence of each field is part of the approval evidence. A current
+    # extra video/placement must not disappear merely because it was absent in
+    # the previous request. Weekly budget may legitimately change afterwards.
+    fields = {"ad_id": "объявление", "group_id": "группа", "keyword_id": "условие показа", "region_id": "регион",
+              "keyword": "ключевая фраза", "bid_minor": "ставка", "placement": "размещение",
+              "bid_ceiling_minor": "максимум за клик", "targeting": "автотаргетинг/сегменты",
+              "ad_title": "заголовок", "ad_text": "текст", "landing_url": "посадочная",
+              "image_hash": "изображение", "video_creative_id": "видео", "weekly_budget_minor": "недельный лимит"}
+    bound = verified_moderation_receipt(baseline[0], cabinet.account, campaign_id) if baseline is not None and len(baseline) == 1 else None
+    approved = bound[0] if bound else None
+    if approved is None:
+        lines.append("Локальная сверка: нет единственной полной подтверждённой заявки на модерацию. Совпадение не доказано.")
+    else:
+        different = [label for key, label in fields.items()
+                     if type(approved.get(key)) is not type(observed.get(key)) or approved.get(key) != observed.get(key)]
+        if different:
+            lines.append("Отличается от сохранённой заявки: " + ", ".join(different) + ". Проверьте согласованные изменения в кабинете.")
+        else:
+            lines.append("Материалы и условия совпали с сохранённой заявкой на модерацию (на момент чтения).")
+        if approved['ad_id'] == observed['ad_id']:
+            try:
+                _check_moderation_prices(cabinet.account, campaign_id, observed['ad_id'], observed)
+            except CampaignBlocked as exc:
+                lines.append("Проверка локальных материалов: " + str(exc))
+    _check_report_scope(staff_id, owner, cabinet)
+    if reviewed_moderation_rows(cabinet.account, campaign_id) != baseline:
+        raise CampaignUnconfirmed("История модерации изменилась во время чтения. Откройте сверку заново.")
+    if price_snapshot() != price_revision:
+        raise CampaignUnconfirmed("Тарифы изменились во время сверки. Откройте её заново.")
+    _check_report_scope(staff_id, owner, cabinet)
+    lines.append("Только чтение. Не является разрешением на запуск, оценкой аудитории или гарантией расходов. Ничего не изменено.")
+    return "\n".join(lines)
 
 
 def build_provider_campaign_report(*, staff_id: int, campaign_id: int | None = None, days: int = 7) -> str:
@@ -632,6 +789,8 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     for label, row in zip(("Ранее", "Сейчас"), cohorts, strict=True):
         lines.append(f"{label}: выбор мессенджера {row['choices']}, вход {row['starts']}, демо {row['demo_ack']}, "
                      f"тарифы {row['tariff_open']}, переходы с оплатой {row['paid']} (по дате выбора).")
+        lines.append(f"  YooKassa (RUB): {row['paid_yookassa']}; Stars (XTR): {row['paid_stars']}; "
+                     f"отказы/неоднозначный статус согласия: {row['withdrawn']}.")
     latest = cohorts[-1]
     mature = [item for item in latest["items"] if item["mature_choices"]]
     choices = sum(item["mature_choices"] for item in mature)

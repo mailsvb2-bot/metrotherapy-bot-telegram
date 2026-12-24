@@ -36,9 +36,10 @@ def kb_tariffs_nav() -> InlineKeyboardMarkup:
 def _tariffs_menu_kb() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="✏️ Изменить стоимость пакетов", callback_data="admin:tariffs:public")],
+        [InlineKeyboardButton(text="📊 Продажи публичных пакетов", callback_data="admin:tariffs:public:sales")],
         [InlineKeyboardButton(text="✏️ Архивные подписки", callback_data="admin:tariffs:edit")],
         [InlineKeyboardButton(text="🗂 Архив", callback_data="admin:tariffs:history")],
-        [InlineKeyboardButton(text="📈 Динамика", callback_data="admin:tariffs:dynamics")],
+        [InlineKeyboardButton(text="📈 Архивные цены и общие оплаты", callback_data="admin:tariffs:dynamics")],
         [InlineKeyboardButton(text="🏠 Меню", callback_data="admin:menu")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)

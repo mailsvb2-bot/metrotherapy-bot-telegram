@@ -134,6 +134,19 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
     cohorts = build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
     assert next(c for c in cohorts if c["campaign"] == "quote_first")["paid"] == 1
     assert next(c for c in cohorts if c["campaign"] == "quote_later")["paid"] == 0
+    # Consent withdrawal does not rewrite a previously fulfilled purchase, but
+    # excludes the original receipt from optimization even after new consent.
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE name='messenger_choice' AND meta LIKE ?",
+                     ((now-timedelta(days=2)).isoformat(), "%quote_first%"))
+    assert growth.record_measured_start_safe(buyer, platform="telegram", payload="acq_none")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram",
+        token=growth.issue_measurement_ticket(later["payload"], platform="telegram"))
+    summary = build_growth_autopilot_snapshot("all")["verified_acquisition"]
+    first_cohort = next(c for c in summary["items"] if c["campaign"] == "quote_first")
+    assert (first_cohort["paid"], first_cohort["paid_yookassa"], first_cohort["paid_stars"],
+            first_cohort["withdrawn"], first_cohort["mature_choices"], first_cohort["mature_paid"]) == (1,1,0,1,0,0)
+
     # Legacy/unbound provider metadata can never assert verified consent.
     other=record_payment_conversion_dry_run_safe(source_platform="yookassa",source_event="payment.succeeded",
         external_event_id="legacy-unbound",user_id=buyer,amount_minor=12300,currency="RUB",
@@ -145,7 +158,8 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel", ["vk", "max"])
 @pytest.mark.parametrize("direct_campaign", [False, True])
-async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypatch, channel, direct_campaign):
+@pytest.mark.parametrize("explicit_withdrawal", [False, True])
+async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypatch, channel, direct_campaign, explicit_withdrawal):
     from urllib.parse import parse_qs, urlparse
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -224,11 +238,22 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
         await inbound(client, "Начать", seq=1, receipt=receipt)
         await inbound(client, "pay", seq=2)
         assert sent
-        declined = await client.get(path, allow_redirects=False)
-        assert declined.status == 302
-        marker = parse_qs(urlparse(declined.headers["Location"]).query)[field][0]
-        assert marker == "acq_none"
-        await inbound(client, "Начать", seq=3, receipt=marker)
+        from services.growth_autopilot import _verified_acquisition_snapshot
+        pending = _verified_acquisition_snapshot("all", link=link)
+        assert not pending["complete"] and pending["bridge_pending_choices"] == 1
+        if explicit_withdrawal:
+            await inbound(client, "/measurementoff", seq=3)
+            assert "Локальный рекламный учёт отключён" in str(sent[-1])
+            await inbound(client, "/measurementoff", seq=3)
+            with db() as conn:
+                assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'",
+                                    (account,)).fetchone()[0] == 1
+        else:
+            declined = await client.get(path, allow_redirects=False)
+            assert declined.status == 302
+            marker = parse_qs(urlparse(declined.headers["Location"]).query)[field][0]
+            assert marker == "acq_none"
+            await inbound(client, "Начать", seq=3, receipt=marker)
         await inbound(client, "pay", seq=4)
 
     run_event_conversion_bridge_once(batch_size=500)
@@ -246,6 +271,7 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
     cohort = next(c for c in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
                   if c["campaign"] == campaign)
     assert (cohort["choices"], cohort["starts"], cohort["tariff_open"]) == (1, 1, 1)
+    assert cohort["withdrawn"] == 1
     if direct_campaign:
         from datetime import datetime, timedelta, timezone
         from services.growth_autopilot import _verified_acquisition_snapshot
@@ -283,9 +309,15 @@ async def test_telegram_actual_start_handler_redeems_and_declined_marker_does_no
     monkeypatch.setattr(start, "send_main_menu", menu)
     monkeypatch.setattr(subscription, "Message", Message)
     user = SimpleNamespace(id=account, username="test", full_name="Test", first_name="Test")
+    from services.growth_autopilot import _verified_acquisition_snapshot
     for marker in (receipt, "acq_none"):
         await start.start_cmd(SimpleNamespace(text=f"/start {marker}", from_user=user))
         await subscription.sub_menu(SimpleNamespace(message=Message(), from_user=user))
+        pending = _verified_acquisition_snapshot("all", link=link)
+        if marker == receipt:
+            assert not pending["complete"] and pending["bridge_pending_choices"] == 1
+        else:
+            assert pending["complete"] and pending["bridge_pending_choices"] == 0
     assert len(opened) == len(delivered) == 2
     assert all("Выберите пакет практик" in text for text, _ in delivered)
     run_event_conversion_bridge_once(batch_size=500)
@@ -430,3 +462,183 @@ def test_bound_cohort_query_does_not_count_or_scan_unrelated_receipts(monkeypatc
     selected = _verified_acquisition_snapshot("all", start_utc=now-timedelta(hours=1),
                                               end_utc=now+timedelta(hours=1), link=link)
     assert selected["complete"] and selected["choices"] == 1
+
+
+@pytest.mark.parametrize("withdrawal", ["untracked", "command"])
+def test_explicit_acquisition_decline_vetoes_pending_quote_even_after_new_consent(withdrawal):
+    from datetime import datetime, timedelta, timezone
+
+    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from services.payments.yookassa_quotes import CheckoutQuote, bind_checkout_payment, reserve_checkout_quote
+
+    buyer = 98217792
+    link = create_ad_link("telegram_ads", campaign="quote-withdrawn", creative="receipt")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    quote = CheckoutQuote("quote-declined-proof", buyer, "p10", 12300, "RUB", "telegram", "")
+    assert reserve_checkout_quote(quote)
+    payment = "consent-withdrawn-payment"
+    assert bind_checkout_payment(quote, {"id": payment, "amount":{"value":"123.00","currency":"RUB"},
+        "metadata":{"intent_id":quote.intent_id,"user_id":str(buyer),"external_user_id":str(buyer),
+                    "kind":"tokens","source":"telegram","package_id":"p10","quote_version":"1"}})
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
+                     ((now-timedelta(seconds=10)).isoformat(),buyer))
+        conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                     ((now-timedelta(seconds=5)).isoformat(),quote.intent_id))
+    if withdrawal == "command":
+        growth.withdraw_local_measurement(buyer, platform="vk")
+    else:
+        assert growth.record_measured_start_safe(buyer, platform="telegram", payload="acq_none")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    result = record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
+        external_event_id=payment,user_id=buyer,amount_minor=12300,currency="RUB")
+    assert result.inserted and not result.error
+    with db() as conn:
+        row = conn.execute("SELECT measurement_scope,attribution_json FROM growth_conversion_outbox WHERE id=?", (result.row_id,)).fetchone()
+        assert tuple(row) == ("", "{}")
+
+
+@pytest.mark.parametrize("provider", ["yookassa", "telegram", "vk", "max", "telegram_stars"])
+def test_same_account_consent_cannot_be_promoted_to_paid_cohort_by_generic_enqueue(provider):
+    from services.growth_conversion_hub import enqueue_conversion_dry_run
+    from services.growth_conversion_event_bridge_core import trusted_start_attribution
+    from services.growth_autopilot import build_growth_autopilot_snapshot
+
+    campaign = "unfulfilled_" + provider
+    uid = 93550201
+    link = create_ad_link("yandex_direct", campaign=campaign, creative="one")
+    assert growth.redeem_measurement_ticket(uid, platform="telegram",
+        token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    event = next(r for r in _rows(campaign) if r["name"] == "funnel_start_command")
+    proof = trusted_start_attribution(event["meta"], source=event["source"], correlation_id=event["correlation_id"])
+    item = enqueue_conversion_dry_run(conversion_type="payment_success", source_platform=provider,
+        source_event="payment.succeeded", external_event_id="synthetic-unfulfilled-" + provider,
+        user_id=uid, amount_minor=1000, currency="XTR" if provider == "telegram_stars" else "RUB",
+        attribution=proof)
+    assert item.inserted
+    with db() as conn:
+        row = conn.execute("SELECT measurement_scope,measurement_receipt,dispatch_allowed FROM growth_conversion_outbox WHERE id=?",
+                           (item.row_id,)).fetchone()
+        assert tuple(row) == ("", "", 0)
+    cohort = next(x for x in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"] if x["campaign"] == campaign)
+    assert cohort["starts"] == 1 and cohort["paid"] == 0
+
+
+@pytest.mark.parametrize("amount,currency,gift", [(9999,"RUB",False), (12300,"USD",False), (12300,"RUB",True)])
+def test_bound_invoice_mismatched_fulfillment_terms_do_not_enter_paid_campaign(amount, currency, gift):
+    from datetime import datetime, timedelta, timezone
+    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from services.payments.yookassa_quotes import CheckoutQuote, reserve_checkout_quote, bind_checkout_payment
+
+    buyer = 98217731
+    link = create_ad_link("yandex_direct", campaign="quote_terms", creative="receipt")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram",
+                                      token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    quote = CheckoutQuote("quote-terms-proof", buyer, "p10", 12300, "RUB", "telegram", "")
+    assert reserve_checkout_quote(quote)
+    payment = "consent-verified-terms"
+    assert bind_checkout_payment(quote, {"id": payment, "amount":{"value":"123.00","currency":"RUB"},
+        "metadata":{"intent_id":quote.intent_id,"user_id":str(buyer),"external_user_id":str(buyer),
+                    "kind":"tokens","source":"telegram","package_id":"p10","quote_version":"1"}})
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
+                     ((now-timedelta(seconds=10)).isoformat(),buyer))
+        conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                     ((now-timedelta(seconds=5)).isoformat(),quote.intent_id))
+    result = record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
+        external_event_id=payment,user_id=buyer,amount_minor=amount,currency=currency,gift=gift)
+    assert result.inserted and not result.error
+    with db() as conn:
+        row=conn.execute("SELECT measurement_scope,measurement_receipt,dispatch_allowed FROM growth_conversion_outbox WHERE id=?",
+                         (result.row_id,)).fetchone()
+        assert tuple(row) == ("","",0)
+
+
+def test_cohort_corrupt_or_duplicate_receipt_cannot_generate_campaign_recommendations():
+    from datetime import datetime, timedelta, timezone
+    from services.growth_creative_diagnostics import build_verified_acquisition_cohorts, format_verified_acquisition_cohorts
+
+    now = datetime.now(timezone.utc)
+    base = {"correlation_id": "growth-measurement:"+"b"*64,
+            "created_at": (now-timedelta(days=2)).replace(tzinfo=None).isoformat(),
+            "meta":{"source":"yandex_direct","campaign":"conflict","creative":"one",
+                    "messenger":"telegram","measurement_scope":"first_party_link_v2"}}
+    corrupt = [dict(base, starts=2, paid_yookassa=True),
+               dict(base, starts=1, paid_stars=True),
+               dict(base, correlation_id="bad"),
+               dict(base, correlation_id="growth-measurement:"+"c"*64, meta={**base["meta"], "messenger":"unknown"}),
+               dict(base, correlation_id="growth-measurement:"+"d"*64, created_at="bad"),
+               dict(base, correlation_id="growth-measurement:"+"e"*64, created_at=(now+timedelta(days=1)).isoformat()),
+               dict(base, correlation_id="growth-measurement:"+"f"*64, starts=0, paid_stars=True)]
+    summary = build_verified_acquisition_cohorts(corrupt, complete=True, now=now)
+    assert not summary["complete"] and summary["paid"] == 0
+    report = "\n".join(format_verified_acquisition_cohorts(summary))
+    assert "Не использовать для оптимизации" in report and base["correlation_id"] not in report
+    empty = build_verified_acquisition_cohorts([], complete=True, now=now)
+    assert "Отсутствие данных не означает нулевую эффективность" in "\n".join(format_verified_acquisition_cohorts(empty))
+
+
+def test_outstanding_ticket_cannot_restore_account_consent_after_withdrawal():
+    from services.messenger.entrypoints import register_user_entry
+    from services.accounts.identity import link_channel_to_account
+    from services.events import log_runtime_event
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+
+    buyer = 98217798
+    register_user_entry(buyer, platform="telegram", external_user_id=str(buyer))
+    link_channel_to_account(buyer, "vk", "9981", verified=True)
+    link = create_ad_link("telegram_ads", campaign="withdrawal-ticket-order", creative="one")
+    first = growth.issue_measurement_ticket(link["payload"], platform="telegram")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=first)
+    outstanding = growth.issue_measurement_ticket(link["payload"], platform="vk")
+    growth.withdraw_local_measurement(buyer, platform="vk")
+    assert not growth.redeem_measurement_ticket(buyer, platform="vk", token=outstanding)
+    # A replay of already-used consent does not create a new consent event.
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=first)
+    log_runtime_event(buyer, event_type="sub_menu_open", source="telegram")
+    fresh = growth.issue_measurement_ticket(link["payload"], platform="telegram")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=fresh)
+    log_runtime_event(buyer, event_type="sub_menu_open", source="telegram")
+    run_event_conversion_bridge_once(batch_size=500)
+    with db() as conn:
+        rows = conn.execute("SELECT measurement_scope FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (buyer,)).fetchall()
+        assert [row[0] for row in rows] == ["", "first_party_link_v2"]
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (buyer,)).fetchone()[0] == 2
+        event = conn.execute("SELECT name,meta FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'", (buyer,)).fetchone()
+        assert json.loads(event[1]) == {"measurement_declined": True}
+
+
+def test_strict_withdrawal_receipt_failure_is_visible_and_rolls_back(monkeypatch):
+    from services.messenger import text_ui_router
+    from services.messenger.entrypoints import register_user_entry
+
+    account = 9807001
+    register_user_entry(account, platform="telegram", external_user_id=str(account))
+    with pytest.raises(growth.MeasurementWithdrawalError, match="invalid_measurement_actor"):
+        growth.withdraw_local_measurement(0, platform="telegram")
+    with pytest.raises(growth.MeasurementWithdrawalError, match="invalid_measurement_actor"):
+        growth.withdraw_local_measurement(account, platform="unknown")
+
+    original = growth.log_runtime_event
+
+    def incomplete_write(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("event_receipt_schema_unavailable")
+
+    monkeypatch.setattr(growth, "log_runtime_event", incomplete_write)
+    with pytest.raises(growth.MeasurementWithdrawalError, match="measurement_receipt_unavailable"):
+        growth.withdraw_local_measurement(account, platform="telegram")
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'",
+                            (account,)).fetchone()[0] == 0
+    # Native UI cannot state success on the same failed strict write.
+    for platform, external in (("vk", "16123"), ("max", "16124")):
+        actor, replies = text_ui_router.handle_incoming_text(
+            int(external), platform=platform, external_user_id=external, text="/measurementoff")
+        assert actor > 0
+        assert replies[0].text == growth.MEASUREMENT_WITHDRAWAL_FAILED
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'",
+                                (actor,)).fetchone()[0] == 0

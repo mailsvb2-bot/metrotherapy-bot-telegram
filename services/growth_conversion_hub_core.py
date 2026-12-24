@@ -215,7 +215,7 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         f"— Telegram Stars: {safe_int(stars.get('payment_success'))} / {safe_int(stars.get('gift_paid'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
-        f"С подтверждённым согласием на локальный учёт: демо {safe_int(consent_counts.get('demo_ack'))}, тарифы {safe_int(consent_counts.get('tariff_open'))}, покупки {safe_int(consent_counts.get('payment_success'))}, подарки {safe_int(consent_counts.get('gift_paid'))}.",
+        f"Исторически записано с подтверждённым согласием (не проверка текущего согласия): демо {safe_int(consent_counts.get('demo_ack'))}, тарифы {safe_int(consent_counts.get('tariff_open'))}, покупки {safe_int(consent_counts.get('payment_success'))}, подарки {safe_int(consent_counts.get('gift_paid'))}.",
         "Прослушивания демо / открытие тарифов, по мессенджеру (события, не уникальные пользователи):",
         *[f"— {label}: {safe_int((by_messenger.get(key) or {}).get('demo_ack'))} / {safe_int((by_messenger.get(key) or {}).get('tariff_open'))}"
           for key, label in (("telegram", "Telegram"), ("vk", "VK"), ("max", "MAX"), ("unknown", "Источник не подтверждён"))],

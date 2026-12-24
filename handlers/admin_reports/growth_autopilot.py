@@ -7,11 +7,12 @@ from typing import Any, Callable
 from time import time
 
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_report
-from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION
+from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION, VISUAL_CREATIVE_PERMISSION
 
 _PERIODS = {"today", "week", "month", "all"}
 
@@ -189,6 +190,8 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="📊 Фактические расходы · Директ",
                                       callback_data="admin:growth:autopilot:direct:7")])
     rows.append([_direct_report_button("📊 Расход с начала месяца", "month")])
+    rows.append([_direct_report_button("🔎 Сверить объявление и таргетинг", "list:config:0")])
+    rows.append([InlineKeyboardButton(text="📋 История модерации", callback_data="admin:growth:autopilot:mod:list:0")])
     rows.append([InlineKeyboardButton(text="📣 Рекламные ссылки", callback_data="admin:adlinks")])
     rows.append([InlineKeyboardButton(text="💰 Деньги и клиенты", callback_data="admin:money:today")])
     rows.append(_home_row())
@@ -215,6 +218,9 @@ def _card_kb(active: str) -> InlineKeyboardMarkup:
 
 def _conversion_kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="conversions")
+    rows.append([InlineKeyboardButton(text="📥 Локальная сверка CSV", callback_data=f"admin:growth:autopilot:conversioncsv:{active}")])
+    rows.append([InlineKeyboardButton(text="🎯 Анализ креативов и мессенджеров", callback_data=f"admin:growth:autopilot:creativereview:{active}:0")])
+    rows.append([InlineKeyboardButton(text="⏱ Равные окна 24 ч / 7 дней", callback_data=f"admin:growth:autopilot:creativewindow:{active}:0:24")])
     rows.extend(_growth_nav(active)[0:1] + _growth_nav(active)[2:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -524,7 +530,7 @@ async def _show_direct_choices(
         choices, has_next = await asyncio.to_thread(list_provider_report_campaigns, staff_id=ctx.uid, offset=offset)
         rows = [[_direct_report_button(f"{name or 'Без названия'} · #{campaign_id}", f"{days}:{campaign_id}")]
                 for campaign_id, name in choices]
-        text = f"Выберите кампанию Директа · {days} дн." if choices else "На этой странице нет доступных кампаний."
+        text = ("Выберите кампанию для сверки настроек" if days == "config" else f"Выберите кампанию Директа · {days} дн.") if choices else "На этой странице нет доступных кампаний."
         pages = []
         if offset:
             pages.append(_direct_report_button("← Назад", f"list:{days}:{offset - 8}"))
@@ -562,6 +568,33 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
     parts = data.removeprefix(_DIRECT_REPORT + ":").split(":")
+    if parts[0] == "config" or (parts[:2] == ["list", "config"]):
+        from services.growth_autopilot import build_provider_configuration_review
+
+        if getattr(getattr(cb, "from_user", None), "id", None) != ctx.uid:
+            await safe_answer_callback(cb, "Нет доступа к рекламным отчётам.", show_alert=True)
+            return True
+        if len(parts) == 3 and parts[:2] == ["list", "config"] and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 4:
+            await _show_direct_choices(cb, ctx, "config", int(parts[2]))
+            return True
+        rows = [[_direct_report_button("Выбрать кампанию", "list:config:0")],
+                [InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)]]
+        try:
+            if len(parts) != 2 or parts[0] != "config":
+                raise CampaignBlocked("Выберите кампанию для сверки настроек.")
+            cid = bounded_int(parts[1])
+            text = await asyncio.to_thread(build_provider_configuration_review, staff_id=ctx.uid, campaign_id=cid)
+            rows.insert(0, [_direct_report_button("Обновить сверку", f"config:{cid}")])
+            rows.insert(1, [InlineKeyboardButton(text="История модерации", callback_data=f"admin:growth:autopilot:mod:{cid}:0")])
+        except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+            text = str(exc)
+            text += "\nСверка не подтверждена. Никаких изменений."
+        except (OSError, sqlite3.Error):
+            text = "Не удалось подтвердить рекламные настройки. Никаких изменений."
+        except RuntimeError:
+            text = "Сверка рекламных настроек временно недоступна. Никаких изменений."
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
     if parts[0] == "compare" and len(parts) in (2, 3) and parts[1] in {"7", "30"}:
         from services.growth_autopilot import build_provider_campaign_review
         days = parts[1]
@@ -599,10 +632,113 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
     rows = [[_direct_report_button(f"{n} дн.", f"{n}:{campaign_id}" if campaign_id else str(n)) for n in (1, 7, 30)]]
     if can_compare:
         rows.append([_direct_report_button("Сравнить с предыдущим периодом", f"compare:{days}:{campaign_id}" if campaign_id else f"compare:{days}")])
+    rows.append([_direct_report_button("Сверить объявление и таргетинг", f"config:{campaign_id}" if campaign_id else "list:config:0")])
+    rows.append([InlineKeyboardButton(text="История модерации", callback_data=f"admin:growth:autopilot:mod:{campaign_id}:0" if campaign_id else "admin:growth:autopilot:mod:list:0")])
     if campaign_id:
         rows.append([_direct_report_button("Выбрать другую кампанию", f"list:{days}:0")])
     rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)])
     await safe_edit(cb, f"Growth Autopilot · фактические данные\n\n{text}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    return True
+
+
+_MODERATION_HISTORY = "admin:growth:autopilot:mod:"
+_MODERATION_READ = "admin:growth:autopilot:mr:"
+_MODERATION_LABELS = {"MODERATION": "На модерации", "ACCEPTED": "Принято", "REJECTED": "Отклонено"}
+_SERVING_LABELS = {"ON": "включено", "OFF": "выключено", "SUSPENDED": "остановлено"}
+
+
+def _moderation_page_button(text: str, suffix: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=_MODERATION_HISTORY + suffix)
+
+
+async def _show_moderation_history(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
+    from services.growth_apply_gateway import moderation_history_campaigns, moderation_history_page, observe_reviewed_moderation
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
+    from services.growth_autopilot_core import money_rub_from_minor
+
+    if not _private_callback(cb) or getattr(getattr(cb, "from_user", None), "id", None) != ctx.uid:
+        await safe_answer_callback(cb, "История модерации доступна только в личном чате с ботом.", show_alert=True)
+        return True
+    # A provider verification is deliberately read twice and can exceed the
+    # callback acknowledgement deadline. Stop the client's spinner once,
+    # before any storage/network work; the final report is still fail-closed.
+    if data.startswith(_MODERATION_READ):
+        await safe_answer_callback(cb, "Проверяю статус объявления…")
+    else:
+        await safe_answer_callback(cb)
+    rows = [[_moderation_page_button("Выбрать кампанию", "list:0")],
+            [InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data=_DIRECT_REPORT_BACK)]]
+    try:
+        if data.startswith(_MODERATION_READ):
+            request_id = bounded_int(data.removeprefix(_MODERATION_READ))
+            view = await asyncio.to_thread(observe_reviewed_moderation, staff_id=ctx.uid, request_id=request_id)
+            cid = view["campaign_id"]
+            lines = [f"📋 Кампания #{cid} · заявка #{request_id} · объявление #{view['ad_id']}",
+                     f"Первоначальный ответ: {_MODERATION_LABELS[view['initial']]}",
+                     f"Сейчас: {_MODERATION_LABELS[view['moderation']]}",
+                     f"Кампания: {_SERVING_LABELS[view['campaign_state']]}; объявление: {_SERVING_LABELS[view['ad_state']]}",
+                     f"Недельный лимит стратегии: {money_rub_from_minor(view['weekly_budget_minor'])} без НДС."]
+            if view["weekly_budget_changed"]:
+                lines.append("Лимит отличается от исходной заявки. Это не доказательство несогласованного изменения; проверьте историю бюджета.")
+            if "video_moderation_confirmed" in view:
+                lines.append("Видеодополнение подтверждено." if view["video_moderation_confirmed"] else "Приём видеодополнения не подтверждён.")
+            if view["moderation"] == "REJECTED":
+                lines.append("Проверьте причины отклонения в Директе, исправьте материал и подготовьте новую заявку. Повторной отправки не было.")
+            elif view["moderation"] == "MODERATION":
+                lines.append("Дождитесь решения Директа и обновите проверку, не отправляйте объявление повторно.")
+            else:
+                lines.append("Принятие объявления не доказывает фактические показы или расходы.")
+            lines.extend([f"Проверено (UTC): {view['observed_at']}", "Статус относится к совпадающей версии материалов на момент проверки, не обязательно к той же операции модерации.", "Наблюдение записано в историю. Исходная заявка и квитанция не изменены. В Директ отправлялись только запросы чтения."])
+            rows.insert(0, [InlineKeyboardButton(text="Обновить проверку", callback_data=f"{_MODERATION_READ}{request_id}")])
+            rows.insert(1, [_moderation_page_button("К истории кампании", f"{cid}:0")])
+            text = "\n".join(lines)
+        else:
+            parts = data.removeprefix(_MODERATION_HISTORY).split(":")
+            if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal() or len(parts[1]) > 18:
+                raise CampaignBlocked("Выберите страницу истории модерации.")
+            cursor = int(parts[1])
+            if parts[0] == "list":
+                ids, more = await asyncio.to_thread(moderation_history_campaigns, staff_id=ctx.uid, offset=cursor)
+                rows = [[_moderation_page_button(f"Кампания #{cid}", f"{cid}:0")] for cid in ids] + rows[1:]
+                navigation = []
+                if cursor:
+                    navigation.append(_moderation_page_button("← Назад", f"list:{cursor-8}"))
+                if more:
+                    navigation.append(_moderation_page_button("Далее →", f"list:{cursor+8}"))
+                if navigation:
+                    rows.insert(-1, navigation)
+                text = "📋 История модерации · выберите кампанию" if ids else "На этой странице нет разрешённых кампаний."
+            else:
+                cid = bounded_int(parts[0])
+                history, next_cursor = await asyncio.to_thread(moderation_history_page, staff_id=ctx.uid, campaign_id=cid, before_id=cursor)
+                lines = [f"📋 Кампания #{cid} · подтверждённые заявки на модерацию", "Сохранённые ответы, не текущие статусы. Для новой проверки откройте заявку."]
+                for item in history:
+                    rid = item["request_id"]
+                    if not item["complete"]:
+                        lines.append(f"#{rid}: доказательство неполное, проверка недоступна.")
+                        continue
+                    last = item["last"]
+                    lines.append(f"#{rid}, объявление #{item['ad_id']}: первоначально {_MODERATION_LABELS[item['initial']]}.")
+                    if last:
+                        lines.append(f"Последняя запись: {_MODERATION_LABELS[last['moderation']]} · {last['observed_at']} UTC.")
+                    rows.insert(-2, [InlineKeyboardButton(text=f"Проверить в Директе #{rid}", callback_data=f"{_MODERATION_READ}{rid}")])
+                if not history:
+                    lines.append("Подтверждённых заявок на этой странице нет. Это не означает, что в кабинете нет объявлений.")
+                navigation = []
+                if cursor:
+                    navigation.append(_moderation_page_button("К началу", f"{cid}:0"))
+                if next_cursor:
+                    navigation.append(_moderation_page_button("Далее →", f"{cid}:{next_cursor}"))
+                if navigation:
+                    rows.insert(-2, navigation)
+                text = "\n".join(lines)
+    except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
+        text = f"{exc}\nНичего не отправлялось на модерацию повторно."
+    except (OSError, sqlite3.Error):
+        text = "Не удалось прочитать историю модерации. Повторной отправки не было."
+    except RuntimeError:
+        text = "История модерации временно недоступна. Повторной отправки не было."
+    await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     return True
 
 
@@ -677,6 +813,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
     if data.startswith(_TARIFF_REVIEW + ":"):
         return await _show_tariff_review(cb, ctx, data)
+    if data.startswith((_MODERATION_HISTORY, _MODERATION_READ)):
+        return await _show_moderation_history(cb, ctx, data)
     if data.startswith(_DIRECT_REPORT + ":"):
         return await _show_direct_report(cb, ctx, data)
     if data.startswith("admin:growth:autopilot:apply:recheck:"):
@@ -835,6 +973,94 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
         await safe_edit_report(cb, text, reply_markup=_card_kb(period))
+        return True
+
+    if data.startswith(("admin:growth:autopilot:creativereview:", "admin:growth:autopilot:creativewindow:")):
+        from services.growth_conversion_runtime_report import build_local_creative_review
+
+        if not _private_callback(cb) or cb.from_user.id != ctx.uid:
+            await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+            return True
+        parts = data.split(":")
+        fixed = parts[3] == "creativewindow"
+        if (len(parts) != (7 if fixed else 6) or parts[4] not in _PERIODS
+                or not parts[5].isascii() or not parts[5].isdigit() or len(parts[5]) > 4
+                or (fixed and parts[6] not in ("24", "168"))):
+            await safe_answer_callback(cb, "Некорректная страница анализа.", show_alert=True)
+            return True
+        page = int(parts[5])
+        horizon = int(parts[6]) if fixed else None
+        kwargs = {"horizon_hours": horizon} if fixed else {}
+        try:
+            text, has_next = await asyncio.to_thread(build_local_creative_review, parts[4], staff_id=ctx.uid, page=page, **kwargs)
+        except (ValueError, PermissionError) as exc:
+            await safe_answer_callback(cb, str(exc), show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось прочитать данные анализа.", show_alert=True)
+            return True
+        except RuntimeError:
+            await safe_answer_callback(cb, "Анализ временно недоступен.", show_alert=True)
+            return True
+        target = "creativewindow" if fixed else "creativereview"
+        suffix = f":{horizon}" if fixed else ""
+        rows = _period_buttons(period, target=target)
+        for row in rows:
+            for button in row:
+                button.callback_data += ":0"+suffix
+        rows.append([InlineKeyboardButton(text=("✅ " if horizon == hours else "")+label,
+                       callback_data=f"admin:growth:autopilot:creativewindow:{period}:0:{hours}")
+                     for hours, label in ((24, "Первые 24 ч"), (168, "Первые 7 дней"))])
+        if fixed:
+            rows.append([InlineKeyboardButton(text="Накопительный анализ", callback_data=f"admin:growth:autopilot:creativereview:{period}:0")])
+            rows.append([InlineKeyboardButton(text="📥 CSV равного окна", callback_data=f"admin:growth:autopilot:windowcsv:{period}:{horizon}")])
+        navigation = []
+        if page:
+            navigation.append(InlineKeyboardButton(text="← Назад", callback_data=f"admin:growth:autopilot:{target}:{period}:{page-1}{suffix}"))
+        if has_next:
+            navigation.append(InlineKeyboardButton(text="Далее →", callback_data=f"admin:growth:autopilot:{target}:{period}:{page+1}{suffix}"))
+        if navigation:
+            rows.append(navigation)
+        if getattr(ctx, "is_superadmin", False) or VISUAL_CREATIVE_PERMISSION in (getattr(ctx, "allowed_perms", None) or set()):
+            rows.append([InlineKeyboardButton(text="🎨 Студия креативов", callback_data=VISUAL_CREATIVE_PERMISSION)])
+        rows.extend(([InlineKeyboardButton(text="Рекламные ссылки", callback_data="admin:adlinks")],
+                     [InlineKeyboardButton(text="⬅️ Conversion Hub", callback_data=f"admin:growth:autopilot:conversions:{period}")]))
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return True
+
+    if data == f"admin:growth:autopilot:conversioncsv:{period}" or data.startswith("admin:growth:autopilot:windowcsv:"):
+        from services.growth_conversion_runtime_report import build_local_conversion_export
+
+        message = cb.message
+        if not isinstance(message, Message) or not _private_callback(cb) or cb.from_user.id != ctx.uid:
+            await safe_answer_callback(cb, "Выгрузка доступна только в личном чате с ботом.", show_alert=True)
+            return True
+        horizon = None
+        if data.startswith("admin:growth:autopilot:windowcsv:"):
+            pieces = data.split(":")
+            if len(pieces) != 6 or pieces[4] not in _PERIODS or pieces[5] not in ("24", "168"):
+                await safe_answer_callback(cb, "Некорректное окно выгрузки.", show_alert=True)
+                return True
+            horizon = int(pieces[5])
+        try:
+            kwargs = {"horizon_hours": horizon} if horizon is not None else {}
+            content = await asyncio.to_thread(build_local_conversion_export, period, staff_id=ctx.uid, **kwargs)
+        except (ValueError, PermissionError) as exc:
+            await safe_answer_callback(cb, str(exc), show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось прочитать данные для выгрузки.", show_alert=True)
+            return True
+        except RuntimeError:
+            await safe_answer_callback(cb, "Выгрузка временно недоступна.", show_alert=True)
+            return True
+        try:
+            await message.answer_document(
+                BufferedInputFile(content, filename=f"metro-local-conversions-{period}{'-'+str(horizon)+'h' if horizon else ''}.csv"),
+                caption="Локальная сверка (UTC). Не загружайте в рекламный кабинет.",
+            )
+        except (TelegramAPIError, asyncio.TimeoutError):
+            await safe_answer_callback(cb, "Доставка выгрузки не подтверждена.", show_alert=True)
         return True
 
     if data.startswith("admin:growth:autopilot:conversions"):

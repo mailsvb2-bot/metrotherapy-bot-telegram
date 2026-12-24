@@ -24,9 +24,9 @@ def apply(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'pending_review',
             mode TEXT NOT NULL DEFAULT 'approval_only',
             dispatch_allowed INTEGER NOT NULL DEFAULT 0,
-            requested_by INTEGER NOT NULL,
+            requested_by BIGINT NOT NULL,
             requested_at TEXT NOT NULL,
-            decided_by INTEGER,
+            decided_by BIGINT,
             decided_at TEXT,
             decision_reason TEXT,
             expires_at TEXT,
@@ -43,9 +43,9 @@ def apply(conn: sqlite3.Connection) -> None:
         """
         CREATE TABLE IF NOT EXISTS growth_apply_audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            request_id INTEGER NOT NULL,
+            request_id BIGINT NOT NULL,
             event_type TEXT NOT NULL,
-            actor_id INTEGER NOT NULL,
+            actor_id BIGINT NOT NULL,
             before_status TEXT,
             after_status TEXT,
             details_json TEXT NOT NULL,

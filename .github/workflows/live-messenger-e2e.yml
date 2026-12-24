@@ -98,11 +98,11 @@ jobs:
         if: always()
         shell: powershell
         run: |
-          "### Live messenger E2E — ${{ matrix.os_caption }}" >> $env:GITHUB_STEP_SUMMARY
-          "- ${{ matrix.os_caption }} x64 persistent runner" >> $env:GITHUB_STEP_SUMMARY
-          "- Runner label: ${{ matrix.runner_label }}" >> $env:GITHUB_STEP_SUMMARY
-          "- Telegram / VK / MAX real authenticated client sessions" >> $env:GITHUB_STEP_SUMMARY
-          "- Privacy mode: screenshots, videos and traces disabled" >> $env:GITHUB_STEP_SUMMARY
-          "- No automatic real-money checkout/refund actions" >> $env:GITHUB_STEP_SUMMARY
-          "- Candidate identity is challenged in every chat before and after the full journey; exact SHA: $env:METRO_LIVE_EXPECTED_SHA" >> $env:GITHUB_STEP_SUMMARY
-          "- Full audio journey: $env:METRO_LIVE_EXERCISE_AUDIO" >> $env:GITHUB_STEP_SUMMARY
+          "### Live messenger E2E - ${{ matrix.os_caption }}" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- ${{ matrix.os_caption }} x64 persistent runner" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- Runner label: ${{ matrix.runner_label }}" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- Telegram / VK / MAX real authenticated client sessions" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- Privacy mode: screenshots, videos and traces disabled" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- No automatic real-money checkout/refund actions" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- Candidate identity is challenged in every chat before and after the full journey; exact SHA: $env:METRO_LIVE_EXPECTED_SHA" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "- Full audio journey: $env:METRO_LIVE_EXERCISE_AUDIO" | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8

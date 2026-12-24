@@ -750,6 +750,8 @@ def _exercise_direct_campaign_measurement() -> None:
     from services.admin_ad_links import direct_campaign_link
     from services.growth_autopilot import _verified_acquisition_snapshot
     from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+    from services.events import log_runtime_event
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
 
     account = f"ci-{uuid.uuid4().hex}"
     campaign_id = 765
@@ -774,9 +776,75 @@ def _exercise_direct_campaign_measurement() -> None:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED consented Direct entry")
         if not issue_measurement_ticket(foreign["payload"], platform="vk"):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign receipt fixture")
+        log_runtime_event(user_id, event_type="sub_menu_open", source="vk", payload={})
+        pending = _verified_acquisition_snapshot("all", link=link)
+        unrelated = _verified_acquisition_snapshot("all", link=foreign)
+        if pending["complete"] or pending["bridge_pending_choices"] != 1 or not unrelated["complete"]:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED pending Direct receipt must not present zero")
+        if run_event_conversion_bridge_once(batch_size=500).error:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED canonical engagement bridge")
         cohort = _verified_acquisition_snapshot("all", link=link)
-        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["paid"]) != (1, 1, 0):
+        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["tariff_open"], cohort["paid"]) != (1, 1, 1, 0):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED exact Direct receipt cohort")
+        # Sequence order and visibility order differ: keep the lower event
+        # uncommitted while a later ID commits and is processed.
+        def publish_ahead():
+            with db() as visible:
+                log_runtime_event(user_id+1, event_type="sub_menu_open", source="vk", payload={}, conn=visible, strict=True)
+            return run_event_conversion_bridge_once(batch_size=500)
+
+        with db() as hidden:
+            log_runtime_event(user_id, event_type="audio_listened", source="vk",
+                              payload={"sequence_key":"demo", "source":"manual_confirmed"}, conn=hidden, strict=True)
+            # The production DB adapter may reuse a connection per thread.
+            # A different thread guarantees genuinely independent transactions.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ahead = pool.submit(publish_ahead).result(timeout=15)
+            if ahead.error or not ahead.inserted:
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED later event could not commit while earlier event is hidden")
+        pending = _verified_acquisition_snapshot("all", link=link)
+        if pending["complete"] or pending["bridge_pending_choices"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED lower ID committed after cursor must remain pending")
+        recovered = run_event_conversion_bridge_once(batch_size=500)
+        complete = _verified_acquisition_snapshot("all", link=link)
+        if recovered.inserted != 1 or recovered.last_event_id != ahead.last_event_id or not complete["complete"] or complete["demo_ack"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED lower committed event must project exactly once without retreating cursor")
+        # Compare the same choice at a fixed age; a late conversion must not
+        # outperform a newer cohort merely by having longer follow-up.
+        from datetime import datetime, timedelta, timezone
+        from services.growth_creative_diagnostics import format_local_creative_review
+
+        old = datetime.now(timezone.utc).replace(microsecond=0)-timedelta(days=10)
+        with db() as conn:
+            receipt = conn.execute("SELECT correlation_id FROM events WHERE user_id=? AND name='funnel_start_command'", (user_id,)).fetchone()[0]
+            conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='messenger_choice'", (old.isoformat(), receipt))
+            conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='funnel_start_command'",
+                         ((old+timedelta(minutes=1)).isoformat(), receipt))
+            conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='sub_menu_open'",
+                         ((old+timedelta(hours=24)).isoformat(), user_id))
+            conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='audio_listened'",
+                         ((old+timedelta(hours=25)).isoformat(), user_id))
+            before = [tuple(row) for row in conn.execute(
+                "SELECT id,measurement_receipt,created_at,status,dispatch_allowed FROM growth_conversion_outbox "
+                "WHERE measurement_receipt=? ORDER BY id", (receipt,)).fetchall()]
+        day = _verified_acquisition_snapshot("all", link=link, horizon_hours=24)
+        week = _verified_acquisition_snapshot("all", link=link, horizon_hours=168)
+        if not day["complete"] or not week["complete"] or len(day["items"]) != 1 or len(week["items"]) != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon evidence")
+        if tuple(day["items"][0][k] for k in ("mature_choices", "mature_starts", "mature_tariff_open", "mature_demo_ack")) != (1,1,1,0):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED 24h inclusive boundary")
+        if week["items"][0]["mature_demo_ack"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED 7d late engagement")
+        report, _ = format_local_creative_review(day, period="all", page=0)
+        if "Равное окно первых 24 ч" not in report or receipt in report:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon privacy")
+        with db() as conn:
+            after = [tuple(row) for row in conn.execute(
+                "SELECT id,measurement_receipt,created_at,status,dispatch_allowed FROM growth_conversion_outbox "
+                "WHERE measurement_receipt=? ORDER BY id", (receipt,)).fetchall()]
+        if after != before:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon report changed original receipts")
+        print("POSTGRES_CI_FIXED_WINDOW_OK")
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 
@@ -851,6 +919,206 @@ def _exercise_exclusive_candidate_actor_scope() -> None:
             raise AssertionError('modified replay admitted')
     print("POSTGRES_CI_EXCLUSIVE_ACTOR_SCOPE_OK")
 
+def _exercise_public_package_sales_report() -> None:
+    from services.admin_tariffs import build_public_package_sales_report
+    from services.payments.yookassa_refunds import record_yookassa_refund
+    from services.roles import grant_role, revoke_role
+
+    suffix = uuid.uuid4().hex
+    user_id = 8_000_000_000 + (uuid.uuid4().int % 1_000_000_000)
+    admin = user_id + 1
+    sku = "practice_60"
+    initial = current_price(sku)
+    grant_role(admin, "admin")
+    old_payload = build_stars_payload(buyer_user_id=user_id, package_id=sku)
+    quote = CheckoutQuote("report-"+suffix, user_id, sku, initial.rub*100, "RUB", "max", "")
+    payment_id = "report-payment-"+suffix
+    obj = {"id": payment_id, "status": "succeeded", "amount":{"currency":"RUB", "value":f"{initial.rub}.00"},
+           "metadata":{"quote_version":QUOTE_VERSION, "intent_id":quote.intent_id, "kind":"tokens", "package_id":sku,
+                       "user_id":str(user_id), "external_user_id":str(user_id), "source":"max"}}
+    if not reserve_checkout_quote(quote) or not bind_checkout_payment(quote, obj):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report invoice binding")
+    if not change_price(sku, expected=initial, rub=initial.rub+19, xtr=initial.xtr+5, changed_by=admin):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report catalog edit")
+    event = {"event":"payment.succeeded", "object":obj}
+    if not all(record_yookassa_webhook(event).side_effects_done for _ in range(2)):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report quote settlement")
+    stars_id = "report-stars-"+suffix
+    for _ in range(2):
+        result = record_successful_stars_payment(user_id=user_id, payload=old_payload, total_amount=initial.xtr,
+                                                currency="XTR", telegram_charge_id=stars_id)
+        if not result.completed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report Stars settlement")
+    report = build_public_package_sales_report(sku, days=30, staff_id=admin)
+    if (f"RUB: 1 выполненных покупок · {initial.rub}.00 ₽" not in report
+            or f"XTR: 1 выполненных покупок · {initial.xtr} Stars" not in report
+            or report.count("по текущей цене 0") != 2 or suffix in report or str(user_id) in report):
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED public package report historical prices or privacy")
+    refund = record_yookassa_refund({"event":"refund.succeeded", "object":{
+        "id":"report-refund-"+suffix, "status":"succeeded", "payment_id":payment_id,
+        "amount":{"currency":"RUB", "value":f"{initial.rub}.00"}}})
+    if refund.processing_status != "refunded":
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report refund")
+    report = build_public_package_sales_report(sku, days=30, staff_id=admin)
+    if "RUB: 0 выполненных покупок" not in report or "возврат или сверка возврата 1" not in report:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED refunded payment remained in package report")
+    revoke_role(admin, "admin")
+    try:
+        build_public_package_sales_report(sku, days=30, staff_id=admin)
+    except PermissionError:
+        pass
+    else:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED package report stale role")
+    print("POSTGRES_CI_PUBLIC_PACKAGE_SALES_OK")
+
+
+def _exercise_direct_configuration_review() -> None:
+    """Complete canonical moderation receipt + current readback on real PostgreSQL.
+
+    This is a provider-contract fixture, never a request to an actual cabinet.
+    """
+    from services.migrations.postgres_growth_identity_width_v1 import GROWTH_REFERENCES
+    with db() as conn:
+        names = {row["indexname"] for row in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()").fetchall()}
+        assert {"idx_growth_apply_verified_target", "idx_growth_apply_audit_request_event"} <= names
+        for table, columns in GROWTH_REFERENCES.items():
+            rows = conn.execute("SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?", (table,)).fetchall()
+            types = {row["column_name"]: row["data_type"] for row in rows}
+            assert all(types.get(column) == "bigint" for column in columns)
+
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from services import growth_apply_gateway as gateway, growth_apply_review as review
+    from services import growth_yandex_campaigns as direct
+    from services.growth_autopilot import build_provider_configuration_review
+
+    account = f"ci-{uuid.uuid4().hex}"
+    actor = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    reviewer = actor + 1
+    cid = 765
+    landing = "https://metrotherapy.ru/listen"
+    campaign = {"Id": cid, "Type": "UNIFIED_CAMPAIGN", "Currency": "RUB", "State": "OFF", "Status": "DRAFT",
+                "StatusPayment": "ALLOWED", "TimeZone": "Europe/Moscow", "UnifiedCampaign": {**direct.YandexCampaigns._bidding_strategy(50000),
+                "PackageBiddingStrategy": None, "WeeklyBudgetRollover": 0}}
+    group = {"Id": 25, "CampaignId": cid, "Type": "UNIFIED_AD_GROUP", "RegionIds": [47],
+             "UnifiedAdGroup": {"OfferRetargeting": "NO"}}
+    manual = {"Id": 56, "CampaignId": cid, "AdGroupId": 25, "Keyword": "аудио для отдыха",
+              "Status": "DRAFT", "State": "ON", "Bid": 25_000_000}
+    auto = {**manual, "Id": 57, "Keyword": "---autotargeting", "AutotargetingSettings": direct.precise_search_settings(),
+            "AutotargetingSearchBidIsAuto": "NO"}
+    ad = {"Id": 27, "CampaignId": cid, "AdGroupId": 25, "Type": "RESPONSIVE_AD", "State": "OFF", "Status": "DRAFT",
+          "ResponsiveAd": {"Titles": [{"Title": "Метротерапия"}], "Texts": [{"Text": "Спокойный вечер"}],
+                           "Href": landing, "AdImages": None, "VideoExtensions": None}}
+    env = {"GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
+           "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH": "true", "GROWTH_APPLY_KILL_SWITCH": "false",
+           "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
+           "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
+           "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
+    methods: list[str] = []
+    audit = False
+
+    def provider(url: str, *, json: dict[str, Any], **kwargs: Any) -> Any:
+        assert kwargs["headers"]["Client-Login"] == account and kwargs["allow_redirects"] is False
+        if url.endswith("/reports"):
+            assert not audit
+            return SimpleNamespace(status_code=200, content=b"CampaignId\tImpressions\tClicks\tCost\n765\t0\t0\t0.00\n")
+        method = json["method"]
+        methods.append(method)
+        assert not audit or method == "get"
+        if url.endswith("/campaigns"):
+            result = {"Campaigns": [campaign]}
+        elif url.endswith("/adgroups"):
+            result = {"AdGroups": [group]}
+        elif url.endswith("/keywords"):
+            result = {"Keywords": [manual, auto]}
+        elif url.endswith("/audiencetargets"):
+            result = {"AudienceTargets": []}
+        elif url.endswith("/ads") and method == "moderate":
+            assert json["params"]["SelectionCriteria"]["Ids"] == [27]
+            ad["Status"] = "MODERATION"
+            result = {"ModerateResults": [{"Id": 27}]}
+        else:
+            assert url.endswith("/ads") and method == "get"
+            result = {"Ads": [ad]}
+        return SimpleNamespace(status_code=200, json=lambda: {"result": deepcopy(result)})
+
+    with (patch.dict(os.environ, env), patch.object(direct.requests, "post", provider),
+          patch("services.admin.is_superadmin", side_effect=lambda uid: uid == actor),
+          patch.object(review, "is_superadmin", side_effect=lambda uid: uid == reviewer)):
+        row = gateway.create_campaign_change(action="campaign_launch", campaign_id=cid, actor=actor, ad_id=27,
+                                             weekly_budget_minor=50000, previous_weekly_minor=50000)
+        token = review.prepare_review_confirmation(request_id=row["id"], decision="approve", admin_id=reviewer)["token"]
+        barrier = Barrier(2)
+
+        def confirm(_: int) -> bool:
+            barrier.wait(timeout=10)
+            try:
+                return review.consume_review_confirmation(token=token, admin_id=reviewer)["request"]["status"] == "approved"
+            except (ValueError, RuntimeError) as exc:
+                if str(exc) not in {"review_confirmation_not_pending", "review_confirmation_concurrent_consume"}:
+                    raise
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            decisions = list(pool.map(confirm, range(2)))
+        if sum(decisions) != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED exactly-once configuration review approval")
+        if gateway.execute_campaign_change(request_id=row["id"], actor=actor)["status"] != "verified" or methods.count("moderate") != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration review execution receipt")
+        with db() as conn:
+            request = conn.execute("SELECT requested_by,decided_by FROM growth_apply_requests WHERE id=?", (row["id"],)).fetchone()
+            audit_rows = conn.execute("SELECT actor_id FROM growth_apply_audit WHERE request_id=?", (row["id"],)).fetchall()
+            execution = conn.execute("SELECT executor_id,evidence_json FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
+            confirmation = conn.execute("SELECT admin_id FROM growth_apply_confirmations WHERE request_id=?", (row["id"],)).fetchone()
+            assert request["requested_by"] == actor and request["decided_by"] == reviewer
+            assert {actor, reviewer} <= {r["actor_id"] for r in audit_rows}
+            assert execution["executor_id"] == actor and confirmation["admin_id"] == reviewer
+        audit = True
+        methods.clear()
+        campaign["Status"] = "MODERATION"
+        page, cursor = gateway.moderation_history_page(staff_id=actor, campaign_id=cid)
+        assert cursor is None and len(page) == 1 and page[0]["initial"] == "MODERATION" and page[0]["last"] is None
+        assert not methods
+        first = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert first["moderation"] == "MODERATION" and methods == ["get"] * 10
+        campaign["Status"] = ad["Status"] = "REJECTED"
+        second = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert second["moderation"] == "REJECTED" and methods == ["get"] * 20
+        for item in (campaign, ad, manual, auto):
+            item["Status"] = "ACCEPTED"
+        campaign["State"] = ad["State"] = "ON"
+        third = gateway.observe_reviewed_moderation(staff_id=actor, request_id=row["id"])
+        assert third["moderation"] == "ACCEPTED" and methods == ["get"] * 30
+        page, cursor = gateway.moderation_history_page(staff_id=actor, campaign_id=cid)
+        assert cursor is None and page[0]["initial"] == "MODERATION" and page[0]["last"]["moderation"] == "ACCEPTED"
+        with db() as conn:
+            preserved = conn.execute("SELECT evidence_json FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()
+            observations = conn.execute("SELECT details_json,actor_id FROM growth_apply_audit WHERE request_id=? AND event_type='moderation_observed' ORDER BY id", (row["id"],)).fetchall()
+            assert preserved["evidence_json"] == execution["evidence_json"]
+            assert [json.loads(item["details_json"])["moderation"] for item in observations] == ["MODERATION", "REJECTED", "ACCEPTED"]
+            assert all(item["actor_id"] == actor for item in observations)
+        print("POSTGRES_CI_MODERATION_FOLLOWUP_OK")
+        methods.clear()
+        observed = build_provider_configuration_review(staff_id=actor, campaign_id=cid)
+        if "совпали с сохранённой заявкой" not in observed or "аудио для отдыха" not in observed or account in observed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration matching or privacy")
+        auto["AutotargetingSettings"]["Categories"]["Broader"] = "YES"
+        observed = build_provider_configuration_review(staff_id=actor, campaign_id=cid)
+        if "Отличается от сохранённой заявки: автотаргетинг/сегменты" not in observed or "широкие" not in observed:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration drift")
+        assert methods == ["get"] * 20
+        assert gateway.reviewed_moderation_rows(account, cid) is not None
+        assert len(gateway.reviewed_moderation_rows(account, cid) or []) == 1
+        assert not gateway.reviewed_moderation_rows(account + "-foreign", cid)
+        try:
+            build_provider_configuration_review(staff_id=actor+2, campaign_id=cid)
+        except PermissionError:
+            pass
+        else:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration read permission")
+        assert methods == ["get"] * 20
+    print("POSTGRES_CI_DIRECT_CONFIGURATION_REVIEW_OK")
+
 
 def main() -> int:
     _assert_ci_guardrails()
@@ -870,6 +1138,8 @@ def main() -> int:
     _exercise_yookassa_checkout_quote()
     _exercise_concurrent_catalog_edit()
     _exercise_direct_campaign_measurement()
+    _exercise_public_package_sales_report()
+    _exercise_direct_configuration_review()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta
 from typing import Any
+
+from core.time_utils import normalize_utc_iso
 
 _EVENT_TO_CONVERSION = {
     "demo_ack": "demo_ack",
@@ -49,6 +52,30 @@ def trusted_start_attribution(meta: Any, *, source: Any, correlation_id: Any) ->
     else:
         result["measurement_receipt"] = str(correlation_id)
     return result
+
+
+def bounded_start_attribution(
+    meta: Any, *, source: Any, correlation_id: Any, created_at: Any,
+    platform: str, observed_at: Any, require_consent: bool = False,
+    allow_same_second: bool = True,
+) -> dict[str, Any]:
+    """One acquisition scope and expiry policy across events and payment evidence.
+
+    Event receipt order can establish precedence within one second. A timestamp-
+    only checkout quote cannot, and uses the strict ordering option instead.
+    """
+    attribution = trusted_start_attribution(meta, source=source, correlation_id=correlation_id)
+    if attribution.get("measurement_scope") != "first_party_link_v2":
+        return {} if require_consent else attribution
+    if source != platform:
+        return {}
+    try:
+        age = datetime.fromisoformat(normalize_utc_iso(observed_at)) - datetime.fromisoformat(normalize_utc_iso(created_at))
+    except (TypeError, ValueError):
+        return {}
+    if not timedelta(0) <= age <= timedelta(days=30) or (not allow_same_second and age == timedelta(0)):
+        return {}
+    return attribution
 
 
 def supported_event_names() -> tuple[str, ...]:

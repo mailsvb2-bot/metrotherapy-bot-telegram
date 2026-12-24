@@ -143,6 +143,13 @@ def test_cursor_synthetic_changes_and_fetching() -> None:
     assert cursor.fetchone()["c"] == 3
     assert cursor.fetchone() is None
 
+    conn.last_rowcount = 1
+    cursor.execute("SELECT changes() AS n")
+    assert cursor.fetchone()["n"] == 1
+    conn.last_rowcount = 0
+    cursor.execute(" select changes() AS affectedRows ")
+    assert cursor.fetchone()["affectedRows"] == 0
+
     conn.last_rowcount = 4
     cursor.execute("SELECT changes()")
     assert cursor.fetchall() == [core.PgRow({"c": 4})]

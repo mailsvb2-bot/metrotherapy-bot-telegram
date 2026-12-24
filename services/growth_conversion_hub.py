@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,8 @@ from typing import Any
 
 from core.time_utils import normalize_utc_iso
 from services.db import db
-from services.growth_conversion_event_bridge_core import trusted_start_attribution
+from services.events import log_runtime_event
+from services.growth_conversion_event_bridge_core import bounded_start_attribution, parse_event_meta, trusted_start_attribution
 from services.growth_conversion_hub_core import (
     build_dry_run_conversion,
     format_conversion_hub_report,
@@ -77,9 +79,45 @@ def _conversion_time(item: dict[str, Any]) -> str:
     return _utc_now().isoformat()
 
 
-def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueResult:
+def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_reference: str = "",
+                         payment_owner: bool = False, event_bridge_owner: bool = False) -> ConversionEnqueueResult:
     ensure_schema(conn)
     receipt = item["measurement_receipt"]
+    if receipt and item["conversion_type"] in {"demo_ack", "tariff_open"} and not event_bridge_owner:
+        # The canonical event bridge maps actual events and their latest entry;
+        # a generic caller can log a dry-run diagnostic, not measured progress.
+        item = {**item, "measurement_receipt": "", "attribution": {}}
+        receipt = ""
+    if receipt and item["conversion_type"] in {"payment_success", "gift_paid"}:
+        # A registered visit proves consent, not that money was received.
+        # Only the existing fulfilled-payment bridge may claim a paid cohort.
+        canonical_payment = {}
+        if payment_owner and item["source_event"] in {"payment.succeeded", "succeeded"}:
+            if item["source_platform"] == "yookassa" and table_exists(conn, "yookassa_checkout_quotes"):
+                quote = conn.execute(
+                    "SELECT amount_minor,currency,gift_token_digest FROM yookassa_checkout_quotes "
+                    "WHERE provider_payment_id=? AND user_id=?",
+                    (item["external_event_id"], item["user_id"]),
+                ).fetchone()
+                if (quote and int(quote[0]) == item["amount_minor"] and quote[1] == item["currency"]
+                        and bool(quote[2]) == (item["conversion_type"] == "gift_paid")):
+                    canonical_payment = _quote_attribution(conn, payment_id=item["external_event_id"],
+                                                           user_id=item["user_id"]) or {}
+            elif item["source_platform"] == "telegram_stars" and item["currency"] == "XTR":
+                canonical_payment = _stars_invoice_attribution(
+                    conn, user_id=item["user_id"], invoice_reference=stars_invoice_reference)
+        if (canonical_payment.get("measurement_receipt") != receipt
+                or normalize_attribution(canonical_payment) != item["attribution"]):
+            item = {**item, "measurement_receipt": "", "attribution": {}}
+            receipt = ""
+    if receipt and item["source_platform"] == "telegram_stars" and not payment_owner:
+        canonical_invoice = _stars_invoice_attribution(
+            conn, user_id=item["user_id"], invoice_reference=stars_invoice_reference,
+        )
+        if (canonical_invoice.get("measurement_receipt") != receipt
+                or normalize_attribution(canonical_invoice) != item["attribution"]):
+            item = {**item, "measurement_receipt": "", "attribution": {}}
+            receipt = ""
     if receipt:
         proof = conn.execute(
             "SELECT meta,source,correlation_id FROM events WHERE user_id=? "
@@ -89,7 +127,8 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any]) -> ConversionEnqueueRe
         canonical = trusted_start_attribution(proof[0], source=proof[1], correlation_id=proof[2]) if proof else {}
         if (canonical.get("measurement_receipt") != receipt
                 or normalize_attribution(canonical) != item["attribution"]
-                or (item["source_platform"] != "yookassa" and proof[1] != item["source_platform"])):
+                or (item["source_platform"] != "yookassa" and proof[1] !=
+                    ("telegram" if item["source_platform"] == "telegram_stars" else item["source_platform"]))):
             item = {**item, "measurement_receipt": "", "attribution": {}}
     elif item["attribution"].get("measurement_scope") == "first_party_link_v2":
         # A caller cannot turn a label into a verified conversion.
@@ -148,6 +187,8 @@ def enqueue_conversion_dry_run_tx(
     attribution: dict[str, Any] | None = None,
     payload: dict[str, Any] | None = None,
     target_provider: Any = "none",
+    stars_invoice_reference: str = "",
+    event_bridge_owner: bool = False,
 ) -> ConversionEnqueueResult:
     item = build_dry_run_conversion(
         conversion_type=conversion_type,
@@ -161,7 +202,8 @@ def enqueue_conversion_dry_run_tx(
         payload=payload,
         target_provider=target_provider,
     )
-    return _insert_dry_run_item(conn, item)
+    return _insert_dry_run_item(conn, item, stars_invoice_reference=stars_invoice_reference,
+                                event_bridge_owner=event_bridge_owner)
 
 
 def enqueue_conversion_dry_run(
@@ -214,6 +256,40 @@ def _failed_enqueue_result(
     )
 
 
+def _measurement_declined_since(
+    conn: Any, *, user_id: int, platform: str,
+    after_event_id: int | None = None, issued: datetime | None = None,
+) -> bool:
+    # Canonical acquisition resets are explicitly marked in the same start event.
+    # Older generic/unverified starts cannot be interpreted as explicit resets.
+    if after_event_id is not None:
+        rows = conn.execute(
+            "SELECT meta FROM events WHERE user_id=? AND ((source=? AND name='funnel_start_command') OR name='growth_measurement_withdrawn') "
+            "AND id>? AND meta LIKE ? LIMIT 1001",
+            (user_id, platform, after_event_id, '%"measurement_declined"%'),
+        ).fetchall()
+    elif issued is not None:
+        # A YooKassa quote has only second precision; an explicit reset in that
+        # same second is ambiguous and therefore vetoes later attribution.
+        rows = conn.execute(
+            "SELECT meta FROM events WHERE user_id=? AND ((source=? AND name='funnel_start_command') OR name='growth_measurement_withdrawn') "
+            "AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=? "
+            "AND meta LIKE ? LIMIT 1001",
+            (user_id, platform, issued.isoformat()[:19], '%"measurement_declined"%'),
+        ).fetchall()
+    else:
+        return True
+    # Do not depend on JSON serialization whitespace. A malformed or excessive
+    # reset history cannot authorize attaching a later purchase.
+    if len(rows) > 1000:
+        return True
+    for row in rows:
+        meta = parse_event_meta(row[0])
+        if not meta or ("measurement_declined" in meta and meta["measurement_declined"] is not False):
+            return True
+    return False
+
+
 def _quote_attribution(conn: Any, *, payment_id: str, user_id: int) -> dict[str, Any] | None:
     """Verified payments use first-party consent before the immutable quote.
     Legacy payments have no authoritative quote timestamp (return None).
@@ -235,26 +311,107 @@ def _quote_attribution(conn: Any, *, payment_id: str, user_id: int) -> dict[str,
         return {}
     latest = conn.execute(
         """SELECT meta, source, correlation_id, created_at FROM events
-           WHERE user_id=? AND COALESCE(NULLIF(name,''), event,'')='funnel_start_command'
+           WHERE user_id=? AND COALESCE(NULLIF(name,''), event,'') IN ('funnel_start_command','growth_measurement_withdrawn')
            AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')<=?
            AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=?
            ORDER BY id DESC LIMIT 1""",
         (user_id, issued.isoformat()[:19], (issued-timedelta(days=30)).isoformat()[:19]),
     ).fetchone()
-    if latest is None:
+    if latest is None or _measurement_declined_since(conn, user_id=user_id, platform=str(quote[2]), issued=issued):
         return {}
+    # Quote time alone has second precision; unlike an event-linked native
+    # invoice, it cannot prove ordering within the same second.
+    return bounded_start_attribution(
+        latest[0], source=latest[1], correlation_id=latest[2], created_at=latest[3],
+        platform=str(quote[2]), observed_at=issued, require_consent=True, allow_same_second=False,
+    )
+
+
+def _stars_invoice_key(invoice_reference: str) -> str:
+    if re.fullmatch(r"[a-f0-9]{64}", invoice_reference):
+        return f"stars-invoice:{invoice_reference}"
+    return ""
+
+
+def _stars_payment_account_matches(conn: Any, user_id: int) -> bool:
+    # Stars currently grants to the Telegram buyer ID; do not attach another
+    # canonical account's campaign if its Telegram identity was linked elsewhere.
+    # This is read-only and does not create, relink or merge payment accounts.
+    row = conn.execute(
+        "SELECT account_id FROM account_channel_identities WHERE platform='telegram' AND external_user_id=?",
+        (str(user_id),),
+    ).fetchone()
+    return row is not None and int(row[0]) == user_id
+
+
+def reserve_stars_invoice_measurement(*, user_id: int, invoice_reference: str) -> None:
+    """Capture only the current confirmed local consent before the native invoice is exposed.
+
+    A random invoice identity prevents a later campaign or consent decline from
+    claiming a previously created invoice. No charge ID, gift link, or invoice
+    payload is stored here. Payment and fulfilment do not depend on analytics.
+    """
+    key = _stars_invoice_key(invoice_reference)
+    if not key:
+        return
     try:
-        occurred = datetime.fromisoformat(normalize_utc_iso(latest[3]))
-    except (TypeError, ValueError):
+        with db() as conn:
+            if not _stars_payment_account_matches(conn, user_id):
+                return
+            now = _utc_now()
+            latest = conn.execute(
+                """SELECT meta,source,correlation_id,created_at FROM events
+                   WHERE user_id=? AND COALESCE(NULLIF(name,''),event,'') IN ('funnel_start_command','growth_measurement_withdrawn')
+                   ORDER BY id DESC LIMIT 1""",
+                (user_id,),
+            ).fetchone()
+            proof = bounded_start_attribution(
+                latest[0], source=latest[1], correlation_id=latest[2], created_at=latest[3],
+                platform="telegram", observed_at=now, require_consent=True,
+            ) if latest else {}
+            if not proof.get("measurement_receipt"):
+                return  # declined/no current consent: do not store a marketing reservation
+            log_runtime_event(
+                user_id, event_type="stars_invoice_measurement", source="telegram",
+                correlation_id=key, payload={"receipt": proof.get("measurement_receipt", "")},
+                conn=conn, strict=True,
+            )
+    except (sqlite3.Error, OSError):
+        log.warning("Stars invoice measurement unavailable; invoice remains payable")
+    except (RuntimeError, TypeError, ValueError):
+        log.warning("Stars invoice measurement evidence rejected; invoice remains payable")
+
+
+def _stars_invoice_attribution(conn: Any, *, user_id: int, invoice_reference: str) -> dict[str, Any]:
+    key = _stars_invoice_key(invoice_reference)
+    if not key or not _stars_payment_account_matches(conn, user_id):
         return {}
-    # SQLite quotes have one-second precision. Never guess whether a same-
-    # second start occurred before checkout, or transfer a later campaign.
-    if not issued-timedelta(days=30) <= occurred < issued:
+    # A duplicate or missing reservation is ambiguous and must never acquire
+    # measurement attribution. Verify the original canonical start still exists
+    # for the same actor/channel (privacy deletion also removes the proof).
+    rows = conn.execute(
+        "SELECT id,meta,created_at FROM events WHERE user_id=? AND name='stars_invoice_measurement' "
+        "AND source='telegram' AND correlation_id=? LIMIT 2",
+        (user_id, key),
+    ).fetchall()
+    if len(rows) != 1 or _measurement_declined_since(
+        conn, user_id=user_id, platform="telegram", after_event_id=int(rows[0][0]),
+    ):
         return {}
-    if str(latest[1]) != str(quote[2]):
+    receipt = parse_event_meta(rows[0][1]).get("receipt", "")
+    if not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", str(receipt)):
         return {}
-    proof = trusted_start_attribution(latest[0], source=latest[1], correlation_id=latest[2])
-    return proof if proof.get("measurement_scope") == "first_party_link_v2" else {}
+    original = conn.execute(
+        "SELECT meta,source,correlation_id,created_at FROM events WHERE id<? AND user_id=? "
+        "AND name='funnel_start_command' AND source='telegram' AND correlation_id=? LIMIT 2",
+        (rows[0][0], user_id, receipt),
+    ).fetchall()
+    if len(original) != 1:
+        return {}
+    return bounded_start_attribution(
+        original[0][0], source=original[0][1], correlation_id=original[0][2], created_at=original[0][3],
+        platform="telegram", observed_at=rows[0][2], require_consent=True,
+    )
 
 
 def record_payment_conversion_dry_run_safe(
@@ -268,6 +425,7 @@ def record_payment_conversion_dry_run_safe(
     gift: bool = False,
     attribution: dict[str, Any] | None = None,
     payload: dict[str, Any] | None = None,
+    stars_invoice_reference: str = "",
 ) -> ConversionEnqueueResult:
     """Best-effort payment ingestion that can never fail the payment path."""
 
@@ -283,8 +441,9 @@ def record_payment_conversion_dry_run_safe(
                 proof = _quote_attribution(conn, payment_id=external_event_id, user_id=user_id)
                 if proof is not None:
                     local = proof
-            return enqueue_conversion_dry_run_tx(
-                conn,
+            elif source_platform == "telegram_stars":
+                local = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=stars_invoice_reference)
+            item = build_dry_run_conversion(
                 conversion_type=payment_conversion_type(gift=gift),
                 source_platform=source_platform,
                 source_event=source_event,
@@ -296,6 +455,8 @@ def record_payment_conversion_dry_run_safe(
                 payload=payload,
                 target_provider="none",
             )
+            return _insert_dry_run_item(conn, item, stars_invoice_reference=stars_invoice_reference,
+                                        payment_owner=True)
     except sqlite3.Error as exc:
         return _failed_enqueue_result(
             exc,

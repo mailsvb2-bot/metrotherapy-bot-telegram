@@ -89,3 +89,39 @@ def test_account_width_migration_only_widens_existing_narrow_references(monkeypa
     statements.clear()
     migration.apply(conn)  # type: ignore[arg-type]
     assert statements == []
+
+
+def test_growth_width_migration_widens_only_canonical_actor_and_request_references(monkeypatch) -> None:
+    from services.migrations import postgres_growth_identity_width_v1 as migration
+
+    migration.apply(object())  # SQLite no-op, even when application schema has been initialized.
+    marked, statements = set(), []
+    monkeypatch.setattr(migration, "is_postgres_enabled", lambda: True)
+    monkeypatch.setattr(migration, "migration_applied", lambda _conn, name: name in marked)
+    monkeypatch.setattr(migration, "mark_migration", lambda _conn, name: marked.add(name))
+
+    class Conn:
+        def execute(self, sql, params=()):
+            statements.append((sql, params))
+            if "current_setting(" in sql:
+                return type("Result", (), {"fetchone": lambda _: {"value": "0"}})()
+            if "information_schema.columns" in sql:
+                cols = migration.GROWTH_REFERENCES[params[0]]
+                rows = [{"column_name": key, "data_type": "bigint" if key in ("requested_by", "admin_id", "executor_id")
+                         or params[0] == "growth_apply_executions" else "integer"} for key in cols]
+                rows.append({"column_name": "dispatch_allowed", "data_type": "integer"})
+                return type("Result", (), {"fetchall": lambda _: rows})()
+            return None
+
+    conn = Conn()
+    migration.apply(conn)  # type: ignore[arg-type]
+    assert [sql for sql, _ in statements if sql.startswith("ALTER TABLE")] == [
+        'ALTER TABLE "growth_apply_requests" ALTER COLUMN "decided_by" TYPE BIGINT',
+        'ALTER TABLE "growth_apply_audit" ALTER COLUMN "request_id" TYPE BIGINT, ALTER COLUMN "actor_id" TYPE BIGINT',
+        'ALTER TABLE "growth_apply_confirmations" ALTER COLUMN "request_id" TYPE BIGINT',
+    ]
+    assert ("SELECT set_config('lock_timeout', ?, true)", ("0",)) in statements
+    assert marked == {migration.NAME}
+    statements.clear()
+    migration.apply(conn)  # type: ignore[arg-type]
+    assert statements == []

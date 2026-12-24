@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 from services.growth_autopilot_core import fmt_pct, money_rub_from_minor, parse_ad_spend_to_minor, pct, safe_int
 
@@ -151,28 +151,40 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
         )
         lines.append(
             f"{idx}. {title}: клики {safe_int(item.get('clicks'))}, {choice_text}"
-            f"/start {safe_int(item.get('starts'))} ({fmt_pct(item.get('click_to_start_pct'))}), "
+            f"/start {safe_int(item.get('starts'))}, "
             f"demo_ack {safe_int(item.get('demo_ack'))}, оплаты {safe_int(item.get('payments'))}"
         )
-        cpc = safe_int(item.get("cost_per_click_minor_low_confidence"))
-        cpp = safe_int(item.get("cost_per_payment_minor_low_confidence"))
-        if cpc or cpp:
+        if safe_int(item.get("spend_minor_low_confidence")):
             lines.append(
-                f"   Оценка по ручной разметке. Расход: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}; "
-                f"CPC≈{money_rub_from_minor(cpc)}; CPP≈{money_rub_from_minor(cpp)}"
+                f"   Ручная оценка расхода: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}. "
+                "CPC/CPP нельзя вычислить из общих счётчиков и ручной разметки."
             )
     return lines
 
 def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime,
-                                       link: dict[str, Any] | None = None) -> dict[str, Any]:
+                                       link: dict[str, Any] | None = None, horizon_hours: int | None = None) -> dict[str, Any]:
     """Reduce only one-shot consent receipts, never merge unrelated users or campaigns.
 
     The receipt is deliberately removed at this boundary; admin reports receive
     aggregate counters and campaign labels, not journey/user identifiers.
     """
-    fields = ("choices", "starts", "demo_ack", "tariff_open", "paid")
+    if horizon_hours is not None and horizon_hours not in (24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
+    horizon = timedelta(hours=horizon_hours or 24)
+
+    def utc(raw: Any) -> datetime:
+        # Receipt and event owners record UTC. A missing, non-UTC or
+        # noncanonical time must not silently become an early conversion.
+        value = datetime.fromisoformat(str(raw or ""))
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("missing canonical UTC evidence")
+        return value
+
+    fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars", "withdrawn")
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     seen: set[str] = set()
+    bridge_pending_choices = 0
+    pending_maturity = 0
     for row in rows:
         meta = _meta_from_row(row)
         if link is not None and any(meta.get(key) != link[key] for key in ("payload", "source", "campaign", "creative")):
@@ -190,12 +202,14 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         if platform not in {"telegram", "vk", "max"}:
             complete = False
             continue
-        key = tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,)
+        key = cast(tuple[str, str, str, str], tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,))
         bucket = buckets.setdefault(key, {**dict(zip((*_ATTR_KEYS, "platform"), key, strict=True)),
                                          **dict.fromkeys(fields, 0), **{"mature_"+f:0 for f in fields}})
         try:
             created = datetime.fromisoformat(str(row.get("created_at") or ""))
-            if created.tzinfo is None:
+            if horizon_hours is not None:
+                created = utc(row["created_at"])
+            elif created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
             age = now-created
         except ValueError:
@@ -205,34 +219,179 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
             complete = False
             continue
         flags = {field: bool(row.get(field)) for field in fields[1:]}
+        flags["paid"] = flags["paid_yookassa"] or flags["paid_stars"]
+        if safe_int(row.get("starts")) > 1:
+            complete = False
+            flags = dict.fromkeys(fields[1:], False)
         if not flags["starts"] and any(flags.values()):
             # A user could have erased the entry while an older bridge row
             # was in-flight; incomplete proof cannot justify optimization.
             complete = False
             flags = dict.fromkeys(fields[1:], False)
         flags["choices"] = True
+        if row.get("bridge_pending") and flags["starts"] and not flags["withdrawn"]:
+            bridge_pending_choices += 1
+            complete = False
+        fixed = flags
+        if horizon_hours is not None:
+            fixed = dict(flags)
+            if age < horizon:
+                pending_maturity += int(not flags["withdrawn"])
+            elif not flags["withdrawn"]:
+                try:
+                    choice_at = created
+                    start_at = utc(row.get("start_at")) if flags["starts"] else None
+                    if start_at is not None and not choice_at <= start_at <= now:
+                        raise ValueError("start outside causal interval")
+                    fixed["starts"] = bool(start_at and start_at <= choice_at+horizon)
+                    for stage in ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars"):
+                        if flags[stage]:
+                            stage_at = utc(row.get(stage+"_at"))
+                            if start_at is None or not start_at <= stage_at <= now:
+                                raise ValueError("stage outside causal interval")
+                            fixed[stage] = stage_at <= choice_at+horizon
+                    fixed["paid"] = fixed["paid_yookassa"] or fixed["paid_stars"]
+                except (ValueError, KeyError, TypeError):
+                    complete = False
         for field in fields:
             bucket[field] += int(flags[field])
-            if age >= timedelta(hours=24):
-                bucket["mature_"+field] += int(flags[field])
+            # Keep already-observed historical counts, but do not use a
+            # withdrawn (or ambiguous) receipt for recommendations.
+            if age >= horizon and not flags["withdrawn"]:
+                bucket["mature_"+field] += int(fixed[field])
     items = sorted(buckets.values(), key=lambda b: (-b["mature_choices"], -b["choices"], b["campaign"], b["creative"], b["platform"]))
     return {"complete": complete, "items": items, **{field: sum(row[field] for row in items) for field in fields},
-            "mature_choices": sum(row["mature_choices"] for row in items)}
+            "mature_choices": sum(row["mature_choices"] for row in items),
+            "bridge_pending_choices": bridge_pending_choices,
+            "horizon_hours": horizon_hours, "pending_maturity": pending_maturity}
 
 
 def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
-    lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)",
-             f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
-             f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}."]
+    lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)"]
     if not summary.get("complete"):
+        if summary.get("bridge_pending_choices"):
+            lines.append("Ещё не обработаны события согласованных переходов. Обновите отчёт после фоновой сверки; промежуточные числа скрыты.")
         lines.append("Доказательства неполны или объём превышает безопасный предел. Не использовать для оптимизации.")
         return lines
+    lines.extend([f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
+                  f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}.",
+                  f"YooKassa (RUB): {safe_int(summary.get('paid_yookassa'))}; Stars (XTR): {safe_int(summary.get('paid_stars'))}; "
+                  f"отказы/неоднозначный статус согласия: {safe_int(summary.get('withdrawn'))}."])
     if not summary.get("items"):
         lines.append("Нет подтверждённых переходов с такой разметкой. Отсутствие данных не означает нулевую эффективность.")
         return lines
     for item in summary["items"][:limit]:
         lines.append(f"• {item['campaign']} / {item['creative']} / {item['platform']}: "
                      f"выбор {item['choices']}, вход {item['starts']}, демо {item['demo_ack']}, "
-                     f"тарифы {item['tariff_open']}, оплата {item['paid']}; старше 24 ч: {item['mature_choices']}.")
-    lines.append("Счёт ведётся на один подтверждённый переход; расход и ROMI требуют отдельной сверки в рекламном кабинете.")
+                     f"тарифы {item['tariff_open']}, оплата {item['paid']}; пригодны для анализа старше 24 ч: {item['mature_choices']}.")
+    lines.append("Счёт ведётся на один подтверждённый переход; способы оплаты могут пересекаться. Отказы исключены из рекомендаций. Расход и ROMI требуют отдельной сверки в рекламном кабинете.")
     return lines
+
+
+def _wilson_bounds(successes: int, total: int) -> tuple[float, float]:
+    """Descriptive 95% Wilson bounds; no causal claim or budget authority."""
+    from math import sqrt
+
+    z = 1.96
+    proportion = successes / total
+    scale = 1 + z * z / total
+    centre = (proportion + z * z / (2 * total)) / scale
+    radius = z * sqrt(proportion * (1 - proportion) / total + z * z / (4 * total * total)) / scale
+    return centre - radius, centre + radius
+
+
+def _review_label(value: str) -> str:
+    return value.translate(str.maketrans("<>&", "‹›＆"))
+
+
+def _creative_pair_signal(rows: list[dict[str, Any]], field: str, label: str) -> str:
+    # Only an exactly comparable pair; choosing the apparent extremes of many
+    # candidates would exaggerate an observational difference.
+    if len(rows) != 2 or any(row["mature_choices"] < 20 for row in rows):
+        return f"{label}: для сравнения нужна пара вариантов с ≥20 зрелыми переходами у каждого."
+    a, b = rows
+    lo_a, hi_a = _wilson_bounds(a[field], a["mature_choices"])
+    lo_b, hi_b = _wilson_bounds(b[field], b["mature_choices"])
+    if lo_a > hi_b:
+        first, second = a, b
+    elif lo_b > hi_a:
+        first, second = b, a
+    else:
+        return f"{label}: наблюдаемые интервалы пересекаются; преимущества не подтверждены."
+    return (f"{label}: наблюдаемый разрыв между «{_review_label(first['creative'])}» и «{_review_label(second['creative'])}» "
+            "(описательные 95% интервалы не пересекаются). Проверьте различия ссылок, аудиторий и периода показа.")
+
+
+def format_local_creative_review(summary: dict[str, Any], *, period: str, page: int) -> tuple[str, bool]:
+    """Bounded, first-party review, separated by source/campaign/messenger.
+
+    A chosen messenger is a receipt, not a unique person or advertisement
+    impression. This does not rank ads, infer revenue, or execute a change.
+    """
+    if type(page) is not int or not 0 <= page < 2000:
+        raise ValueError("Некорректная страница анализа креативов.")
+    horizon = summary.get("horizon_hours")
+    if horizon not in (None, 24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
+    window = (f"Равное окно первых {horizon} ч от выбора; незрелых переходов: {safe_int(summary.get('pending_maturity'))}."
+              if horizon else "Накопительный анализ: зрелые переходы ≥24 ч без отзыва согласия; время наблюдения неодинаково.")
+    header = ("🎯 Анализ креативов · только локальные согласованные переходы\n"
+              f"Период выбора (UTC): {period}. {window}\n"
+              "Сравнение только внутри одинаковых меток источника, кампании и мессенджера.")
+    payment_scope = ("Оплаты — подтверждённые локальным исполнением в этом окне, не время списания у провайдера и не прибыль. "
+                     if horizon else "Оплаты — валовые оплаченные переходы на момент отчёта, не прибыль. ")
+    footer = ("Это не случайный A/B-тест и не атрибуция рекламного кабинета. "
+              + payment_scope +
+              "Нет данных о полной аудитории или расходах; CAC/ROMI не рассчитываются. "
+              "Никаких отправок и изменений бюджета.")
+    if summary.get("complete") is not True:
+        pending = "Ещё не обработаны события согласованных переходов. Обновите анализ после фоновой сверки. " if summary.get("bridge_pending_choices") else ""
+        return f"{header}\n\n{pending}Доказательства неполны. Сравнение и рекомендации заблокированы.\n\n{footer}", False
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    fields = ("mature_choices", "mature_starts", "mature_demo_ack", "mature_tariff_open", "mature_paid",
+              "mature_paid_yookassa", "mature_paid_stars")
+    for row in summary.get("items", []):
+        if not all(type(row.get(field)) is int for field in fields):
+            return f"{header}\n\nДоказательства неполны. Сравнение заблокировано.\n\n{footer}", False
+        choices, starts, demo, tariff, paid, rub, stars = (row[field] for field in fields)
+        if not (0 <= starts <= choices and 0 <= demo <= starts and 0 <= tariff <= starts and 0 <= paid <= starts and 0 <= rub <= paid and 0 <= stars <= paid
+                and max(rub, stars) <= paid <= rub+stars):
+            return f"{header}\n\nДоказательства непротиворечивой воронки отсутствуют. Сравнение заблокировано.\n\n{footer}", False
+        if not choices or any(not isinstance(row.get(key), str) or row[key] in ("", "unknown") for key in (*_ATTR_KEYS, "platform")):
+            continue
+        key = (row["source"], row["campaign"], row["platform"])
+        groups.setdefault(key, []).append(row)
+    pages = []
+    for key, rows in sorted(groups.items()):
+        ordered = sorted(rows, key=lambda row: row["creative"])
+        for offset in range(0, len(ordered), 4):
+            pages.append((key, ordered, offset))
+    if not pages:
+        return f"{header}\n\nНет зрелых переходов с полной разметкой. Это не доказательство нулевой эффективности.\n\n{footer}", False
+    if page >= len(pages):
+        raise ValueError("Страница изменилась. Откройте анализ заново.")
+    (source, campaign, platform), group, offset = pages[page]
+    lines = [header, f"\n{_review_label(source)} / {_review_label(campaign)} / {_review_label(platform)} · страница {page+1}/{len(pages)}"]
+    for row in group[offset:offset+4]:
+        choices, starts, demo, tariff, paid, rub, stars = (row[field] for field in fields)
+        def rates(count: int, total: int) -> str:
+            return fmt_pct(pct(count, total)) if total else "нет знаменателя"
+        lines.extend((
+            f"\n• {_review_label(row['creative'])} · выбор {choices}; вход {starts} ({rates(starts, choices)})",
+            f"Демо {demo} ({rates(demo, starts)} от входа); тарифы {tariff} ({rates(tariff, starts)} от входа); "
+            f"оплатили {paid} ({rates(paid, choices)} от выбора).",
+            f"YooKassa {rub} (RUB); Stars {stars} (XTR), способы могут пересекаться.",
+        ))
+        if choices < 20:
+            lines.append("Мало наблюдений: не сравнивать эффективность.")
+        elif starts * 100 < choices * 35:
+            lines.append("Проверить переход /start, ссылку и кнопку этого мессенджера до работы с креативом.")
+        elif starts >= 10 and demo == 0:
+            lines.append("Проверить доставку демо и действие «Прослушал» в этом мессенджере.")
+        elif starts >= 10 and tariff == 0:
+            lines.append("Проверить доступность тарифа, актуальность цены и переход к покупке.")
+        else:
+            lines.append("Сверить текст и обещание креатива с реальным маршрутом; проверить вручную.")
+    lines.extend(("\n" + _creative_pair_signal(group, "mature_starts", "Вход/выбор"),
+                  _creative_pair_signal(group, "mature_paid", "Оплата/выбор"), "\n" + footer))
+    return "\n".join(lines), page+1 < len(pages)

@@ -129,3 +129,53 @@ async def test_confirmed_delete_uses_authenticated_message_user(monkeypatch) -> 
     assert "Удалено записей: 5" in message.answers[-1]
     assert "Технический идентификатор канала" in message.answers[-1]
     assert "профиль обезличен" not in message.answers[-1]
+
+
+@pytest.mark.asyncio
+async def test_measurement_withdrawal_resolves_linked_telegram_identity_and_is_not_a_start():
+    from services.accounts.identity import link_channel_to_account
+    from services.db import db
+
+    account, telegram_id = 91071, 91072
+    link_channel_to_account(account, "telegram", str(telegram_id), verified=True)
+    message = FakeMessage(telegram_id, "/measurementoff")
+    await info.cmd_measurement_off(message)
+    assert "отключён" in message.answers[-1]
+    with db() as conn:
+        event = conn.execute("SELECT user_id,name FROM events WHERE name='growth_measurement_withdrawn'").fetchall()
+        assert [tuple(row) for row in event] == [(account, "growth_measurement_withdrawn")]
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE name='funnel_start_command'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_measurement_withdrawal_private_exact_and_storage_failure(monkeypatch):
+    def fail(_user):
+        raise OSError("isolated synthetic database exception")
+    monkeypatch.setattr(info, "_withdraw_telegram_measurement", fail)
+    for msg, expected in ((FakeMessage(91073, "/measurementoff", chat_type="group"), "личном чате"),
+                          (FakeMessage(91073, "/measurementoff yes"), "без дополнительных"),
+                          (FakeMessage(91073, "/measurementoff"), "Не удалось подтвердить")):
+        await info.cmd_measurement_off(msg)
+        assert expected in msg.answers[-1]
+
+
+@pytest.mark.asyncio
+async def test_measurement_withdrawal_requires_canonical_telegram_actor(monkeypatch):
+    invalid = FakeMessage(91075, "/measurementoff")
+    invalid.from_user = None
+    await info.cmd_measurement_off(invalid)
+    assert invalid.answers == []
+
+    for resolver in (lambda *_a, **_kw: None,):
+        monkeypatch.setattr(info, "resolve_account_for_identity", resolver)
+        unsupported = FakeMessage(91075, "/measurementoff")
+        await info.cmd_measurement_off(unsupported)
+        assert "Не удалось подтвердить" in unsupported.answers[-1]
+
+    def conflict(*_a, **_kw):
+        raise info.AccountIdentityConflict("synthetic conflicting identity")
+
+    monkeypatch.setattr(info, "resolve_account_for_identity", conflict)
+    unsupported = FakeMessage(91075, "/measurementoff")
+    await info.cmd_measurement_off(unsupported)
+    assert "Не удалось подтвердить" in unsupported.answers[-1]

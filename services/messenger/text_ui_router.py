@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from config.settings import settings
 from core.time_utils import today_tz
 from services.db import db
@@ -20,6 +22,10 @@ from services.mood_text_flow import find_pending_post_session_id
 from services.practice_journey import start_or_resume_paid_practice
 from services.demo_scheduling import discard_native_demo_schedule_input
 from services.privacy_controls import erase_user_behavioral_data
+from services.growth_click_tracking import (
+    MEASUREMENT_WITHDRAWAL_FAILED, MEASUREMENT_WITHDRAWAL_TEXT, MeasurementWithdrawalError,
+    is_measurement_withdrawal_command, withdraw_local_measurement,
+)
 
 
 PRIVACY_POLICY_URL = "https://t.me/metrotherapyprivacy"
@@ -30,6 +36,8 @@ def _privacy_action(text: str) -> tuple[str, bool] | None:
     normalized = raw.casefold().replace("ё", "е")
     if normalized in {"privacy", "/privacy", "конфиденциальность", "политика", "политика конфиденциальности"}:
         return "privacy", False
+    if is_measurement_withdrawal_command(normalized):
+        return "measurement_off", False
     export_aliases = (
         "mydata",
         "/mydata",
@@ -63,7 +71,8 @@ def _privacy_info_reply() -> MessengerReply:
             "🔐 Конфиденциальность и Ваши данные\n\n"
             f"Политика: {PRIVACY_POLICY_URL}\n\n"
             "Получить сжатую копию данных: mydata — затем mydata CONFIRM\n"
-            "Удалить поведенческую историю: deletemydata\n\n"
+            "Удалить поведенческую историю: deletemydata\n"
+            "Отключить локальный рекламный учёт: /measurementoff\n\n"
             "Экспорт и удаление требуют отдельного подтверждения словом CONFIRM. "
             "Платежные, возвратные и обязательные технические записи сохраняются "
             "для исполнения оплаченного доступа, предотвращения повторных операций и требований учета."
@@ -355,6 +364,12 @@ def handle_incoming_text(
         )
         if action_name == "privacy":
             return canonical_user_id, [_privacy_info_reply()]
+        if action_name == "measurement_off":
+            try:
+                withdraw_local_measurement(canonical_user_id, platform=platform)
+            except (sqlite3.Error, OSError, MeasurementWithdrawalError):
+                return canonical_user_id, [MessengerReply(text=MEASUREMENT_WITHDRAWAL_FAILED)]
+            return canonical_user_id, [MessengerReply(text=MEASUREMENT_WITHDRAWAL_TEXT)]
         if action_name == "export":
             return canonical_user_id, [_privacy_export_reply(confirmed=confirmed)]
         return canonical_user_id, [

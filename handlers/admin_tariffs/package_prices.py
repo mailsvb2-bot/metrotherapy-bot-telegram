@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from uuid import uuid4
 
 from aiogram.fsm.context import FSMContext
@@ -35,6 +36,51 @@ async def clear_price_session(state: FSMContext) -> None:
 
 
 async def handle_callback(cb: CallbackQuery, state: FSMContext, data: str) -> None:
+    if data == f"{PREFIX}:sales" or data.startswith(f"{PREFIX}:sales:"):
+        # Reports are read-only and available in either Stars pricing mode.
+        await clear_price_session(state)
+        if not isinstance(cb.message, Message) or cb.message.chat.type != "private":
+            await safe_answer_callback(cb, "Отчёт доступен только в личном чате с ботом.", show_alert=True)
+            return
+        if data == f"{PREFIX}:sales":
+            await safe_answer_callback(cb)
+            rows = [[InlineKeyboardButton(text=package.title,
+                    callback_data=f"{PREFIX}:sales:{package.package_id}:30")]
+                    for package in public_practice_packages()]
+            rows.append([InlineKeyboardButton(text="⬅️ Тарифы", callback_data=ADMIN_TARIFFS)])
+            await safe_edit_admin(cb, state, "Выберите публичный пакет для сверки фактических продаж.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            return
+        from services.admin_tariffs import build_public_package_sales_report
+
+        parts = data.split(":")
+        if len(parts) != 6 or parts[-1] not in {"7", "30", "90"}:
+            await safe_answer_callback(cb, "Некорректный период отчёта.", show_alert=True)
+            return
+        try:
+            text = await asyncio.to_thread(build_public_package_sales_report, parts[4],
+                                           days=int(parts[5]), staff_id=cb.from_user.id)
+        except PermissionError:
+            await safe_answer_callback(cb, "Нет доступа к отчёту по тарифам.", show_alert=True)
+            return
+        except ValueError as exc:
+            # Package lookup errors can contain arbitrary callback strings.
+            message = str(exc) if str(exc).startswith("Слишком много платежей.") else "Некорректный пакет или период."
+            await safe_answer_callback(cb, message, show_alert=True)
+            return
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось прочитать отчёт. Состояние неизвестно.", show_alert=True)
+            return
+        except RuntimeError:
+            await safe_answer_callback(cb, "Отчёт временно недоступен. Состояние неизвестно.", show_alert=True)
+            return
+        await safe_answer_callback(cb)
+        rows = [[InlineKeyboardButton(text=("✅ " if d == parts[5] else "") + d + " дней",
+                                     callback_data=f"{PREFIX}:sales:{parts[4]}:{d}")
+                 for d in ("7", "30", "90")],
+                [InlineKeyboardButton(text="⬅️ Выбрать пакет", callback_data=f"{PREFIX}:sales")]]
+        await safe_edit_admin(cb, state, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
     if data == f"{PREFIX}:history":
         await safe_answer_callback(cb)
         await clear_price_session(state)
@@ -116,9 +162,9 @@ async def handle_callback(cb: CallbackQuery, state: FSMContext, data: str) -> No
         "Показы и старые макеты автоматически не менялись."
         if changed else "Цена не сохранена: данные уже изменились. Откройте редактор заново."
     )
-    await safe_edit_admin(cb, state, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="⬅️ Тарифы", callback_data=ADMIN_TARIFFS)
-    ]]))
+    rows = [[InlineKeyboardButton(text="📊 Сверить продажи пакета", callback_data=f"{PREFIX}:sales:{session['package_id']}:30")]] if changed else []
+    rows.append([InlineKeyboardButton(text="⬅️ Тарифы", callback_data=ADMIN_TARIFFS)])
+    await safe_edit_admin(cb, state, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 async def handle_text(msg: Message, state: FSMContext) -> None:

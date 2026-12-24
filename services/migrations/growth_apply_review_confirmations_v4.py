@@ -15,9 +15,9 @@ def apply(conn: sqlite3.Connection) -> None:
         """
         CREATE TABLE IF NOT EXISTS growth_apply_confirmations (
             token_hash TEXT PRIMARY KEY,
-            request_id INTEGER NOT NULL,
+            request_id BIGINT NOT NULL,
             decision TEXT NOT NULL,
-            admin_id INTEGER NOT NULL,
+            admin_id BIGINT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL,
