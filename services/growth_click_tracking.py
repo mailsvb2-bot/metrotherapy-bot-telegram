@@ -86,7 +86,7 @@ def render_messenger_choice_html(payload: Any, *, allow_measurement: bool = Fals
     )
     notice = (
         "<p>Если выберете кнопку с учётом перехода, Метротерапия запишет источник "
-        "и выбранный мессенджер, а бот сможет связать вход с этой ссылкой. "
+        "и выбранный мессенджер, а бот сможет локально связать с этой ссылкой вход, открытие тарифов и оплату. "
         "Мы не отправляем эти сведения рекламной площадке. Ссылка для учёта действует 20 минут; "
         "без учёта доступны те же практики.</p>"
         if allow_measurement else ""
@@ -262,5 +262,10 @@ def record_measured_start_safe(user_id: int | None, *, platform: str, payload: s
         # Missing migration or invalid receipt: never count it as consent.
         pass
     if user_id:
-        log_runtime_event(int(user_id), event_type="funnel_start_command", payload={"platform": platform}, source=platform)
+        meta: dict[str, Any] = {"platform": platform}
+        if str(payload).casefold() == "acq_none":
+            # Explicit untracked entry is a reset of earlier campaign consent.
+            # Do not keep which advertisement was opened or the raw marker.
+            meta["measurement_declined"] = True
+        log_runtime_event(int(user_id), event_type="funnel_start_command", payload=meta, source=platform)
     return True

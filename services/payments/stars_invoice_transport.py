@@ -127,6 +127,8 @@ async def send_stars_invoice(
         StarsPaymentError,
         build_stars_payload,
         parse_stars_payload,
+        reserve_invoice_measurement,
+        stars_invoice_measurement_enabled,
     )
 
     if not telegram_stars_enabled():
@@ -149,8 +151,10 @@ async def send_stars_invoice(
         buyer_user_id=int(user.id),
         package_id=package.package_id,
         gift_token=gift_token,
+        unique_invoice=stars_invoice_measurement_enabled(),
     )
     order = parse_stars_payload(payload)
+    reserve_invoice_measurement(order)
     description = package.description
     if as_gift:
         description = f"Подарок: {package.description} Получатель активирует пакет по универсальной ссылке."

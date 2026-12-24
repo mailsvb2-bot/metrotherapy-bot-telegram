@@ -3,14 +3,13 @@ from __future__ import annotations
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
-from core.time_utils import normalize_utc_iso
 from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
     map_event_to_conversion,
-    trusted_start_attribution,
+    bounded_start_attribution,
     supported_event_names,
 )
 from services.growth_conversion_hub import enqueue_conversion_dry_run_tx
@@ -104,19 +103,10 @@ def _latest_start_attribution(
           AND COALESCE(NULLIF(name, ''), event, '')='funnel_start_command'
         ORDER BY id DESC LIMIT 1""", (int(user_id), int(event_id)),
     ).fetchone())
-    attribution = trusted_start_attribution(row.get("meta"), source=row.get("source"), correlation_id=row.get("correlation_id"))
-    if attribution.get("measurement_scope") == "first_party_link_v2":
-        # Consent covers the selected channel and a bounded acquisition window,
-        # not all future use of an account linked across messengers.
-        if row.get("source") != platform:
-            return {}
-        try:
-            age = datetime.fromisoformat(normalize_utc_iso(occurred_at)) - datetime.fromisoformat(normalize_utc_iso(row.get("created_at")))
-        except (TypeError, ValueError):
-            return {}
-        if not timedelta(0) <= age <= timedelta(days=30):
-            return {}
-    return attribution
+    return bounded_start_attribution(
+        row.get("meta"), source=row.get("source"), correlation_id=row.get("correlation_id"),
+        created_at=row.get("created_at"), platform=platform, observed_at=occurred_at,
+    )
 
 
 def _save_state(

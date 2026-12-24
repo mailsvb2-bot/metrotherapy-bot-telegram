@@ -430,3 +430,34 @@ def test_bound_cohort_query_does_not_count_or_scan_unrelated_receipts(monkeypatc
     selected = _verified_acquisition_snapshot("all", start_utc=now-timedelta(hours=1),
                                               end_utc=now+timedelta(hours=1), link=link)
     assert selected["complete"] and selected["choices"] == 1
+
+
+def test_explicit_acquisition_decline_vetoes_pending_quote_even_after_new_consent():
+    from datetime import datetime, timedelta, timezone
+
+    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from services.payments.yookassa_quotes import CheckoutQuote, bind_checkout_payment, reserve_checkout_quote
+
+    buyer = 98217792
+    link = create_ad_link("telegram_ads", campaign="quote-withdrawn", creative="receipt")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    quote = CheckoutQuote("quote-declined-proof", buyer, "p10", 12300, "RUB", "telegram", "")
+    assert reserve_checkout_quote(quote)
+    payment = "consent-withdrawn-payment"
+    assert bind_checkout_payment(quote, {"id": payment, "amount":{"value":"123.00","currency":"RUB"},
+        "metadata":{"intent_id":quote.intent_id,"user_id":str(buyer),"external_user_id":str(buyer),
+                    "kind":"tokens","source":"telegram","package_id":"p10","quote_version":"1"}})
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
+                     ((now-timedelta(seconds=10)).isoformat(),buyer))
+        conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                     ((now-timedelta(seconds=5)).isoformat(),quote.intent_id))
+    assert growth.record_measured_start_safe(buyer, platform="telegram", payload="acq_none")
+    assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=growth.issue_measurement_ticket(link["payload"], platform="telegram"))
+    result = record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
+        external_event_id=payment,user_id=buyer,amount_minor=12300,currency="RUB")
+    assert result.inserted and not result.error
+    with db() as conn:
+        row = conn.execute("SELECT measurement_scope,attribution_json FROM growth_conversion_outbox WHERE id=?", (result.row_id,)).fetchone()
+        assert tuple(row) == ("", "{}")
