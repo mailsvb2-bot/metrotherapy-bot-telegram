@@ -1,6 +1,5 @@
 from __future__ import annotations
 import logging
-import sqlite3
 
 from services.sla import record as sla_record
 from services.bg import tm
@@ -8,7 +7,7 @@ from services.fast_send_audio import send_audio_cached
 
 from datetime import timedelta
 from core.time_utils import utc_now
-from services.jobs import add_job, cancel_post_prompt
+from services.jobs import enqueue_post_prompt
 
 import asyncio
 
@@ -17,9 +16,8 @@ from aiogram.types import CallbackQuery, BufferedInputFile, Message
 from aiogram.types import FSInputFile
 
 from keyboards.inline import kb_mood_scale, kb_mood_done, kb_body_question, kb_after_post_actions, kb_post_show_chart
-from services.db import mark_delivery_once, unmark_delivery
 from services.idempotency import wall_key
-from services.idempotency_keys import for_demo_click, for_session
+from services.idempotency_keys import for_demo_click
 from services.mood import set_pre, set_post, get_session, mark_audio_sent, last_delta
 from services.events import log_event
 from services.audio_anchor import get_by_anchor
@@ -54,23 +52,10 @@ def _persist_post_schedule_sync(
     run_at_iso: str,
     run_at_epoch: int,
 ) -> bool:
-    marker_parts = (str(kind or ""), "post_prompt_schedule", for_session(session_id))
-    if not mark_delivery_once(int(user_id), *marker_parts):
-        return False
-    try:
-        add_job(
-            int(user_id),
-            "post_prompt",
-            str(run_at_iso),
-            {"session_id": str(session_id), "run_at": int(run_at_epoch)},
-        )
-    except (sqlite3.Error, RuntimeError):
-        unmark_delivery(int(user_id), *marker_parts)
-        raise
-    except (ValueError, TypeError):
-        unmark_delivery(int(user_id), *marker_parts)
-        raise
-    return True
+    # Compatibility wrapper for the older body flow; the queue itself owns
+    # idempotency and recovery, rather than a marker written before enqueue.
+    del kind, run_at_epoch
+    return enqueue_post_prompt(int(user_id), int(session_id), run_at_iso)
 
 
 def _callback_message(cb: CallbackQuery) -> Message | None:
@@ -146,7 +131,7 @@ async def body_answer(cb: CallbackQuery):
 async def _schedule_post(session_id: str, user_id: int, delay_sec: int, *, kind: str = ""):
     """Единый helper планирования post-подсказки.
 
-    Важно: idempotency ДО add_job.
+    Важно: идемпотентность и повтор принадлежат канонической очереди.
     """
     run_at_dt = utc_now().replace(microsecond=0) + timedelta(seconds=int(delay_sec))
     run_at_epoch = int(run_at_dt.timestamp())

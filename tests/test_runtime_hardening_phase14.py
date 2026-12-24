@@ -159,26 +159,25 @@ async def test_body_handler_offloads_sync_persistence(
     assert message_answers == ["technique:шея"]
 
 
-def test_post_schedule_releases_idempotency_marker_on_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_post_schedule_transaction_rolls_back_on_insert_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from handlers.mood_flow import body
+    from services import jobs
+    from services.db import db
+    from services.mood import get_or_create_demo_session, mark_audio_sent, set_pre
 
-    unmarked: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(body, "mark_delivery_once", lambda *_args: True)
-    monkeypatch.setattr(
-        body,
-        "add_job",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("queue failed")),
-    )
-    monkeypatch.setattr(body, "unmark_delivery", lambda *args: unmarked.append(args))
-
-    with pytest.raises(RuntimeError, match="queue failed"):
-        body._persist_post_schedule_sync(
-            session_id="7",
-            user_id=42,
-            kind="work",
-            run_at_iso="2026-07-21T12:00:00+00:00",
-            run_at_epoch=1,
-        )
-    assert unmarked == [(42, "work", "post_prompt_schedule", body.for_session("7"))]
+    sid = get_or_create_demo_session(42, kind="work", day="2026-07-21")
+    set_pre(sid, 0)
+    mark_audio_sent(sid)
+    original = jobs._insert_job_row
+    def fail_after_insert(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("queue failed")
+    kwargs = dict(session_id=str(sid), user_id=42, kind="work", run_at_iso="2026-07-21T12:00:00+00:00", run_at_epoch=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "_insert_job_row", fail_after_insert)
+        with pytest.raises(RuntimeError, match="queue failed"):
+            body._persist_post_schedule_sync(**kwargs)
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs WHERE user_id=?", (42,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM idempotency WHERE user_id=?", (42,)).fetchone()[0] == 0
+    assert body._persist_post_schedule_sync(**kwargs)

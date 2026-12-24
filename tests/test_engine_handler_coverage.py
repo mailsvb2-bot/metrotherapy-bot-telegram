@@ -116,9 +116,8 @@ async def test_paid_prompt_expiry_and_funnel2(monkeypatch: pytest.MonkeyPatch) -
     assert len(bot.messages) == before
 
     await engine._post_prompt(bot, 1, {})
-    monkeypatch.setattr(engine_module, "_post_prompt_idem_kind_sync", lambda sid: "work")
+    monkeypatch.setattr(engine_module, "get_session", lambda sid: SimpleNamespace(id=sid,user_id=1,kind="work",source="demo",audio_sent=1,pre_score=0,post_score=None))
     monkeypatch.setattr(engine_module, "for_session", lambda sid: f"sid:{sid}")
-    monkeypatch.setattr(engine_module, "for_job_run_at", lambda *args: "wall")
     monkeypatch.setattr(engine_module, "was_delivered", lambda *args: False)
     marked: list[Any] = []
     monkeypatch.setattr(engine_module, "mark_delivery_once", lambda *args: marked.append(args) or True)

@@ -22,6 +22,8 @@ const composerSelectors = [
   '[contenteditable="true"][role="textbox"]',
   'textarea',
   '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="textbox"][contenteditable]',
 ];
 
 async function pageWithComposer(context) {
@@ -75,6 +77,9 @@ try {
     for (const key of playbackKeys) {
       targets[platform][key] = previous[platform]?.url === url && typeof previous[platform]?.[key] === 'string'
         ? previous[platform][key] : '';
+    }
+    for (const key of ['audio_playback_mode','audio_clock_mode','chat_title']) {
+      if (previous[platform]?.url === url && typeof previous[platform]?.[key] === 'string') targets[platform][key]=previous[platform][key];
     }
     if (playbackKeys.some(key => !targets[platform][key])) {
       output.write('[' + platform + '] настройте локальные селекторы нового аудиосообщения, Play/Pause и elapsed по инструкции.\n');

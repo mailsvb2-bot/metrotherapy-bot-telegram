@@ -52,6 +52,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve installed Android platform tools
+        shell: powershell
+        run: |
+          $adb = Get-Command adb.exe -ErrorAction SilentlyContinue
+          if ($adb) { $path = Split-Path -Parent $adb.Source }
+          else {
+            $path = @("C:\Android\Sdk\platform-tools", "$env:LOCALAPPDATA\Android\Sdk\platform-tools", "$env:USERPROFILE\platform-tools") |
+              Where-Object { Test-Path (Join-Path $_ 'adb.exe') -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $path) { throw 'Installed adb.exe required; configure Android platform-tools before connecting a candidate.' }
+          $path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $path 'adb.exe') version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Prove real device and automation endpoint
         shell: cmd
         run: python scripts/mobile_live_preflight.py --target "${{ matrix.target }}"

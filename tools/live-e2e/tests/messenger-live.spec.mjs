@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, expect, test } from '@playwright/test';
-import { candidateChallenge, expectedCandidateSha } from '../candidate-evidence.mjs';
+import { candidateChallenge, expectedCandidateSha, publicMenuFragments } from '../candidate-evidence.mjs';
 import { playbackConfig, newAudioAttachment, proveAudioPlayback } from '../playback-evidence.mjs';
 
 const LIVE_HOME = process.env.METRO_LIVE_HOME || 'C:\\metrotherapy-e2e';
@@ -45,6 +45,8 @@ const COMPOSERS = [
   '[contenteditable="true"][role="textbox"]',
   'textarea',
   '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+  '[role="textbox"][contenteditable]',
 ];
 
 async function composer(page) {
@@ -132,25 +134,25 @@ async function resetToMenu(page) {
   await waitForNewFragment(page, before, ['Главное меню', 'Метротерап', 'бесплатная практика']);
 }
 
-async function runSafePublicJourney(page) {
+async function runSafePublicJourney(page, platform) {
   await resetToMenu(page);
 
-  await action(page, ['🧠 Настройки', 'Настройки'], 'settings', ['Настройки канала']);
+  await action(page, ['🧠 Настройки', 'Настройки'], 'settings', publicMenuFragments(platform, 'settings'));
   await resetToMenu(page);
 
   await action(page, ['📣 Посоветовать', 'Посоветовать'], 'share', ['Поделиться', 'Куда хотите', 'Посоветовать']);
   await resetToMenu(page);
 
-  await action(page, ['📈 Мой прогресс', 'Мой прогресс'], 'progress', ['прогресс', 'Прогресс']);
+  await action(page, ['📈 Мой прогресс', 'Мой прогресс'], 'progress', publicMenuFragments(platform, 'progress'));
   await resetToMenu(page);
 
   await action(page, ['🌤 Погода', 'Погода'], 'weather', ['Погода']);
   await resetToMenu(page);
 
-  await action(page, ['💳 Тарифы', 'Тарифы'], 'pay', ['Тарифы Метротерапии']);
+  await action(page, ['💳 Тарифы', 'Тарифы'], 'pay', publicMenuFragments(platform, 'pay'));
   await resetToMenu(page);
 
-  await action(page, ['🎁 Подарить', 'Подарить'], 'gift', ['Подарить Метротерапию', 'кому']);
+  await action(page, ['🎁 Подарить', 'Подарить'], 'gift', publicMenuFragments(platform, 'gift'));
   await resetToMenu(page);
 
   await action(page, ['🔐 Полный маршрут', 'Полный маршрут'], 'full', ['Полный маршрут']);
@@ -218,7 +220,7 @@ async function runAudioJourney(page, platform, target) {
     const sendAt = hhmmInZone(zone, 2);
     let before = await bodyText(page);
     await sendText(page, sendAt);
-    await waitForNewFragment(page, before, ['пришлю демо-транс', 'напомню']);
+    await waitForNewFragment(page, before, ['пришлю шкалу состояния', 'пришлю демо-транс', 'напомню']);
     before = await bodyText(page);
     await waitForNewFragment(
       page,
@@ -270,9 +272,26 @@ for (const platform of ['telegram', 'vk', 'max']) {
       const pages = context.pages();
       const page = pages[0] || await context.newPage();
       await page.goto(targets[platform].url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+      if (platform === 'max') {
+        // MAX may initially redirect a persisted numeric chat URL to the
+        // chat list. Select the configured exact visible title only, then
+        // require the original chat path before sending the candidate nonce.
+        const expected = new URL(targets[platform].url);
+        await page.waitForTimeout(3000);
+        if (new URL(page.url()).origin !== expected.origin) throw new Error('LIVE_CHAT_ORIGIN_MISMATCH');
+        if (new URL(page.url()).pathname !== expected.pathname) {
+          const title = targets[platform].chat_title;
+          if (typeof title !== 'string' || !title.trim()) throw new Error('MAX_CHAT_TITLE_REQUIRED');
+          const chat = page.getByText(title, { exact: true });
+          await chat.waitFor({ timeout: 15_000 });
+          if (await chat.count() !== 1) throw new Error('MAX_CHAT_TITLE_AMBIGUOUS');
+          await chat.click();
+          await page.waitForURL(url => url.origin === expected.origin && url.pathname === expected.pathname, { timeout: 15_000 });
+        }
+      }
       await composer(page);
       if (candidate) await proveCandidateChat(page, candidate);
-      await runSafePublicJourney(page);
+      await runSafePublicJourney(page, platform);
       if (EXERCISE_AUDIO) await runAudioJourney(page, platform, targets[platform]);
       if (candidate) {
         await proveCandidateChat(page, candidate);

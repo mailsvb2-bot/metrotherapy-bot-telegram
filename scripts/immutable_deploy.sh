@@ -501,7 +501,7 @@ wait_for_health "$PUBLIC_HEALTH_URL" "$HEALTH_WAIT_SECONDS"
 
 run_bounded "$PRODUCTION_GATE_TIMEOUT_SECONDS" \
   "mandatory production backup, restore and readiness gate" \
-  "$CURRENT_LINK/.venv/bin/python" "$CURRENT_LINK/scripts/production_gate.py" \
+  env PYTHONDONTWRITEBYTECODE=1 "$CURRENT_LINK/.venv/bin/python" -B "$CURRENT_LINK/scripts/production_gate.py" \
     --env-file "$ENV_FILE" \
     --health-url "$LOCAL_HEALTH_URL" \
     --ready-url "$LOCAL_READY_URL"
