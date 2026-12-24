@@ -170,7 +170,7 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
     The receipt is deliberately removed at this boundary; admin reports receive
     aggregate counters and campaign labels, not journey/user identifiers.
     """
-    fields = ("choices", "starts", "demo_ack", "tariff_open", "paid")
+    fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars", "withdrawn")
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     seen: set[str] = set()
     for row in rows:
@@ -205,6 +205,10 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
             complete = False
             continue
         flags = {field: bool(row.get(field)) for field in fields[1:]}
+        flags["paid"] = flags["paid_yookassa"] or flags["paid_stars"]
+        if safe_int(row.get("starts")) > 1:
+            complete = False
+            flags = dict.fromkeys(fields[1:], False)
         if not flags["starts"] and any(flags.values()):
             # A user could have erased the entry while an older bridge row
             # was in-flight; incomplete proof cannot justify optimization.
@@ -213,7 +217,9 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         flags["choices"] = True
         for field in fields:
             bucket[field] += int(flags[field])
-            if age >= timedelta(hours=24):
+            # Keep already-observed historical counts, but do not use a
+            # withdrawn (or ambiguous) receipt for recommendations.
+            if age >= timedelta(hours=24) and not flags["withdrawn"]:
                 bucket["mature_"+field] += int(flags[field])
     items = sorted(buckets.values(), key=lambda b: (-b["mature_choices"], -b["choices"], b["campaign"], b["creative"], b["platform"]))
     return {"complete": complete, "items": items, **{field: sum(row[field] for row in items) for field in fields},
@@ -223,7 +229,9 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
 def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
     lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)",
              f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
-             f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}."]
+             f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}.",
+             f"YooKassa (RUB): {safe_int(summary.get('paid_yookassa'))}; Stars (XTR): {safe_int(summary.get('paid_stars'))}; "
+             f"отказы/неоднозначный статус согласия: {safe_int(summary.get('withdrawn'))}."]
     if not summary.get("complete"):
         lines.append("Доказательства неполны или объём превышает безопасный предел. Не использовать для оптимизации.")
         return lines
@@ -233,6 +241,6 @@ def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int =
     for item in summary["items"][:limit]:
         lines.append(f"• {item['campaign']} / {item['creative']} / {item['platform']}: "
                      f"выбор {item['choices']}, вход {item['starts']}, демо {item['demo_ack']}, "
-                     f"тарифы {item['tariff_open']}, оплата {item['paid']}; старше 24 ч: {item['mature_choices']}.")
-    lines.append("Счёт ведётся на один подтверждённый переход; расход и ROMI требуют отдельной сверки в рекламном кабинете.")
+                     f"тарифы {item['tariff_open']}, оплата {item['paid']}; пригодны для анализа старше 24 ч: {item['mature_choices']}.")
+    lines.append("Счёт ведётся на один подтверждённый переход; способы оплаты могут пересекаться. Отказы исключены из рекомендаций. Расход и ROMI требуют отдельной сверки в рекламном кабинете.")
     return lines

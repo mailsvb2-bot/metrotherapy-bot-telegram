@@ -79,10 +79,33 @@ def _conversion_time(item: dict[str, Any]) -> str:
     return _utc_now().isoformat()
 
 
-def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_reference: str = "") -> ConversionEnqueueResult:
+def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_reference: str = "",
+                         payment_owner: bool = False) -> ConversionEnqueueResult:
     ensure_schema(conn)
     receipt = item["measurement_receipt"]
-    if receipt and item["source_platform"] == "telegram_stars":
+    if receipt and item["conversion_type"] in {"payment_success", "gift_paid"}:
+        # A registered visit proves consent, not that money was received.
+        # Only the existing fulfilled-payment bridge may claim a paid cohort.
+        canonical_payment = {}
+        if payment_owner and item["source_event"] in {"payment.succeeded", "succeeded"}:
+            if item["source_platform"] == "yookassa" and table_exists(conn, "yookassa_checkout_quotes"):
+                quote = conn.execute(
+                    "SELECT amount_minor,currency,gift_token_digest FROM yookassa_checkout_quotes "
+                    "WHERE provider_payment_id=? AND user_id=?",
+                    (item["external_event_id"], item["user_id"]),
+                ).fetchone()
+                if (quote and int(quote[0]) == item["amount_minor"] and quote[1] == item["currency"]
+                        and bool(quote[2]) == (item["conversion_type"] == "gift_paid")):
+                    canonical_payment = _quote_attribution(conn, payment_id=item["external_event_id"],
+                                                           user_id=item["user_id"]) or {}
+            elif item["source_platform"] == "telegram_stars" and item["currency"] == "XTR":
+                canonical_payment = _stars_invoice_attribution(
+                    conn, user_id=item["user_id"], invoice_reference=stars_invoice_reference)
+        if (canonical_payment.get("measurement_receipt") != receipt
+                or normalize_attribution(canonical_payment) != item["attribution"]):
+            item = {**item, "measurement_receipt": "", "attribution": {}}
+            receipt = ""
+    if receipt and item["source_platform"] == "telegram_stars" and not payment_owner:
         canonical_invoice = _stars_invoice_attribution(
             conn, user_id=item["user_id"], invoice_reference=stars_invoice_reference,
         )
@@ -413,8 +436,7 @@ def record_payment_conversion_dry_run_safe(
                     local = proof
             elif source_platform == "telegram_stars":
                 local = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=stars_invoice_reference)
-            return enqueue_conversion_dry_run_tx(
-                conn,
+            item = build_dry_run_conversion(
                 conversion_type=payment_conversion_type(gift=gift),
                 source_platform=source_platform,
                 source_event=source_event,
@@ -425,8 +447,9 @@ def record_payment_conversion_dry_run_safe(
                 attribution=local,
                 payload=payload,
                 target_provider="none",
-                stars_invoice_reference=stars_invoice_reference,
             )
+            return _insert_dry_run_item(conn, item, stars_invoice_reference=stars_invoice_reference,
+                                        payment_owner=True)
     except sqlite3.Error as exc:
         return _failed_enqueue_result(
             exc,

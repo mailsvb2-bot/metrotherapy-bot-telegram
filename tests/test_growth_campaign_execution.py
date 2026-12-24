@@ -3680,14 +3680,14 @@ def test_original_video_upload_source_checks_staff_scope_and_cleans_temp_file(ca
 @pytest.mark.parametrize("kind", ["exact", "bound_exact", "foreign", "changed", "revoked", "unregistered", "incomplete", "low_start", "registry_initial_error", "registry_repeat_error"])
 async def test_direct_review_joins_current_registered_link_to_exact_consent_cohorts(test_provider, monkeypatch, kind):
     import json
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     from services import growth_autopilot as service
     from services.admin_ad_links import create_ad_link
     from services.db import db
     from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
-    from services.growth_conversion_event_bridge_core import trusted_start_attribution
-    from services.growth_conversion_hub import enqueue_conversion_dry_run
+    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from services.payments.yookassa_quotes import CheckoutQuote, reserve_checkout_quote, bind_checkout_payment
     from services.migrations.growth_measurement_ticket_v1 import apply
 
     _, calls = test_provider
@@ -3714,12 +3714,19 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         if paid:
+            quote = CheckoutQuote(f"intent-{uid}", uid, "p10", 99000, "RUB", channel, "")
+            assert reserve_checkout_quote(quote)
+            payment_id = f"synthetic-{uid}"
+            assert bind_checkout_payment(quote, {"id": payment_id, "amount":{"value":"990.00","currency":"RUB"},
+                "metadata":{"intent_id":quote.intent_id,"user_id":str(uid),"external_user_id":str(uid),
+                            "kind":"tokens","source":channel,"package_id":"p10","quote_version":"1"}})
             with db() as conn:
-                row = conn.execute("SELECT meta, source, correlation_id FROM events WHERE user_id=? AND name='funnel_start_command' ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
-            proof = trusted_start_attribution(row[0], source=row[1], correlation_id=row[2])
-            assert enqueue_conversion_dry_run(conversion_type="payment_success", source_platform=channel,
-                source_event="payment_success", external_event_id=f"synthetic-{uid}", user_id=uid,
-                amount_minor=99000, attribution=proof).inserted
+                # The bound invoice follows the consent by one second.
+                conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                    ((datetime.fromisoformat(timestamp)+timedelta(seconds=1)).isoformat(), quote.intent_id))
+            assert record_payment_conversion_dry_run_safe(source_platform="yookassa",
+                source_event="payment.succeeded", external_event_id=payment_id, user_id=uid,
+                amount_minor=99000, currency="RUB").inserted
 
     # 21:00 UTC is midnight in Moscow. A different registered link can
     # deliberately have identical marketing labels; it must not be joined.

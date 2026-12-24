@@ -207,6 +207,7 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
     assert all(value not in row["attribution_json"] and value not in row["payload_json"] for value in fields)
     by_campaign = {r["campaign"]: r for r in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]}
     assert by_campaign["stars-first"]["paid"] == 1
+    assert (by_campaign["stars-first"]["paid_yookassa"], by_campaign["stars-first"]["paid_stars"]) == (0, 1)
     assert by_campaign["stars-second"]["paid"] == 0
 
     # Replay an old callback after permission revocation and test a different role.

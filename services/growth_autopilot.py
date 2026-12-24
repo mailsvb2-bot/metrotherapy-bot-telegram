@@ -195,7 +195,7 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
     # substring of another ad id. The canonical reducer verifies the actual
     # payload, source, campaign and creative. JSON formatting is immaterial.
     quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
-    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
+    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload, '%"measurement_declined"%')
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
@@ -205,14 +205,32 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
            ORDER BY id DESC LIMIT 2001
         )
         SELECT c.correlation_id,c.meta,c.created_at,
-           EXISTS(SELECT 1 FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+           (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
-           EXISTS(SELECT 1 FROM growth_conversion_outbox o WHERE o.measurement_receipt=c.correlation_id
-                  AND o.measurement_scope='first_party_link_v2' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid
+           EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id AND d.source=s.source
+                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                    AND d.name='funnel_start_command' AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  JOIN yookassa_checkout_quotes q ON q.provider_payment_id=o.external_event_id
+                    AND q.user_id=o.user_id AND q.source=s.source AND q.amount_minor=o.amount_minor AND q.currency=o.currency
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.source_platform='yookassa'
+                  AND o.currency='RUB' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_yookassa,
+           EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
+                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source='telegram'
+                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
+                  AND o.source_platform='telegram_stars' AND o.currency='XTR'
+                  AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_stars
         FROM choices c ORDER BY c.id DESC
     """
     try:
@@ -514,6 +532,8 @@ def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any
         f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",
         f"Выбрали канал: {cohort['choices']}; вошли в бот: {cohort['starts']}; "
         f"открыли тариф: {cohort['tariff_open']}; оплатили: {cohort['paid']}.",
+        f"Из них с YooKassa (RUB): {cohort['paid_yookassa']}; со Stars (XTR): {cohort['paid_stars']}; "
+        f"отказов после входа: {cohort['withdrawn']}. Один переход может иметь оба способа оплаты.",
         "Это переходы с согласием, а не все клики Директа. Результаты входов учтены на момент отчёта. "
         "Ссылка может быть переслана. Не подтверждает рекламный источник каждого платежа; "
         "данные не передаются Директу.",
@@ -632,6 +652,8 @@ def _provider_link_review(cabinet: Any, *, staff_id: int, owner: bool, campaign_
     for label, row in zip(("Ранее", "Сейчас"), cohorts, strict=True):
         lines.append(f"{label}: выбор мессенджера {row['choices']}, вход {row['starts']}, демо {row['demo_ack']}, "
                      f"тарифы {row['tariff_open']}, переходы с оплатой {row['paid']} (по дате выбора).")
+        lines.append(f"  YooKassa (RUB): {row['paid_yookassa']}; Stars (XTR): {row['paid_stars']}; "
+                     f"отказы/неоднозначный статус согласия: {row['withdrawn']}.")
     latest = cohorts[-1]
     mature = [item for item in latest["items"] if item["mature_choices"]]
     choices = sum(item["mature_choices"] for item in mature)
