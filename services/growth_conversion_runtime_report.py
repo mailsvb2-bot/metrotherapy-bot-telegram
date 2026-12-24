@@ -92,3 +92,18 @@ def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
                          *[cell(row[key]) for key in ("source", "campaign", "creative", "platform")],
                          *[row["mature_" + key] for key in fields], "false"])
     return stream.getvalue().encode("utf-8-sig")
+
+
+def build_local_creative_review(period: str, *, staff_id: int, page: int = 0) -> tuple[str, bool]:
+    """Read the same verified cohort owner as local CSV, never a provider report."""
+    from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period
+    from services.growth_creative_diagnostics import format_local_creative_review
+
+    owner = _require_provider_report(staff_id)
+    if period != normalize_period(period):
+        raise ValueError("Некорректный период отчёта.")
+    summary = _verified_acquisition_snapshot(period)
+    result = format_local_creative_review(summary, period=period, page=page)
+    if _require_provider_report(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки.")
+    return result

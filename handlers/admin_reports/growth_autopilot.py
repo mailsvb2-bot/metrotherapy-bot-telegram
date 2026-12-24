@@ -12,7 +12,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_report
-from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION
+from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION, GROWTH_APPLY_REVIEW_PERMISSION, VISUAL_CREATIVE_PERMISSION
 
 _PERIODS = {"today", "week", "month", "all"}
 
@@ -217,6 +217,7 @@ def _card_kb(active: str) -> InlineKeyboardMarkup:
 def _conversion_kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="conversions")
     rows.append([InlineKeyboardButton(text="📥 Локальная сверка CSV", callback_data=f"admin:growth:autopilot:conversioncsv:{active}")])
+    rows.append([InlineKeyboardButton(text="🎯 Анализ креативов и мессенджеров", callback_data=f"admin:growth:autopilot:creativereview:{active}:0")])
     rows.extend(_growth_nav(active)[0:1] + _growth_nav(active)[2:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -837,6 +838,46 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
         await safe_edit_report(cb, text, reply_markup=_card_kb(period))
+        return True
+
+    if data.startswith("admin:growth:autopilot:creativereview:"):
+        from services.growth_conversion_runtime_report import build_local_creative_review
+
+        if not _private_callback(cb) or cb.from_user.id != ctx.uid:
+            await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+            return True
+        parts = data.split(":")
+        if len(parts) != 6 or parts[4] not in _PERIODS or not parts[5].isascii() or not parts[5].isdigit() or len(parts[5]) > 4:
+            await safe_answer_callback(cb, "Некорректная страница анализа.", show_alert=True)
+            return True
+        page = int(parts[5])
+        try:
+            text, has_next = await asyncio.to_thread(build_local_creative_review, parts[4], staff_id=ctx.uid, page=page)
+        except (ValueError, PermissionError) as exc:
+            await safe_answer_callback(cb, str(exc), show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось прочитать данные анализа.", show_alert=True)
+            return True
+        except RuntimeError:
+            await safe_answer_callback(cb, "Анализ временно недоступен.", show_alert=True)
+            return True
+        rows = _period_buttons(period, target="creativereview")
+        for row in rows:
+            for button in row:
+                button.callback_data += ":0"
+        navigation = []
+        if page:
+            navigation.append(InlineKeyboardButton(text="← Назад", callback_data=f"admin:growth:autopilot:creativereview:{period}:{page-1}"))
+        if has_next:
+            navigation.append(InlineKeyboardButton(text="Далее →", callback_data=f"admin:growth:autopilot:creativereview:{period}:{page+1}"))
+        if navigation:
+            rows.append(navigation)
+        if getattr(ctx, "is_superadmin", False) or VISUAL_CREATIVE_PERMISSION in (getattr(ctx, "allowed_perms", None) or set()):
+            rows.append([InlineKeyboardButton(text="🎨 Студия креативов", callback_data=VISUAL_CREATIVE_PERMISSION)])
+        rows.extend(([InlineKeyboardButton(text="Рекламные ссылки", callback_data="admin:adlinks")],
+                     [InlineKeyboardButton(text="⬅️ Conversion Hub", callback_data=f"admin:growth:autopilot:conversions:{period}")]))
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
 
     if data == f"admin:growth:autopilot:conversioncsv:{period}":
