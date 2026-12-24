@@ -341,6 +341,7 @@ def _private_directory(path: Path) -> int:
     if not path.is_absolute():
         raise LiveReleaseBlocked("manual_approval_directory_invalid")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    transferred = False
     try:
         for part in path.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -351,10 +352,11 @@ def _private_directory(path: Path) -> int:
                 raise LiveReleaseBlocked("manual_approval_directory_not_private")
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             raise LiveReleaseBlocked("manual_approval_directory_not_private")
+        transferred = True
         return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    finally:
+        if not transferred:
+            os.close(fd)
 
 
 def _private_json(directory: int, name: str) -> dict[str, Any]:
@@ -407,7 +409,10 @@ def _operator_binding(source: Path, pid: int) -> str:
     # user-supplied PID. Include boot identity and monotonic process start time.
     ancestor = os.getppid()
     for _ in range(32):
-        fields = Path(f"/proc/{ancestor}/stat").read_text().rsplit(")", 1)[1].split()
+        _, separator, process_fields = Path(f"/proc/{ancestor}/stat").read_text().rpartition(")")
+        fields = process_fields.split()
+        if not separator or len(fields) < 20 or not fields[1].isdigit() or not fields[19].isdigit():
+            raise LiveReleaseBlocked("manual_approval_operator_process_mismatch")
         if ancestor == pid:
             invocation = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
             if invocation[-1:] == [b""]:
@@ -499,7 +504,7 @@ def manual_release_admission(sha: str, tip: str, source: Path, operator_pid: int
             return receipt_id
         finally:
             os.close(directory)
-    except (OSError, ValueError, UnicodeError, IndexError, TypeError):
+    except (OSError, ValueError):
         raise LiveReleaseBlocked("manual_approval_unavailable_or_invalid") from None
 
 
