@@ -24,13 +24,15 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       TELEGRAM_TRANSPORT: polling
       TELEGRAM_WEBHOOK_ENABLED: '0'
-      TMPDIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/pytest
-      METRO_DATA_DIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/data
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+
+      - name: Prepare isolated runner-owned job storage
+        shell: bash
+        run: bash scripts/prepare_ci_job_paths.sh
 
       - name: Use system Python 3.12
         shell: bash
@@ -180,11 +182,13 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       LOAD_DOTENV: '0'
-      TMPDIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/pytest
-      METRO_DATA_DIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/data
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Prepare isolated runner-owned job storage
+        shell: bash
+        run: bash scripts/prepare_ci_job_paths.sh
 
       - name: Use system Python 3.12
         shell: bash
@@ -244,11 +248,13 @@ jobs:
       BOT_TOKEN: '000000:CI'
       TELEGRAM_TRANSPORT: polling
       TELEGRAM_WEBHOOK_ENABLED: '0'
-      TMPDIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/pytest
-      METRO_DATA_DIR: /tmp/metrotherapy-ci-${{ github.run_id }}-${{ github.run_attempt }}/data
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Prepare isolated runner-owned job storage
+        shell: bash
+        run: bash scripts/prepare_ci_job_paths.sh
 
       - name: Use system Python 3.12
         shell: bash
@@ -256,7 +262,6 @@ jobs:
           python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
           python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/pytest-tmp" "$RUNNER_TEMP/metro-data"
 
       - name: Start isolated PostgreSQL 16
         shell: bash

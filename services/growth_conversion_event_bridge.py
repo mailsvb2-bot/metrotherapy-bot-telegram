@@ -170,7 +170,7 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     platform=mapped["source_platform"],
                     occurred_at=row.get("created_at") or row.get("ts"),
                 )
-                result = enqueue_conversion_dry_run_tx(conn, **mapped)
+                result = enqueue_conversion_dry_run_tx(conn, **mapped, event_bridge_owner=True)
                 if result.inserted:
                     inserted += 1
                 else:

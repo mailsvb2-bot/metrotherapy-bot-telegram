@@ -11,3 +11,9 @@ New v2 invoices use an opaque unique invoice identity. Before either Telegram in
 3. Disable the flag if attribution needs rollback: new invoices return to v1, previously issued v2 invoices still settle under the same payment owner. Never roll back past the dual-version reader after issuing v2 invoices, including long-lived Telegram invoice links.
 
 The resulting conversion measurements remain local, historical gross purchases, not net sales or ROAS. Refunds do not delete the fulfilled-payment event; no external conversion postback is enabled.
+
+## Local commercial reconciliation
+
+In the authorized private Telegram admin chat, **Growth Autopilot → Conversion Hub → Локальная сверка CSV** downloads the aggregate cohort for the chosen period. The file is intentionally not an offline-conversion import for advertising platforms: it never contains receipt, account, invoice or payment identifiers, and every row has `provider_import_allowed=false`. A row requires actual local entry evidence matching the original choice (source, campaign, creative, payload, channel); mature choices are at least 24 hours old, and withdrawn or ambiguous receipts are excluded. Engagement is tied to actual events, not a generic outbox label. Gross paid visits are deduplicated and separated by payment provider (RUB/XTR), not presented as net revenue; periods use UTC date of messenger choice. An incomplete bounded scan cannot yield a CSV.
+
+The current visitor notice explicitly promises local-only attribution. No Yandex/VK conversion postback is permitted from this proof. A future external owner would require a separately consented, validated advertising click identity, explicit provider/account and goal configuration, readback and reconciliation of ambiguous provider outcomes, and separate legal/privacy review. Do not send medical-practice behavior to ad platforms or reinterpret local consent as permission for disclosure.

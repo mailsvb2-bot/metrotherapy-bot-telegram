@@ -7,7 +7,8 @@ from typing import Any, Callable
 from time import time
 
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_report
@@ -215,6 +216,7 @@ def _card_kb(active: str) -> InlineKeyboardMarkup:
 
 def _conversion_kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="conversions")
+    rows.append([InlineKeyboardButton(text="📥 Локальная сверка CSV", callback_data=f"admin:growth:autopilot:conversioncsv:{active}")])
     rows.extend(_growth_nav(active)[0:1] + _growth_nav(active)[2:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -835,6 +837,33 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
         await safe_edit_report(cb, text, reply_markup=_card_kb(period))
+        return True
+
+    if data == f"admin:growth:autopilot:conversioncsv:{period}":
+        from services.growth_conversion_runtime_report import build_local_conversion_export
+
+        message = cb.message
+        if not isinstance(message, Message) or not _private_callback(cb) or cb.from_user.id != ctx.uid:
+            await safe_answer_callback(cb, "Выгрузка доступна только в личном чате с ботом.", show_alert=True)
+            return True
+        try:
+            content = await asyncio.to_thread(build_local_conversion_export, period, staff_id=ctx.uid)
+        except (ValueError, PermissionError) as exc:
+            await safe_answer_callback(cb, str(exc), show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Не удалось прочитать данные для выгрузки.", show_alert=True)
+            return True
+        except RuntimeError:
+            await safe_answer_callback(cb, "Выгрузка временно недоступна.", show_alert=True)
+            return True
+        try:
+            await message.answer_document(
+                BufferedInputFile(content, filename=f"metro-local-conversions-{period}.csv"),
+                caption="Локальная сверка (UTC). Не загружайте в рекламный кабинет.",
+            )
+        except (TelegramAPIError, asyncio.TimeoutError):
+            await safe_answer_callback(cb, "Доставка выгрузки не подтверждена.", show_alert=True)
         return True
 
     if data.startswith("admin:growth:autopilot:conversions"):

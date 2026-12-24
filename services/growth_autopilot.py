@@ -207,17 +207,32 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
         SELECT c.correlation_id,c.meta,c.created_at,
            (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
+           (SELECT s.meta FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_meta,
+           (SELECT s.source FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_source,
            EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id AND d.source=s.source
                   WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                     AND d.name='funnel_start_command' AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
            EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
+                    AND t.user_id=o.user_id AND t.id>s.id
+                    AND COALESCE(NULLIF(t.name,''),t.event,'')=o.source_event
                   WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack') AS demo_ack,
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack'
+                  AND ((o.source_event='audio_listened' AND t.source=o.source_platform)
+                       OR (o.source_event='demo_ack' AND o.source_platform='telegram'
+                           AND COALESCE(t.source,'') IN ('','telegram')))) AS demo_ack,
            EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
+                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
+                    AND t.user_id=o.user_id AND t.id>s.id
+                    AND COALESCE(NULLIF(t.name,''),t.event,'')='sub_menu_open'
+                    AND (t.source=o.source_platform OR (COALESCE(t.source,'')='' AND o.source_platform='telegram'))
                   WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='tariff_open') AS tariff_open,
+                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
+                  AND o.conversion_type='tariff_open' AND o.source_event='sub_menu_open') AS tariff_open,
            EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   JOIN yookassa_checkout_quotes q ON q.provider_payment_id=o.external_event_id
@@ -256,6 +271,22 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 return build_verified_acquisition_cohorts([], complete=False, now=_utc_now())
         else:
             link = None
+        # A receipt is not enough on its own: a joined start must be the same
+        # channel and the exact label/payload recorded by the anonymous choice.
+        for row in selected:
+            if row["starts"] != 1:
+                continue
+            choice = parse_event_meta(row["meta"])
+            entry = parse_event_meta(row["start_meta"])
+            if (not choice or not entry
+                    or row["start_source"] != choice.get("messenger")
+                    or entry.get("platform") != row["start_source"]
+                    or any(entry.get(key) != choice.get(key)
+                           for key in ("source", "campaign", "creative", "payload", "measurement_scope"))):
+                complete = False
+                # Preserve the anonymous choice count, but never let corrupt
+                # attribution produce an authenticated start or paid cohort.
+                row["starts"] = 2
         return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
@@ -409,7 +440,7 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "start_to_paid_pct": pct(paid, start_users),
     }
 
-    quality = {
+    quality: dict[str, Any] = {
         "mode": SAFE_AUTOPILOT_MODE,
         "external_writes_enabled": False,
         "budget_writes_enabled": False,

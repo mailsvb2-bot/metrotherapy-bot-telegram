@@ -724,6 +724,8 @@ def _exercise_direct_campaign_measurement() -> None:
     from services.admin_ad_links import direct_campaign_link
     from services.growth_autopilot import _verified_acquisition_snapshot
     from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
+    from services.events import log_runtime_event
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
 
     account = f"ci-{uuid.uuid4().hex}"
     campaign_id = 765
@@ -748,8 +750,11 @@ def _exercise_direct_campaign_measurement() -> None:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED consented Direct entry")
         if not issue_measurement_ticket(foreign["payload"], platform="vk"):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign receipt fixture")
+        log_runtime_event(user_id, event_type="sub_menu_open", source="vk", payload={})
+        if run_event_conversion_bridge_once(batch_size=500).error:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED canonical engagement bridge")
         cohort = _verified_acquisition_snapshot("all", link=link)
-        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["paid"]) != (1, 1, 0):
+        if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["tariff_open"], cohort["paid"]) != (1, 1, 1, 0):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED exact Direct receipt cohort")
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 

@@ -80,9 +80,14 @@ def _conversion_time(item: dict[str, Any]) -> str:
 
 
 def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_reference: str = "",
-                         payment_owner: bool = False) -> ConversionEnqueueResult:
+                         payment_owner: bool = False, event_bridge_owner: bool = False) -> ConversionEnqueueResult:
     ensure_schema(conn)
     receipt = item["measurement_receipt"]
+    if receipt and item["conversion_type"] in {"demo_ack", "tariff_open"} and not event_bridge_owner:
+        # The canonical event bridge maps actual events and their latest entry;
+        # a generic caller can log a dry-run diagnostic, not measured progress.
+        item = {**item, "measurement_receipt": "", "attribution": {}}
+        receipt = ""
     if receipt and item["conversion_type"] in {"payment_success", "gift_paid"}:
         # A registered visit proves consent, not that money was received.
         # Only the existing fulfilled-payment bridge may claim a paid cohort.
@@ -183,6 +188,7 @@ def enqueue_conversion_dry_run_tx(
     payload: dict[str, Any] | None = None,
     target_provider: Any = "none",
     stars_invoice_reference: str = "",
+    event_bridge_owner: bool = False,
 ) -> ConversionEnqueueResult:
     item = build_dry_run_conversion(
         conversion_type=conversion_type,
@@ -196,7 +202,8 @@ def enqueue_conversion_dry_run_tx(
         payload=payload,
         target_provider=target_provider,
     )
-    return _insert_dry_run_item(conn, item, stars_invoice_reference=stars_invoice_reference)
+    return _insert_dry_run_item(conn, item, stars_invoice_reference=stars_invoice_reference,
+                                event_bridge_owner=event_bridge_owner)
 
 
 def enqueue_conversion_dry_run(
