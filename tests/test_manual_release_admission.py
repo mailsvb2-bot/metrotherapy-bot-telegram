@@ -210,7 +210,7 @@ def test_manual_policy_order_and_default_paths_unchanged():
     assert "require_candidate_admission_before_recovery" in wrapper
     assert inner.index("verify_manual_release_receipt\nfi") < inner.index("migrate_privacy_export_environment\nmkdir")
     assert inner.index(
-        'verify_manual_release_receipt\n  fi\n  "$SYSTEM_PYTHON" "$RELEASE_MANAGER" switch'
+        'verify_manual_release_receipt\nfi\nif [ "$NEW_SHA" != "$OLD_RUNTIME_SHA" ]; then\n  "$SYSTEM_PYTHON" "$RELEASE_MANAGER" switch'
     ) > inner.index('verify_previous_release_on_expanded_schema "$CURRENT_RELEASE_DIR"')
     assert "mandatory production backup, restore and readiness gate" in inner
     assert inner.index("OWNER_APPROVED_MANUAL_RELEASE_COMPLETED") > inner.index(
