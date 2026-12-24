@@ -238,6 +238,9 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
         await inbound(client, "Начать", seq=1, receipt=receipt)
         await inbound(client, "pay", seq=2)
         assert sent
+        from services.growth_autopilot import _verified_acquisition_snapshot
+        pending = _verified_acquisition_snapshot("all", link=link)
+        assert not pending["complete"] and pending["bridge_pending_choices"] == 1
         if explicit_withdrawal:
             await inbound(client, "/measurementoff", seq=3)
             assert "Локальный рекламный учёт отключён" in str(sent[-1])
@@ -306,9 +309,15 @@ async def test_telegram_actual_start_handler_redeems_and_declined_marker_does_no
     monkeypatch.setattr(start, "send_main_menu", menu)
     monkeypatch.setattr(subscription, "Message", Message)
     user = SimpleNamespace(id=account, username="test", full_name="Test", first_name="Test")
+    from services.growth_autopilot import _verified_acquisition_snapshot
     for marker in (receipt, "acq_none"):
         await start.start_cmd(SimpleNamespace(text=f"/start {marker}", from_user=user))
         await subscription.sub_menu(SimpleNamespace(message=Message(), from_user=user))
+        pending = _verified_acquisition_snapshot("all", link=link)
+        if marker == receipt:
+            assert not pending["complete"] and pending["bridge_pending_choices"] == 1
+        else:
+            assert pending["complete"] and pending["bridge_pending_choices"] == 0
     assert len(opened) == len(delivered) == 2
     assert all("Выберите пакет практик" in text for text, _ in delivered)
     run_event_conversion_bridge_once(batch_size=500)

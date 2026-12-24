@@ -751,11 +751,38 @@ def _exercise_direct_campaign_measurement() -> None:
         if not issue_measurement_ticket(foreign["payload"], platform="vk"):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED foreign receipt fixture")
         log_runtime_event(user_id, event_type="sub_menu_open", source="vk", payload={})
+        pending = _verified_acquisition_snapshot("all", link=link)
+        unrelated = _verified_acquisition_snapshot("all", link=foreign)
+        if pending["complete"] or pending["bridge_pending_choices"] != 1 or not unrelated["complete"]:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED pending Direct receipt must not present zero")
         if run_event_conversion_bridge_once(batch_size=500).error:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED canonical engagement bridge")
         cohort = _verified_acquisition_snapshot("all", link=link)
         if not cohort["complete"] or (cohort["choices"], cohort["starts"], cohort["tariff_open"], cohort["paid"]) != (1, 1, 1, 0):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED exact Direct receipt cohort")
+        # Sequence order and visibility order differ: keep the lower event
+        # uncommitted while a later ID commits and is processed.
+        def publish_ahead():
+            with db() as visible:
+                log_runtime_event(user_id+1, event_type="sub_menu_open", source="vk", payload={}, conn=visible, strict=True)
+            return run_event_conversion_bridge_once(batch_size=500)
+
+        with db() as hidden:
+            log_runtime_event(user_id, event_type="audio_listened", source="vk",
+                              payload={"sequence_key":"demo", "source":"manual_confirmed"}, conn=hidden, strict=True)
+            # The production DB adapter may reuse a connection per thread.
+            # A different thread guarantees genuinely independent transactions.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ahead = pool.submit(publish_ahead).result(timeout=15)
+            if ahead.error or not ahead.inserted:
+                raise SystemExit("POSTGRES_CI_SMOKE_FAILED later event could not commit while earlier event is hidden")
+        pending = _verified_acquisition_snapshot("all", link=link)
+        if pending["complete"] or pending["bridge_pending_choices"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED lower ID committed after cursor must remain pending")
+        recovered = run_event_conversion_bridge_once(batch_size=500)
+        complete = _verified_acquisition_snapshot("all", link=link)
+        if recovered.inserted != 1 or recovered.last_event_id != ahead.last_event_id or not complete["complete"] or complete["demo_ack"] != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED lower committed event must project exactly once without retreating cursor")
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 

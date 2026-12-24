@@ -189,13 +189,19 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
     A campaign label is not a link identity.  Only the registered short
     payload stored in the consent receipt may identify an individual link.
     """
-    from services.growth_conversion_event_bridge_core import parse_event_meta
+    from services.growth_conversion_event_bridge_core import parse_event_meta, supported_event_names
 
     # Match the complete JSON string value before the bounded scan, not a
     # substring of another ad id. The canonical reducer verifies the actual
     # payload, source, campaign and creative. JSON formatting is immaterial.
     quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
-    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload, '%"measurement_declined"%')
+    names = supported_event_names()
+    params = ("growth-measurement:%", start or "", end or "", end or "",
+              tracking_payload or "", quoted_payload, '%"measurement_declined"%', *names)
+    # Read the durable per-event projection proof with the receipt/outbox
+    # in the same statement. A high-water cursor cannot prove processing:
+    # PostgreSQL may make an earlier event ID visible after a later ID.
+    placeholders = ",".join("?" for _ in names)
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
@@ -215,6 +221,16 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                   WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                     AND ((d.name='funnel_start_command' AND d.source=s.source) OR d.name='growth_measurement_withdrawn')
                     AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
+           EXISTS(SELECT 1 FROM events s JOIN events t ON t.user_id=s.user_id
+                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                    AND s.source IN ('telegram','vk','max') AND s.user_id>0
+                    AND t.id>s.id AND t.growth_conversion_processed=0
+                    AND COALESCE(NULLIF(t.name,''),t.event,'') IN (""" + placeholders + """)
+                    AND (t.source=s.source OR (s.source='telegram' AND COALESCE(t.source,'')=''))
+                    AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.user_id=s.user_id
+                          AND newer.id>s.id AND newer.id<=t.id
+                          AND COALESCE(NULLIF(newer.name,''),newer.event,'') IN ('funnel_start_command','growth_measurement_withdrawn'))
+                  ) AS bridge_pending,
            EXISTS(SELECT 1 FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
                   AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
                   JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
@@ -450,6 +466,8 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "gaps": data_gaps(ad_links=ad_links, payments=payments, funnel=funnel),
     }
 
+    if acquisition.get("bridge_pending_choices"):
+        quality["gaps"].append("Ещё не обработаны события согласованных переходов: повторить локальный отчёт после фоновой сверки. Данные не означают, что демо или тарифы не открывали.")
     if not acquisition["complete"] or not acquisition["choices"]:
         quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
         quality["confidence"] = "low" if not acquisition["complete"] else "medium" if quality["confidence"] == "high" else quality["confidence"]
@@ -559,6 +577,8 @@ def _provider_link_report(cabinet: Any, campaign_id: int, since: Any, until: Any
         return ["Ссылка этой кампании создана после выбранного периода."]
     cohort = _verified_acquisition_snapshot("all", start_utc=start, end_utc=end, link=link)
     if not cohort["complete"]:
+        if cohort.get("bridge_pending_choices"):
+            return ["Ещё не обработаны события переходов по ссылке. Обновите отчёт после фоновой сверки; не используйте для оптимизации."]
         return ["Учёт переходов по ссылке: доказательства неполны; не использовать для оптимизации."]
     return [
         f"Добровольный учёт по ссылке кампании (МСК, с {start.astimezone(zone):%d.%m %H:%M}):",

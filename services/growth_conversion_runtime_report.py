@@ -21,9 +21,10 @@ def format_event_bridge_status(snapshot: dict[str, Any]) -> str:
             f"— error: {snapshot.get('error') or 'unknown'}",
             "— основной runtime не блокируется",
         ])
+    pending = bool(snapshot.get("pending_events"))
     return "\n".join([
         "🔄 Event bridge",
-        "— status: OK",
+        "— status: PENDING · события ожидают обработки" if pending else "— status: OK",
         f"— cursor event_id: {_safe_int(snapshot.get('last_event_id'))}",
         f"— last batch: {_safe_int(snapshot.get('last_batch_size'))}",
         f"— inserted: {_safe_int(snapshot.get('last_inserted'))}",
@@ -67,6 +68,8 @@ def build_local_conversion_export(period: str, *, staff_id: int) -> bytes:
         raise ValueError("Некорректный период отчёта.")
     summary = _verified_acquisition_snapshot(period)
     if not summary["complete"]:
+        if summary.get("bridge_pending_choices"):
+            raise ValueError("Ещё не обработаны события согласованных переходов. Повторите выгрузку после фоновой сверки.")
         raise ValueError("Доказательства неполны. Выгрузка недоступна.")
     # Recheck on completion; stale buttons or revoked permissions do not
     # authorize a download.

@@ -118,6 +118,10 @@ SCENARIO_TESTS = (
     "tests/test_privacy_controls.py",
     "tests/test_privacy_manifest.py",
     "tests/test_privacy_user_commands.py",
+    # Consented acquisition → actual messenger action → durable projection → owner report.
+    "tests/test_growth_measurement_ticket.py",
+    "tests/test_growth_measurement_readiness.py",
+    "tests/test_growth_conversion_event_bridge.py",
 )
 
 STEPS = (

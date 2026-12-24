@@ -17,8 +17,9 @@ from services.migrations._helpers import table_exists
 
 log = logging.getLogger(__name__)
 
-# Replay pre-existing rows through stable event IDs; old acknowledgements
-# remain idempotent while previously omitted canonical listen events enter.
+# Keep the existing owner/cursor as diagnostics, not the queue authority.
+# Per-event markers are the atomic proof; all legacy supported events replay
+# through the stable conversion keys without trusting the old high-water mark.
 BRIDGE_NAME = "events_to_growth_conversions_v2"
 
 
@@ -56,6 +57,8 @@ def ensure_bridge_schema(conn: Any) -> None:
         raise GrowthBridgeUnavailable("growth_conversion_outbox_schema_not_migrated")
     if not table_exists(conn, "growth_conversion_bridge_state"):
         raise GrowthBridgeUnavailable("growth_conversion_bridge_state_schema_not_migrated")
+    if "growth_conversion_processed" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}:
+        raise GrowthBridgeUnavailable("growth_conversion_bridge_event_marker_schema_not_migrated")
 
 
 def _last_event_id(conn: Any) -> int:
@@ -70,7 +73,7 @@ def _last_event_id(conn: Any) -> int:
         return 0
 
 
-def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, Any]]:
+def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
     names = supported_event_names()
     placeholders = ",".join("?" for _ in names)
     columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
@@ -79,12 +82,12 @@ def _event_rows(conn: Any, *, after_id: int, batch_size: int) -> list[dict[str, 
         f"""
         SELECT id, user_id, name, event, created_at, ts, meta, {source_column}
         FROM events
-        WHERE id > ?
+        WHERE growth_conversion_processed=0
           AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
         ORDER BY id ASC
         LIMIT ?
         """.strip(),
-        tuple([int(after_id), *names, int(batch_size)]),
+        tuple([*names, int(batch_size)]),
     ).fetchall()
     return [_rowdict(row) for row in rows]
 
@@ -125,7 +128,8 @@ def _save_state(
             last_duplicates, last_error, updated_at
         ) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(bridge_name) DO UPDATE SET
-            last_event_id=excluded.last_event_id,
+            last_event_id=CASE WHEN excluded.last_event_id>growth_conversion_bridge_state.last_event_id
+                               THEN excluded.last_event_id ELSE growth_conversion_bridge_state.last_event_id END,
             last_batch_size=excluded.last_batch_size,
             last_inserted=excluded.last_inserted,
             last_duplicates=excluded.last_duplicates,
@@ -150,15 +154,24 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
         ensure_bridge_schema(conn)
         with tx(conn):
             cursor = _last_event_id(conn)
-            rows = _event_rows(conn, after_id=cursor, batch_size=size)
+            rows = _event_rows(conn, batch_size=size)
             if not rows:
                 return EventBridgeResult(last_event_id=cursor)
 
             inserted = 0
             duplicates = 0
+            processed = 0
             last_event_id = cursor
             for row in rows:
                 event_id = int(row.get("id") or 0)
+                # CAS locks the same event for overlapping workers. The marker,
+                # mapped conversion (or intentional ignore), and state commit
+                # together; exception/rollback leaves the event pending.
+                claimed = conn.execute("UPDATE events SET growth_conversion_processed=1 "
+                                       "WHERE id=? AND growth_conversion_processed=0", (event_id,))
+                if int(claimed.rowcount or 0) != 1:
+                    continue
+                processed += 1
                 mapped = map_event_to_conversion(row)
                 last_event_id = max(last_event_id, event_id)
                 if mapped is None:
@@ -171,23 +184,38 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     occurred_at=row.get("created_at") or row.get("ts"),
                 )
                 result = enqueue_conversion_dry_run_tx(conn, **mapped, event_bridge_owner=True)
+                if result.error or not result.row_id:
+                    raise GrowthBridgeUnavailable("conversion_projection_not_confirmed")
                 if result.inserted:
                     inserted += 1
                 else:
+                    # Idempotency alone is not evidence that an existing row
+                    # belongs to this event/account. Legacy valid unscoped rows
+                    # remain historical; never rewrite their attribution.
+                    existing = conn.execute(
+                        "SELECT conversion_type,source_platform,source_event,external_event_id,user_id,mode,status,dispatch_allowed "
+                        "FROM growth_conversion_outbox WHERE id=?", (result.row_id,),
+                    ).fetchone()
+                    expected = (mapped["conversion_type"], mapped["source_platform"], mapped["source_event"],
+                                mapped["external_event_id"], mapped["user_id"], "dry_run", "planned", 0)
+                    if existing is None or tuple(existing[i] for i in range(len(expected))) != expected:
+                        raise GrowthBridgeUnavailable("conversion_projection_identity_conflict")
                     duplicates += 1
 
+            if not processed:
+                return EventBridgeResult(last_event_id=_last_event_id(conn))
             _save_state(
                 conn,
                 last_event_id=last_event_id,
-                batch_size=len(rows),
+                batch_size=processed,
                 inserted=inserted,
                 duplicates=duplicates,
             )
             return EventBridgeResult(
-                processed=len(rows),
+                processed=processed,
                 inserted=inserted,
                 duplicates=duplicates,
-                last_event_id=last_event_id,
+                last_event_id=_last_event_id(conn),
             )
 
 
@@ -209,20 +237,26 @@ def event_conversion_bridge_snapshot() -> dict[str, Any]:
     try:
         with db() as conn:
             ensure_bridge_schema(conn)
+            # Worker and reports use the same event markers. The largest ID
+            # is diagnostic only; a lower ID can commit while this job runs.
+            names = supported_event_names()
+            placeholders = ",".join("?" for _ in names)
             row = conn.execute(
                 """
-                SELECT bridge_name, last_event_id, last_batch_size, last_inserted,
-                       last_duplicates, last_error, updated_at
-                FROM growth_conversion_bridge_state
-                WHERE bridge_name=?
-                LIMIT 1
+                SELECT st.bridge_name, st.last_event_id, st.last_batch_size, st.last_inserted,
+                       st.last_duplicates, st.last_error, st.updated_at,
+                       EXISTS(SELECT 1 FROM events e WHERE e.growth_conversion_processed=0
+                           AND COALESCE(NULLIF(e.name,''),e.event,'') IN (""" + placeholders + """)) AS pending_events
+                FROM (SELECT 1 AS anchor) anchor
+                LEFT JOIN growth_conversion_bridge_state st ON st.bridge_name=?
                 """.strip(),
-                (BRIDGE_NAME,),
+                (*names, BRIDGE_NAME),
             ).fetchone()
-        data = _rowdict(row)
+            data = _rowdict(row)
         return {
             "ok": True,
             "bridge_name": BRIDGE_NAME,
+            "pending_events": bool(data.get("pending_events")),
             "last_event_id": int(data.get("last_event_id") or 0),
             "last_batch_size": int(data.get("last_batch_size") or 0),
             "last_inserted": int(data.get("last_inserted") or 0),

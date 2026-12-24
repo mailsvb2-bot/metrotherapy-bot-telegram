@@ -151,15 +151,13 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
         )
         lines.append(
             f"{idx}. {title}: клики {safe_int(item.get('clicks'))}, {choice_text}"
-            f"/start {safe_int(item.get('starts'))} ({fmt_pct(item.get('click_to_start_pct'))}), "
+            f"/start {safe_int(item.get('starts'))}, "
             f"demo_ack {safe_int(item.get('demo_ack'))}, оплаты {safe_int(item.get('payments'))}"
         )
-        cpc = safe_int(item.get("cost_per_click_minor_low_confidence"))
-        cpp = safe_int(item.get("cost_per_payment_minor_low_confidence"))
-        if cpc or cpp:
+        if safe_int(item.get("spend_minor_low_confidence")):
             lines.append(
-                f"   Оценка по ручной разметке. Расход: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}; "
-                f"CPC≈{money_rub_from_minor(cpc)}; CPP≈{money_rub_from_minor(cpp)}"
+                f"   Ручная оценка расхода: {money_rub_from_minor(item.get('spend_minor_low_confidence'))}. "
+                "CPC/CPP нельзя вычислить из общих счётчиков и ручной разметки."
             )
     return lines
 
@@ -173,6 +171,7 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars", "withdrawn")
     buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     seen: set[str] = set()
+    bridge_pending_choices = 0
     for row in rows:
         meta = _meta_from_row(row)
         if link is not None and any(meta.get(key) != link[key] for key in ("payload", "source", "campaign", "creative")):
@@ -215,6 +214,9 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
             complete = False
             flags = dict.fromkeys(fields[1:], False)
         flags["choices"] = True
+        if row.get("bridge_pending") and flags["starts"] and not flags["withdrawn"]:
+            bridge_pending_choices += 1
+            complete = False
         for field in fields:
             bucket[field] += int(flags[field])
             # Keep already-observed historical counts, but do not use a
@@ -223,18 +225,21 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
                 bucket["mature_"+field] += int(flags[field])
     items = sorted(buckets.values(), key=lambda b: (-b["mature_choices"], -b["choices"], b["campaign"], b["creative"], b["platform"]))
     return {"complete": complete, "items": items, **{field: sum(row[field] for row in items) for field in fields},
-            "mature_choices": sum(row["mature_choices"] for row in items)}
+            "mature_choices": sum(row["mature_choices"] for row in items),
+            "bridge_pending_choices": bridge_pending_choices}
 
 
 def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
-    lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)",
-             f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
-             f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}.",
-             f"YooKassa (RUB): {safe_int(summary.get('paid_yookassa'))}; Stars (XTR): {safe_int(summary.get('paid_stars'))}; "
-             f"отказы/неоднозначный статус согласия: {safe_int(summary.get('withdrawn'))}."]
+    lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)"]
     if not summary.get("complete"):
+        if summary.get("bridge_pending_choices"):
+            lines.append("Ещё не обработаны события согласованных переходов. Обновите отчёт после фоновой сверки; промежуточные числа скрыты.")
         lines.append("Доказательства неполны или объём превышает безопасный предел. Не использовать для оптимизации.")
         return lines
+    lines.extend([f"Выбрали мессенджер: {safe_int(summary.get('choices'))}; вошли: {safe_int(summary.get('starts'))}; "
+                  f"тарифы: {safe_int(summary.get('tariff_open'))}; оплаченные переходы: {safe_int(summary.get('paid'))}.",
+                  f"YooKassa (RUB): {safe_int(summary.get('paid_yookassa'))}; Stars (XTR): {safe_int(summary.get('paid_stars'))}; "
+                  f"отказы/неоднозначный статус согласия: {safe_int(summary.get('withdrawn'))}."])
     if not summary.get("items"):
         lines.append("Нет подтверждённых переходов с такой разметкой. Отсутствие данных не означает нулевую эффективность.")
         return lines
@@ -296,7 +301,8 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
               "Нет данных о полной аудитории или расходах; CAC/ROMI не рассчитываются. "
               "Никаких отправок и изменений бюджета.")
     if summary.get("complete") is not True:
-        return f"{header}\n\nДоказательства неполны. Сравнение и рекомендации заблокированы.\n\n{footer}", False
+        pending = "Ещё не обработаны события согласованных переходов. Обновите анализ после фоновой сверки. " if summary.get("bridge_pending_choices") else ""
+        return f"{header}\n\n{pending}Доказательства неполны. Сравнение и рекомендации заблокированы.\n\n{footer}", False
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     fields = ("mature_choices", "mature_starts", "mature_demo_ack", "mature_tariff_open", "mature_paid",
               "mature_paid_yookassa", "mature_paid_stars")
