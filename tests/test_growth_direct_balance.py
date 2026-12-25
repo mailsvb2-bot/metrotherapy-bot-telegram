@@ -152,3 +152,66 @@ async def test_funding_ui_explicit_probe_and_historical_read_no_implicit_payment
     assert await ui.run(cb(prefix), None, ctx, None)
     assert "Последний подтверждённый снимок" in edit.await_args.args[1]
     assert post.call_count == 1
+
+
+def test_direct_no_configuration_or_transport_failure_does_not_store_observation(configured, monkeypatch):
+    path, post=configured
+    monkeypatch.delenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE")
+    monkeypatch.delenv("GROWTH_YANDEX_TOKEN",raising=False)
+    assert balance.probe_direct_balance(1)["state"]=="CONFIGURATION_INVALID"
+    assert balance.read_direct_balance_snapshot(1)["state"]=="CONFIGURATION_INVALID"
+    post.assert_not_called()
+    monkeypatch.setenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE",str(path))
+    post.side_effect=balance.requests.Timeout("private")
+    assert balance.probe_direct_balance(1)["state"]=="PROVIDER_UNAVAILABLE"
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_direct_balance_observation").fetchone()[0]==0
+
+
+def test_same_timestamp_observation_cannot_replace_value(configured, monkeypatch):
+    _,post=configured
+    clock=datetime.now(timezone.utc)
+    monkeypatch.setattr(balance,"_now",lambda:clock)
+    first=balance.probe_direct_balance(1)
+    post.return_value=_response(b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":999.99,"Currency":"RUB"}]}}')
+    old=balance.probe_direct_balance(1)
+    assert old=={**first,"state":"HISTORICAL_OBSERVATION"}
+    assert balance.read_direct_balance_snapshot(1)==old
+    assert current_budget_policy().weekly_limit_minor==500000
+
+
+def test_provider_reauthorization_rejects_removed_configuration(configured, monkeypatch):
+    _,post=configured
+    original=post.return_value
+    def remove(*_,**__):
+        monkeypatch.delenv("GROWTH_YANDEX_CLIENT_LOGIN")
+        return original
+    post.side_effect=remove
+    with pytest.raises(PermissionError,match="Конфигурация изменилась"):
+        balance.probe_direct_balance(1)
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_direct_balance_observation").fetchone()[0]==0
+
+
+def test_balance_ui_shows_negative_historical_conflict_and_keeps_financial_permission_false(configured, monkeypatch):
+    from services import admin_growth_funding_ui as ui
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid==1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator",lambda uid,action:None)
+    _,post=configured
+    post.return_value=_response(b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":-1.10,"Currency":"CHF"}]}}')
+    fresh=ui.read_funding_view(1,probe_direct=True)
+    assert "-1.10 CHF" in ui.format_funding_view(fresh)
+    assert "Автопополнение выключено" in ui.format_funding_view(fresh)
+    assert "Последний подтверждённый снимок" in ui.format_funding_view(ui.read_funding_view(1))
+    post.return_value=_response(b'{"data":{"Accounts":[{"AccountID":99,"Login":"fixture-account","Amount":99,"Currency":"CHF"}]}}')
+    conflict=ui.read_funding_view(1,probe_direct=True)
+    assert "Идентификатор кабинета изменился" in ui.format_funding_view(conflict)
+    assert "99.00" not in ui.format_funding_view(conflict)
+    assert not conflict["autotopup_enabled"] and not conflict["providers"][0]["verified"]
+    # The UI does not disclose credentials or automatically convert a denied
+    # balance query into a provider call.
+    monkeypatch.setattr("services.growth_autopilot._require_provider_report",lambda uid:False)
+    with pytest.raises(PermissionError):
+        ui.read_funding_view(1,probe_direct=True)
+    passive=ui.read_funding_view(1)
+    assert "баланс неизвестен" in ui.format_funding_view(passive)

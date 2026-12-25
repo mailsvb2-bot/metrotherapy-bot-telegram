@@ -470,3 +470,130 @@ async def test_real_telegram_scoped_budget_reply_and_confirmation(monkeypatch):
     assert owner.current_budget_policy().monthly_limit_minor==1000000
     assert "повторное чтение подтверждено" in edit.await_args.args[0]
     assert owner.current_budget_policy().weekly_limit_minor==500000
+
+
+def test_campaign_scoped_selector_preserves_account_binding_and_full_history(monkeypatch, budget_owner):
+    state,_=budget_owner
+    for invalid in ("day","unknown 10","campaign:0 10","generation -1"):
+        with pytest.raises(budget.BudgetAdminError):
+            budget.parse_limit(invalid)
+    monkeypatch.delenv("GROWTH_YANDEX_CLIENT_LOGIN",raising=False)
+    with pytest.raises(budget.BudgetAdminError,match="не настроен"):
+        budget.parse_limit("campaign:41 100")
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","account-one")
+    selector,amount=budget.parse_limit("campaign:41 100,25")
+    assert selector=="campaign:yandex_direct:"+owner.account_digest("account-one")+":41" and amount==10025
+    assert budget.parse_limit(selector+" off")== (selector,None)
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","account-two")
+    assert budget.parse_limit("campaign:41 100")[0]!=selector
+    assert budget.parse_limit(selector+" off")== (selector,None)
+    state["local_limits"]={selector:10025,"product:audio":20000,**{f"product:p{index}":100 for index in range(13)}}
+    state["local_limits_history"]=[{"version":2,"selector":selector,"previous_limit_minor":10000,"new_limit_minor":10025}]
+    view=budget.format_snapshot(state,view="allocations")
+    assert selector in view and "account-one" not in view and "Ещё" in view
+    assert "привязки кампаний" in view and "Кампания Директа #41" in view
+    history=budget.format_snapshot(state,view="history")
+    assert "100 ₽ → 100,25 ₽" in history and len(history)<4096
+    with pytest.raises(budget.BudgetAdminError,match="Некорректный лимит"):
+        budget.make_preview(ACTOR,"telegram",action="cap",selector="unknown",amount=100)
+    with pytest.raises(budget.BudgetAdminError,match="запрошенном состоянии"):
+        budget.make_preview(ACTOR,"telegram",action="cap",selector=selector,amount=10025)
+
+
+@pytest.mark.asyncio
+async def test_scoped_budget_telegram_reply_retries_expiry_cancel_and_permission_loss(monkeypatch,budget_owner):
+    state,calls=budget_owner
+    edit,answer,alert=AsyncMock(),AsyncMock(),AsyncMock()
+    monkeypatch.setattr(Message,"edit_text",edit)
+    monkeypatch.setattr(Message,"answer",answer)
+    monkeypatch.setattr(handler,"safe_answer_callback",alert)
+    ctx=SimpleNamespace(uid=ACTOR,is_superadmin=False,allowed_perms={"admin:growth:autopilot",GROWTH_AD_BUDGET_PERMISSION})
+    fsm=FSMContext(MemoryStorage(),StorageKey(bot_id=1,chat_id=ACTOR,user_id=ACTOR))
+
+    def reply(text,number):
+        return _message(text=text).model_copy(update={"reply_to_message":_message().model_copy(update={"message_id":number})})
+
+    await fsm.set_state("another:administrative_step")
+    await handler.run(_cb(handler.PREFIX+":cap"),fsm,ctx)
+    assert "Завершите" in alert.await_args.args[1] and answer.await_count==0
+    await fsm.set_state(None)
+    answer.return_value=SimpleNamespace(message_id=88)
+    await handler.run(_cb(handler.PREFIX+":cap"),fsm,ctx)
+    await handler.handle_text(reply("day 1000",89),fsm)
+    assert answer.await_count==1
+    answer.return_value=SimpleNamespace(message_id=89)
+    await handler.handle_text(reply("bad 100",88),fsm)
+    assert "Повторите ввод" in answer.await_args.args[0]
+    await handler.handle_text(reply("day 1000",89),fsm)
+    markup=answer.await_args.kwargs["reply_markup"]
+    cancel=next(b.callback_data for row in markup.inline_keyboard for b in row if "cancel:" in b.callback_data)
+    await handler.run(_cb(cancel),fsm,ctx)
+    assert "отменено" in edit.await_args.args[0] and not calls
+    assert owner.current_budget_policy().daily_limit_minor is None
+    answer.return_value=SimpleNamespace(message_id=90)
+    await handler.run(_cb(handler.PREFIX+":cap"),fsm,ctx)
+    monkeypatch.setattr(handler,"time",lambda:10**12)
+    await handler.handle_text(reply("day 1000",90),fsm)
+    assert "устарел" in answer.await_args.args[0] and not calls
+    answer.return_value=SimpleNamespace(message_id=91)
+    await handler.run(_cb(handler.PREFIX+":cap"),fsm,ctx)
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,False)
+    await handler.handle_text(reply("day 1000",91),fsm)
+    assert "Нет права" in answer.await_args.args[0] and await fsm.get_state() is None
+
+
+@pytest.mark.parametrize("platform",["vk","max"])
+def test_native_connect_explicit_probes_and_read_failure_never_allow_spend(platform,budget_owner,monkeypatch):
+    from services import growth_provider_readiness as readiness
+    from services import admin_growth_funding_ui as funding_ui
+    from services.growth_funding_requests import FundingRequestBlocked
+    state,calls=budget_owner
+    external=ACTOR+190
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    token=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+token)
+    probes=[]
+    monkeypatch.setattr(readiness,"_require_provider_report",lambda uid:uid==ACTOR)
+    original=readiness.build_provider_readiness_snapshot
+    monkeypatch.setattr(readiness,"build_provider_readiness_snapshot",lambda uid,probe:(probes.append(probe) or original(uid,"")))
+    for command,probe in (("/adconnect",""),("/adconnect direct","yandex_direct"),("/adconnect metrika","yandex_metrika")):
+        actor,msg=_native(platform,external,command)
+        assert actor==ACTOR and probes[-1]==probe
+        assert "Проверка только чтения" in msg[0].text
+    assert _native(platform,external,"/adconnect direct",group=True) is None
+    def unavailable(*a,**kw):
+        raise FundingRequestBlocked("provider private details")
+    monkeypatch.setattr(funding_ui,"read_funding_view",unavailable)
+    _,msg=_native(platform,external,"/adfunding balance")
+    assert msg[0].text=="Данные недоступны, никаких изменений."
+    _,msg=_native(platform,external,"/adbudget bogus")
+    assert msg[0].text=="Откройте /adbudget."
+    assert not calls and state["policy"]["weekly_limit_minor"]==500000
+
+
+@pytest.mark.asyncio
+async def test_telegram_commercial_read_failure_is_not_a_payment_or_probe_success(monkeypatch,budget_owner):
+    from services import growth_provider_readiness as readiness,admin_growth_funding_ui as funding_ui
+    from services.growth_funding_requests import FundingRequestBlocked
+    edit,answer=AsyncMock(),AsyncMock()
+    monkeypatch.setattr(growth_autopilot,"safe_edit_report",edit)
+    monkeypatch.setattr(growth_autopilot,"safe_answer_callback",answer)
+    ctx=SimpleNamespace(uid=ACTOR)
+    unknown=_cb("admin:growth:autopilot:connect:unknown")
+    assert not await growth_autopilot.run(unknown,None,ctx,None)
+    def denied(*a,**kw):
+        raise PermissionError("restricted")
+    def unavailable(*a,**kw):
+        raise ValueError("private provider data")
+    monkeypatch.setattr(readiness,"build_provider_readiness_snapshot",denied)
+    assert await growth_autopilot.run(_cb("admin:growth:autopilot:connect:direct"),None,ctx,None)
+    assert "Нет доступа" in answer.await_args.args[1] and edit.await_count==0
+    monkeypatch.setattr(readiness,"build_provider_readiness_snapshot",unavailable)
+    assert await growth_autopilot.run(_cb("admin:growth:autopilot:connect:metrika"),None,ctx,None)
+    assert "Проверка недоступна" in answer.await_args.args[1]
+    def funding_unavailable(*a,**kw):
+        raise FundingRequestBlocked("private provider data")
+    monkeypatch.setattr(funding_ui,"read_funding_view",funding_unavailable)
+    assert await growth_autopilot.run(_cb("admin:growth:autopilot:funding"),None,ctx,None)
+    assert "Данные пополнения недоступны" in answer.await_args.args[1] and edit.await_count==0
+    assert not budget_owner[1]

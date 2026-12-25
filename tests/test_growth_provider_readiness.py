@@ -142,3 +142,69 @@ async def test_private_ui_owner_only_actual_readiness(provider, monkeypatch):
     assert calls == [] and answer.await_count == 1
     assert await ui.run(cb(prefix + "direct", True), None, ctx, None)
     assert len(calls) == 2
+
+
+def test_provider_readiness_refuses_unknown_probe_and_invalid_configuration(provider, monkeypatch):
+    calls, path, _ = provider
+    with pytest.raises(ValueError,match="unknown_probe"):
+        readiness.build_provider_readiness_snapshot(1,"funding")
+    monkeypatch.delenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE")
+    monkeypatch.delenv("GROWTH_YANDEX_TOKEN",raising=False)
+    monkeypatch.delenv("GROWTH_YANDEX_CLIENT_LOGIN")
+    monkeypatch.delenv("GROWTH_METRIKA_COUNTER_ID")
+    first=readiness.build_provider_readiness_snapshot(1,"yandex_direct")
+    assert not first["oauth"]["configured"] and first["direct"]["state"]=="CONFIGURATION_INVALID"
+    second=readiness.build_provider_readiness_snapshot(1,"yandex_metrika")
+    assert second["metrika"]["state"]=="CONFIGURATION_INVALID"
+    assert calls==[] and not second["writes_authorized"]
+    monkeypatch.setenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE",str(path))
+
+
+def test_readiness_unverified_inventory_and_metrika_error_stay_unknown(provider, monkeypatch):
+    calls, _, _=provider
+    def direct_read(url,**kwargs):
+        calls.append(url)
+        assert kwargs["json"]["method"]=="get"
+        if url.endswith("/clients"):
+            return SimpleNamespace(status_code=200,json=lambda:{"result":{"Clients":[{"Login":"fixture-account","ClientId":2}]}})
+        return SimpleNamespace(status_code=500,json=lambda:{"error":{"text":"private provider reply"}})
+    monkeypatch.setattr(direct.requests,"post",direct_read)
+    snapshot=readiness.build_provider_readiness_snapshot(1,"yandex_direct")
+    assert snapshot["direct"]["provider_verified"] and snapshot["direct"]["state"]=="INVENTORY_UNVERIFIED"
+    assert snapshot["direct"]["campaigns_total"] is None and len(calls)==2
+    def unavailable(url,**kwargs):
+        calls.append(url)
+        raise metrika.requests.Timeout("private provider response")
+    monkeypatch.setattr(metrika.requests,"get",unavailable)
+    snapshot=readiness.build_provider_readiness_snapshot(1,"yandex_metrika")
+    assert snapshot["metrika"]["state"]=="PROVIDER_UNAVAILABLE" and snapshot["metrika"]["goals"] is None
+    assert not snapshot["writes_authorized"]
+    assert "private provider" not in readiness.format_provider_readiness(snapshot)
+
+
+@pytest.mark.parametrize("changed",["different_account","removed_account","metrika_counter","removed_counter"])
+def test_readiness_reauthorizes_configuration_after_provider_response(provider, monkeypatch, changed):
+    calls, _, _=provider
+    if changed in {"different_account","removed_account"}:
+        def direct_read(url,**kwargs):
+            calls.append(url)
+            if changed=="different_account":
+                monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","foreign-account")
+            else:
+                monkeypatch.delenv("GROWTH_YANDEX_CLIENT_LOGIN")
+            return SimpleNamespace(status_code=200,json=lambda:{"result":{"Clients":[{"Login":"fixture-account","ClientId":2}]}})
+        monkeypatch.setattr(direct.requests,"post",direct_read)
+        probe="yandex_direct"
+    else:
+        def metrika_read(url,**kwargs):
+            calls.append(url)
+            if changed=="metrika_counter":
+                monkeypatch.setenv("GROWTH_METRIKA_COUNTER_ID","99")
+            else:
+                monkeypatch.delenv("GROWTH_METRIKA_COUNTER_ID")
+            return SimpleNamespace(status_code=200,json=lambda:{"counter":{"id":45,"status":"Active","permission":"own"}})
+        monkeypatch.setattr(metrika.requests,"get",metrika_read)
+        probe="yandex_metrika"
+    with pytest.raises(PermissionError):
+        readiness.build_provider_readiness_snapshot(1,probe)
+    assert len(calls)==1

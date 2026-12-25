@@ -155,3 +155,113 @@ def test_privacy_export_uses_staff_not_numeric_external_cabinet_identity(monkeyp
     assert foreign["growth_funding_request_history"] == []
     with db() as conn:
         assert validate_privacy_manifest(conn).ok
+
+
+def test_invalid_funding_inputs_cancellation_and_terminal_idempotency(monkeypatch):
+    args, clock, caps = _setup(monkeypatch)
+    before=current_budget_policy()
+    for change in ({"provider":"telegram_ads"}, {"account_id":"not an account"}, {"currency":"rub"},
+                   {"idempotency_key":"bad key"}, {"amount_minor":0}):
+        with pytest.raises(funding.FundingRequestBlocked,match="Некорректный запрос"):
+            funding.prepare_funding_request(**{**args,**change})
+    with pytest.raises(PermissionError):
+        funding.prepare_funding_request(**{**args,"actor_id":True})
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.list_funding_requests(actor_id=1,limit=0)
+    for invalid_url in (None, "http://direct.yandex.ru/", "https://[invalid"):
+        original=caps[0]
+        caps[0]=replace(original,manual_provider_url=invalid_url)
+        with pytest.raises(funding.FundingRequestBlocked):
+            funding.prepare_funding_request(**args)
+        caps[0]=original
+    item=funding.prepare_funding_request(**args)
+    request_id=item["request_id"]
+    with pytest.raises(funding.FundingRequestBlocked,match="Некорректное подтверждение"):
+        funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token="x"*129)
+    with pytest.raises(funding.FundingRequestBlocked,match="ещё не допускает"):
+        funding.mark_funding_verification_pending(actor_id=1,request_id=request_id)
+    original=caps[0]
+    caps[0]=replace(original,maximum_amount_minor=90_000)
+    with pytest.raises(funding.FundingRequestBlocked,match="изменились"):
+        funding.prepare_funding_request(**args)
+    caps[0]=original
+    cancelled=funding.cancel_funding_request(actor_id=1,request_id=request_id)
+    assert cancelled["status"]=="cancelled" and cancelled["manual_provider_url"] is None
+    assert funding.cancel_funding_request(actor_id=1,request_id=request_id)==cancelled
+    assert funding.prepare_funding_request(**args)==cancelled
+    assert funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=item["confirmation_token"])==cancelled
+    assert current_budget_policy()==before
+    assert [r["status"] for r in funding.read_funding_request_history(actor_id=1,request_id=request_id)]==["cancelled","validated"]
+    second=funding.prepare_funding_request(**{**args,"idempotency_key":"new-after-cancel"})
+    clock[0]+=timedelta(days=2)
+    assert funding.cancel_funding_request(actor_id=1,request_id=second["request_id"])["status"]=="expired"
+    assert funding.list_funding_requests(actor_id=1,limit=1)[0]["manual_provider_url"] is None
+
+
+def test_funding_capability_read_failure_and_provider_reconcile_permission_drift(monkeypatch):
+    args, clock, caps = _setup(monkeypatch)
+    budget=current_budget_policy()
+    original=caps[0]
+    reader=lambda p,a: caps[0]
+    def broken(*_):
+        raise OSError("private provider error")
+    monkeypatch.setattr(funding,"read_funding_account",broken)
+    with pytest.raises(funding.FundingRequestBlocked,match="не подтверждены"):
+        funding.prepare_funding_request(**args)
+    monkeypatch.setattr(funding,"read_funding_account",reader)
+    item=funding.prepare_funding_request(**args)
+    request_id=item["request_id"]
+    funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=item["confirmation_token"])
+    # The ad cabinet has no exact transaction contract: do not infer paid.
+    caps[0]=replace(original,transactions_read_supported=False)
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda *_: pytest.fail("unavailable transaction API called"))
+    assert funding.verify_funding_request(actor_id=1,request_id=request_id)["status"]=="reconciliation_required"
+    caps[0]=original
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",broken)
+    assert funding.verify_funding_request(actor_id=1,request_id=request_id)["status"]=="reconciliation_required"
+    active=True
+    monkeypatch.setattr("services.admin.is_platform_admin",lambda uid: active and uid==1)
+    proof=funding.FundingProviderEvidence(args["provider"],args["account_id"],request_id,args["amount_minor"],"RUB",
+        "synthetic-proof","credited",clock[0],clock[0],"f"*64)
+    def revoked(*_):
+        nonlocal active
+        active=False
+        return proof
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",revoked)
+    with pytest.raises(PermissionError):
+        funding.verify_funding_request(actor_id=1,request_id=request_id)
+    active=True
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["status"]=="reconciliation_required"
+    with db() as conn:
+        row=conn.execute("SELECT external_transaction_digest,credited_at FROM growth_funding_requests WHERE request_id=?",(request_id,)).fetchone()
+        assert tuple(row)==(None,None)
+    assert current_budget_policy()==budget
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda *_:proof)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(lambda _:funding.verify_funding_request(actor_id=1,request_id=request_id),range(2)))
+    assert results[0]==results[1] and results[0]["status"]=="credited"
+    assert sum(r["status"]=="credited" for r in funding.read_funding_request_history(actor_id=1,request_id=request_id))==1
+
+
+def test_funding_capability_navigation_is_not_payment_permission():
+    from services.growth_funding_account import official_cabinet_url
+    for provider,account in (("telegram_ads","123"),("yandex_direct","bad account"),("vk_ads",None)):
+        with pytest.raises(ValueError):
+            read_funding_account(provider,account)
+    with pytest.raises(ValueError):
+        official_cabinet_url("max")
+    assert official_cabinet_url("yandex_direct")=="https://direct.yandex.ru/"
+
+
+def test_funding_history_ui_uses_actor_owned_record_and_not_raw_transaction(monkeypatch):
+    from services import admin_growth_funding_ui as ui
+    args,_,_=_setup(monkeypatch)
+    item=funding.prepare_funding_request(**args)
+    own=ui.read_funding_view(1)
+    other=ui.read_funding_view(2)
+    assert own["history"][0]["request_id"]==item["request_id"]
+    assert other["history"]==[]
+    view=ui.format_funding_view(own,include_urls=False)
+    assert "yandex_direct · 50000 минимальных единиц RUB · validated" in view
+    assert args["account_id"] not in view and item["confirmation_token"] not in view
+    assert "Открыть официальный кабинет" not in view and not own["autotopup_enabled"]
