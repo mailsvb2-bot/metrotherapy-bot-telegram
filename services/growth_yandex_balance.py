@@ -11,11 +11,12 @@ invoice, transfer, auto-topup, balance-derived spend or financial permission.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -203,13 +204,7 @@ def _record(observation: DirectBalanceObservation, actor_id: int) -> dict[str, A
                     "observed_at": observed_at}, fresh=True)
 
 
-def probe_direct_balance(staff_id: int) -> dict[str, Any]:
-    """Explicit owner action only. A successful response is an observation."""
-    _owner(staff_id)
-    try:
-        adapter = _adapter()
-    except (CampaignBlocked, ValueError):
-        return _unknown("CONFIGURATION_INVALID")
+def _probe_with_adapter(staff_id: int, adapter: YandexCampaigns) -> dict[str, Any]:
     try:
         observed = _read_live4(adapter, lambda: _reauthorize(staff_id, adapter))
     except (CampaignBlocked, CampaignUnconfirmed):
@@ -219,6 +214,59 @@ def probe_direct_balance(staff_id: int) -> dict[str, Any]:
     snapshot = _record(observed, staff_id)
     _reauthorize(staff_id, adapter)
     return snapshot
+
+
+def probe_direct_balance(staff_id: int) -> dict[str, Any]:
+    """Explicit owner action only. A successful response is an observation."""
+    _owner(staff_id)
+    try:
+        adapter = _adapter()
+    except (CampaignBlocked, ValueError):
+        return _unknown("CONFIGURATION_INVALID")
+    return _probe_with_adapter(staff_id, adapter)
+
+
+def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
+    """Read fresh balance plus complete daily expense windows via the same adapter.
+
+    Never background-polled and never submits a funding request. Forecast
+    consumers may abstain while retaining independently verified balance facts.
+    """
+    _owner(staff_id)
+    try:
+        adapter = _adapter()
+    except (CampaignBlocked, ValueError):
+        return {"balance": _unknown("CONFIGURATION_INVALID"), "reason": "BALANCE_UNAVAILABLE"}
+    snapshot = _probe_with_adapter(staff_id, adapter)
+    if snapshot["state"] != "OBSERVED" or snapshot["currency"] != "RUB":
+        return {"balance": snapshot, "reason": "BALANCE_UNAVAILABLE"}
+    observed_at = datetime.fromisoformat(snapshot["observed_at"])
+    today = observed_at.astimezone(ZoneInfo("Europe/Moscow")).date()
+    until = today - timedelta(days=1)
+    since = until - timedelta(days=29)
+    try:
+        daily, weekly, campaigns = adapter.daily_account_spend(
+            since, until, authorize=lambda: _reauthorize(staff_id, adapter))
+    except (CampaignBlocked, CampaignUnconfirmed):
+        _reauthorize(staff_id, adapter)
+        return {"balance": snapshot, "reason": "SPEND_UNAVAILABLE"}
+    _reauthorize(staff_id, adapter)
+    checked = _now()
+    if (not timedelta(0) <= checked - observed_at <= timedelta(seconds=120)
+            or checked.astimezone(ZoneInfo("Europe/Moscow")).date() != today):
+        return {"balance": {**snapshot, "state": "HISTORICAL_OBSERVATION"}, "reason": "STALE_EVIDENCE"}
+    # Another observer may have changed the provider account identity or
+    # balance concurrently. Confirm the exact original canonical observation.
+    latest = read_direct_balance_snapshot(staff_id)
+    _reauthorize(staff_id, adapter)
+    if latest != {**snapshot, "state": "HISTORICAL_OBSERVATION"}:
+        return {"balance": latest, "reason": "BALANCE_CHANGED"}
+    checked = _now()
+    if (not timedelta(0) <= checked - observed_at <= timedelta(seconds=120)
+            or checked.astimezone(ZoneInfo("Europe/Moscow")).date() != today):
+        return {"balance": latest, "reason": "STALE_EVIDENCE"}
+    return {"balance": snapshot, "daily_spend_minor": daily, "weekly_commitments_minor": weekly,
+            "campaigns_total": campaigns, "as_of": checked.isoformat(), "until": until, "reason": None}
 
 
 def read_direct_balance_snapshot(staff_id: int) -> dict[str, Any]:

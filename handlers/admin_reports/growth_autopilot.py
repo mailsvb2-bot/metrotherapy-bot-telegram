@@ -939,7 +939,7 @@ async def _show_provider_readiness(cb: CallbackQuery, ctx: AdminCtx, data: str) 
     return True
 
 
-async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool = False) -> bool:
+async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool = False, probe_forecast: bool = False) -> bool:
     if not _private_callback(cb):
         await safe_answer_callback(cb, "Только личный чат.", show_alert=True)
         return True
@@ -947,7 +947,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
     from services.growth_funding_requests import FundingRequestBlocked
 
     try:
-        snapshot = await asyncio.to_thread(read_funding_view, ctx.uid, probe_direct=probe_direct)
+        snapshot = await asyncio.to_thread(read_funding_view, ctx.uid, probe_direct=probe_direct, probe_forecast=probe_forecast)
     except PermissionError:
         await safe_answer_callback(cb, "Нет доступа.", show_alert=True)
         return True
@@ -957,6 +957,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
     rows = [[InlineKeyboardButton(text="Открыть " + row["title"], url=row["official_cabinet_url"])]
             for row in snapshot["providers"] if row["official_cabinet_url"]]
     rows.append([InlineKeyboardButton(text="Проверить баланс Директа", callback_data="admin:growth:autopilot:funding:direct")])
+    rows.append([InlineKeyboardButton(text="Прогноз расхода Директа", callback_data="admin:growth:autopilot:funding:forecast")])
     rows.append([InlineKeyboardButton(text="Обновить историю", callback_data="admin:growth:autopilot:funding")])
     from handlers.admin_shared_growth_budget import menu_button as budget_button
     rows.append([budget_button()])
@@ -982,8 +983,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data == admin_growth_placement_preview.PREFIX or data.startswith(admin_growth_placement_preview.PREFIX + ":"):
         return await admin_growth_placement_preview.run(cb, ctx)
 
-    if data in {"admin:growth:autopilot:funding", "admin:growth:autopilot:funding:direct"}:
-        return await _show_funding(cb, ctx, probe_direct=data.endswith(":direct"))
+    if data in {"admin:growth:autopilot:funding", "admin:growth:autopilot:funding:direct", "admin:growth:autopilot:funding:forecast"}:
+        return await _show_funding(cb, ctx, probe_direct=data.endswith(":direct"), probe_forecast=data.endswith(":forecast"))
 
     if data.startswith("admin:growth:autopilot:connect:"):
         return await _show_provider_readiness(cb, ctx, data)

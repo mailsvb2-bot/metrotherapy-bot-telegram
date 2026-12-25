@@ -1077,3 +1077,20 @@ def build_growth_cycle_report() -> str:
     lines.extend("• " + labels.get(code, "неизвестный блокер") for code in cycle.get("blockers", ()))
     lines.append("Согласование, попытка и подтверждённый результат — разные стадии. Эффект рекламы ещё не доказан.")
     return "\n".join(lines)
+
+
+def build_provider_depletion_forecast(*, staff_id: int) -> dict[str, Any]:
+    """One explicit owner read; no funding, campaign mutation or notification."""
+    from services.growth_yandex_balance import probe_direct_funding_evidence
+    from services.growth_autopilot_core import direct_depletion_forecast
+
+    evidence = probe_direct_funding_evidence(staff_id)
+    forecast = {"state": evidence["reason"], "periods": [], "daily_rate_minor": None,
+                "depletion_hours": None, "recommended_topup_minor": None, "weekly_commitments_minor": None}
+    if evidence["reason"] is None:
+        forecast = direct_depletion_forecast(balance_minor=evidence["balance"]["amount_minor"],
+            daily_spend_minor=evidence["daily_spend_minor"], weekly_commitments_minor=evidence["weekly_commitments_minor"],
+            until=evidence["until"])
+    return {"provider": "yandex_direct", "balance": evidence["balance"], "forecast": forecast,
+            "as_of": evidence.get("as_of"), "campaigns_total": evidence.get("campaigns_total"),
+            "financial_write_authorized": False, "estimated_only": True}

@@ -57,7 +57,10 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    shared_command = text in {"/adfunding", "/adfunding balance", "/adconnect", "/adconnect direct", "/adconnect metrika"}
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id
+
+    funding_intent = is_intent_command(text)
+    shared_command = text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adconnect", "/adconnect direct", "/adconnect metrika"} or funding_intent
     if not (budget_command or shared_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
@@ -66,13 +69,16 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     actor = _staff_actor(platform, external)
     if actor is None:
         return None
+    if funding_intent:
+        result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
+        return actor, [MessengerReply(text=result)]
     if shared_command:
         from services.growth_funding_requests import FundingRequestBlocked
         from services.admin_growth_funding_ui import read_funding_view, format_funding_view
         from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
         try:
             if text.startswith("/adfunding"):
-                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance")))
+                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast")))
             else:
                 probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
                          "/adconnect metrika": "yandex_metrika"}[text]
