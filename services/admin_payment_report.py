@@ -99,8 +99,7 @@ def render_admin_payment_report_text(report: AdminPaymentReport) -> str:
     else:
         lines.append("- no new requests")
 
-    lines.extend(["", "Verified payment ledger (currency units; not profit):"])
-    for currency, bucket in (report.commercial_economics or {}).get("currencies", {}).items():
-        lines.append(f"- {currency}: gross={bucket['gross_captured_minor']} refunds={bucket['confirmed_refund_minor']} net_before_fees={bucket['net_receipts_before_fees_minor']}")
-    lines.append("Unverified spend, fees, costs, CAC, ROAS and LTV: unknown; not zero.")
+    from services.admin_commercial_economics_view import format_commercial_economics
+
+    lines.extend(["", *format_commercial_economics(report.commercial_economics, compact=True)])
     return "\n".join(lines).strip()

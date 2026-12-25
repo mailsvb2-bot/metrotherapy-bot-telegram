@@ -1224,6 +1224,87 @@ def _exercise_atomic_global_budget_reservation() -> None:
     print("POSTGRES_CI_GLOBAL_BUDGET_RESERVATION_OK")
 
 
+def _exercise_gift_payment_claim_and_refund_ltv() -> None:
+    """Canonical provider-event handlers only: no external payment or refund calls."""
+    from datetime import datetime, timedelta, timezone
+
+    from services.gift_claims import claim_gift_token, create_gift_checkout_token, mark_gift_paid
+    from services.growth_unit_economics import read_commercial_economics_in_conn
+    from services.payments.yookassa_refunds import record_yookassa_refund
+
+    suffix = uuid.uuid4().hex
+    buyer = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    recipient = buyer + 1
+    sku = "practice_start_7"
+    price = current_price(sku).rub
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    first = (now - timedelta(days=190)).isoformat()
+
+    def gift(index: int) -> tuple[str, str, dict[str, Any]]:
+        token = create_gift_checkout_token(buyer_user_id=buyer, package_id=sku)
+        payment_id = f"postgres-gift-{suffix}-{index}"
+        event = {"event": "payment.succeeded", "object": {
+            "id": payment_id, "status": "succeeded", "amount": {"currency": "RUB", "value": f"{price}.00"},
+            "metadata": {"project": "metrotherapy", "kind": "tokens", "user_id": str(buyer),
+                         "external_user_id": str(buyer), "source": "telegram", "package_id": sku, "gift_token": token},
+        }}
+        assert record_yookassa_webhook(event).side_effects_done
+        with db() as conn:
+            stamped = conn.execute("SELECT paid_at FROM gift_claims WHERE gift_token=?", (token,)).fetchone()[0]
+        assert isinstance(stamped, str) and datetime.fromisoformat(stamped).tzinfo is not None
+        # Both replay paths preserve the first paid clock value, even when the
+        # canonical owner is called again with a distinct clock reading.
+        with patch("services.gift_claims.utc_now_iso", return_value=(now + timedelta(seconds=5)).isoformat()):
+            mark_gift_paid(gift_token=token, buyer_user_id=buyer, package_id=sku, provider="yookassa",
+                           provider_payment_id=payment_id, source_platform="telegram")
+        assert record_yookassa_webhook(event).side_effects_done
+        with db() as conn:
+            assert conn.execute("SELECT paid_at FROM gift_claims WHERE gift_token=?", (token,)).fetchone()[0] == stamped
+            # Isolated fixture clock: age actual canonical capture+gift facts
+            # to make all six horizons mature without waiting 180 days.
+            conn.execute("UPDATE payments SET created_at=?,granted_at_utc=?,side_effects_done_at_utc=? WHERE provider_charge_id=?",
+                         (first, first, first, payment_id))
+            conn.execute("UPDATE gift_claims SET paid_at=? WHERE gift_token=?", (first, token))
+        return token, payment_id, event
+
+    def refund(payment_id: str, index: int):
+        return record_yookassa_refund({"event": "refund.succeeded", "object": {
+            "id": f"postgres-gift-refund-{suffix}-{index}", "status": "succeeded", "payment_id": payment_id,
+            "amount": {"currency": "RUB", "value": f"{price}.00"},
+        }})
+
+    claimed_token, claimed_id, _ = gift(1)
+    assert claim_gift_token(gift_token=claimed_token, recipient_user_id=recipient, platform="telegram").ok
+    with db() as conn:
+        claimed_at = conn.execute("SELECT claimed_at FROM gift_claims WHERE gift_token=?", (claimed_token,)).fetchone()[0]
+    assert isinstance(claimed_at, str) and datetime.fromisoformat(claimed_at).tzinfo is not None
+    with patch("services.gift_claims.utc_now_iso", return_value=(now + timedelta(seconds=5)).isoformat()):
+        assert claim_gift_token(gift_token=claimed_token, recipient_user_id=recipient, platform="telegram").ok
+    assert not claim_gift_token(gift_token=claimed_token, recipient_user_id=recipient+1, platform="telegram").ok
+    assert get_wallet(recipient).available_tokens == package_by_id(sku).tokens
+    with db() as conn:
+        assert conn.execute("SELECT claimed_at FROM gift_claims WHERE gift_token=?", (claimed_token,)).fetchone()[0] == claimed_at
+
+    unclaimed_token, unclaimed_id, event = gift(2)
+    assert refund(unclaimed_id, 2).processing_status == "refunded"
+    assert refund(unclaimed_id, 2).processing_status == "refunded"
+    assert record_yookassa_webhook(event).processing_status == "refunded"
+    assert not claim_gift_token(gift_token=unclaimed_token, recipient_user_id=recipient, platform="telegram").ok
+    with db() as conn:
+        report = read_commercial_economics_in_conn(conn, user_id=buyer)
+        beneficiary = read_commercial_economics_in_conn(conn, user_id=recipient)
+    rub = report["currencies"]["RUB"]
+    assert all(rub["ltv_minor"][str(days)] == f"{price*100}.0000" for days in (7,14,30,60,90,180))
+    assert rub["ltv_evidence"]["7"]["mature_buyers"] == 1
+    assert beneficiary["currencies"]["RUB"]["ltv_evidence"]["7"]["status"] == "no_eligible_buyers"
+    # Provider-refunded but already-claimed gift needs local reconciliation;
+    # neither false zero nor a false net amount is allowed.
+    assert refund(claimed_id, 1).processing_status == "refund_action_required"
+    with db() as conn:
+        assert read_commercial_economics_in_conn(conn, user_id=buyer)["currencies"]["RUB"]["ltv_minor"]["7"] is None
+    print("POSTGRES_CI_GIFT_PAYMENT_CLAIM_REFUND_LTV_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -1246,6 +1327,7 @@ def main() -> int:
     _exercise_direct_configuration_review()
     _exercise_native_direct_measurement()
     _exercise_atomic_global_budget_reservation()
+    _exercise_gift_payment_claim_and_refund_ltv()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 
