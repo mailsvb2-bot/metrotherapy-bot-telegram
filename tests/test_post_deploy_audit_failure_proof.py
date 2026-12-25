@@ -49,6 +49,19 @@ def test_production_gate_substage_classifier_reports_last_allowlisted_header() -
     assert "sensitive" not in completed.stdout
 
 
+def test_production_gate_reports_release_backup_stage_without_contents() -> None:
+    source = WORKER.read_text(encoding="utf-8")
+    start = source.index("classify_production_gate_substage()")
+    end = source.index("\npublish_deploy_failure_result()", start)
+    completed = subprocess.run(
+        ["bash", "-c", source[start:end] + "\nclassify_production_gate_substage"],
+        cwd=ROOT, check=False, capture_output=True, text=True, timeout=10,
+        input="==> postgres release backup\nsecret raw error\n",
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "postgres_release_backup"
+
+
 def test_production_gate_substage_classifier_fails_closed_to_unknown() -> None:
     bash = shutil.which("bash")
     assert bash is not None
@@ -190,6 +203,19 @@ def test_restore_drill_reason_classifier_is_allowlisted_and_secret_safe() -> Non
     assert completed.stdout.strip() == "missing_tables"
     assert "secret" not in completed.stdout
     assert "payments" not in completed.stdout
+
+
+def test_restore_drill_classifies_schema_contract_failure_without_raw_details() -> None:
+    source = WORKER.read_text(encoding="utf-8")
+    start = source.index("classify_restore_drill_reason()")
+    end = source.index("\nread_cached_yookassa_result()", start)
+    completed = subprocess.run(
+        ["bash", "-c", source[start:end] + "\nclassify_restore_drill_reason \"$INPUT\""],
+        cwd=ROOT, check=False, capture_output=True, text=True, timeout=10,
+        env={"INPUT": "RESTORE_DRILL_FAILED restored database violates runtime/privacy contract: secret detail"},
+    )
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == "runtime_privacy_contract"
 
 
 def test_production_gate_failure_includes_only_allowlisted_restore_reason() -> None:

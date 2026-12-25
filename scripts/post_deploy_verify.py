@@ -316,6 +316,19 @@ def _verify_storage_audit(payload: dict) -> dict:
     }
 
 
+def _fresh_backup_restore_args(receipt: dict) -> list[str]:
+    if not isinstance(receipt, dict):
+        raise SystemExit("POST_DEPLOY_VERIFY_FAILED invalid fresh backup receipt")
+    path_value = receipt.get("path")
+    size = receipt.get("size_bytes")
+    if not isinstance(path_value, str) or type(size) is not int or size <= 0:
+        raise SystemExit("POST_DEPLOY_VERIFY_FAILED invalid fresh backup receipt")
+    path = Path(path_value)
+    if not path.is_absolute() or path.suffix != ".dump" or path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        raise SystemExit("POST_DEPLOY_VERIFY_FAILED fresh backup receipt does not match file")
+    return [str(path)]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run repeatable post-deploy proof checks")
     parser.add_argument("--skip-pytest", action="store_true", help="Skip pytest for faster repeated local checks")
@@ -327,11 +340,14 @@ def main() -> int:
     parser.add_argument("--skip-storage-audit", action="store_true", help="Skip the storage/legacy SQLite ambiguity audit")
     parser.add_argument("--skip-disaster-recovery-status", action="store_true", help="Skip backup/disaster-recovery status summary")
     parser.add_argument("--require-disaster-recovery-green", action="store_true", help="Fail unless backup status and restore target are GREEN")
-    parser.add_argument("--restore-drill", action="store_true", help="Run postgres_restore_drill.py --latest as part of the bundle")
+    parser.add_argument("--restore-drill", action="store_true", help="Run the Postgres restore drill as part of the bundle")
+    parser.add_argument("--fresh-restore-drill", action="store_true", help="Create and restore an exact new backup without pruning older backups")
     parser.add_argument("--env-file", default=os.getenv("METROTHERAPY_ENV_FILE", str(DEFAULT_ENV_FILE)))
     parser.add_argument("--health-url", default=os.getenv("HEALTH_URL", "http://127.0.0.1:8082/health"))
     parser.add_argument("--ready-url", default=os.getenv("READINESS_URL", "http://127.0.0.1:8082/readyz"))
     args = parser.parse_args()
+    if args.fresh_restore_drill and not args.restore_drill:
+        parser.error("--fresh-restore-drill requires --restore-drill")
 
     service_env = _load_env_file(args.env_file)
     if service_env:
@@ -409,6 +425,19 @@ def main() -> int:
         print(json.dumps(_verify_telegram_live_smoke(_parse_command_json(command_name="Telegram live smoke", output=telegram_output)), ensure_ascii=False))
 
     if args.restore_drill:
+        restore_args = ["--latest"]
+        if args.fresh_restore_drill:
+            # The previous daily backup may predate this release's additive
+            # migrations. Restore the exact newly created snapshot, not an
+            # independently selected latest file. Keep all older backups.
+            print("==> postgres release backup", flush=True)
+            backup_output = _run(
+                [sys.executable, "scripts/postgres_backup.py", "--env-file", str(args.env_file), "--keep", "0", "--json"],
+                env=service_env,
+            )
+            backup = _parse_command_json(command_name="postgres release backup", output=backup_output)
+            restore_args = _fresh_backup_restore_args(backup)
+            print("POSTGRES_RELEASE_BACKUP_OK", flush=True)
         restore_target = _configured_restore_target(service_env)
         production_target = str(
             service_env.get("DATABASE_URL")
@@ -436,7 +465,7 @@ def main() -> int:
             )
         print("==> postgres restore drill", flush=True)
         try:
-            print(_run([sys.executable, "scripts/postgres_restore_drill.py", "--latest"], env=service_env))
+            print(_run([sys.executable, "scripts/postgres_restore_drill.py", *restore_args], env=service_env))
         finally:
             print("==> postgres restore drill cleanup", flush=True)
             print(_run([sys.executable, "scripts/postgres_restore_drill_cleanup.py"], env=service_env))

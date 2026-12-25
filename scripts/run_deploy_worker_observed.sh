@@ -40,6 +40,7 @@ classify_production_gate_substage() {
       "==> payment entitlement probe") substage="payment_entitlement_probe" ;;
       "==> user journey E2E probe") substage="user_journey_e2e_probe" ;;
       "==> Telegram live smoke") substage="telegram_live_smoke" ;;
+      "==> postgres release backup") substage="postgres_release_backup" ;;
       "==> postgres restore drill") substage="postgres_restore_drill" ;;
       "==> health") substage="health" ;;
       "==> ready") substage="ready" ;;
@@ -79,6 +80,8 @@ classify_restore_drill_reason() {
     reason="target_forbidden"
   elif printf '%s\n' "$segment" | grep -Fq 'Restore drill target database name must clearly be non-production'; then
     reason="target_name_invalid"
+  elif printf '%s\n' "$segment" | grep -Fq 'RESTORE_DRILL_FAILED restored database violates runtime/privacy contract'; then
+    reason="runtime_privacy_contract"
   elif printf '%s\n' "$segment" | grep -Fq 'RESTORE_DRILL_FAILED missing tables:'; then
     reason="missing_tables"
   elif printf '%s\n' "$segment" | grep -Eq 'pg_restore: error:|psql: error:|could not connect to server|connection to server .* failed'; then
