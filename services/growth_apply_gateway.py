@@ -69,10 +69,26 @@ def current_apply_policy() -> ApplyPolicy:
         allow_pause_resume=_env_bool("GROWTH_APPLY_ALLOW_PAUSE_RESUME", False),
         allow_campaign_launch=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", False),
         allow_campaign_create=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", False),
+        allow_metrika_goal_create=_env_bool("GROWTH_METRIKA_GOAL_WRITES_ENABLED", False),
+        allow_metrika_owner_approval=_env_bool("GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED", False),
         allow_creative_rotate=_env_bool("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", False),
         require_distinct_approver=_env_bool("GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER", True),
         kill_switch_enabled=_env_bool("GROWTH_APPLY_KILL_SWITCH", True),
     )
+
+
+def metrika_owner_goal_approval_enabled(actor: int, *, policy: ApplyPolicy | None = None) -> bool:
+    """Explicit, current immutable superadmin only; no staff or other action inherits this."""
+    from services.admin import is_superadmin
+
+    return bool(type(actor) is int and actor > 0 and (policy or current_apply_policy()).allow_metrika_owner_approval
+                and is_superadmin(actor))
+
+
+def metrika_owner_review_allowed(request: dict[str, Any], actor: int, *, policy: ApplyPolicy) -> bool:
+    return bool(request.get("action_type") == "metrika_goal_create" and request.get("target_platform") == "yandex_metrika"
+                and type(request.get("requested_by")) is int and request["requested_by"] == actor
+                and metrika_owner_goal_approval_enabled(actor, policy=policy))
 
 
 def ensure_schema(conn: Any) -> None:
@@ -148,7 +164,7 @@ def create_apply_request(
         requester_id=int(requested_by),
         approver_id=None,
         policy=policy,
-        target_platform=target_platform if normalized_payload.get("intent") == "direct_campaign_weekly_v2" else None,
+        target_platform=target_platform if normalized_payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
     )
     request_key = action_request_key(
         action_type=normalized_type,
@@ -220,6 +236,7 @@ def decide_apply_request(
     decision: str,
     decided_by: int,
     reason: str,
+    confirmation_token_hash: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     expired = False
@@ -268,13 +285,34 @@ def decide_apply_request(
             else:
                 payload = json.loads(str(data.get("payload_json") or "{}"))
                 policy = current_apply_policy()
+                owner_approval = decision == "approve" and metrika_owner_review_allowed(data, decided_by, policy=policy)
+                if owner_approval:
+                    ref = f"{payload.get('counter_id')}:{payload.get('goal_code')}" if isinstance(payload, dict) else ""
+                    if (not ref or data.get("target_ref") != ref or data.get("request_key") != action_request_key(
+                            action_type="metrika_goal_create", target_platform="yandex_metrika", target_ref=ref, payload=payload)):
+                        raise ValueError("metrika_request_binding_invalid")
+                    # Generic review calls cannot invent this exception. A consumed, unexpired
+                    # one-time confirmation must be bound to the exact request and owner.
+                    receipt = _rowdict(conn.execute(
+                        "SELECT * FROM growth_apply_confirmations WHERE token_hash=?", (confirmation_token_hash or "",),
+                    ).fetchone())
+                    if (reason != "telegram_two_step_approve" or not receipt
+                            or receipt.get("request_id") != request_id or receipt.get("admin_id") != decided_by
+                            or receipt.get("decision") != "approve" or receipt.get("status") != "consumed"
+                            or not receipt.get("consumed_at")
+                            or not datetime.fromisoformat(receipt["created_at"]) <= datetime.fromisoformat(receipt["consumed_at"]) <= now < datetime.fromisoformat(receipt["expires_at"])):
+                        raise ValueError("metrika_owner_confirmation_required")
+                    reason = "telegram_metrika_owner_two_step_approve"
+                elif reason == "telegram_metrika_owner_two_step_approve":
+                    raise ValueError("metrika_owner_confirmation_required")
                 evaluation = evaluate_apply_policy(
                     action_type=str(data.get("action_type") or ""),
                     payload=payload if isinstance(payload, dict) else {},
                     requester_id=int(data.get("requested_by") or 0),
                     approver_id=int(decided_by),
                     policy=policy,
-                    target_platform=str(data.get("target_platform") or "") if isinstance(payload, dict) and payload.get("intent") == "direct_campaign_weekly_v2" else None,
+                    target_platform=str(data.get("target_platform") or "") if isinstance(payload, dict) and payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
+                    metrika_owner_verified=owner_approval,
                 )
                 target_status = next_status(
                     current_status=current_status,
@@ -308,7 +346,8 @@ def decide_apply_request(
                     actor_id=int(decided_by),
                     before_status=current_status,
                     after_status=target_status,
-                    details={"reason": reason, "policy_passed": evaluation["policy_passed"]},
+                    details={"reason": reason, "policy_passed": evaluation["policy_passed"],
+                             **({"metrika_owner_approval": True} if owner_approval else {})},
                 )
                 updated = conn.execute(
                     "SELECT * FROM growth_apply_requests WHERE id=? LIMIT 1",
@@ -414,6 +453,11 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             for row in latest:
                 attempt = by_id.get(row["id"], {})
                 row["execution_status"] = attempt.get("status")
+                if row["action_type"] == "metrika_goal_create" and attempt:
+                    row["metrika_goal_reconciliation"] = (
+                        attempt["status"] == "unknown" or (attempt["status"] == "claimed"
+                        and datetime.fromisoformat(attempt["claimed_at"]) <= _utc_now() - timedelta(minutes=5))
+                    )
                 if row["action_type"] == "creative_upload_video" and attempt:
                     row["video_upload_reconciliation"] = _upload_claim_can_recheck(
                         attempt["status"], attempt["claimed_at"], _video_upload_identity(attempt["evidence_json"]),
@@ -548,9 +592,11 @@ def campaign_action_permission(action: str) -> str | None:
         GROWTH_AD_LAUNCH_PERMISSION,
         GROWTH_AD_PAUSE_PERMISSION,
         GROWTH_AD_RESUME_PERMISSION,
+        GROWTH_METRIKA_GOAL_PERMISSION,
     )
 
     return {
+        "metrika_goal_create": GROWTH_METRIKA_GOAL_PERMISSION,
         "campaign_create": GROWTH_AD_CREATE_PERMISSION,
         "ad_draft_prepare": GROWTH_AD_CREATE_PERMISSION,
         "campaign_launch": GROWTH_AD_LAUNCH_PERMISSION,
@@ -2117,3 +2163,233 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
                before_status="approved", after_status="approved", details=evidence)
     return evidence
+
+# Configuration-only Metrika writes use the same immutable approval, execution
+# claim and audit tables as Direct. Never send listener/conversion data here.
+def _metrika_goal_request(request_id: int) -> dict[str, Any]:
+    with db() as conn:
+        ensure_schema(conn)
+        if not table_exists(conn, "growth_apply_executions"):
+            raise GrowthApplyGatewayUnavailable("growth_apply_executions_schema_not_migrated")
+        result = _rowdict(conn.execute("SELECT * FROM growth_apply_requests WHERE id=?", (request_id,)).fetchone())
+    if not result:
+        raise ValueError("metrika_request_missing")
+    return result
+
+
+def _metrika_owned_plan(adapter):
+    from services.growth_yandex_metrika import MetrikaBlocked
+
+    plan = adapter.reconcile_goals(strict_mutation=True)
+    if plan["counter_id"] != adapter.counter_id or not plan["owner_permission_verified"] or plan["counter_status"] != "active":
+        raise MetrikaBlocked("metrika_owned_active_counter_required")
+    return plan
+
+
+def preview_metrika_goal_setup(*, actor: int) -> dict[str, Any]:
+    from services.growth_yandex_metrika import YandexMetrika, MetrikaBlocked
+
+    require_campaign_operator(actor, "metrika_goal_create")
+    if current_apply_policy().kill_switch_enabled or commercial_explicit_write_block():
+        raise MetrikaBlocked("metrika_goal_writes_disabled")
+    adapter = YandexMetrika.from_env_for_goal_write()
+    plan = _metrika_owned_plan(adapter)
+    require_campaign_operator(actor, "metrika_goal_create")
+    if adapter != YandexMetrika.from_env_for_goal_write():
+        raise MetrikaBlocked("metrika_configuration_changed")
+    return plan
+
+
+def create_metrika_goal_request(*, actor: int, counter_id: int, code: str) -> dict[str, Any]:
+    from services.growth_yandex_metrika import MetrikaBlocked
+
+    plan = preview_metrika_goal_setup(actor=actor)
+    if plan["counter_id"] != counter_id or plan["goals"].get(code, {}).get("status") != "missing":
+        raise MetrikaBlocked("metrika_goal_not_missing_on_configured_counter")
+    return create_apply_request(action_type="metrika_goal_create", target_platform="yandex_metrika",
+                                target_ref=f"{counter_id}:{code}", requested_by=actor,
+                                payload={"intent": "metrika_site_goal_v1", "counter_id": counter_id,
+                                         "goal_code": code, "risk": "high"})
+
+
+def _authorized_metrika(request: dict[str, Any], actor: int, *, recovery: bool = False):
+    from services.growth_apply_review import can_review_growth_apply
+    from services.growth_yandex_metrika import YandexMetrika, MetrikaBlocked
+
+    require_campaign_operator(actor, "metrika_goal_create")
+    requester = int(request.get("requested_by") or 0)
+    reviewer = int(request.get("decided_by") or 0)
+    require_campaign_operator(requester, "metrika_goal_create")
+    policy = current_apply_policy()
+    recorded_owner_approval = False
+    if request.get("decision_reason") == "telegram_metrika_owner_two_step_approve":
+        try:
+            record = json.loads(request.get("policy_json") or "{}")
+            recorded_evaluation = record.get("evaluation") if isinstance(record, dict) else None
+            recorded_owner_approval = isinstance(recorded_evaluation, dict) and recorded_evaluation.get("metrika_owner_approval") is True
+        except (TypeError, ValueError):
+            pass  # Corrupt approval evidence never authorizes a write.
+    owner_approval = bool(reviewer == requester == actor and metrika_owner_review_allowed(request, actor, policy=policy)
+                          and recorded_owner_approval)
+    distinct_approval = reviewer != requester and request.get("decision_reason") == "telegram_two_step_approve"
+    if (request.get("action_type") != "metrika_goal_create"
+            or request.get("target_platform") != "yandex_metrika"
+            or request.get("status") != "approved"
+            or not (distinct_approval or owner_approval)
+            or requester <= 0 or reviewer <= 0 or not can_review_growth_apply(reviewer)
+            or not request.get("expires_at")
+            or (not recovery and datetime.fromisoformat(request["expires_at"]) <= _utc_now())):
+        raise MetrikaBlocked("metrika_current_distinct_or_owner_approval_required")
+    payload = json.loads(request["payload_json"])
+    if not evaluate_apply_policy(action_type="metrika_goal_create", payload=payload, requester_id=requester,
+                                 approver_id=reviewer, policy=policy, target_platform="yandex_metrika",
+                                 metrika_owner_verified=owner_approval)["policy_passed"]:
+        raise MetrikaBlocked("metrika_current_policy_blocked")
+    ref = f"{payload['counter_id']}:{payload['goal_code']}"
+    if request["target_ref"] != ref or request["request_key"] != action_request_key(
+            action_type="metrika_goal_create", target_platform="yandex_metrika", target_ref=ref, payload=payload):
+        raise MetrikaBlocked("metrika_request_binding_invalid")
+    adapter = YandexMetrika.from_env_for_goal_write()
+    if adapter.counter_id != payload["counter_id"]:
+        raise MetrikaBlocked("metrika_counter_changed")
+    return adapter, payload["goal_code"]
+
+
+def _metrika_execution_row(request_id: int) -> dict[str, Any]:
+    with db() as conn:
+        return _rowdict(conn.execute("SELECT * FROM growth_apply_executions WHERE request_id=?", (request_id,)).fetchone())
+
+
+def preview_metrika_goal_execution(*, request_id: int, actor: int) -> dict[str, Any]:
+    request = _metrika_goal_request(request_id)
+    if _metrika_execution_row(request_id):
+        raise ValueError("metrika_already_attempted")
+    adapter, code = _authorized_metrika(request, actor)
+    plan = _metrika_owned_plan(adapter)
+    if plan["goals"][code]["status"] == "conflict":
+        raise ValueError("metrika_goal_conflict")
+    if _authorized_metrika(_metrika_goal_request(request_id), actor) != (adapter, code):
+        raise ValueError("metrika_configuration_changed")
+    return {"counter_id": adapter.counter_id, "goal_code": code, **plan["goals"][code]}
+
+
+def execute_metrika_goal(*, request_id: int, actor: int) -> dict[str, Any]:
+    from services.growth_yandex_metrika import MetrikaUnavailable, MetrikaGoalUnknown, MetrikaBlocked
+
+    request = _metrika_goal_request(request_id)
+    adapter, code = _authorized_metrika(request, actor)
+    target = f"yandex_metrika:{adapter.counter_id}:goal:{code}"
+    with db() as conn, tx(conn):
+        result = conn.execute("""INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
+                                  VALUES (?, ?, ?, 'claimed', ?) ON CONFLICT DO NOTHING""",
+                              (request_id, actor, target, _utc_now().isoformat()))
+        if result.rowcount != 1:
+            raise MetrikaBlocked("metrika_goal_attempt_already_claimed")
+        _audit(conn, request_id=request_id, event_type="execution_claimed", actor_id=actor,
+               before_status="approved", after_status="approved", details={})
+    evidence = {"counter_id": adapter.counter_id, "goal_code": code}
+    dispatched = False
+
+    def authorize():
+        current = _metrika_goal_request(request_id)
+        if current != request or _authorized_metrika(current, actor) != (adapter, code):
+            raise MetrikaBlocked("metrika_authorization_changed")
+
+    def record():
+        nonlocal dispatched
+        authorize()
+        marker = {**evidence, "dispatch_recorded": True}
+        with db() as conn, tx(conn):
+            updated = conn.execute("""UPDATE growth_apply_executions SET evidence_json=? WHERE request_id=?
+                                      AND status='claimed' AND executor_id=? AND evidence_json='{}'""",
+                                   (stable_json(marker), request_id, actor))
+            if updated.rowcount != 1:
+                raise GrowthApplyGatewayUnavailable("metrika_dispatch_marker_unconfirmed")
+            _audit(conn, request_id=request_id, event_type="execution_metrika_dispatch", actor_id=actor,
+                   before_status="approved", after_status="approved", details=marker)
+        dispatched = True
+        evidence.update(marker)
+
+    status = "blocked"
+    try:
+        authorize()
+        actual = _metrika_owned_plan(adapter)["goals"][code]
+        if actual["status"] == "conflict":
+            raise MetrikaBlocked("metrika_goal_conflict")
+        if actual["status"] == "verified":
+            authorize()
+            evidence.update(goal_id=actual["id"], already_present=True, independent_readback=True)
+        else:
+            goal_id = adapter._create_site_goal_once(code, authorize=authorize, record_dispatched=record)
+            evidence["returned_goal_id"] = goal_id
+            with db() as conn, tx(conn):
+                updated = conn.execute("""UPDATE growth_apply_executions SET evidence_json=? WHERE request_id=?
+                                          AND status='claimed' AND executor_id=?""", (stable_json(evidence), request_id, actor))
+                if updated.rowcount != 1:
+                    raise GrowthApplyGatewayUnavailable("metrika_returned_id_unconfirmed")
+                _audit(conn, request_id=request_id, event_type="execution_metrika_returned_id", actor_id=actor,
+                       before_status="approved", after_status="approved", details=evidence)
+            authorize()
+            actual = _metrika_owned_plan(adapter)["goals"][code]
+            if actual != {"status": "verified", "id": goal_id}:
+                raise MetrikaGoalUnknown("metrika_readback_mismatch")
+            authorize()
+            evidence.update(goal_id=goal_id, independent_readback=True)
+        status = "verified"
+    except (ValueError, PermissionError):
+        status = "unknown" if dispatched else "blocked"
+    except (MetrikaUnavailable, MetrikaGoalUnknown):
+        status = "unknown" if dispatched else "blocked"
+    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+        status = "unknown" if dispatched else "blocked"
+        log.warning("Metrika execution storage unavailable: request=%s", request_id)
+    if status != "verified":
+        evidence["reason"] = "metrika_requires_read_only_reconciliation" if dispatched else "metrika_pre_dispatch_blocked"
+    with db() as conn, tx(conn):
+        result = conn.execute("""UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?
+                                  WHERE request_id=? AND status='claimed' AND executor_id=?""",
+                              (status, stable_json(evidence), _utc_now().isoformat(), request_id, actor))
+        if result.rowcount != 1:
+            raise GrowthApplyGatewayUnavailable("metrika_result_unconfirmed")
+        _audit(conn, request_id=request_id, event_type=f"execution_{status}", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return {"status": status, **evidence}
+
+
+def metrika_reconciliation_available(request_id: int, *, actor: int | None = None) -> bool:
+    row = _metrika_execution_row(request_id)
+    available = bool(row and (row["status"] == "unknown" or (row["status"] == "claimed"
+                and datetime.fromisoformat(row["claimed_at"]) <= _utc_now() - timedelta(minutes=5))))
+    if available and actor is not None:
+        adapter, code = _authorized_metrika(_metrika_goal_request(request_id), actor, recovery=True)
+        evidence = json.loads(row["evidence_json"])
+        return (row["target_key"] == f"yandex_metrika:{adapter.counter_id}:goal:{code}" and evidence.get("dispatch_recorded") is True)
+    return available
+
+
+def reconcile_metrika_goal_execution(*, request_id: int, actor: int) -> dict[str, Any]:
+    request = _metrika_goal_request(request_id)
+    adapter, code = _authorized_metrika(request, actor, recovery=True)
+    row = _metrika_execution_row(request_id)
+    if not metrika_reconciliation_available(request_id):
+        raise ValueError("metrika_no_uncertain_attempt")
+    target = f"yandex_metrika:{adapter.counter_id}:goal:{code}"
+    evidence = json.loads(row["evidence_json"])
+    if row["target_key"] != target or evidence.get("dispatch_recorded") is not True:
+        raise ValueError("metrika_no_verified_dispatch_marker")
+    actual = _metrika_owned_plan(adapter)["goals"][code]
+    if (_metrika_goal_request(request_id) != request
+            or _authorized_metrika(request, actor, recovery=True) != (adapter, code)):
+        raise ValueError("metrika_authorization_changed")
+    if actual["status"] != "verified" or ("returned_goal_id" in evidence and evidence["returned_goal_id"] != actual["id"]):
+        return {"status": "unknown", "reason": "metrika_exact_goal_not_confirmed"}
+    evidence.update(goal_id=actual["id"], independent_readback=True, observed_exact=True)
+    with db() as conn, tx(conn):
+        updated = conn.execute("""UPDATE growth_apply_executions SET status='verified', evidence_json=?, finished_at=?
+                                  WHERE request_id=? AND status=? AND evidence_json=? AND target_key=?""",
+                               (stable_json(evidence), _utc_now().isoformat(), request_id, row["status"], row["evidence_json"], target))
+        if updated.rowcount != 1:
+            raise GrowthApplyGatewayUnavailable("metrika_reconciliation_raced")
+        _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
+               before_status="approved", after_status="approved", details=evidence)
+    return {"status": "verified", **evidence}

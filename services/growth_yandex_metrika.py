@@ -1,4 +1,4 @@
-"""Read-only official Metrika adapter, isolated from local conversion authority."""
+"""Official Metrika reads and explicitly guarded neutral goal creation; no event sending."""
 
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ _COUNTER_PERMISSIONS = frozenset({"own", "view", "edit", "analyst", "view_access
 
 class MetrikaBlocked(ValueError):
     """Configuration or privacy policy denied the operation before transport."""
+
+
+class MetrikaGoalUnknown(RuntimeError):
+    """A dispatched goal operation lacks conclusive independent readback."""
 
 
 class MetrikaUnavailable(RuntimeError):
@@ -67,6 +71,25 @@ class YandexMetrika:
     counter_id: int
     oauth_token: str = field(repr=False)
     transport: Callable[..., Any] = field(default=requests.get, repr=False, compare=False)
+    write_transport: Callable[..., Any] | None = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def from_env_for_goal_write(cls) -> YandexMetrika:
+        # Never refresh as a side effect of goal execution: current known
+        # scope and expiry must already be sufficient.
+        config = metrika_configuration()
+        if not (config["enabled"] and config["counter_id"] and config["shared_oauth"]
+                and _enabled(os.getenv("GROWTH_METRIKA_GOAL_WRITES_ENABLED", "0"))):
+            raise MetrikaBlocked("metrika_goal_writes_disabled")
+        try:
+            credential = load_yandex_oauth(refresh_if_expiring=False)
+        except OAuthBlocked:
+            raise MetrikaBlocked("metrika_oauth_write_unverified") from None
+        if not credential.write_lifecycle_ready or not {"metrika:read", "metrika:write"} <= set(credential.scopes):
+            raise MetrikaBlocked("metrika_oauth_write_unverified")
+        return cls(config["counter_id"], credential.access_token, transport=requests.get,
+                   write_transport=requests.post)
+
 
     def __post_init__(self) -> None:
         _positive_id(self.counter_id)
@@ -134,8 +157,8 @@ class YandexMetrika:
                 "counter_permission": permission if isinstance(permission, str) and permission in _COUNTER_PERMISSIONS else "unknown",
                 "owner_permission_verified": permission == "own"}
 
-    def list_goals(self) -> list[dict[str, Any]]:
-        rows = self._read(self._counter + "/goals").get("goals")
+    def list_goals(self, *, strict_mutation: bool = False) -> list[dict[str, Any]]:
+        rows = self._read(self._counter + "/goals", useDeleted="true").get("goals")
         if not isinstance(rows, list) or len(rows) > 10000:
             raise MetrikaUnavailable("metrika_goals_unverified")
         ids: set[int] = set()
@@ -155,25 +178,49 @@ class YandexMetrika:
             conditions = row.get("conditions")
             codes = []
             if isinstance(conditions, list):
-                codes = [item["url"] for item in conditions if isinstance(item, dict) and item.get("url") in SITE_GOALS]
+                for condition in conditions:
+                    if not isinstance(condition, dict):
+                        if strict_mutation and row["type"] == "action":
+                            codes.extend(SITE_GOALS)
+                        continue
+                    value, kind = condition.get("url"), condition.get("type")
+                    if not isinstance(value, str):
+                        if strict_mutation and row["type"] == "action":
+                            codes.extend(SITE_GOALS)
+                        continue
+                    if value in SITE_GOALS:
+                        codes.append(value)
+                    # Other action goals can overlap the requested event.
+                    # Never evaluate arbitrary provider-supplied regex.
+                    if row["type"] == "action" and kind != "exact":
+                        for code in SITE_GOALS:
+                            if (kind == "contain" and value in code or kind == "start" and code.startswith(value)
+                                    or kind == "regexp" or (strict_mutation and kind not in {"contain", "start", "exact"})):
+                                if code != value:
+                                    codes.append(code)
             # Official ActionGoalCondition specifies exact/contain/start/regexp, not action.
             # A matching archived, deleted, unknown, or non-exact condition is a conflict, never a new-goal permit.
+            elif strict_mutation and row["type"] == "action":
+                codes.extend(SITE_GOALS)
+            if strict_mutation and row["type"] == "action" and conditions == []:
+                codes.extend(SITE_GOALS)
             result.append({"id": goal_id, "name": row["name"] if row["name"] in SITE_GOALS else "",
                            "type": row["type"] if row["type"] == "action" else "other", "codes": codes,
                            "exact": row.get("status") == "Active" and isinstance(conditions, list)
                                     and len(conditions) == 1 and len(codes) == 1 and conditions[0].get("type") == "exact"})
         return result
 
-    def reconcile_goals(self, desired_goals: Any = None) -> dict[str, Any]:
+    def reconcile_goals(self, desired_goals: Any = None, *, strict_mutation: bool = False) -> dict[str, Any]:
         if desired_goals is not None and (not isinstance(desired_goals, (list, tuple)) or tuple(desired_goals) != desired_site_goals()):
             raise MetrikaBlocked("metrika_goal_not_in_canonical_inventory")
         counter = self.get_counter()
-        actual = self.list_goals()
+        actual = self.list_goals(strict_mutation=strict_mutation)
         plan = {}
         for goal in desired_site_goals():
             code = goal["name"]
             matching = [r for r in actual if code == r["name"] or code in r["codes"]]
-            exact = [r for r in matching if r["type"] == "action" and r["exact"] and r["codes"] == [code]]
+            exact = [r for r in matching if r["type"] == "action" and r["exact"] and r["codes"] == [code]
+                     and (not strict_mutation or r["name"] == code)]
             if len(matching) == 1 and len(exact) == 1:
                 plan[code] = {"status": "verified", "id": exact[0]["id"]}
             elif matching:
@@ -233,7 +280,42 @@ class YandexMetrika:
         return {"upload_id": expected, "provider_status": status, "individual_conversion_confirmed": False}
 
     def create_goal(self, goal: Any) -> None:
+        # The public, unguarded primitive remains forbidden.
         raise MetrikaBlocked("metrika_goal_mutation_authority_unconfigured")
+
+    def _create_site_goal_once(self, code: str, *, authorize: Callable[[], None],
+                               record_dispatched: Callable[[], None]) -> int:
+        goal = next((item for item in desired_site_goals() if item["name"] == code), None)
+        if goal is None or self.write_transport is None:
+            raise MetrikaBlocked("metrika_goal_mutation_authority_unconfigured")
+        authorize()
+        # A durable marker is committed BEFORE the single external attempt.
+        # If it cannot be committed, no POST is permitted.
+        record_dispatched()
+        authorize()
+        try:
+            response = self.write_transport(
+                _ORIGIN + self._counter + "/goals",
+                json={"goal": goal},
+                headers={"Authorization": f"OAuth {self.oauth_token}", "Accept": "application/json"},
+                timeout=(3, 10), allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise MetrikaGoalUnknown("metrika_goal_post_unconfirmed")
+            body = response.json()
+            if not isinstance(body, dict) or body.get("errors"):
+                raise MetrikaGoalUnknown("metrika_goal_post_unconfirmed")
+            row = body.get("goal")
+            if not isinstance(row, dict):
+                raise MetrikaGoalUnknown("metrika_goal_post_unconfirmed")
+            if any(row.get(key) != value for key, value in goal.items()) or row.get("status") != "Active":
+                raise MetrikaGoalUnknown("metrika_goal_post_identity_unconfirmed")
+            goal_id = _positive_id(row.get("id"))
+        except (OSError, TypeError, ValueError):
+            # Requests exceptions derive from OSError.
+            raise MetrikaGoalUnknown("metrika_goal_post_unconfirmed") from None
+        return goal_id
+
 
     def update_goal(self, goal_id: Any, goal: Any) -> None:
         raise MetrikaBlocked("metrika_goal_mutation_authority_unconfigured")

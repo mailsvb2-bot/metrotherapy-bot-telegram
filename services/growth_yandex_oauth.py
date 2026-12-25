@@ -57,6 +57,7 @@ class OAuthCredential:
     pending_reason: str | None = None
     attempt_id: str | None = field(default=None, repr=False)
     client_id: str | None = field(default=None, repr=False)
+    scopes: tuple[str, ...] = ()
 
     @property
     def read_allowed(self) -> bool:
@@ -225,7 +226,18 @@ def _parse_credential(raw: dict[str, Any]) -> OAuthCredential:
         raise OAuthBlocked("oauth_file_invalid")
     if client is not None and (not isinstance(client, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", client)):
         raise OAuthBlocked("oauth_file_invalid")
-    return OAuthCredential(access, refresh, expiry, "file", attempt_id=attempt, client_id=client)
+    # Scope is provider-issued credential metadata, not an operator/UI guess.
+    # An omitted scope remains unknown (empty). Never broaden a scope on refresh.
+    raw_scope = raw.get("scope")
+    scopes = ()
+    if raw_scope is not None:
+        if not isinstance(raw_scope, str) or len(raw_scope) > 4096:
+            raise OAuthBlocked("oauth_scope_metadata_invalid")
+        pieces = raw_scope.split()
+        if any(not re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", piece) for piece in pieces):
+            raise OAuthBlocked("oauth_scope_metadata_invalid")
+        scopes = tuple(sorted(set(pieces)))
+    return OAuthCredential(access, refresh, expiry, "file", attempt_id=attempt, client_id=client, scopes=scopes)
 
 
 def _snapshot(directory: int, name: str) -> tuple[dict[str, Any], OAuthCredential, dict[str, Any] | None]:
@@ -326,7 +338,15 @@ def load_yandex_oauth(*, refresh_if_expiring: bool = True,
                            "expires_in": seconds, "token_type": response.get("token_type"),
                            "issued_at": issued.isoformat(), "expires_at": (issued + timedelta(seconds=seconds)).isoformat(),
                            "client_id": client, "refresh_attempt_id": attempt}
+                # OAuth refresh may narrow scope; if scope is omitted, the
+                # grant's previous known scope is retained per OAuth contract.
+                if "scope" in response:
+                    updated["scope"] = response["scope"]
+                elif credential.scopes:
+                    updated["scope"] = " ".join(credential.scopes)
                 parsed = _parse_credential(updated)
+                if "scope" in response and credential.scopes and not set(parsed.scopes) <= set(credential.scopes):
+                    raise ValueError
                 if parsed.expires_at is None or _json_file(directory, name) != raw:
                     raise ValueError
                 _atomic_json(directory, name, updated)

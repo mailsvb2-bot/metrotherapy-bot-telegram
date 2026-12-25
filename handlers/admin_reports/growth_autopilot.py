@@ -341,6 +341,12 @@ def _request_kb(
                 callback_data=f"admin:growth:autopilot:apply:prep:reject:{request_id}:{active}",
             )
         ])
+    if preview.get("can_execute_metrika"):
+        rows.append([InlineKeyboardButton(text="Проверить настройку цели",
+                                         callback_data=f"admin:growth:autopilot:mg:run:{request_id}")])
+    if preview.get("can_reconcile_metrika"):
+        rows.append([InlineKeyboardButton(text="Сверить цель без записи",
+                                         callback_data=f"admin:growth:autopilot:mg:check:{request_id}")])
     if preview.get("can_execute_campaign"):
         rows.append([
             InlineKeyboardButton(text="Проверить перед исполнением",
@@ -362,6 +368,8 @@ def _confirmation_text(prepared: dict[str, Any]) -> str:
         f"Заявка: #{request.get('id')} {request.get('action_type')}",
         f"Платформа: {request.get('target_platform')}",
         f"Цель: {request.get('target_ref')}",
+        *(["Согласование владельцем: только техническая цель Метрики, без расходов или передачи конверсий."]
+           if decision == "approve" and (prepared.get("evaluation") or {}).get("metrika_owner_approval") is True else []),
         f"Токен истекает: {prepared.get('expires_at')}",
         "",
         "После подтверждения изменится только review-статус.",
@@ -829,6 +837,7 @@ async def _show_commercial_provider_read(cb: CallbackQuery, ctx: AdminCtx, data:
         if ":metrika:" in data:
             from services.growth_conversion_runtime_report import build_metrika_admin_report
             text = await asyncio.to_thread(build_metrika_admin_report, period, staff_id=ctx.uid)
+            rows.append([InlineKeyboardButton(text="Настроить нейтральные цели", callback_data="admin:growth:autopilot:mg:setup")])
         elif ":insights:" in data:
             from services.growth_apply_gateway import read_provider_campaign_insights
 
@@ -861,7 +870,11 @@ async def _show_commercial_provider_read(cb: CallbackQuery, ctx: AdminCtx, data:
             vk = configuration_status()
             text = ("VK Реклама · готовность интеграции\n"
                     f"Включена: {vk.get('enabled')}; реквизиты настроены: {vk.get('credentials_configured')}.\n"
-                    "Контракт API пока не подтверждён. Чтение и запись заблокированы; расходов нет.")
+                    f"Статус: {vk.get('state', 'CONTRACT_UNVERIFIED')}.\n"
+                    "Контракт API пока не подтверждён. Чтение и запись заблокированы.\n"
+                    "Личность кабинета, кампании, валюта и фактические расходы (НДС и комиссии) не подтверждены. "
+                    "Расходы неизвестны; это не ноль. Эта проверка не отправляет запросов в рекламный кабинет.")
+
         else:
             from services.growth_apply_gateway import read_provider_campaign_inventory
 
@@ -904,7 +917,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     data = str(getattr(cb, "data", "") or "")
     period = _period_from_callback(data)
 
-    from handlers import admin_growth_placement_preview, admin_shared_growth_budget
+    from handlers import admin_growth_placement_preview, admin_shared_growth_budget, admin_metrika_goals
+
+    if data.startswith(admin_metrika_goals.PREFIX + ":"):
+        return await admin_metrika_goals.run(cb, state, ctx)
 
     if data.startswith(admin_shared_growth_budget.PREFIX + ":"):
         return await admin_shared_growth_budget.run(cb, state, ctx)
@@ -1063,6 +1079,13 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             )])
         for row in reversed(snapshot.get("latest", [])):
             right = campaign_action_permission(row["action_type"])
+            if row["target_platform"] == "yandex_metrika" and right and (ctx.is_superadmin or right in (ctx.allowed_perms or set())):
+                if row.get("metrika_goal_reconciliation"):
+                    keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                        text=f"Сверить цель Метрики #{row['id']}", callback_data=f"admin:growth:autopilot:mg:check:{row['id']}")])
+                elif row["status"] == "approved" and not row.get("execution_status"):
+                    keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                        text=f"Проверить цель Метрики #{row['id']}", callback_data=f"admin:growth:autopilot:mg:run:{row['id']}")])
             if (
                 (row.get("execution_status") == "unknown" or row.get("video_upload_reconciliation")) and row["target_platform"] == "yandex_direct"
                 and (row["action_type"] in CAMPAIGN_STATE_RECONCILIATION_ACTIONS
@@ -1238,6 +1261,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 request_id=_request_id_from_callback(data),
                 decision=_decision_from_callback(data),
                 admin_id=ctx.uid,
+                owner_private=_private_callback(cb) and getattr(getattr(cb, "from_user", None), "id", None) == ctx.uid,
             )
         except PermissionError:
             await safe_answer_callback(cb, "Нет права review Growth Apply.", show_alert=True)
@@ -1261,6 +1285,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 _review_consume_builder(),
                 token=_token_from_callback(data, "confirm"),
                 admin_id=ctx.uid,
+                owner_private=_private_callback(cb) and getattr(getattr(cb, "from_user", None), "id", None) == ctx.uid,
             )
         except PermissionError:
             await safe_answer_callback(cb, "Нет права review Growth Apply.", show_alert=True)

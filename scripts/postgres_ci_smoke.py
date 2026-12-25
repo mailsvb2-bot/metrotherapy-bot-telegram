@@ -1382,6 +1382,113 @@ def _exercise_gift_payment_claim_and_refund_ltv() -> None:
     print("POSTGRES_CI_GIFT_PAYMENT_CLAIM_REFUND_LTV_OK")
 
 
+def _exercise_admin_destination_link_concurrency() -> None:
+    from services.admin_ad_links import create_selected_ad_link, resolve_ad_link_payload
+
+    callback = "isolated-ci-link-" + uuid.uuid4().hex
+    barrier = Barrier(2)
+
+    def issue(_: int) -> dict[str, Any]:
+        barrier.wait(timeout=10)
+        return create_selected_ad_link("vk_ads", "vk", actor_id=101, callback_id=callback)
+
+    with patch("services.admin.is_superadmin", return_value=True), patch.object(settings, "VK_GROUP_ID", "123"):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(issue, (1, 2))
+        assert first["id"] == second["id"] and first["direct_targets"] == second["direct_targets"]
+        assert first["direct_targets"][0]["platform"] == "vk"
+        assert resolve_ad_link_payload(first["payload"])["destination_messenger"] == "vk"
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM admin_ad_links WHERE id=? AND request_digest<>''", (first["id"],)).fetchone()[0] == 1
+    print("POSTGRES_CI_ADMIN_DESTINATION_LINK_IDEMPOTENCY_OK")
+
+
+def _exercise_metrika_goal_claim_and_reconciliation() -> None:
+    from datetime import datetime, timedelta, timezone
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    import requests
+    from services import growth_apply_gateway as gateway, growth_apply_review as review
+    from services.growth_goal_mapping import SITE_GOALS, desired_site_goals
+    from services.growth_yandex_metrika import MetrikaBlocked
+
+    counter = 100000000 + uuid.uuid4().int % 900000000
+    goals, posts = [], []
+    lost = False
+
+    def reply(body):
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+    def get(url, **kwargs):
+        assert not kwargs["allow_redirects"]
+        if url.endswith("/goals"):
+            return reply({"goals": list(goals)})
+        return reply({"counter": {"id": counter, "status": "Active", "permission": "own"}})
+
+    def post(url, **kwargs):
+        assert url.endswith(f"/{counter}/goals") and not kwargs["allow_redirects"]
+        body = kwargs["json"]
+        assert body["goal"] in desired_site_goals()
+        posts.append(body)
+        goal = {"id": len(posts), "status": "Active", **body["goal"]}
+        goals.append(goal)
+        if lost:
+            raise requests.Timeout("isolated CI synthetic lost acknowledgement")
+        return reply({"goal": goal})
+
+    with TemporaryDirectory(prefix="metro-metrika-ci-") as temp:
+        token = Path(temp) / "oauth.json"
+        token.write_text(json.dumps({"access_token": "isolated-ci-no-provider", "token_type": "bearer",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(), "scope": "metrika:read metrika:write"}))
+        token.chmod(0o600)
+        env = {"GROWTH_METRIKA_ENABLED": "1", "GROWTH_METRIKA_COUNTER_ID": str(counter),
+               "GROWTH_METRIKA_GOAL_WRITES_ENABLED": "1", "GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED": "0", "GROWTH_YANDEX_OAUTH_TOKEN_FILE": str(token),
+               "GROWTH_APPLY_KILL_SWITCH": "0", "GROWTH_GLOBAL_KILL_SWITCH": "0", "GROWTH_EXECUTION_MODE": "approval_required"}
+        with patch.dict(os.environ, env), patch("services.admin.is_superadmin", side_effect=lambda uid: uid in {101,102}), \
+                patch("services.growth_apply_review.is_superadmin", side_effect=lambda uid: uid in {101,102}), \
+                patch("requests.get", get), patch("requests.post", post):
+            def approve(code):
+                request = gateway.create_metrika_goal_request(actor=101, counter_id=counter, code=code)
+                confirmation = review.prepare_review_confirmation(request_id=request["id"], decision="approve", admin_id=102)
+                review.consume_review_confirmation(token=confirmation["token"], admin_id=102)
+                return request["id"]
+
+            request_id = approve(SITE_GOALS[0]); barrier = Barrier(2)
+
+            def attempt(_: int):
+                barrier.wait(timeout=10)
+                try:
+                    return gateway.execute_metrika_goal(request_id=request_id, actor=102)["status"]
+                except MetrikaBlocked:
+                    return "duplicate_blocked"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(attempt, (1, 2)))
+            assert sorted(outcomes) == ["duplicate_blocked", "verified"] and len(posts) == 1
+            lost = True
+            uncertain = approve(SITE_GOALS[1])
+            assert gateway.execute_metrika_goal(request_id=uncertain, actor=102)["status"] == "unknown"
+            assert gateway.reconcile_metrika_goal_execution(request_id=uncertain, actor=102)["status"] == "verified"
+            assert len(posts) == 2
+            lost = False
+            with patch.dict(os.environ, {"GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED": "1", "GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER": "1"}):
+                own_request = gateway.create_metrika_goal_request(actor=101, counter_id=counter, code=SITE_GOALS[2])["id"]
+                own_confirmation = review.prepare_review_confirmation(request_id=own_request, decision="approve", admin_id=101, owner_private=True)
+                own_approved = review.consume_review_confirmation(token=own_confirmation["token"], admin_id=101, owner_private=True)["request"]
+                assert own_approved["decision_reason"] == "telegram_metrika_owner_two_step_approve"
+                assert not own_approved["dispatch_allowed"] and len(posts) == 2
+                try:
+                    gateway.execute_metrika_goal(request_id=own_request, actor=102)
+                except MetrikaBlocked:
+                    pass
+                else:
+                    raise AssertionError("separate actor cannot execute owner approval")
+                assert gateway.execute_metrika_goal(request_id=own_request, actor=101)["status"] == "verified"
+                assert len(posts) == 3
+    print("POSTGRES_CI_METRIKA_GOAL_CLAIM_RECONCILIATION_OK")
+    print("POSTGRES_CI_METRIKA_OWNER_PRIVATE_APPROVAL_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -1405,6 +1512,8 @@ def main() -> int:
     _exercise_native_direct_measurement()
     _exercise_atomic_global_budget_reservation()
     _exercise_versioned_weekly_budget_policy()
+    _exercise_admin_destination_link_concurrency()
+    _exercise_metrika_goal_claim_and_reconciliation()
     _exercise_gift_payment_claim_and_refund_ltv()
     print("POSTGRES_CI_SMOKE_OK")
     return 0

@@ -71,3 +71,5 @@ async def test_provider_inventory_only_offers_manageable_readback_and_vk_reports
         "enabled": True, "credentials_configured": True, "read_supported": False, "write_supported": False}))
     assert await ui.run(callback("admin:growth:autopilot:vkads"), None, ctx(), None)
     assert "Чтение и запись заблокированы" in edit.await_args.args[1]
+    assert "Расходы неизвестны; это не ноль" in edit.await_args.args[1]
+    assert "расходов нет" not in edit.await_args.args[1].lower()

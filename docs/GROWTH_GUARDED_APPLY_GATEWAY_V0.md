@@ -168,3 +168,16 @@ Missing Gateway or confirmation schema degrades the Growth review surface but mu
 - Telegram handlers outside Growth review;
 - scheduler liveness;
 - public runtime health.
+
+## Later configuration-only operation
+
+The V0 description above is historical. The current gateway also admits a
+separate `metrika_goal_create` operation for exactly six neutral site goal
+definitions under explicit owner OAuth credentials, verified active counter,
+current permissions, distinct review (or explicitly enabled owner-only review
+for these six neutral definitions), private execution confirmation and an
+existing durable target claim. Before the sole POST it persists a dispatch
+marker, and independent exact readback is required. An ambiguous attempt is
+read-only reconciled, never repeated. This operation does not authorize goal
+updates/deletes, sending events, offline conversions, paid execution or
+relaxation of campaign/budget policy. See [GROWTH_METRIKA.md](GROWTH_METRIKA.md).
