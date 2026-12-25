@@ -55,13 +55,15 @@ def _rows(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 def _amount_rub(amount_minor: Any, currency: Any = "RUB") -> str:
-    try:
-        amount = int(amount_minor or 0) / 100
-    except TypeError:
-        amount = 0
-    except ValueError:
-        amount = 0
-    return f"{amount:.0f} {currency or 'RUB'}"
+    if type(amount_minor) is not int:
+        return "не подтверждено"
+    if currency == "XTR":
+        return f"{amount_minor} XTR"
+    if currency != "RUB":
+        return "неизвестная валюта"
+    sign = "-" if amount_minor < 0 else ""
+    rubles, kopecks = divmod(abs(amount_minor), 100)
+    return f"{sign}{rubles}" + (f".{kopecks:02d}" if kopecks else "") + " RUB"
 
 
 def _parse_dt(value: Any) -> datetime | None:
@@ -136,7 +138,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
 
     if start:
         total_sql = (
-            "SELECT COUNT(1) AS n, COALESCE(SUM(amount), 0) AS amount "
+            "SELECT COUNT(1) AS n "
             "FROM payments p WHERE COALESCE(p.created_at, '') >= ?"
         )
         problems_sql = """
@@ -155,7 +157,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         rows_sql = """
             SELECT
                 p.id, p.user_id, p.amount, p.currency, p.created_at,
-                p.provider_status, p.problem, p.payload,
+                p.provider_status, p.problem,
                 u.username, u.first_name,
                 s.scope, s.plan_type, s.used_morning, s.used_evening,
                 s.total_morning, s.total_evening, s.status AS subscription_status
@@ -171,7 +173,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         paid_users_params: tuple[Any, ...] = (start,)
         rows_params: tuple[Any, ...] = (start, int(limit))
     else:
-        total_sql = "SELECT COUNT(1) AS n, COALESCE(SUM(amount), 0) AS amount FROM payments p"
+        total_sql = "SELECT COUNT(1) AS n FROM payments p"
         problems_sql = """
             SELECT COUNT(1) AS n
             FROM payments p
@@ -184,7 +186,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         rows_sql = """
             SELECT
                 p.id, p.user_id, p.amount, p.currency, p.created_at,
-                p.provider_status, p.problem, p.payload,
+                p.provider_status, p.problem,
                 u.username, u.first_name,
                 s.scope, s.plan_type, s.used_morning, s.used_evening,
                 s.total_morning, s.total_evening, s.status AS subscription_status
@@ -204,6 +206,9 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         problems = conn.execute(problems_sql, problems_params).fetchone()
         paid_users = conn.execute(paid_users_sql, paid_users_params).fetchone()
         payment_rows = conn.execute(rows_sql, rows_params).fetchall()
+        from services.growth_unit_economics import read_commercial_economics_in_conn
+
+        economics = read_commercial_economics_in_conn(conn, start=start)
 
     total_d = _rowdict(total) or {}
     problems_d = _rowdict(problems) or {}
@@ -211,7 +216,8 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
     return {
         "period": period,
         "count": int(total_d.get("n") or 0),
-        "amount": int(total_d.get("amount") or 0),
+        "amount": None,  # Mixed currencies and ledger statuses cannot be summed.
+        "commercial_economics": economics,
         "paid_users": int(paid_users_d.get("n") or 0),
         "problems": int(problems_d.get("n") or 0),
         "rows": _rows(payment_rows),
@@ -251,13 +257,9 @@ def _meta_dict(value: Any) -> dict[str, Any]:
 
 
 def _attribution_from_event(event: dict[str, Any] | None) -> dict[str, str]:
-    meta = _meta_dict(event.get("meta") if event else {})
-    return {
-        "source": str(meta.get("utm_source") or meta.get("source") or "не подключено").strip() or "не подключено",
-        "campaign": str(meta.get("utm_campaign") or meta.get("campaign") or "не подключено").strip() or "не подключено",
-        "creative": str(meta.get("utm_creative") or meta.get("creative") or meta.get("utm_content") or "не подключено").strip() or "не подключено",
-        "ad_spend": str(meta.get("ad_spend") or meta.get("cost") or "не подключено").strip() or "не подключено",
-    }
+    from services.admin_payment_path import safe_historical_attribution
+
+    return safe_historical_attribution(_meta_dict(event.get("meta") if event else {}))
 
 
 def _repeat_purchase_score(*, sub: dict[str, Any], invited_count: int, gift_created: int, timeline_count: int) -> dict[str, str]:
@@ -296,7 +298,8 @@ def payment_client_card(payment_id: int) -> dict[str, Any]:
     with db() as conn:
         payment = _rowdict(conn.execute(
             """
-            SELECT p.*, u.username, u.first_name, u.joined_at,
+            SELECT p.id,p.user_id,p.amount,p.currency,p.created_at,p.provider_status,p.problem,
+                   u.username, u.first_name, u.joined_at,
                    s.scope, s.plan_type, s.total_morning, s.total_evening,
                    s.used_morning, s.used_evening, s.status AS subscription_status,
                    s.started_at, s.paid_at
@@ -313,6 +316,11 @@ def payment_client_card(payment_id: int) -> dict[str, Any]:
 
         user_id = int(payment.get("user_id") or 0)
         first_event = _find_first_start_event(conn, user_id) if user_id else None
+        from services.admin_payment_path import verified_payment_entry_in_conn
+        from services.growth_unit_economics import read_commercial_economics_in_conn
+
+        verified_entry = verified_payment_entry_in_conn(conn, payment)
+        economics = read_commercial_economics_in_conn(conn, user_id=user_id) if user_id else None
         gift_created = _safe_count(conn, "SELECT COUNT(1) AS n FROM gift_codes WHERE created_by=?", (user_id,))
         gift_redeemed = _safe_count(conn, "SELECT COUNT(1) AS n FROM gift_codes WHERE created_by=? AND COALESCE(redeemed_by, claimed_by, recipient_id) IS NOT NULL", (user_id,))
         timeline_count = _safe_count(conn, "SELECT COUNT(1) AS n FROM user_audio_timeline WHERE user_id=?", (user_id,))
@@ -340,7 +348,9 @@ def payment_client_card(payment_id: int) -> dict[str, Any]:
         "payment": payment,
         "user_card": base_card,
         "attribution": _attribution_from_event(first_event),
-        "first_event": first_event,
+        "first_event": {key: first_event.get(key) for key in ("name", "created_at")} if first_event else None,
+        "verified_entry": verified_entry,
+        "commercial_economics": economics,
         "time_to_payment": _human_delta(payment.get("joined_at"), payment.get("created_at") or payment.get("paid_at")),
         "gift_created": gift_created,
         "gift_redeemed": gift_redeemed,
@@ -356,12 +366,15 @@ def format_money_period(summary: dict[str, Any]) -> str:
     lines = [
         f"💰 Деньги и клиенты — {labels.get(period, period)}",
         "",
-        f"Оплат: {summary.get('count', 0)}",
-        f"Уникальных оплативших: {summary.get('paid_users', 0)}",
-        f"Сумма: {_amount_rub(summary.get('amount'), 'RUB')}",
+        f"Записей об оплатах: {summary.get('count', 0)}",
+        f"Уникальных клиентов в записях: {summary.get('paid_users', 0)}",
         f"Нужно проверить: {summary.get('problems', 0)}",
         "",
     ]
+    from services.admin_commercial_economics_view import format_commercial_economics
+
+    lines.extend(format_commercial_economics(summary.get("commercial_economics"), compact=True))
+    lines.append("")
     rows = summary.get("rows") or []
     if not rows:
         lines.append("Оплат за этот период пока нет.")
@@ -379,6 +392,9 @@ def format_money_period(summary: dict[str, Any]) -> str:
 def format_payment_client_card(card: dict[str, Any]) -> str:
     if not card.get("ok"):
         return "❌ Оплата не найдена."
+    from services.admin_payment_path import format_verified_payment_entry
+    from services.admin_commercial_economics_view import format_commercial_economics
+
     p = card["payment"]
     uc = card.get("user_card") or {}
     u = uc.get("user") or {}
@@ -398,18 +414,19 @@ def format_payment_client_card(card: dict[str, Any]) -> str:
         f"user_id: {p.get('user_id')}",
         "",
         "💰 Деньги",
-        f"Оплата: {_amount_rub(p.get('amount'), p.get('currency'))}",
-        f"Тариф: {sub.get('scope') or sub.get('plan_type') or p.get('payload') or 'не указан'}",
+        f"Сумма в платёжной записи: {_amount_rub(p.get('amount'), p.get('currency'))}",
+        f"Тариф: {sub.get('scope') or sub.get('plan_type') or 'не указан'}",
         f"Статус платежа: {p.get('provider_status') or 'получена'}",
         f"Проблема: {p.get('problem') or 'нет'}",
         f"Когда оплатил: {p.get('created_at') or '-'}",
         f"От /start до оплаты: {card.get('time_to_payment')}",
         "",
-        "📣 Откуда пришёл",
+        "📣 Исторические метки (не доказательство оплаты)",
         f"Источник: {attribution.get('source')}",
         f"Кампания: {attribution.get('campaign')}",
         f"Креатив: {attribution.get('creative')}",
-        f"Расход на привлечение: {attribution.get('ad_spend')}",
+        f"Заявленный расход (не подтверждён): {attribution.get('ad_spend')}",
+        format_verified_payment_entry(card.get("verified_entry")),
         "",
         "🎧 Использование",
         f"Прослушано/выдано по подписке: {used}/{total}",
@@ -422,10 +439,11 @@ def format_payment_client_card(card: dict[str, Any]) -> str:
         f"Приглашено по реферальной записи: {invited}",
         "",
         "🔁 Повторная покупка",
-        f"Вероятность: {repeat.get('label')}",
+        f"Эвристика повторной покупки (не вероятность): {repeat.get('label')}",
         f"Почему: {repeat.get('why')}",
         f"Что сделать: {repeat.get('action')}",
         "",
-        "Важно: источник, креатив и рекламный расход показываются только если они уже записаны в событиях. Если там 'не подключено' — нужна отдельная интеграция UTM/рекламных расходов.",
+        *format_commercial_economics(card.get("commercial_economics"), show_ltv=False, compact=True),
+        "Денежные факты выше относятся ко всем подтверждённым покупкам этого клиента; не к одному рекламному переходу. Когортный LTV доступен в общем отчёте.",
     ]
     return "\n".join(lines)
