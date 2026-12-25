@@ -1,0 +1,90 @@
+"""Private native command adapter to the same budget admin service.
+
+No generic messenger user ID becomes a staff principal. A verified native
+account binding to the existing Telegram staff account is required.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from services import admin_growth_budget_ui as budget
+from services.db import db
+from services.messenger.text_ui import MessengerReply
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _private_actor(platform: str, payload: dict[str, Any], extracted: dict[str, Any], text: str) -> str | None:
+    if platform == "vk":
+        obj = _dict(payload.get("object"))
+        msg = _dict(obj.get("message"))
+        sender = msg.get("from_id")
+        if sender is None or str(msg.get("peer_id")) != str(sender):
+            return None
+        raw = msg.get("text")
+    elif platform == "max":
+        msg = _dict(payload.get("message"))
+        sender = _dict(msg.get("sender")).get("user_id")
+        if sender is None or _dict(msg.get("recipient")).get("chat_type") != "dialog":
+            return None
+        raw = _dict(msg.get("body")).get("text") or msg.get("text")
+    else:
+        return None
+    if str(sender) != str(extracted.get("external_user_id")) or not isinstance(raw, str) or raw.strip() != text.strip():
+        return None
+    return str(sender)
+
+
+def _staff_actor(platform: str, external: str) -> int | None:
+    from services.admin import is_platform_admin
+
+    with db() as conn:
+        row = conn.execute(
+            """SELECT i.account_id FROM account_channel_identities i JOIN account_channel_identities t
+               ON t.account_id=i.account_id AND t.platform='telegram'
+               WHERE i.platform=? AND i.external_user_id=? AND COALESCE(i.verified_at,'')<>''
+               AND t.external_user_id=CAST(i.account_id AS TEXT) LIMIT 2""", (platform, external),
+        ).fetchall()
+    if len(row) != 1:
+        return None
+    actor = int(row[0][0])
+    return actor if is_platform_admin(actor) else None
+
+
+def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
+                                 text: str) -> tuple[int, list[MessengerReply]] | None:
+    """Only specific authenticated private commands; no profile linking writes."""
+    if not (text == "/adbudget" or text.startswith("/adbudget ")):
+        return None
+    external = _private_actor(platform, payload, extracted, text)
+    if external is None:
+        return None
+    actor = _staff_actor(platform, external)
+    if actor is None:
+        return None
+    args = text.split(maxsplit=2)
+    op = args[1] if len(args) > 1 else "menu"
+    value = args[2] if len(args) > 2 else ""
+    try:
+        if op in {"menu", "expenses", "allocations", "history"} and not value:
+            result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
+            result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
+                       " · /adbudget history · /adbudget stop · /adbudget unblock")
+        elif op in {"set", "stop", "unblock"}:
+            if (op == "set") != bool(value):
+                raise budget.BudgetAdminError("Команда: /adbudget set 5000,50")
+            preview, token = budget.make_preview(actor, platform, action=op,
+                                                amount=budget.parse_amount(value) if op == "set" else None)
+            result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
+        elif op == "confirm" and value:
+            result = "✅ Политика сохранена, повторное чтение подтверждено.\n\n" + budget.format_snapshot(
+                budget.confirm(actor, platform, value))
+        else:
+            result = "Откройте /adbudget."
+    except PermissionError:
+        result = "Нет права на это действие."
+    except budget.BudgetAdminError as exc:
+        result = str(exc)
+    return actor, [MessengerReply(text=result)]

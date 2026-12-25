@@ -13,7 +13,7 @@ from typing import Any
 from services.db import db, tx
 from services.growth_budget_reservations import (
     BudgetAdmissionBlocked, SpendEnvelope, account_digest, evidence_digest, global_budget_required, reserve_execution,
-    unverified_provider_sources,
+    unverified_provider_sources, current_budget_policy, assert_current_policy, record_weekly_observation, week_start,
 )
 from services.growth_apply_gateway_core import (
     ApplyPolicy,
@@ -663,6 +663,53 @@ def _verified_draft_record(account: str, campaign_id: int) -> tuple[dict[str, An
         return payload, proof
     except (TypeError, ValueError, RecursionError):
         return None
+
+
+def verified_managed_campaign_ids(account: str) -> frozenset[int]:
+    """Only our durable, approved and exact read-back verified new drafts.
+
+    Preexisting cabinet campaigns and legacy target=0 creation receipts are
+    never silently adopted. Ambiguous duplicate proof cannot authorize writes.
+    """
+    prefix = f"yandex_direct:{account}:"
+    with db() as conn:
+        if not table_exists(conn, "growth_apply_executions"):
+            return frozenset()
+        rows = conn.execute(
+            """SELECT e.target_key,r.payload_json,e.evidence_json FROM growth_apply_executions e
+               JOIN growth_apply_requests r ON r.id=e.request_id
+               WHERE substr(e.target_key,1,?)=? AND e.status='verified' AND r.status='approved'
+                 AND r.target_platform='yandex_direct' AND r.action_type='campaign_create' AND r.target_ref='0'
+                 AND COALESCE(e.finished_at,'')<>'' LIMIT 101""", (len(prefix), prefix)
+        ).fetchall()
+    from services.growth_yandex_campaigns import CampaignBlocked
+    if len(rows) > 100:
+        raise CampaignBlocked("Список зарегистрированных черновиков превышает проверяемый предел.")
+    ids: set[int] = set()
+    seen: set[int] = set()
+    duplicates: set[int] = set()
+    for row in rows:
+        try:
+            target = str(row["target_key"])[len(prefix):]
+            if not re.fullmatch(r"[1-9][0-9]{0,17}", target):
+                continue
+            cid = int(target)
+            if cid in seen:
+                duplicates.add(cid)
+            seen.add(cid)
+            payload, proof = json.loads(row["payload_json"]), json.loads(row["evidence_json"])
+            if (not isinstance(payload, dict) or not isinstance(proof, dict)
+                    or payload.get("account") != account or payload.get("intent") != "direct_campaign_weekly_v2"
+                    or type(proof.get("campaign_id")) is not int or proof["campaign_id"] != cid
+                    or proof.get("draft") is not True or proof.get("state") != "OFF"
+                    or type(proof.get("weekly_budget_minor")) is not int
+                    or proof["weekly_budget_minor"] <= 0 or proof["weekly_budget_minor"] != payload.get("weekly_budget_minor")
+                    or not (proof.get("changed") is True or proof.get("observed_only") is True)):
+                continue
+            ids.add(cid)
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return frozenset(ids - duplicates)
 
 
 def _verified_draft_idea(account: str, campaign_id: int) -> dict[str, Any] | None:
@@ -1341,7 +1388,14 @@ def _required_monthly_threshold(action: str, payload: dict[str, Any], raw_thresh
     if action == "budget_change" and bounded_int(payload.get("weekly_budget_minor")) <= bounded_int(payload.get("previous_weekly_minor")):
         return None
     if not raw_threshold:
-        raise CampaignBlocked("Месячный порог расходов не настроен. Запуск, возобновление и повышение бюджета заблокированы; остановка и снижение доступны.")
+        try:
+            policy = current_budget_policy(connection_factory=db)
+        except BudgetAdmissionBlocked as exc:
+            raise CampaignBlocked("Месячный порог расходов не настроен. Запуск, возобновление и повышение бюджета заблокированы; остановка и снижение доступны.") from exc
+        # A calendar month spans at most six weeks. This conservative monitor
+        # is not an allowance: the weekly policy, reservations and execution
+        # approval remain independent and mandatory before every write.
+        return policy.monthly_limit_minor or policy.weekly_limit_minor * 6
     try:
         return bounded_int(raw_threshold)
     except CampaignBlocked as exc:
@@ -1622,10 +1676,23 @@ def _global_spend_settings() -> tuple[str, ...]:
     ))
 
 
-def _global_spend_limits() -> tuple[int, int] | None:
+def _global_spend_limits(policy: Any = None) -> tuple[int, int] | None:
     from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
 
     monthly, daily, *_ = _global_spend_settings()
+    if policy is None:
+        try:
+            policy = current_budget_policy(connection_factory=db)
+        except BudgetAdmissionBlocked:
+            policy = None
+    if policy is not None:
+        # Weekly limit is the common authority. Legacy day/month settings, if
+        # supplied, can only narrow it; monthly monitor remains independent.
+        caps = (min(bounded_int(monthly) if monthly else 10**12, policy.monthly_limit_minor or 10**12),
+                min(bounded_int(daily) if daily else policy.weekly_limit_minor, policy.weekly_limit_minor))
+        if unverified_provider_sources():
+            raise CampaignBlocked("Обязательства других рекламных или визуальных провайдеров не подтверждены.")
+        return caps
     if not monthly and not daily:
         if global_budget_required():
             raise CampaignBlocked("Нужны общий месячный и дневной лимиты. Повышение расходов заблокировано.")
@@ -1672,7 +1739,15 @@ def _check_monthly_spend_before_write(
     threshold = _required_monthly_threshold(action, payload, raw_threshold)
     if threshold is None:
         return None
-    global_caps = _global_spend_limits()
+    policy = None
+    try:
+        policy = current_budget_policy(connection_factory=db)
+    except BudgetAdmissionBlocked as exc:
+        if global_budget_required():
+            raise CampaignBlocked(str(exc)) from exc
+    if policy is not None and policy.emergency_stop:
+        raise CampaignBlocked("Включена аварийная остановка рекламы.")
+    global_caps = _global_spend_limits(policy)
     budget = bounded_int(payload.get("weekly_budget_minor"))
     # All operations already hold their existing durable campaign claim.
     # Check before reading the provider: two different campaigns may not
@@ -1693,6 +1768,37 @@ def _check_monthly_spend_before_write(
     if envelope.required_minor > threshold:
         raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
     day_recorded: dict[int, int] | None = None
+    week_recorded = None
+    week_commitments = None
+    week_required = None
+    week = None
+    weekly_digest = None
+    if policy is not None:
+        from datetime import date
+
+        week = week_start(observed_at)
+        try:
+            week_recorded, active_limits = adapter.weekly_budget_admission(campaign_id, date.fromisoformat(week), checked_day)
+        except (CampaignBlocked, CampaignUnconfirmed) as exc:
+            raise CampaignBlocked("Недельный расход или лимиты не подтверждены.") from exc
+        if (set(week_recorded) != set(expected) or not set(active_limits) <= set(expected)
+                or any(type(n) is not int or n < 0 for n in (*week_recorded.values(), *active_limits.values()))):
+            raise CampaignBlocked("Не подтверждён полный недельный расход.")
+        gross_limits = {cid: (cap * 122 + 99) // 100 for cid, cap in active_limits.items()}
+        current_commitments = sum(max(0, cap - week_recorded[cid]) for cid, cap in gross_limits.items())
+        proposed = {**gross_limits, campaign_id: (budget * 122 + 99) // 100}
+        week_commitments = sum(max(0, cap - week_recorded[cid]) for cid, cap in proposed.items())
+        week_required = sum(week_recorded.values()) + week_commitments
+        weekly_digest = sha256(stable_json({"expenses": week_recorded, "limits": active_limits,
+                                            "proposed": proposed}).encode()).hexdigest()
+        try:
+            record_weekly_observation(account=adapter.account, observed_at=observed_at, confirmed_expenses_minor=sum(week_recorded.values()),
+                                      active_commitments_minor=current_commitments, digest=weekly_digest,
+                                      proposed_commitments_minor=week_commitments, connection_factory=db)
+        except BudgetAdmissionBlocked as exc:
+            raise CampaignBlocked(str(exc)) from exc
+        if week_required > policy.weekly_limit_minor:
+            raise CampaignBlocked("Общего недельного бюджета с НДС не хватает на согласованные обязательства.")
     if global_caps is not None:
         global_monthly, global_daily = global_caps
         if envelope.required_minor > global_monthly:
@@ -1706,7 +1812,8 @@ def _check_monthly_spend_before_write(
         # No provider-side daily hard cap is assumed: the entire gross weekly
         # envelope could be consumed today. Unknown data can never become zero.
         if (any(type(value) is not int or value < 0 for value in day_result.values())
-                or sum(day_result.values()) + envelope.gross_weekly_minor > global_daily):
+                or (week_recorded is not None and any(day_result[cid] > week_recorded[cid] for cid in expected))
+                or sum(day_result.values()) + (week_commitments if week_commitments is not None else envelope.gross_weekly_minor) > global_daily):
             raise CampaignBlocked("Общего дневного резерва не хватает.")
         day_recorded = day_result
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
@@ -1718,11 +1825,14 @@ def _check_monthly_spend_before_write(
         observed_day=checked_day.isoformat(), observed_at=observed_at,
         month_spent_minor=sum(recorded.values()), day_spent_minor=sum(day_recorded.values()) if day_recorded is not None else None,
         month_required_minor=envelope.required_minor,
-        day_required_minor=sum(day_recorded.values()) + envelope.gross_weekly_minor if day_recorded is not None else None,
+        day_required_minor=sum(day_recorded.values()) + (week_commitments if week_commitments is not None else envelope.gross_weekly_minor) if day_recorded is not None else None,
         weekly_gross_minor=envelope.gross_weekly_minor,
         month_cap_minor=min(threshold, global_caps[0]) if global_caps is not None else threshold,
         day_cap_minor=global_caps[1] if global_caps is not None else None,
         provider_evidence_digest=evidence_digest(recorded, day_recorded, other_limits, requested_weekly_minor=budget),
+        policy_version=policy.version if policy is not None else None, week_start=week,
+        week_spent_minor=sum(week_recorded.values()) if week_recorded is not None else None,
+        week_commitments_minor=week_commitments, week_required_minor=week_required, week_evidence_digest=weekly_digest,
     )
 
 
@@ -1846,6 +1956,11 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
                     # A reservation is not approval; recheck unchanged configuration
                     # and the exact authorization immediately before dispatch.
                     authorize()
+                    if envelope.policy_version is not None:
+                        try:
+                            assert_current_policy(envelope.policy_version, connection_factory=db)
+                        except BudgetAdmissionBlocked as exc:
+                            raise CampaignBlocked(str(exc)) from exc
                     if (_global_spend_settings() != global_snapshot
                             or os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold):
                         raise CampaignBlocked("Лимиты изменились во время резервирования. Действие не выполнено.")
@@ -1862,8 +1977,7 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         log.exception("Campaign execution storage unavailable: request=%s", request_id)
         status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
 
-    if (status == "verified" and request["action_type"] == "campaign_create"
-            and (payload.get("brief_keyword") or payload.get("placement") == "network")):
+    if status == "verified" and request["action_type"] == "campaign_create":
         # A pending/unknown create still locks target 0. Only provider-confirmed
         # creation binds this execution and its request to the actual campaign.
         target_key = f"yandex_direct:{adapter.account}:{bounded_int(evidence['campaign_id'])}"
@@ -1988,7 +2102,7 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     if _campaign_adapter() != adapter:
         raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
     evidence["observed_at"] = _utc_now().isoformat()
-    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id and (payload.get("brief_keyword") or payload.get("placement") == "network")
+    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id
                   else row["target_key"])
     final_status = "blocked" if evidence.get("video_upload_status") == "ERROR" else "verified"
     with db() as conn, tx(conn):

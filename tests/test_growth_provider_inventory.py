@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -108,17 +108,24 @@ def test_global_budget_admission_daily_monthly_and_unknown_sources(monkeypatch):
     monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "100000")
     monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "20000")
     monkeypatch.setattr(gateway, "_require_no_other_budget_execution", lambda **kw: None)
+    # August 2026 spans six Moscow calendar weeks; never depend on the date CI runs.
+    monkeypatch.setattr(gateway, "_utc_now", lambda: datetime(2026, 8, 1, 12, tzinfo=timezone.utc))
     adapter = SimpleNamespace(account="test",
                               monthly_spend_admission=lambda *a: ({17: 100}, frozenset({17}), ()),
+                              weekly_budget_admission=lambda *a: ({17: 100}, {}),
                               monthly_spend=lambda *a, **k: ({17: 100}, frozenset({17})))
     def admit():
-        gateway._check_monthly_spend_before_write("campaign_launch", {"weekly_budget_minor": 10000},
-                                                 adapter, "100000", request_id=1, campaign_id=17)
-    admit()
-    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "12299")
+        return gateway._check_monthly_spend_before_write("campaign_launch", {"weekly_budget_minor": 10000},
+                                                        adapter, "100000", request_id=1, campaign_id=17)
+    receipt = admit()
+    assert receipt.week_spent_minor == 100
+    assert receipt.week_commitments_minor == 12100
+    assert receipt.day_required_minor == 12200  # no double counting today's confirmed expense
+    assert receipt.month_required_minor == 73300
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "12199")
     with pytest.raises(direct.CampaignBlocked, match="дневного"):
         admit()
-    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "73199")
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "73299")
     with pytest.raises(direct.CampaignBlocked, match="месячный"):
         admit()
     monkeypatch.setenv("VISUAL_GATEWAY_URL", "https://example.invalid")

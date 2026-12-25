@@ -115,9 +115,16 @@ def test_production_no_global_budget_and_unknown_visual_are_not_implicitly_autho
     monkeypatch.setenv("APP_ENV", "prod")
     monkeypatch.delenv("GROWTH_MONTHLY_BUDGET_MINOR", raising=False)
     monkeypatch.delenv("GROWTH_DAILY_BUDGET_MINOR", raising=False)
-    assert budget.visual_budget_block_reason() == "visual_global_budget_not_configured"
-    with pytest.raises(CampaignBlocked, match="общий месячный"):
-        gateway._global_spend_limits()
+    assert budget.visual_budget_block_reason() == "visual_global_budget_reservation_unavailable"
+    with monkeypatch.context() as missing:
+        def unavailable(**kwargs):
+            raise budget.BudgetAdmissionBlocked("missing weekly migration")
+        missing.setattr(gateway, "current_budget_policy", unavailable)
+        missing.setattr(budget, "current_budget_policy", unavailable)
+        assert budget.visual_budget_block_reason() == "visual_global_budget_not_configured"
+        with pytest.raises(CampaignBlocked, match="общий месячный"):
+            gateway._global_spend_limits()
+    assert gateway._global_spend_limits()[1] == 500000
     monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "100000")
     monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "50000")
     assert budget.visual_budget_block_reason() == "visual_global_budget_reservation_unavailable"
@@ -208,7 +215,7 @@ def test_account_wide_provider_evidence_never_assumes_missing_spend_zero(monkeyp
         return ({2: 100}, frozenset({1, 2})) if reason == "day_incomplete" else ({1: 100}, frozenset({1}))
     adapter = SimpleNamespace(account="test",
                               monthly_spend_admission=lambda *args: ({1: -10 if reason == "negative_month" else 100}, frozenset({1}), ()),
-                              monthly_spend=daily)
+                              weekly_budget_admission=lambda *args: ({1: 100}, {}), monthly_spend=daily)
     with pytest.raises(CampaignBlocked):
         gateway._check_monthly_spend_before_write("campaign_launch", {"weekly_budget_minor": 10000}, adapter,
                                                  "10000000", request_id=1, campaign_id=1)

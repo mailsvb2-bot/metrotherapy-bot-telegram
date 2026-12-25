@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import CallbackQuery, Chat, Message, User
+
+from config.settings import settings
+from handlers import admin_shared_growth_budget as handler
+from handlers.admin_reports import growth_autopilot
+from services import admin_growth_budget_ui as budget
+from services import growth_budget_reservations as owner
+from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+from services.roles import ROLE_ADMIN, grant_role
+from services.messenger.admin_growth_budget import handle_native_budget_command
+from services.messenger.bridge import issue_bridge_token
+from services.messenger.entrypoints import register_user_entry
+
+ACTOR = 780921
+
+
+@pytest.fixture
+def budget_owner(monkeypatch):
+    state = {"available": True, "policy": {"version":1,"weekly_limit_minor":500000,"monthly_limit_minor":None,
+                                          "currency":"RUB","timezone":"Europe/Moscow","emergency_stop":False},
+             "confirmed_expenses_minor":50000,"active_commitments_minor":150000,"pending_reservations_minor":10000,
+             "available_minor":290000,"needs_reduction":False,"history":[],"observation_at":"2026-12-25T10:00:00Z",
+             "week_start":"2026-12-21"}
+    calls = []
+
+    def read():
+        return copy.deepcopy(state)
+
+    def change(*, expected_version, actor_id, weekly_limit_minor, emergency_stop):
+        if expected_version != state["policy"]["version"]:
+            raise owner.BudgetAdmissionBlocked("stale")
+        calls.append((actor_id, weekly_limit_minor, emergency_stop))
+        p = state["policy"]
+        p["version"] += 1
+        if weekly_limit_minor is not None:
+            p["weekly_limit_minor"] = weekly_limit_minor
+        if emergency_stop is not None:
+            p["emergency_stop"] = emergency_stop
+        state["needs_reduction"] = p["weekly_limit_minor"] < 210000
+        state["available_minor"] = 0 if state["needs_reduction"] or p["emergency_stop"] else p["weekly_limit_minor"] - 210000
+        return read()
+
+    monkeypatch.setattr(owner,"read_budget_admin_snapshot",read,raising=False)
+    monkeypatch.setattr(owner,"change_budget_policy",change,raising=False)
+    monkeypatch.setattr(settings, "BOT_TOKEN", "test-token-budget-confirmation")
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    return state,calls
+
+
+def test_preview_drift_replay_and_revoked_permission(budget_owner):
+    state,calls = budget_owner
+    text, token = budget.make_preview(ACTOR,"telegram",action="set",amount=100000)
+    assert "5 000 ₽ → 1 000 ₽" in text and "Новые расходы будут заблокированы" in text
+    assert not calls
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR,"vk",token)
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR+1,"telegram",token)
+    state["pending_reservations_minor"] += 1
+    with pytest.raises(budget.BudgetAdminError, match="изменились"):
+        budget.confirm(ACTOR,"telegram",token)
+    state["pending_reservations_minor"] -= 1
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, False)
+    with pytest.raises(PermissionError):
+        budget.confirm(ACTOR,"telegram",token)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    assert not calls
+    result = budget.confirm(ACTOR,"telegram",token)
+    assert result["policy"]["weekly_limit_minor"] == 100000 and result["needs_reduction"]
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR,"telegram",token)
+    assert len(calls) == 1
+    _, stop = budget.make_preview(ACTOR,"telegram",action="stop")
+    assert budget.confirm(ACTOR,"telegram",stop)["policy"]["emergency_stop"] is True
+    assert calls[-1] == (ACTOR,None,True)
+    with pytest.raises(budget.BudgetAdminError):
+        budget.parse_amount("0")
+
+
+def _message(actor=ACTOR, text="admin"):
+    return Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=actor,type="private"),
+                   from_user=User(id=actor,is_bot=False,first_name="staff"),text=text)
+
+
+def _cb(data):
+    msg = _message()
+    return CallbackQuery(id="cb",from_user=msg.from_user,chat_instance="local",data=data,message=msg)
+
+
+@pytest.mark.asyncio
+async def test_real_telegram_menu_callbacks_and_text_confirmation(monkeypatch,budget_owner):
+    state,calls = budget_owner
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Message,"edit_text",edit)
+    monkeypatch.setattr(Message,"answer",answer)
+    monkeypatch.setattr(handler,"safe_answer_callback",AsyncMock())
+    ctx = SimpleNamespace(uid=ACTOR, is_superadmin=False, allowed_perms={"admin:growth:autopilot",GROWTH_AD_BUDGET_PERMISSION})
+    fsm = FSMContext(MemoryStorage(),StorageKey(bot_id=1,chat_id=ACTOR,user_id=ACTOR))
+    assert handler.menu_button().callback_data in [b.callback_data for row in growth_autopilot._kb("week").inline_keyboard for b in row]
+    await growth_autopilot.run(_cb(handler.PREFIX+":menu"),fsm,ctx,None)
+    assert "5 000 ₽" in edit.await_args.args[0]
+    assert all(len(b.callback_data.encode()) <= 64 for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row)
+    answer.return_value = SimpleNamespace(message_id=88)
+    await growth_autopilot.run(_cb(handler.PREFIX+":edit"),fsm,ctx,None)
+    msg = _message(text="4000,50").model_copy(update={"reply_to_message":_message().model_copy(update={"message_id":88})})
+    await handler.handle_text(msg,fsm)
+    assert "4 000,50 ₽" in answer.await_args.args[0]
+    assert not calls
+    markup = answer.await_args.kwargs["reply_markup"]
+    confirm = next(b.callback_data for row in markup.inline_keyboard for b in row if "confirm:" in b.callback_data)
+    await growth_autopilot.run(_cb(confirm),fsm,ctx,None)
+    assert calls == [(ACTOR,400050,None)] and "повторное чтение подтверждено" in edit.await_args.args[0]
+    await growth_autopilot.run(_cb(confirm),fsm,ctx,None)
+    assert len(calls)==1
+    assert state["policy"]["version"]==2
+
+
+def _native(platform, external, text, *, group=False):
+    if platform == "vk":
+        payload={"object":{"message":{"from_id":external,"peer_id":external if not group else 2000001000,"text":text}}}
+    else:
+        payload={"message":{"sender":{"user_id":external},"recipient":{"chat_type":"chat" if group else "dialog"},"body":{"text":text}}}
+    return handle_native_budget_command(platform=platform,payload=payload,
+                                        extracted={"external_user_id":str(external)},text=text)
+
+
+@pytest.mark.parametrize("platform",["vk","max"])
+def test_native_private_verified_staff_same_policy(platform,budget_owner):
+    state,calls=budget_owner
+    external=ACTOR+100
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    # Numeric native actor equality is not trusted; even an ordinary first
+    # seen account with the same external ID cannot access admin finance.
+    register_user_entry(external,platform=platform,external_user_id=str(external))
+    assert _native(platform,external,"/adbudget") is None
+    # Existing foreign native accounts must never be silently merged.
+    external += 1
+    token=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    entry=register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+token)
+    assert entry.user_id == ACTOR
+    assert _native(platform,external,"/adbudget",group=True) is None
+    actor,replies=_native(platform,external,"/adbudget")
+    assert actor==ACTOR and "5 000 ₽" in replies[0].text
+    _,preview=_native(platform,external,"/adbudget set 3500")
+    command=preview[0].text.split("\n")[-1]
+    assert command.startswith("/adbudget confirm ") and not calls
+    _,result=_native(platform,external,command)
+    assert "повторное чтение подтверждено" in result[0].text
+    assert state["policy"]["weekly_limit_minor"]==350000
+    assert budget.read_snapshot(ACTOR)["policy"]["version"]==2
+    assert len(calls)==1
+    _,replay=_native(platform,external,command)
+    assert "изменились" in replay[0].text and len(calls)==1
+
+
+def test_real_repository_admin_policy_readback_and_lowering(monkeypatch):
+    # This test is intentionally against the existing canonical budget owner,
+    # after its schema migration is integrated; no paid or external calls.
+    monkeypatch.setattr(settings, "BOT_TOKEN", "test-token-budget-confirmation")
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    original = budget.read_snapshot(ACTOR)
+    assert original["policy"]["weekly_limit_minor"] == 500000
+    owner.record_weekly_observation(account="synthetic-ui-ad-account", observed_at=datetime.now(timezone.utc),
+                                    confirmed_expenses_minor=50000, active_commitments_minor=150000, digest="a"*64)
+    preview, signed = budget.make_preview(ACTOR,"telegram",action="set",amount=100000)
+    assert "5 000 ₽ → 1 000 ₽" in preview and "Новые расходы будут заблокированы" in preview
+    saved = budget.confirm(ACTOR,"telegram",signed)
+    assert saved["policy"]["weekly_limit_minor"] == 100000
+    assert saved["policy"]["version"] == original["policy"]["version"] + 1
+    assert saved["needs_reduction"] is True
+    assert budget.read_snapshot(ACTOR)["history"][0]["weekly_limit_minor"] == 100000
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR,"telegram",signed)
+    _, stop = budget.make_preview(ACTOR,"telegram",action="stop")
+    assert budget.confirm(ACTOR,"telegram",stop)["policy"]["emergency_stop"] is True
+    assert budget.read_snapshot(ACTOR)["policy"]["emergency_stop"] is True
+
+
+@pytest.mark.parametrize("platform",["vk","max"])
+def test_native_ingress_persists_verified_private_budget_reply(platform,budget_owner):
+    import json
+    from runtime.messenger_ingress import _process_and_persist
+    from services.db import db
+
+    external = ACTOR + 300
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    token = issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    assert register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+token).user_id == ACTOR
+    text = "/adbudget"
+    if platform == "vk":
+        payload={"object":{"message":{"from_id":external,"peer_id":external,"text":text}}}
+        event_type="message_new"
+    else:
+        payload={"message":{"sender":{"user_id":external},"recipient":{"chat_type":"dialog"},"body":{"text":text}}}
+        event_type="message_created"
+    extracted={"user_id":external,"external_user_id":str(external),"username":None,"display_name":None,"first_name":None,"text":text}
+    event_key="native-budget-admin-"+platform
+    ok, actor, count = _process_and_persist(platform=platform,event_key=event_key,payload=payload,extracted=extracted,
+                                           normalized_text=text,event_type=event_type)
+    assert ok and actor==ACTOR and count==1
+    with db() as conn:
+        raw = conn.execute("SELECT replies_json FROM messenger_delivery_outbox WHERE platform=? AND event_key=?",(platform,event_key)).fetchone()[0]
+    assert "5 000 ₽" in json.loads(raw)[0]["text"] and "с НДС" in json.loads(raw)[0]["text"]
+    assert not budget_owner[1]
+    assert _process_and_persist(platform=platform,event_key=event_key,payload=payload,extracted=extracted,
+                                normalized_text=text,event_type=event_type)==(False,0,0)
+
+
+def test_budget_readback_views_show_only_confirmed_values_and_reduction(budget_owner):
+    state, _ = budget_owner
+    assert "недоступна" in budget.format_snapshot({"available": False})
+    state.update(needs_reduction=True, unverified_provider_sources=["vk_ads"], available_minor=None)
+    view = budget.format_snapshot(state, view="allocations")
+    assert "План сокращения" in view and "vk_ads" in view and "не подтверждено" in view
+    assert "Подтверждённое распределение" in view
+    state["allocations"] = [{"provider": "yandex_direct", "approved_limit_minor": 12345}]
+    assert "123,45 ₽" in budget.format_snapshot(state, view="allocations")
+    assert "Нет подтверждённых изменений" in budget.format_snapshot(state, view="history")
+    state["history"] = [{"version": 2, "weekly_limit_minor": 500000, "emergency_stop": True}]
+    assert "v2 · 5 000 ₽ · блокировка вкл" in budget.format_snapshot(state, view="history")
+    assert "неизвестное не равно нулю" in budget.format_snapshot(state, view="expenses")
+
+
+def test_budget_preview_refuses_unavailable_or_invalid_and_unblock_requires_confirmation(budget_owner, monkeypatch):
+    state, calls = budget_owner
+    with pytest.raises(budget.BudgetAdminError):
+        budget.parse_amount("5000 RUB")
+    with pytest.raises(budget.BudgetAdminError):
+        budget.make_preview(ACTOR, "other", action="set", amount=1)
+    with pytest.raises(budget.BudgetAdminError):
+        budget.make_preview(ACTOR, "telegram", action="set", amount=500000)
+    with pytest.raises(budget.BudgetAdminError):
+        budget.make_preview(ACTOR, "telegram", action="unblock")
+    state["policy"]["emergency_stop"] = True
+    _, preview = budget.make_preview(ACTOR, "telegram", action="unblock")
+    assert not calls
+    assert not budget.confirm(ACTOR, "telegram", preview)["policy"]["emergency_stop"]
+    assert calls[-1] == (ACTOR, None, False)
+    monkeypatch.setattr(settings, "BOT_TOKEN", "")
+    with pytest.raises(budget.BudgetAdminError, match="защищённая конфигурация"):
+        budget.make_preview(ACTOR, "telegram", action="set", amount=100000)

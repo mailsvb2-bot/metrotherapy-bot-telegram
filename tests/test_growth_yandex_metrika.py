@@ -36,13 +36,13 @@ def adapter(*replies):
 
 def test_reconcile_counter_and_exact_goals():
     goals = [
-        {"id": 4, **desired_site_goals()[0]},
+        {"id": 4, "status": "Active", **desired_site_goals()[0]},
         {"id": 5, "name": "pricing_view", "type": "url", "conditions": []},
         {"id": 6, "name": "other", "type": "action", "conditions": [{"type": "action", "url": "vk_click"}]},
         {"id": 7, "name": "private text", "type": "action", "conditions": []},
         {"id": 8, "name": "vk_click", "type": "action", "conditions": [{"type": "action", "url": "vk_click"}]},
     ]
-    cabinet, calls = adapter(Reply({"counter": {"id": 123}}), Reply({"goals": goals}))
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}), Reply({"goals": goals}))
     result = cabinet.reconcile_goals()
     assert result["goals"]["cta_click"] == {"status": "verified", "id": 4}
     assert result["goals"]["pricing_view"] == {"status": "conflict"}
@@ -74,7 +74,7 @@ def test_no_retry_nontransient_response(status):
 
 
 def test_bounded_safe_retry_and_no_secret_leak():
-    cabinet, calls = adapter(requests.Timeout("test-secret"), Reply({"counter": {"id": 123}}))
+    cabinet, calls = adapter(requests.Timeout("test-secret"), Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}))
     assert cabinet.get_counter()["oauth_verified"]
     assert len(calls) == 2
     cabinet, calls = adapter(requests.Timeout("test-secret"), requests.Timeout("test-secret"))
@@ -130,8 +130,8 @@ def test_mutations_and_all_external_events_fail_closed(monkeypatch):
 
 def test_admin_explicit_readback_and_reauthorization(monkeypatch):
     cabinet, calls = adapter(
-        Reply({"counter": {"id": 123}}),
-        Reply({"goals": [{"id": 4, **desired_site_goals()[0]}]}),
+        Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}),
+        Reply({"goals": [{"id": 4, "status": "Active", **desired_site_goals()[0]}]}),
         Reply({"totals": [7, 5, 2], "data": [], "sampled": False}),
     )
     monkeypatch.setattr(YandexMetrika, "from_env", lambda: cabinet)
@@ -149,10 +149,35 @@ def test_admin_explicit_readback_and_reauthorization(monkeypatch):
 
 
 def test_admin_revoked_before_report_prevents_next_transport(monkeypatch):
-    cabinet, calls = adapter(Reply({"counter": {"id": 123}}), Reply({"goals": []}))
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}), Reply({"goals": []}))
     monkeypatch.setattr(YandexMetrika, "from_env", lambda: cabinet)
     outcomes = iter([True, True, False])
     monkeypatch.setattr(growth_autopilot, "_require_provider_report", lambda _: next(outcomes))
     with pytest.raises(PermissionError):
         build_metrika_admin_report(staff_id=7)
     assert len(calls) == 2
+
+
+def test_provider_owner_permission_is_verified_without_exposing_other_fields():
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "own", "owner_login": "private-owner", "measurement_tokens": ["private-token"]}}))
+    result = cabinet.get_counter()
+    assert result == {"counter_id": 123, "oauth_verified": True, "counter_status": "active", "counter_permission": "own", "owner_permission_verified": True}
+    assert len(calls) == 1 and "private" not in repr(result)
+    cabinet, _ = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "view"}}))
+    assert not cabinet.get_counter()["owner_permission_verified"]
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Deleted", "permission": "own"}}))
+    with pytest.raises(MetrikaUnavailable, match="counter_deleted"):
+        cabinet.reconcile_goals()
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("condition,status", [("action", "Active"), ("contain", "Active"), ("exact", "Archived"), ("exact", "Deleted"), ("exact", None)])
+def test_nonexact_or_nonactive_goal_is_not_verified_and_never_mutated(condition, status):
+    goal = {"id": 4, "name": "cta_click", "type": "action", "conditions": [{"type": condition, "url": "cta_click"}]}
+    if status is not None:
+        goal["status"] = status
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}), Reply({"goals": [goal]}))
+    result = cabinet.reconcile_goals()
+    assert result["goals"]["cta_click"] == {"status": "conflict"}
+    assert not result["writes_allowed"] and len(calls) == 2
+    assert desired_site_goals()[0]["conditions"] == [{"type": "exact", "url": "cta_click"}]

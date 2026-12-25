@@ -299,11 +299,18 @@ def _process_and_persist(
             normalized_text=normalized_text,
             event_key=event_key,
         )
-        claim_result = _claim_replies_if_needed(
+        from services.messenger.admin_growth_budget import handle_native_budget_command
+
+        budget_result = handle_native_budget_command(platform=platform, payload=payload, extracted=extracted,
+                                                      text=normalized_text)
+        claim_result = None if budget_result is not None else _claim_replies_if_needed(
             platform=platform,
             extracted={**extracted, "text": normalized_text},
         )
-        if claim_result is not None:
+        if budget_result is not None:
+            canonical_user_id, replies = budget_result
+            action = "admin_growth_budget"
+        elif claim_result is not None:
             canonical_user_id, replies = claim_result
             action = "gift_claim"
         else:

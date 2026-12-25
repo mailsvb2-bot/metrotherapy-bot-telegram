@@ -1012,7 +1012,8 @@ def _exercise_direct_configuration_review() -> None:
     env = {"GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
            "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH": "true", "GROWTH_APPLY_KILL_SWITCH": "false",
            "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
-           "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
+           "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+           "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
            "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
     # Explicit, current synthetic policy only for the patched local provider.
     from datetime import datetime, timedelta, timezone
@@ -1137,6 +1138,13 @@ def _exercise_direct_configuration_review() -> None:
         else:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration read permission")
         assert methods == ["get"] * 20
+    # This account is a random, synthetic fixture. Reuse-mode CI repeats the
+    # smoke in the same DB; remove only its staged readout, not any real data or
+    # the immutable admission receipt. Production never auto-adopts a new account.
+    from services.growth_budget_reservations import account_digest
+    with db() as conn:
+        conn.execute("DELETE FROM growth_budget_weekly_observation WHERE id=1 AND account_digest=?",
+                     (account_digest(account),))
     print("POSTGRES_CI_DIRECT_CONFIGURATION_REVIEW_OK")
 
 
@@ -1222,6 +1230,75 @@ def _exercise_atomic_global_budget_reservation() -> None:
         # These synthetic claims do not execute any provider operation.
         conn.execute("UPDATE growth_apply_executions SET status='blocked' WHERE request_id IN (?,?)", ids)
     print("POSTGRES_CI_GLOBAL_BUDGET_RESERVATION_OK")
+
+
+def _exercise_versioned_weekly_budget_policy() -> None:
+    """Real Postgres atomic weekly admission, version check and unknown rollover."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    from services import growth_budget_reservations as budget
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    observed_day = now.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    account = "ci-weekly-" + uuid.uuid4().hex
+    before = budget.current_budget_policy()
+    assert before.weekly_limit_minor == 500000 and not before.emergency_stop
+    ids = []
+    for i in (1, 2):
+        with db() as conn:
+            request_id = int(conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,payload_json,
+                policy_json,status,requested_by,requested_at) VALUES(?,?,?,?,?,?,'approved',?,?) RETURNING id""",
+                (uuid.uuid4().hex, "budget_change", "yandex_direct", str(i), "{}", "{}", 101, now.isoformat())).fetchone()[0])
+            target = f"yandex_direct:{account}:{i}"
+            conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,claimed_at) VALUES(?,?,?,'claimed',?)",
+                         (request_id, 102, target, now.isoformat()))
+            ids.append((request_id, target))
+
+    def envelope(at, version, spent, commitment):
+        budget.record_weekly_observation(account=account, observed_at=at, confirmed_expenses_minor=spent,
+                                         active_commitments_minor=commitment, proposed_commitments_minor=commitment, digest="a"*64)
+        return budget.SpendEnvelope(provider="yandex_direct", account_digest=budget.account_digest(account), scope="global",
+            observed_day=at.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat(), observed_at=at,
+            month_spent_minor=spent, day_spent_minor=0, month_required_minor=3000000, day_required_minor=commitment,
+            weekly_gross_minor=500000, month_cap_minor=3000000, day_cap_minor=500000, provider_evidence_digest="b"*64,
+            policy_version=version, week_start=budget.week_start(at), week_spent_minor=spent,
+            week_commitments_minor=commitment, week_required_minor=spent+commitment, week_evidence_digest="a"*64)
+
+    first_evidence = envelope(now, before.version, 200000, 300000)
+    barrier = Barrier(2)
+
+    def admit(entry):
+        barrier.wait(timeout=10)
+        try:
+            budget.reserve_execution(request_id=entry[0], target_key=entry[1], envelope=first_evidence, now=now)
+            return entry
+        except budget.BudgetAdmissionBlocked:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner, = [item for item in pool.map(admit, ids) if item is not None]
+    loser = next(item for item in ids if item != winner)
+    with patch("services.admin.is_superadmin", return_value=True):
+        after = budget.change_budget_policy(expected_version=before.version, actor_id=101, weekly_limit_minor=400000)
+        assert after["needs_reduction"] and after["available_minor"] is None
+        with db() as conn:
+            conn.execute("UPDATE growth_apply_executions SET status='unknown' WHERE request_id=?", (winner[0],))
+        later = now + timedelta(days=7)
+        later_evidence = envelope(later, after["policy"]["version"], 0, 100000)
+        try:
+            budget.reserve_execution(request_id=loser[0], target_key=loser[1], envelope=later_evidence, now=later)
+        except budget.BudgetAdmissionBlocked as exc:
+            assert "неподтверждённый" in str(exc)
+        else:
+            raise AssertionError("old unknown reservation was released on rollover")
+        with db() as conn:
+            conn.execute("UPDATE growth_apply_executions SET status='verified' WHERE request_id=?", (winner[0],))
+        budget.reserve_execution(request_id=loser[0], target_key=loser[1], envelope=later_evidence, now=later)
+        budget.change_budget_policy(expected_version=after["policy"]["version"], actor_id=101, weekly_limit_minor=500000)
+    with db() as conn:
+        conn.execute("UPDATE growth_apply_executions SET status='blocked' WHERE request_id IN (?,?)", (ids[0][0],ids[1][0]))
+        conn.execute("DELETE FROM growth_budget_weekly_observation WHERE id=1 AND account_digest=?", (budget.account_digest(account),))
+    print("POSTGRES_CI_WEEKLY_BUDGET_POLICY_OK")
 
 
 def _exercise_gift_payment_claim_and_refund_ltv() -> None:
@@ -1327,6 +1404,7 @@ def main() -> int:
     _exercise_direct_configuration_review()
     _exercise_native_direct_measurement()
     _exercise_atomic_global_budget_reservation()
+    _exercise_versioned_weekly_budget_policy()
     _exercise_gift_payment_claim_and_refund_ltv()
     print("POSTGRES_CI_SMOKE_OK")
     return 0

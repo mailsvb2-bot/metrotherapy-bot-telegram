@@ -11,6 +11,7 @@ from typing import Any, Callable
 import requests
 
 from services.growth_goal_mapping import SITE_GOALS, desired_site_goals
+from services.growth_yandex_oauth import OAuthBlocked, load_yandex_oauth
 
 _ORIGIN = "https://api-metrika.yandex.net"
 # Aggregate, bounded reports only: no IDs, page URLs, free-text filters,
@@ -18,6 +19,7 @@ _ORIGIN = "https://api-metrika.yandex.net"
 _METRIC_PATTERN = re.compile(r"ym:s:(visits|users|goal[1-9][0-9]{0,17}reaches)")
 _ALLOWED_DIMENSIONS = frozenset({"ym:s:date", "ym:s:lastTrafficSource"})
 _MAX_ATTEMPTS = 2
+_COUNTER_PERMISSIONS = frozenset({"own", "view", "edit", "analyst", "view_access_filter", "analyst_access_filter"})
 
 
 class MetrikaBlocked(ValueError):
@@ -46,9 +48,16 @@ def metrika_configuration() -> dict[str, Any]:
         counter_id = _positive_id(os.getenv("GROWTH_METRIKA_COUNTER_ID", ""))
     except MetrikaBlocked:
         counter_id = None
+    shared = bool(os.getenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE", "").strip())
+    token_present = bool(os.getenv("GROWTH_METRIKA_OAUTH_TOKEN", "").strip())
+    if shared:
+        try:
+            token_present = load_yandex_oauth(refresh_if_expiring=False).read_allowed
+        except OAuthBlocked:
+            token_present = False
     return {
         "enabled": enabled, "counter_id": counter_id,
-        "token_present": bool(os.getenv("GROWTH_METRIKA_OAUTH_TOKEN", "").strip()),
+        "token_present": token_present, "shared_oauth": shared,
         "oauth_verified": False, "goal_writes_allowed": False, "conversion_upload_allowed": False,
     }
 
@@ -69,8 +78,16 @@ class YandexMetrika:
     @classmethod
     def from_env(cls) -> YandexMetrika:
         config = metrika_configuration()
-        if not config["enabled"] or not config["token_present"] or config["counter_id"] is None:
+        if not config["enabled"] or config["counter_id"] is None or (not config["shared_oauth"] and not config["token_present"]):
             raise MetrikaBlocked("metrika_read_not_configured")
+        if config["shared_oauth"]:
+            try:
+                credential = load_yandex_oauth()
+            except OAuthBlocked:
+                raise MetrikaBlocked("metrika_read_not_configured") from None
+            if not credential.read_allowed:
+                raise MetrikaBlocked("metrika_read_not_configured")
+            return cls(counter_id=config["counter_id"], oauth_token=credential.access_token)
         return cls(counter_id=config["counter_id"], oauth_token=os.environ["GROWTH_METRIKA_OAUTH_TOKEN"].strip())
 
     @property
@@ -108,7 +125,14 @@ class YandexMetrika:
         counter = self._read(self._counter).get("counter")
         if not isinstance(counter, dict) or type(counter.get("id")) is not int or counter["id"] != self.counter_id:
             raise MetrikaUnavailable("metrika_counter_identity_unverified")
-        return {"counter_id": self.counter_id, "oauth_verified": True}
+        status = counter.get("status")
+        if status == "Deleted":
+            raise MetrikaUnavailable("metrika_counter_deleted")
+        permission = counter.get("permission")
+        return {"counter_id": self.counter_id, "oauth_verified": True,
+                "counter_status": "active" if status == "Active" else "unknown",
+                "counter_permission": permission if isinstance(permission, str) and permission in _COUNTER_PERMISSIONS else "unknown",
+                "owner_permission_verified": permission == "own"}
 
     def list_goals(self) -> list[dict[str, Any]]:
         rows = self._read(self._counter + "/goals").get("goals")
@@ -131,17 +155,19 @@ class YandexMetrika:
             conditions = row.get("conditions")
             codes = []
             if isinstance(conditions, list):
-                codes = [item["url"] for item in conditions if isinstance(item, dict)
-                         and item.get("type") == "action" and item.get("url") in SITE_GOALS]
+                codes = [item["url"] for item in conditions if isinstance(item, dict) and item.get("url") in SITE_GOALS]
+            # Official ActionGoalCondition specifies exact/contain/start/regexp, not action.
+            # A matching archived, deleted, unknown, or non-exact condition is a conflict, never a new-goal permit.
             result.append({"id": goal_id, "name": row["name"] if row["name"] in SITE_GOALS else "",
                            "type": row["type"] if row["type"] == "action" else "other", "codes": codes,
-                           "exact": isinstance(conditions, list) and len(conditions) == 1 and len(codes) == 1})
+                           "exact": row.get("status") == "Active" and isinstance(conditions, list)
+                                    and len(conditions) == 1 and len(codes) == 1 and conditions[0].get("type") == "exact"})
         return result
 
     def reconcile_goals(self, desired_goals: Any = None) -> dict[str, Any]:
         if desired_goals is not None and (not isinstance(desired_goals, (list, tuple)) or tuple(desired_goals) != desired_site_goals()):
             raise MetrikaBlocked("metrika_goal_not_in_canonical_inventory")
-        self.get_counter()
+        counter = self.get_counter()
         actual = self.list_goals()
         plan = {}
         for goal in desired_site_goals():
@@ -154,7 +180,7 @@ class YandexMetrika:
                 plan[code] = {"status": "conflict"}
             else:
                 plan[code] = {"status": "missing"}
-        return {"counter_id": self.counter_id, "goals": plan, "writes_allowed": False}
+        return {**counter, "goals": plan, "writes_allowed": False}
 
     def get_report(self, query: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(query, dict) or set(query) - {"date1", "date2", "metrics", "dimensions"}:
