@@ -204,6 +204,17 @@ def _lock(directory: int, name: str) -> Iterator[None]:
         os.close(fd)
 
 
+def _scope_metadata(raw_scope: Any) -> tuple[str, ...]:
+    if raw_scope is None:
+        return ()
+    if not isinstance(raw_scope, str) or len(raw_scope) > 4096:
+        raise OAuthBlocked("oauth_scope_metadata_invalid")
+    pieces = raw_scope.split()
+    if any(not re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", piece) for piece in pieces):
+        raise OAuthBlocked("oauth_scope_metadata_invalid")
+    return tuple(sorted(set(pieces)))
+
+
 def _parse_credential(raw: dict[str, Any]) -> OAuthCredential:
     access = _token(raw.get("access_token"))
     refresh = _token(raw["refresh_token"]) if raw.get("refresh_token") is not None else None
@@ -228,15 +239,7 @@ def _parse_credential(raw: dict[str, Any]) -> OAuthCredential:
         raise OAuthBlocked("oauth_file_invalid")
     # Scope is provider-issued credential metadata, not an operator/UI guess.
     # An omitted scope remains unknown (empty). Never broaden a scope on refresh.
-    raw_scope = raw.get("scope")
-    scopes = ()
-    if raw_scope is not None:
-        if not isinstance(raw_scope, str) or len(raw_scope) > 4096:
-            raise OAuthBlocked("oauth_scope_metadata_invalid")
-        pieces = raw_scope.split()
-        if any(not re.fullmatch(r"[A-Za-z0-9_:./-]{1,128}", piece) for piece in pieces):
-            raise OAuthBlocked("oauth_scope_metadata_invalid")
-        scopes = tuple(sorted(set(pieces)))
+    scopes = _scope_metadata(raw.get("scope"))
     return OAuthCredential(access, refresh, expiry, "file", attempt_id=attempt, client_id=client, scopes=scopes)
 
 
@@ -287,7 +290,8 @@ def load_yandex_oauth(*, refresh_if_expiring: bool = True,
         token = os.getenv("GROWTH_YANDEX_TOKEN", "").strip()
         if not token:
             raise OAuthBlocked("oauth_not_configured")
-        return OAuthCredential(_token(token), expires_at=_utc(os.getenv("GROWTH_YANDEX_TOKEN_EXPIRES_AT", "")))
+        return OAuthCredential(_token(token), expires_at=_utc(os.getenv("GROWTH_YANDEX_TOKEN_EXPIRES_AT", "")),
+                               scopes=_scope_metadata(os.getenv("GROWTH_YANDEX_TOKEN_SCOPE")))
     with _private_directory(path) as (directory, name):
         raw, credential, marker = _snapshot(directory, name)
         needs_refresh = refresh_if_expiring and (credential.expires_at is not None

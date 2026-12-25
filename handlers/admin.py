@@ -56,6 +56,32 @@ async def users(message: Message):
     await message.answer(f"👤 Пользователей: {count}")
 
 
+@router.message(Command("adfunding"))
+async def ad_funding_cmd(message: Message) -> None:
+    """The same private funding intent owner as VK/MAX."""
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command
+    from services.admin_growth_funding_ui import read_funding_view, format_funding_view
+    from services.growth_funding_requests import FundingRequestBlocked
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private" or not await asyncio.to_thread(is_platform_admin, uid):
+        return
+    text = message.text or ""
+    if is_intent_command(text):
+        result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
+    elif text in {"/adfunding", "/adfunding balance", "/adfunding forecast"}:
+        try:
+            snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
+            result = format_funding_view(snapshot)
+        except PermissionError:
+            result = "Нет права на это действие."
+        except (FundingRequestBlocked, OSError, ValueError):
+            result = "Данные недоступны, никаких изменений."
+    else:
+        return
+    await message.answer(result)
+
+
 @router.message(Command("ad_request"))
 async def ad_request_cmd(message: Message) -> None:
     """Create a review request through the existing guarded gateway."""

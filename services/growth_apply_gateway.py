@@ -1741,7 +1741,8 @@ def _global_spend_limits(policy: Any = None) -> tuple[int, int] | None:
         # Weekly limit is the common authority. Legacy day/month settings, if
         # supplied, can only narrow it; monthly monitor remains independent.
         caps = (min(bounded_int(monthly) if monthly else 10**12, policy.monthly_limit_minor or 10**12),
-                min(bounded_int(daily) if daily else policy.weekly_limit_minor, policy.weekly_limit_minor))
+                min(bounded_int(daily) if daily else policy.weekly_limit_minor, policy.weekly_limit_minor,
+                    getattr(policy, "daily_limit_minor", None) or policy.weekly_limit_minor))
         if unverified_provider_sources():
             raise CampaignBlocked("Обязательства других рекламных или визуальных провайдеров не подтверждены.")
         return caps
@@ -1833,7 +1834,7 @@ def _check_monthly_spend_before_write(
             week_recorded, active_limits = adapter.weekly_budget_admission(campaign_id, date.fromisoformat(week), checked_day)
         except (CampaignBlocked, CampaignUnconfirmed) as exc:
             raise CampaignBlocked("Недельный расход или лимиты не подтверждены.") from exc
-        if (set(week_recorded) != set(expected) or not set(active_limits) <= set(expected)
+        if (campaign_id not in expected or set(week_recorded) != set(expected) or not set(active_limits) <= set(expected)
                 or any(type(n) is not int or n < 0 for n in (*week_recorded.values(), *active_limits.values()))):
             raise CampaignBlocked("Не подтверждён полный недельный расход.")
         gross_limits = {cid: (cap * 122 + 99) // 100 for cid, cap in active_limits.items()}
@@ -1846,7 +1847,9 @@ def _check_monthly_spend_before_write(
         try:
             record_weekly_observation(account=adapter.account, observed_at=observed_at, confirmed_expenses_minor=sum(week_recorded.values()),
                                       active_commitments_minor=current_commitments, digest=weekly_digest,
-                                      proposed_commitments_minor=week_commitments, connection_factory=db)
+                                      proposed_commitments_minor=week_commitments,
+                                      campaign_exposures_minor={cid: amount + max(0, proposed.get(cid, 0) - amount)
+                                                                for cid, amount in week_recorded.items()}, connection_factory=db)
         except BudgetAdmissionBlocked as exc:
             raise CampaignBlocked(str(exc)) from exc
         if week_required > policy.weekly_limit_minor:

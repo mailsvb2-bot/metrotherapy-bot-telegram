@@ -354,3 +354,24 @@ is permitted by a generic messenger-link example. For review, see official
 and [moderation rules](https://yandex.ru/support/direct/ru/moderation/adv-rules).
 Direct click attribution is separate from locally consented bot entry and a
 forwarded registered link is not proof of a paid advertising click.
+
+### Проверка подключений владельцем
+
+В Growth Autopilot → «Подключения рекламы» конфигурация проверяется без сетевых
+запросов. Отдельные кнопки Директа и Метрики инициируют только документированные
+чтения. При изменении роли, аккаунта либо токена промежуточный результат не
+выводится. Неизвестный список кампаний или целей не считается пустым.
+Токены и чужие идентификаторы не показываются.
+
+Для защищённого OAuth используйте фактический scope, выданный провайдером.
+При legacy токене точная метаинформация о scope подтверждается отдельно
+(`GROWTH_YANDEX_TOKEN_SCOPE`); неизвестный scope не даёт разрешения изменять
+кампании. Диагностика не обновляет OAuth автоматически и не отправляет
+платёжных, рекламных либо генеративных запросов.
+
+В API Direct v5 финансовые операции не реализованы; для общего счета
+документирован метод AccountManagement_Get Live 4. См.
+https://yandex.ru/dev/direct/doc/ru/concepts/methods.
+Сам факт чтения Clients/Campaigns не подтверждает наличие финансового API,
+валюты расчётов, счета либо платёжной ссылки. Такие возможности не
+объявляются доступными до отдельной подтверждённой интеграции.

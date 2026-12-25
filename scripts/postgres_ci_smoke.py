@@ -1013,6 +1013,7 @@ def _exercise_direct_configuration_review() -> None:
            "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH": "true", "GROWTH_APPLY_KILL_SWITCH": "false",
            "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
            "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+        "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api",
            "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
            "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
     # Explicit, current synthetic policy only for the patched local provider.
@@ -1301,6 +1302,74 @@ def _exercise_versioned_weekly_budget_policy() -> None:
     print("POSTGRES_CI_WEEKLY_BUDGET_POLICY_OK")
 
 
+def _exercise_scoped_growth_budget_policy() -> None:
+    """Actual Postgres scoped limits, policy CAS and atomic spend admission."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from services import growth_budget_reservations as budget, admin_growth_budget_ui as ui
+
+    account = "ci-scoped-" + uuid.uuid4().hex
+    selector = "campaign:yandex_direct:" + budget.account_digest(account) + ":1"
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    ids = []
+    for i in (1, 2):
+        with db() as conn:
+            request_id = int(conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,payload_json,
+                policy_json,status,requested_by,requested_at) VALUES(?,?,?,?,?,?,'approved',?,?) RETURNING id""",
+                (uuid.uuid4().hex, "budget_change", "yandex_direct", str(i), "{}", "{}", 101, now.isoformat())).fetchone()[0])
+            target = f"yandex_direct:{account}:{i}"
+            conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,claimed_at) VALUES(?,?,?,'claimed',?)",
+                         (request_id, 102, target, now.isoformat()))
+            ids.append((request_id, target))
+
+    def envelope(version):
+        budget.record_weekly_observation(account=account, observed_at=now, confirmed_expenses_minor=200000,
+                                         active_commitments_minor=300000, proposed_commitments_minor=300000,
+                                         digest="a"*64, campaign_exposures_minor={1:250000, 2:250000})
+        return budget.SpendEnvelope(provider="yandex_direct", account_digest=budget.account_digest(account), scope="global",
+            observed_day=now.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat(), observed_at=now,
+            month_spent_minor=200000, day_spent_minor=0, month_required_minor=3000000, day_required_minor=300000,
+            weekly_gross_minor=500000, month_cap_minor=3000000, day_cap_minor=500000, provider_evidence_digest="b"*64,
+            policy_version=version, week_start=budget.week_start(now), week_spent_minor=200000,
+            week_commitments_minor=300000, week_required_minor=500000, week_evidence_digest="a"*64)
+
+    with patch("services.admin.is_superadmin", return_value=True), patch.object(settings, "BOT_TOKEN", "isolated-budget-ci-token"):
+        first = budget.current_budget_policy()
+        _, signed = ui.make_preview(101, "telegram", action="cap", selector=selector, amount=249999)
+        saved = ui.confirm(101, "telegram", signed)
+        assert saved["policy"]["version"] == first.version + 1 and saved["local_limits"][selector] == 249999
+        old = envelope(first.version + 1)
+        try:
+            budget.reserve_execution(request_id=ids[0][0], target_key=ids[0][1], envelope=old, now=now)
+        except budget.BudgetAdmissionBlocked as exc:
+            assert "кампании" in str(exc)
+        else:
+            raise AssertionError("scoped cap exceeded")
+        _, signed = ui.make_preview(101, "telegram", action="cap", selector=selector, amount=250000)
+        saved = ui.confirm(101, "telegram", signed)
+        exact = envelope(saved["policy"]["version"])
+        barrier = Barrier(2)
+
+        def admit(entry):
+            barrier.wait(timeout=10)
+            try:
+                budget.reserve_execution(request_id=entry[0], target_key=entry[1], envelope=exact, now=now)
+                return True
+            except budget.BudgetAdmissionBlocked:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(admit, ids)).count(True) == 1
+        _, signed = ui.make_preview(101, "telegram", action="cap", selector=selector, amount=None)
+        cleared = ui.confirm(101, "telegram", signed)
+        assert cleared["local_limits"] == {} and cleared["policy"]["weekly_limit_minor"] == 500000
+        assert cleared["local_limits_history"][0]["new_limit_minor"] is None
+    with db() as conn:
+        conn.execute("UPDATE growth_apply_executions SET status='blocked' WHERE request_id IN (?,?)", (ids[0][0],ids[1][0]))
+        conn.execute("DELETE FROM growth_budget_weekly_observation WHERE id=1 AND account_digest=?", (budget.account_digest(account),))
+        conn.execute("DELETE FROM growth_budget_scope_observation WHERE id=1 AND account_digest=?", (budget.account_digest(account),))
+    print("POSTGRES_CI_SCOPED_BUDGET_POLICY_OK")
+
+
 def _exercise_gift_payment_claim_and_refund_ltv() -> None:
     """Canonical provider-event handlers only: no external payment or refund calls."""
     from datetime import datetime, timedelta, timezone
@@ -1489,6 +1558,78 @@ def _exercise_metrika_goal_claim_and_reconciliation() -> None:
     print("POSTGRES_CI_METRIKA_OWNER_PRIVATE_APPROVAL_OK")
 
 
+
+def _exercise_advertising_funding_requests() -> None:
+    from datetime import datetime, timezone
+    from services import growth_funding_requests as funding
+    from services.growth_funding_account import AdvertisingFundingCapabilities
+    from services.growth_budget_reservations import current_budget_policy
+
+    account = "synthetic-funding-" + uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+    policy = current_budget_policy()
+    cap = AdvertisingFundingCapabilities("yandex_direct", account, transactions_read_supported=True,
+        supported_currencies=("RUB",), minimum_amount_minor=100, maximum_amount_minor=100000,
+        verified=True, verified_at=now, account_identity_verified=True,
+        manual_provider_url="https://direct.yandex.ru/")
+    args = dict(actor_id=101, provider="yandex_direct", account_id=account,
+                amount_minor=50000, currency="RUB")
+    gate=Barrier(2)
+    with patch.object(funding, "_now", return_value=now), patch.object(funding, "read_funding_account", return_value=cap), \
+         patch("services.admin.is_platform_admin", return_value=True), \
+         patch("services.growth_apply_gateway.require_campaign_operator"):
+        def submit(key: int):
+            gate.wait(timeout=10)
+            try:
+                return funding.prepare_funding_request(**args, idempotency_key=f"request-{account}-{key}")
+            except funding.FundingRequestBlocked:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result, = [r for r in pool.map(submit, (1, 2)) if r is not None]
+        request = result["request_id"]
+        confirmed=funding.confirm_funding_request(actor_id=101,request_id=request,confirmation_token=result["confirmation_token"])
+        assert confirmed["status"]=="manual_provider_payment_required"
+        assert funding.verify_funding_request(actor_id=101,request_id=request)["status"]=="reconciliation_required"
+        evidence=funding.FundingProviderEvidence("yandex_direct",account,request,50000,"RUB",
+            "transaction-"+account,"credited",now,now,"a"*64)
+        with patch.object(funding,"read_provider_funding_evidence",return_value=replace(evidence,request_id="foreign")):
+            assert funding.verify_funding_request(actor_id=101,request_id=request)["status"]=="reconciliation_required"
+        with patch.object(funding,"read_provider_funding_evidence",return_value=evidence):
+            verified=funding.verify_funding_request(actor_id=101,request_id=request)
+        assert verified["status"]=="credited" and funding.read_funding_request(actor_id=101,request_id=request)==verified
+        assert current_budget_policy()==policy
+    print("POSTGRES_CI_ADVERTISING_FUNDING_REQUESTS_OK")
+
+
+
+def _exercise_direct_balance_observation() -> None:
+    from types import SimpleNamespace
+    from services import growth_yandex_balance as balance
+    from services.growth_budget_reservations import current_budget_policy
+
+    account = "synthetic-balance-" + uuid.uuid4().hex
+    policy = current_budget_policy()
+    body = json.dumps({"data": {"Accounts": [{"AccountID": 42, "Login": account, "Amount": 901,
+        "Currency": "RUB", "Email": "synthetic-private@example.invalid"}]}}).encode()
+    response = SimpleNamespace(status_code=200, iter_content=lambda **_: [body], close=lambda: None)
+    with patch.dict(os.environ, {"GROWTH_YANDEX_CLIENT_LOGIN": account, "GROWTH_YANDEX_OAUTH_TOKEN_FILE": "",
+                                 "GROWTH_YANDEX_TOKEN": "synthetic-balance-oauth", "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00"}), \
+         patch("services.growth_autopilot._require_provider_report", return_value=True), \
+         patch.object(balance.requests, "post", return_value=response) as post:
+        assert balance.read_direct_balance_snapshot(101)["state"]=="NOT_OBSERVED"
+        result=balance.probe_direct_balance(101)
+        assert result["state"]=="OBSERVED" and result["amount_minor"]==90100
+        assert balance.read_direct_balance_snapshot(101)=={**result,"state":"HISTORICAL_OBSERVATION"}
+        assert post.call_count==1 and not result["financial_write_authorized"]
+    with db() as conn:
+        row=conn.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?",
+                         (balance._digest(account),)).fetchone()
+        assert row["provider_account_id"]==42 and row["amount_minor"]==90100 and row["currency"]=="RUB"
+        assert account not in str(dict(row)) and "synthetic-balance-oauth" not in str(dict(row))
+    assert current_budget_policy()==policy
+    print("POSTGRES_CI_DIRECT_BALANCE_OBSERVATION_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -1512,6 +1653,9 @@ def main() -> int:
     _exercise_native_direct_measurement()
     _exercise_atomic_global_budget_reservation()
     _exercise_versioned_weekly_budget_policy()
+    _exercise_advertising_funding_requests()
+    _exercise_scoped_growth_budget_policy()
+    _exercise_direct_balance_observation()
     _exercise_admin_destination_link_concurrency()
     _exercise_metrika_goal_claim_and_reconciliation()
     _exercise_gift_payment_claim_and_refund_ltv()

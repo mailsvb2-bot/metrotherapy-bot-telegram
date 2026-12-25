@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import date, timedelta
 import json
 import re
 from typing import Any
@@ -474,3 +475,44 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "— пользовательские сценарии демо/оплат/тарифов не затрагивает.",
     ])
     return "\n".join(lines).strip()
+
+def direct_depletion_forecast(*, balance_minor: int, daily_spend_minor: dict[date, int | None],
+                              weekly_commitments_minor: int | None, until: date) -> dict[str, Any]:
+    """Scenario only: nominal balance / conservative VAT-inclusive rate.
+
+    All 30 completed calendar days must be present. The provider may revise
+    activity; a current campaign limit is a planning bound, not an actual cost.
+    """
+    result: dict[str, Any] = {"state": "INSUFFICIENT_EVIDENCE", "periods": [], "daily_rate_minor": None,
+        "depletion_hours": None, "recommended_topup_minor": None, "weekly_commitments_minor": weekly_commitments_minor}
+    if type(until) is not date or type(balance_minor) is not int or not -(2**63-1) <= balance_minor < 2**63:
+        return result
+    for count in (1, 7, 30):
+        since = until - timedelta(days=count-1)
+        amounts = [daily_spend_minor.get(since+timedelta(days=index)) for index in range(count)]
+        complete = all(type(n) is int and 0 <= n < 2**63 for n in amounts)
+        total = sum(n for n in amounts if type(n) is int) if complete else None
+        if total is not None and total >= 2**63:
+            total = None
+        result["periods"].append({"days": count, "since": since.isoformat(), "until": until.isoformat(),
+                                  "spend_minor": total, "average_daily_minor": ((total+count-1)//count if total is not None else None)})
+    if any(row["spend_minor"] is None for row in result["periods"]):
+        return result
+    if type(weekly_commitments_minor) is not int or not 0 <= weekly_commitments_minor < 2**63:
+        result["state"] = "CURRENT_COMMITMENTS_UNKNOWN"
+        return result
+    if not weekly_commitments_minor:
+        result["state"] = "NO_ACTIVE_COMMITMENTS"
+        return result
+    rate = max(row["average_daily_minor"] for row in result["periods"])
+    if rate == 0:
+        result["state"] = "NO_OBSERVED_SPEND"
+        return result
+    rate = max(rate, (weekly_commitments_minor+6)//7)
+    recommendation = max(0, rate*7-balance_minor)
+    if recommendation >= 2**63:
+        result["state"] = "ESTIMATE_OUT_OF_RANGE"
+        return result
+    result.update(state="SCENARIO", daily_rate_minor=rate, depletion_hours=max(0, balance_minor)*24//rate,
+                  recommended_topup_minor=recommendation)
+    return result

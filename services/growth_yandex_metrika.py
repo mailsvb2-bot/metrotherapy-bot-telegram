@@ -99,19 +99,20 @@ class YandexMetrika:
             raise MetrikaBlocked("metrika_invalid_token")
 
     @classmethod
-    def from_env(cls) -> YandexMetrika:
+    def from_env(cls, *, refresh_if_expiring: bool = True) -> YandexMetrika:
         config = metrika_configuration()
         if not config["enabled"] or config["counter_id"] is None or (not config["shared_oauth"] and not config["token_present"]):
             raise MetrikaBlocked("metrika_read_not_configured")
         if config["shared_oauth"]:
             try:
-                credential = load_yandex_oauth()
+                credential = load_yandex_oauth(refresh_if_expiring=refresh_if_expiring)
             except OAuthBlocked:
                 raise MetrikaBlocked("metrika_read_not_configured") from None
             if not credential.read_allowed:
                 raise MetrikaBlocked("metrika_read_not_configured")
-            return cls(counter_id=config["counter_id"], oauth_token=credential.access_token)
-        return cls(counter_id=config["counter_id"], oauth_token=os.environ["GROWTH_METRIKA_OAUTH_TOKEN"].strip())
+            return cls(counter_id=config["counter_id"], oauth_token=credential.access_token, transport=requests.get)
+        return cls(counter_id=config["counter_id"], oauth_token=os.environ["GROWTH_METRIKA_OAUTH_TOKEN"].strip(),
+                   transport=requests.get)
 
     @property
     def _counter(self) -> str:
@@ -210,11 +211,18 @@ class YandexMetrika:
                                     and len(conditions) == 1 and len(codes) == 1 and conditions[0].get("type") == "exact"})
         return result
 
-    def reconcile_goals(self, desired_goals: Any = None, *, strict_mutation: bool = False) -> dict[str, Any]:
+    def reconcile_goals(self, desired_goals: Any = None, *, strict_mutation: bool = False,
+                        authorize: Callable[[], None] | None = None) -> dict[str, Any]:
         if desired_goals is not None and (not isinstance(desired_goals, (list, tuple)) or tuple(desired_goals) != desired_site_goals()):
             raise MetrikaBlocked("metrika_goal_not_in_canonical_inventory")
+        if authorize:
+            authorize()
         counter = self.get_counter()
+        if authorize:
+            authorize()
         actual = self.list_goals(strict_mutation=strict_mutation)
+        if authorize:
+            authorize()
         plan = {}
         for goal in desired_site_goals():
             code = goal["name"]

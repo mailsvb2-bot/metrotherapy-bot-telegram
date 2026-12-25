@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 Disposition = Literal["erase", "retain", "anonymize"]
-MANIFEST_VERSION = "2026-09-26.v6"
+MANIFEST_VERSION = "2026-12-25.v7"
 
 OWNERSHIP_COLUMN_CANDIDATES = frozenset(
     {
@@ -271,6 +271,24 @@ _POLICIES = (
         ("requested_by",),
         "retain",
         "administrative approval and security audit",
+    ),
+    _policy(
+        "growth_funding_requests",
+        ("requested_by",),
+        "retain",
+        "administrative advertising funding request and verification audit",
+    ),
+    _policy(
+        "growth_funding_request_history",
+        ("actor_id",),
+        "retain",
+        "administrative advertising funding lifecycle audit",
+    ),
+    _policy(
+        "growth_direct_balance_observation",
+        ("observed_by",),
+        "retain",
+        "administrative provider balance observation and account identity audit",
     ),
     _policy(
         "growth_apply_executions",

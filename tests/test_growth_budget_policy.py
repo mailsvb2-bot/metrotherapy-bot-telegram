@@ -18,9 +18,10 @@ def _claim(i: int) -> int:
     return req
 
 
-def _evidence(now, *, version=1, spent=200000, commitment=300000):
+def _evidence(now, *, version=1, spent=200000, commitment=300000, scopes=None):
     budget.record_weekly_observation(account='test-account', observed_at=now, confirmed_expenses_minor=spent,
-                                      active_commitments_minor=commitment, digest='a'*64, proposed_commitments_minor=commitment)
+                                      active_commitments_minor=commitment, digest='a'*64, proposed_commitments_minor=commitment,
+                                      campaign_exposures_minor=scopes)
     day = now.astimezone(budget.ZoneInfo('Europe/Moscow')).date().isoformat()
     return budget.SpendEnvelope(provider='yandex_direct', account_digest=budget.account_digest('test-account'),scope='global',
         observed_day=day,observed_at=now,month_spent_minor=spent,day_spent_minor=0,month_required_minor=3000000,
@@ -94,3 +95,154 @@ def test_global_policy_owner_requires_platform_admin_even_with_budget_permission
     with pytest.raises(PermissionError):
         budget.change_budget_policy(expected_version=1, actor_id=1, weekly_limit_minor=600000)
     assert budget.current_budget_policy().weekly_limit_minor == 500000
+
+
+def _admin(monkeypatch):
+    monkeypatch.setattr(gateway, 'require_campaign_operator', lambda actor, action: None)
+    monkeypatch.setattr('services.admin.is_platform_admin', lambda actor: True)
+
+
+@pytest.mark.parametrize("selector,low,exact,reason", [
+    ("day", 299999, 300000, "Дневной"),
+    ("month", 2999999, 3000000, "Недельный"),
+    ("provider:yandex_direct", 499999, 500000, "площадки"),
+    ("campaign:yandex_direct:" + budget.account_digest("test-account") + ":1", 249999, 250000, "кампании"),
+])
+def test_dynamic_scope_limit_enforced_inside_same_atomic_reservation(monkeypatch, selector, low, exact, reason):
+    _admin(monkeypatch)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    claim = _claim(1)
+    first = budget.change_budget_limit(expected_version=1, actor_id=1, selector=selector, limit_minor=low)
+    assert first["policy"]["weekly_limit_minor"] == 500000 and first["local_limits"][selector] == low
+    assert first["local_limits_history"][0]["previous_limit_minor"] is None
+    envelope = _evidence(now, version=2, scopes={1:250000, 2:250000})
+    with pytest.raises(budget.BudgetAdmissionBlocked, match=reason):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    second=budget.change_budget_limit(expected_version=2, actor_id=1, selector=selector, limit_minor=exact)
+    assert second["local_limits_history"][0]["previous_limit_minor"] == low
+    with pytest.raises(budget.BudgetAdmissionBlocked):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    envelope = _evidence(now, version=3, scopes={1:250000,2:250000})
+    budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    saved=budget.read_budget_admin_snapshot()
+    assert saved["policy"]["weekly_limit_minor"]==500000 and saved["available_minor"] is None
+    assert saved["local_limits"][selector] == exact and saved["active_reservations"] == 1
+
+
+def test_product_scope_unknown_blocks_and_can_be_explicitly_removed_without_increasing_global_budget(monkeypatch):
+    _admin(monkeypatch)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    claim = _claim(1)
+    saved=budget.change_budget_limit(expected_version=1,actor_id=1,selector="product:audio",limit_minor=100000)
+    assert saved["local_limits"] == {"product:audio":100000}
+    envelope=_evidence(now,version=2,scopes={1:250000,2:250000})
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="привязки"):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    saved=budget.change_budget_limit(expected_version=2,actor_id=1,selector="product:audio",limit_minor=None)
+    assert saved["local_limits"] == {}
+    assert saved["local_limits_history"][0]["new_limit_minor"] is None
+    budget.change_budget_limit(expected_version=3,actor_id=1,selector="generation",limit_minor=1)
+    envelope=_evidence(now,version=4,scopes={1:250000,2:250000})
+    budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    assert budget.current_budget_policy().weekly_limit_minor == 500000
+
+
+def test_scope_missing_or_drift_and_concurrent_owner_edits_fail_closed(monkeypatch):
+    _admin(monkeypatch)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    claim = _claim(1)
+    selector="campaign:yandex_direct:"+budget.account_digest("test-account")+":1"
+    def edit(n):
+        try:
+            budget.change_budget_limit(expected_version=1, actor_id=1, selector=selector, limit_minor=n)
+            return True
+        except budget.BudgetAdmissionBlocked:
+            return False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(edit, (300000,400000))) == 1
+    assert budget.current_budget_policy().version == 2
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="разбивка"):
+        _evidence(now,version=2,scopes={1:1})
+    for scopes in (None,{2:500000}):
+        envelope = _evidence(now,version=2,scopes=scopes)
+        with pytest.raises(budget.BudgetAdmissionBlocked):
+            budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    envelope = _evidence(now,version=2,scopes={1:250000,2:250000})
+    with db() as conn:
+        conn.execute("UPDATE growth_budget_scope_observation SET evidence_digest=?",("c"*64,))
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="отдельных"):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    monkeypatch.setattr('services.admin.is_platform_admin', lambda actor: False)
+    with pytest.raises(PermissionError):
+        budget.change_budget_limit(expected_version=2, actor_id=1, selector=selector, limit_minor=None)
+
+
+def test_dynamic_scope_legacy_month_cap_and_corrupt_persisted_policy_fail_closed(monkeypatch):
+    _admin(monkeypatch)
+    with db() as conn:
+        conn.execute("UPDATE growth_budget_policy SET monthly_limit_minor=1000000 WHERE id=1")
+    saved=budget.change_budget_limit(expected_version=1,actor_id=1,selector="month",limit_minor=1500000)
+    assert saved["policy"]["monthly_limit_minor"]==1000000
+    assert saved["local_limits"]["month"]==1500000
+    cleared=budget.change_budget_limit(expected_version=2,actor_id=1,selector="month",limit_minor=None)
+    assert cleared["policy"]["monthly_limit_minor"]==1000000
+    assert cleared["local_limits"]=={}
+    for selector,limit in (("bad",10),("day",0),("day",True),("day",10**12+1)):
+        with pytest.raises(budget.BudgetAdmissionBlocked,match="Некорректный"):
+            budget.change_budget_limit(expected_version=3,actor_id=1,selector=selector,limit_minor=limit)
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="запрошенном состоянии"):
+        budget.change_budget_limit(expected_version=3,actor_id=1,selector="day",limit_minor=None)
+    with db() as conn:
+        conn.execute("INSERT INTO growth_budget_limits VALUES(?,?,?)",("unsupported_scope",1000,3))
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="конфигурация"):
+        budget.current_budget_policy()
+    assert budget.read_budget_admin_snapshot()["available"] is False
+    with db() as conn:
+        conn.execute("DELETE FROM growth_budget_limits WHERE selector='unsupported_scope'")
+        conn.execute("DROP TABLE growth_budget_limits")
+    monkeypatch.setenv("GROWTH_EXECUTION_MODE","approval_required")
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="миграция"):
+        budget.current_budget_policy()
+    assert budget.read_budget_admin_snapshot()["available"] is False
+
+
+@pytest.mark.parametrize("tamper",["invalid_json","wrong_total","foreign_account"])
+def test_scoped_budget_refuses_incomplete_or_corrupt_observations(monkeypatch,tamper):
+    _admin(monkeypatch)
+    now=datetime.now(timezone.utc).replace(microsecond=0)
+    claim=_claim(1)
+    account=budget.account_digest("foreign-account" if tamper=="foreign_account" else "test-account")
+    selector="campaign:yandex_direct:"+account+":1"
+    budget.change_budget_limit(expected_version=1,actor_id=1,selector=selector,limit_minor=300000)
+    e=_evidence(now,version=2,scopes={1:250000,2:250000})
+    if tamper!="foreign_account":
+        with db() as conn:
+            conn.execute("UPDATE growth_budget_scope_observation SET campaign_exposures_json=?",
+                         ("{invalid" if tamper=="invalid_json" else '{"1":100,"2":100}',))
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="отдельных|отсутствует"):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:test-account:1",envelope=e,now=now)
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations").fetchone()[0]==0
+
+
+def test_weekly_observation_rejects_bad_inputs_stale_replay_and_unknown_available(monkeypatch):
+    _admin(monkeypatch)
+    now=datetime.now(timezone.utc).replace(microsecond=0)
+    args=dict(account="test-account",observed_at=now,confirmed_expenses_minor=100000,
+              active_commitments_minor=200000,digest="a"*64,proposed_commitments_minor=200000)
+    for overrides in ({"observed_at":now.replace(tzinfo=None)}, {"digest":"bad"}, {"active_commitments_minor":-1},
+                      {"campaign_exposures_minor":{"1":300000}}, {"campaign_exposures_minor":{1:-1}}):
+        with pytest.raises(budget.BudgetAdmissionBlocked):
+            budget.record_weekly_observation(**{**args,**overrides})
+    budget.record_weekly_observation(**args)
+    assert budget.read_budget_admin_snapshot()["available_minor"]==200000
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="более свежее"):
+        budget.record_weekly_observation(**{**args,"observed_at":now-timedelta(seconds=1)})
+    claim=_claim(1)
+    envelope=_evidence(now,spent=100000,commitment=200000,scopes={1:300000})
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="заявк"):
+        budget.reserve_execution(request_id=0,target_key="yandex_direct:test-account:1",envelope=envelope,now=now)
+    with pytest.raises(budget.BudgetAdmissionBlocked,match="резервом"):
+        budget.reserve_execution(request_id=claim,target_key="yandex_direct:foreign:1",envelope=envelope,now=now)
+    snap=budget.read_budget_admin_snapshot()
+    assert snap["pending_without_reservation"]==1 and snap["available_minor"] is None

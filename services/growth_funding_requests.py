@@ -1,0 +1,362 @@
+"""Canonical advertising top-up request lifecycle; manual official handoff only.
+
+No money is moved or stored, no invoice is invented, and no budget changed.
+Provider evidence is independently read by the trusted adapter, never accepted
+from a callback button, balance increase, screenshot or user-entered reference.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import re
+import secrets
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from services.db import db, tx
+
+_PROVIDERS = {"yandex_direct": "direct.yandex.ru", "vk_ads": "ads.vk.com"}
+_ID = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+_HEX = re.compile(r"[a-f0-9]{64}")
+_CURRENCY = re.compile(r"[A-Z]{3}")
+_UNRESOLVED = frozenset({"manual_provider_payment_required", "awaiting_payment", "verification_pending", "reconciliation_required",
+                         "invoice_created", "payment_link_created"})
+_MAX_CONFIRMATION_AGE = timedelta(minutes=15)
+_MAX_REQUEST_AGE = timedelta(hours=24)
+
+
+class FundingRequestBlocked(RuntimeError):
+    """No provider funding operation is authorized."""
+
+
+@dataclass(frozen=True)
+class FundingProviderEvidence:
+    provider: str
+    account_id: str
+    request_id: str
+    amount_minor: int
+    currency: str
+    transaction_id: str
+    status: str
+    credited_at: datetime
+    observed_at: datetime
+    evidence_digest: str
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _utc(value: Any) -> bool:
+    return isinstance(value, datetime) and value.utcoffset() == timedelta(0)
+
+
+def _actor(actor_id: int) -> None:
+    from services.admin import is_platform_admin
+    from services.growth_apply_gateway import require_campaign_operator
+
+    if type(actor_id) is not int or not 0 < actor_id < 2**63 or not is_platform_admin(actor_id):
+        raise PermissionError("Нет права управлять пополнением рекламного кабинета.")
+    require_campaign_operator(actor_id, "budget_change")
+
+
+def _manual_url(provider: str, url: Any) -> str:
+    if not isinstance(url, str):
+        raise FundingRequestBlocked("Официальный способ оплаты кабинета не подтверждён.")
+    try:
+        parts = urlsplit(url)
+        # Exact HTTPS cabinet only; no query, fragment, credentials, redirect
+        # selectors or generated payment link.
+        if (parts.scheme != "https" or parts.netloc != _PROVIDERS[provider]
+                or parts.path not in ("", "/") or parts.query or parts.fragment):
+            raise FundingRequestBlocked("Официальный адрес кабинета не подтверждён.")
+    except (ValueError, KeyError) as exc:
+        raise FundingRequestBlocked("Официальный адрес кабинета не подтверждён.") from exc
+    return f"https://{_PROVIDERS[provider]}/"
+
+
+def read_funding_account(provider: str, account_id: str) -> Any:
+    from services.growth_funding_account import read_funding_account as read
+    return read(provider, account_id)
+
+
+def _capability(provider: str, account_id: str, amount: int, currency: str, now: datetime) -> tuple[str, str, bool]:
+    try:
+        c = read_funding_account(provider, account_id)
+    except (OSError, ValueError) as exc:
+        raise FundingRequestBlocked("Возможности кабинета сейчас не подтверждены.") from exc
+    if (getattr(c, "provider", None) != provider or getattr(c, "account_id", None) != account_id
+            or getattr(c, "account_identity_verified", None) is not True or getattr(c, "verified", None) is not True
+            or not _utc(getattr(c, "verified_at", None)) or not now - _MAX_CONFIRMATION_AGE <= c.verified_at <= now
+            or not isinstance(c.supported_currencies, tuple) or currency not in c.supported_currencies
+            or any(not isinstance(item, str) or not _CURRENCY.fullmatch(item) for item in c.supported_currencies)
+            or type(c.minimum_amount_minor) is not int or type(c.maximum_amount_minor) is not int
+            or not 0 < c.minimum_amount_minor <= amount <= c.maximum_amount_minor < 2**63):
+        raise FundingRequestBlocked("Сумма, валюта или возможности этого кабинета не подтверждены.")
+    url = _manual_url(provider, c.manual_provider_url)
+    # Digest semantic facts, not the freshness timestamp (which is rechecked).
+    transactions = c.transactions_read_supported is True
+    payload = (provider, account_id, sorted(c.supported_currencies), c.minimum_amount_minor,
+               c.maximum_amount_minor, url, transactions)
+    return _digest(json.dumps(payload, ensure_ascii=True, separators=(",", ":"))), url, transactions
+
+
+def _lock(conn: Any, now: datetime) -> None:
+    # Same engine-state transactional lock pattern as the existing Growth
+    # budget owner, but an independent request namespace; no budget mutation.
+    conn.execute("INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 ("growth_funding_request_lock_v1", "locked", int(now.timestamp())))
+
+
+def _snapshot(conn: Any, request_id: str, actor_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM growth_funding_requests WHERE request_id=? AND requested_by=?",
+                       (request_id, actor_id)).fetchone()
+    if row is None:
+        raise FundingRequestBlocked("Запрос пополнения не найден.")
+    return dict(row)
+
+
+def _public(row: dict[str, Any], *, token: str | None = None, fresh_handoff: bool = False) -> dict[str, Any]:
+    # Only the confirmed handoff reveals the official URL. No credentials,
+    # bearer tokens, raw external transaction identifiers or confirmation hash.
+    out = {k: row[k] for k in ("request_id", "provider", "amount_minor", "currency", "requested_by",
+                               "created_at", "expires_at", "confirmation_expires_at", "status", "version", "confirmed_at", "credited_at")}
+    out["account_id"] = row["advertising_account_id"]
+    out["manual_provider_url"] = row["manual_provider_url"] if fresh_handoff and row["status"] in {
+        "manual_provider_payment_required", "awaiting_payment"} else None
+    if token is not None:
+        out["confirmation_token"] = token
+    return out
+
+
+def _history(conn: Any, row: dict[str, Any], now: datetime, reason: str) -> None:
+    conn.execute("INSERT INTO growth_funding_request_history(request_id,version,status,actor_id,observed_at,reason) "
+                 "VALUES(?,?,?,?,?,?)", (row["request_id"], row["version"], row["status"],
+                                         row["requested_by"], now.isoformat(), reason))
+
+
+def _transition(conn: Any, row: dict[str, Any], status: str, now: datetime, reason: str, *,
+                token_digest: str | None = None, url: str | None = None,
+                evidence: FundingProviderEvidence | None = None) -> dict[str, Any]:
+    confirmed = row["confirmed_at"] or (now.isoformat() if status == "manual_provider_payment_required" else None)
+    if conn.execute("""UPDATE growth_funding_requests SET status=?,confirmation_digest=?,confirmation_expires_at=?,manual_provider_url=?,
+            confirmed_at=?,version=version+1,external_transaction_digest=?,evidence_digest=?,credited_at=?
+            WHERE request_id=? AND requested_by=? AND version=?""",
+        (status, token_digest, (now + _MAX_CONFIRMATION_AGE).isoformat() if token_digest else None, url, confirmed, _digest(evidence.transaction_id) if evidence else None,
+         evidence.evidence_digest if evidence else None, evidence.credited_at.isoformat() if evidence else None,
+         row["request_id"], row["requested_by"], row["version"])).rowcount != 1:
+        raise FundingRequestBlocked("Запрос изменился; обновите сведения.")
+    result = _snapshot(conn, row["request_id"], row["requested_by"])
+    _history(conn, result, now, reason)
+    return result
+
+
+def _expiry(conn: Any, row: dict[str, Any], now: datetime) -> dict[str, Any]:
+    if row["status"] in {"created", "validated"} and row["confirmation_expires_at"] is not None:
+        if datetime.fromisoformat(row["confirmation_expires_at"]) <= now:
+            return _transition(conn, row, "expired", now, "confirmation_expired")
+    if datetime.fromisoformat(row["expires_at"]) > now:
+        return row
+    if row["status"] in {"created", "validated"}:
+        return _transition(conn, row, "expired", now, "confirmation_expired")
+    if row["status"] in _UNRESOLVED - {"reconciliation_required"}:
+        return _transition(conn, row, "reconciliation_required", now, "handoff_expired_payment_unknown")
+    return row
+
+
+def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, amount_minor: int,
+                            currency: str, idempotency_key: str) -> dict[str, Any]:
+    _actor(actor_id)
+    if (not isinstance(provider, str) or provider not in _PROVIDERS or not isinstance(account_id, str) or not _ID.fullmatch(account_id)
+            or type(amount_minor) is not int or not 0 < amount_minor < 2**63
+            or not isinstance(currency, str) or not _CURRENCY.fullmatch(currency)
+            or not isinstance(idempotency_key, str) or not _ID.fullmatch(idempotency_key)):
+        raise FundingRequestBlocked("Некорректный запрос пополнения.")
+    now = _now()
+    capability, _, _ = _capability(provider, account_id, amount_minor, currency, now)
+    _actor(actor_id)
+    token = secrets.token_urlsafe(32)
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        existing = conn.execute("SELECT * FROM growth_funding_requests WHERE requested_by=? AND idempotency_key=?",
+                                (actor_id, idempotency_key)).fetchone()
+        if existing is not None:
+            row = _expiry(conn, dict(existing), now)
+            if (row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"]) != (
+                    provider, account_id, amount_minor, currency):
+                raise FundingRequestBlocked("Ключ уже привязан к другому запросу.")
+            if row["status"] != "validated":
+                return _public(row)
+            if row["capability_digest"] != capability:
+                raise FundingRequestBlocked("Возможности кабинета изменились; отмените старый запрос.")
+            # Recover a lost preview after restart; rotates only the unconsumed
+            # confirmation and never creates another request.
+            return _public(_transition(conn, row, "validated", now, "confirmation_rotated",
+                                       token_digest=_digest(token)), token=token)
+        active = conn.execute("""SELECT * FROM growth_funding_requests WHERE provider=? AND advertising_account_id=?
+            AND status NOT IN ('expired','cancelled','failed','credited') ORDER BY created_at""",
+                              (provider, account_id)).fetchall()
+        for prior in active:
+            row = _expiry(conn, dict(prior), now)
+            if row["status"] not in {"expired", "cancelled", "failed", "credited"}:
+                raise FundingRequestBlocked("Есть незавершённый запрос этого кабинета. Сначала сверка.")
+        request_id = str(uuid4())
+        conn.execute("""INSERT INTO growth_funding_requests(request_id,provider,advertising_account_id,amount_minor,currency,
+            requested_by,idempotency_key,created_at,expires_at,status,capability_digest,confirmation_digest,confirmation_expires_at,version)
+            VALUES(?,?,?,?,?,?,?,?,?,'validated',?,?,?,1)""",
+            (request_id, provider, account_id, amount_minor, currency, actor_id, idempotency_key,
+             now.isoformat(), (now + _MAX_REQUEST_AGE).isoformat(), capability, _digest(token), (now + _MAX_CONFIRMATION_AGE).isoformat()))
+        result = _snapshot(conn, request_id, actor_id)
+        _history(conn, result, now, "validated_local_only")
+        return _public(result, token=token)
+
+
+def confirm_funding_request(*, actor_id: int, request_id: str, confirmation_token: str) -> dict[str, Any]:
+    _actor(actor_id)
+    now = _now()
+    if not isinstance(confirmation_token, str) or len(confirmation_token) > 128:
+        raise FundingRequestBlocked("Некорректное подтверждение.")
+    # Provider capability read happens before transaction/lock; verify exact
+    # immutable request again under lock. No provider mutation here.
+    with db() as conn:
+        prior = _snapshot(conn, request_id, actor_id)
+    capability, url, _ = _capability(prior["provider"], prior["advertising_account_id"], prior["amount_minor"], prior["currency"], now)
+    _actor(actor_id)
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row["status"] != "validated":
+            return _public(row, fresh_handoff=(row["capability_digest"] == capability))
+        if (row["capability_digest"] != capability or not secrets.compare_digest(
+                row["confirmation_digest"] or "", _digest(confirmation_token))):
+            raise FundingRequestBlocked("Подтверждение устарело или не соответствует запросу.")
+        return _public(_transition(conn, row, "manual_provider_payment_required", now,
+                                   "official_cabinet_handoff_confirmed", url=url), fresh_handoff=True)
+
+
+def read_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
+    _actor(actor_id)
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+    if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
+        try:
+            capability, _, _ = _capability(row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"], now)
+            _actor(actor_id)
+            return _public(row, fresh_handoff=(capability == row["capability_digest"]))
+        except FundingRequestBlocked:
+            pass
+    return _public(row)
+
+
+def list_funding_requests(*, actor_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    _actor(actor_id)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise FundingRequestBlocked("Некорректный размер истории.")
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        rows = conn.execute("SELECT * FROM growth_funding_requests WHERE requested_by=? "
+                            "ORDER BY created_at DESC,request_id DESC LIMIT ?", (actor_id, limit)).fetchall()
+        return [_public(_expiry(conn, dict(row), now)) for row in rows]
+
+
+def read_funding_request_history(*, actor_id: int, request_id: str) -> list[dict[str, Any]]:
+    _actor(actor_id)
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        rows = conn.execute("SELECT version,status,observed_at,reason FROM growth_funding_request_history "
+                            "WHERE request_id=? AND actor_id=? ORDER BY version DESC LIMIT 100",
+                            (request_id, actor_id)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def cancel_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
+    _actor(actor_id)
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row["status"] not in {"created", "validated", "cancelled", "expired"}:
+            raise FundingRequestBlocked("После перехода в кабинет нужна сверка, не отмена платежа.")
+        if row["status"] in {"created", "validated"}:
+            row = _transition(conn, row, "cancelled", now, "local_request_cancelled")
+        return _public(row)
+
+
+def mark_funding_verification_pending(*, actor_id: int, request_id: str) -> dict[str, Any]:
+    _actor(actor_id)
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
+            row = _transition(conn, row, "verification_pending", now, "verification_requested_not_payment_proof")
+        elif row["status"] not in {"verification_pending", "reconciliation_required", "credited"}:
+            raise FundingRequestBlocked("Запрос ещё не допускает сверку.")
+        return _public(row)
+
+
+def read_provider_funding_evidence(request: dict[str, Any]) -> FundingProviderEvidence | None:
+    # No verified provider transaction/invoice correlation contract for current
+    # cabinets. Never interpret a balance difference or redirect as evidence.
+    return None
+
+
+def _exact_evidence(e: Any, row: dict[str, Any], now: datetime) -> bool:
+    return (isinstance(e, FundingProviderEvidence) and e.provider == row["provider"] and e.account_id == row["advertising_account_id"]
+            and e.request_id == row["request_id"] and type(e.amount_minor) is int and e.amount_minor == row["amount_minor"]
+            and e.currency == row["currency"] and e.status == "credited" and isinstance(e.transaction_id, str)
+            and bool(_ID.fullmatch(e.transaction_id)) and isinstance(e.evidence_digest, str) and bool(_HEX.fullmatch(e.evidence_digest))
+            and _utc(e.credited_at) and _utc(e.observed_at) and isinstance(row["confirmed_at"], str)
+            and datetime.fromisoformat(row["confirmed_at"]) <= e.credited_at <= e.observed_at <= now
+            and e.observed_at >= now - _MAX_CONFIRMATION_AGE)
+
+
+def verify_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
+    _actor(actor_id)
+    pending = mark_funding_verification_pending(actor_id=actor_id, request_id=request_id)
+    if pending["status"] == "credited":
+        return pending
+    now = _now()
+    evidence = None
+    try:
+        _, _, supports_transactions = _capability(pending["provider"], pending["account_id"],
+                                                  pending["amount_minor"], pending["currency"], now)
+        if supports_transactions:
+            evidence = read_provider_funding_evidence(pending)
+    except (FundingRequestBlocked, OSError, ValueError):
+        pass
+    # Only readback is permitted after ambiguity; never re-create an invoice,
+    # charge, change budget, or retry a provider write.
+    _actor(actor_id)
+    checked = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, checked)
+        row = _snapshot(conn, request_id, actor_id)
+        if row["status"] == "credited":
+            return _public(row)
+        if row["status"] not in {"verification_pending", "reconciliation_required"}:
+            raise FundingRequestBlocked("Запрос изменился.")
+        if _exact_evidence(evidence, row, checked):
+            assert isinstance(evidence, FundingProviderEvidence)
+            duplicate = conn.execute("SELECT request_id FROM growth_funding_requests WHERE provider=? AND advertising_account_id=? "
+                                     "AND external_transaction_digest=?", (row["provider"], row["advertising_account_id"],
+                                                                         _digest(evidence.transaction_id))).fetchone()
+            if duplicate is None:
+                return _public(_transition(conn, row, "credited", checked, "exact_provider_transaction_verified",
+                                           evidence=evidence))
+        if row["status"] == "reconciliation_required":
+            return _public(row)
+        return _public(_transition(conn, row, "reconciliation_required", checked, "exact_provider_proof_unavailable"))

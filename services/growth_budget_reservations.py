@@ -62,11 +62,36 @@ class GrowthBudgetPolicy:
     automatic_budget_increase: bool
     emergency_stop: bool
     version: int
+    daily_limit_minor: int | None = None
 
 
 def week_start(now: datetime) -> str:
     local = now.astimezone(ZoneInfo("Europe/Moscow")).date()
     return (local - timedelta(days=local.weekday())).isoformat()
+
+
+def _limits(conn: Any) -> dict[str, int]:
+    if not table_exists(conn, "growth_budget_limits"):
+        if global_budget_required():
+            raise BudgetAdmissionBlocked("Не применена миграция раздельных лимитов.")
+        return {}
+    rows = conn.execute("SELECT selector,limit_minor FROM growth_budget_limits").fetchall()
+    if any(not valid_limit_selector(row["selector"]) or type(row["limit_minor"]) is not int
+           or not 0 < row["limit_minor"] <= 10**12 for row in rows):
+        raise BudgetAdmissionBlocked("Не подтверждена конфигурация раздельных лимитов.")
+    return {str(row["selector"]): int(row["limit_minor"]) for row in rows}
+
+
+def valid_limit_selector(selector: Any) -> bool:
+    return type(selector) is str and (selector in {"day", "month", "generation"}
+        or re.fullmatch(r"provider:(yandex_direct|vk_ads|telegram_ads)", selector) is not None
+        or re.fullmatch(r"campaign:yandex_direct:[a-f0-9]{64}:[1-9][0-9]{0,17}", selector) is not None
+        or re.fullmatch(r"product:[a-z0-9][a-z0-9_-]{0,47}", selector) is not None)
+
+
+def _merged_monthly(original: int | None, additional: int | None) -> int | None:
+    values = [value for value in (original, additional) if value is not None]
+    return min(values) if values else None
 
 
 def _policy_in_conn(conn: Any) -> GrowthBudgetPolicy:
@@ -75,9 +100,10 @@ def _policy_in_conn(conn: Any) -> GrowthBudgetPolicy:
     row = conn.execute("SELECT * FROM growth_budget_policy WHERE id=1").fetchone()
     if row is None:
         raise BudgetAdmissionBlocked("Недельный лимит не настроен.")
-    return GrowthBudgetPolicy(int(row['weekly_limit_minor']), row['monthly_limit_minor'], str(row['currency']),
+    limits = _limits(conn)
+    return GrowthBudgetPolicy(int(row['weekly_limit_minor']), _merged_monthly(row['monthly_limit_minor'], limits.get('month')), str(row['currency']),
                               str(row['timezone']), bool(row['automatic_reallocation']), bool(row['automatic_budget_increase']),
-                              bool(row['emergency_stop']), int(row['version']))
+                              bool(row['emergency_stop']), int(row['version']), limits.get('day'))
 
 
 def current_budget_policy(*, connection_factory: Any = None) -> GrowthBudgetPolicy:
@@ -96,12 +122,20 @@ def assert_current_policy(version: int, *, connection_factory: Any = None) -> No
 
 def record_weekly_observation(*, account: str, observed_at: datetime, confirmed_expenses_minor: int,
                               active_commitments_minor: int, digest: str, proposed_commitments_minor: int | None = None,
+                              campaign_exposures_minor: dict[int, int] | None = None,
                               connection_factory: Any = None) -> None:
     if (observed_at.tzinfo is None or observed_at.utcoffset() != timedelta(0)
             or not _HEX64.fullmatch(digest) or not account or
             any(type(n) is not int or not 0 <= n < 2**63 for n in (confirmed_expenses_minor, active_commitments_minor))
             or (proposed_commitments_minor is not None and (type(proposed_commitments_minor) is not int or not 0 <= proposed_commitments_minor < 2**63))):
         raise BudgetAdmissionBlocked("Недельное наблюдение не подтверждено.")
+    if campaign_exposures_minor is not None and (
+            type(campaign_exposures_minor) is not dict
+            or any(type(cid) is not int or cid <= 0 or type(value) is not int or not 0 <= value < 2**63
+                   for cid, value in campaign_exposures_minor.items())
+            or proposed_commitments_minor is None
+            or sum(campaign_exposures_minor.values()) != confirmed_expenses_minor + proposed_commitments_minor):
+        raise BudgetAdmissionBlocked("Не подтверждена разбивка резерва кампаний.")
     with (connection_factory or db)() as conn, tx(conn):
         _lock(conn, observed_at)
         _policy_in_conn(conn)
@@ -116,6 +150,13 @@ def record_weekly_observation(*, account: str, observed_at: datetime, confirmed_
             confirmed_expenses_minor=excluded.confirmed_expenses_minor,active_commitments_minor=excluded.active_commitments_minor,
             evidence_digest=excluded.evidence_digest,proposed_commitments_minor=excluded.proposed_commitments_minor""", (identity, observed_at.isoformat(), week_start(observed_at),
             confirmed_expenses_minor, active_commitments_minor, digest, proposed_commitments_minor))
+        if table_exists(conn, "growth_budget_scope_observation"):
+            conn.execute("DELETE FROM growth_budget_scope_observation WHERE id=1")
+            if campaign_exposures_minor is not None:
+                conn.execute("INSERT INTO growth_budget_scope_observation VALUES(1,?,?,?,?)",
+                             (identity, observed_at.isoformat(), digest,
+                              json.dumps(campaign_exposures_minor, sort_keys=True, separators=(",", ":"))))
+
 
 
 def change_budget_policy(*, expected_version: int, actor_id: int, weekly_limit_minor: int | None = None,
@@ -145,6 +186,45 @@ def change_budget_policy(*, expected_version: int, actor_id: int, weekly_limit_m
             raise BudgetAdmissionBlocked("Недельный лимит уже изменился.")
         conn.execute("INSERT INTO growth_budget_change_history VALUES(?,?,?,?,?)",
                      (version, weekly, int(stopped), actor_id, now.isoformat()))
+    return read_budget_admin_snapshot()
+
+
+def change_budget_limit(*, expected_version: int, actor_id: int, selector: str,
+                        limit_minor: int | None) -> dict[str, Any]:
+    """Set or explicitly remove a narrowing local limit; never authorizes spend."""
+    if (type(expected_version) is not int or expected_version <= 0 or type(actor_id) is not int or actor_id <= 0
+            or not valid_limit_selector(selector)
+            or (limit_minor is not None and (type(limit_minor) is not int or not 0 < limit_minor <= 10**12))):
+        raise BudgetAdmissionBlocked("Некорректный раздельный бюджет.")
+    from services.admin import is_platform_admin
+    from services.growth_apply_gateway import require_campaign_operator
+
+    if not is_platform_admin(actor_id):
+        raise PermissionError("Нет права изменять раздельный рекламный бюджет.")
+    require_campaign_operator(actor_id, "budget_change")
+    now = datetime.now(timezone.utc)
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        policy = _policy_in_conn(conn)
+        if policy.version != expected_version or not table_exists(conn, "growth_budget_limits"):
+            raise BudgetAdmissionBlocked("Политика изменилась или миграция недоступна.")
+        previous = _limits(conn).get(selector)
+        if previous == limit_minor:
+            raise BudgetAdmissionBlocked("Лимит уже в запрошенном состоянии.")
+        version = policy.version + 1
+        if conn.execute("UPDATE growth_budget_policy SET version=? WHERE id=1 AND version=?",
+                        (version, expected_version)).rowcount != 1:
+            raise BudgetAdmissionBlocked("Политика изменилась.")
+        if limit_minor is None:
+            conn.execute("DELETE FROM growth_budget_limits WHERE selector=?", (selector,))
+        else:
+            conn.execute("""INSERT INTO growth_budget_limits VALUES(?,?,?)
+                ON CONFLICT(selector) DO UPDATE SET limit_minor=excluded.limit_minor,changed_version=excluded.changed_version""",
+                (selector, limit_minor, version))
+        conn.execute("INSERT INTO growth_budget_limits_history VALUES(?,?,?,?)",
+                     (version, selector, previous, limit_minor))
+        conn.execute("INSERT INTO growth_budget_change_history VALUES(?,?,?,?,?)",
+                     (version, policy.weekly_limit_minor, int(policy.emergency_stop), actor_id, now.isoformat()))
     return read_budget_admin_snapshot()
 
 
@@ -247,6 +327,40 @@ def _lock(conn: Any, now: datetime) -> None:
     )
 
 
+def _enforce_local_limits(conn: Any, envelope: SpendEnvelope, policy: GrowthBudgetPolicy) -> None:
+    limits = _limits(conn)
+    if policy.daily_limit_minor is not None and (envelope.day_required_minor is None
+            or envelope.day_required_minor > policy.daily_limit_minor):
+        raise BudgetAdmissionBlocked("Дневной локальный лимит исчерпан.")
+    provider_cap = limits.get("provider:" + envelope.provider)
+    if provider_cap is not None and (envelope.week_required_minor is None
+            or envelope.week_required_minor > provider_cap):
+        raise BudgetAdmissionBlocked("Недельный лимит рекламной площадки исчерпан.")
+    if any(key.startswith("product:") for key in limits):
+        raise BudgetAdmissionBlocked("Есть лимит продукта без подтверждённой привязки кампаний. Требуется сверка.")
+    campaign_limits = {key: value for key, value in limits.items() if key.startswith("campaign:")}
+    if not campaign_limits:
+        return
+    row = conn.execute("SELECT * FROM growth_budget_scope_observation WHERE id=1").fetchone()
+    if (row is None or row["account_digest"] != envelope.account_digest
+            or row["observed_at"] != envelope.observed_at.isoformat()
+            or row["evidence_digest"] != envelope.week_evidence_digest):
+        raise BudgetAdmissionBlocked("Не подтверждён резерв отдельных кампаний.")
+    try:
+        scopes = json.loads(row["campaign_exposures_json"])
+        if (type(scopes) is not dict or any(type(value) is not int or value < 0 for value in scopes.values())
+                or sum(scopes.values()) != envelope.week_required_minor):
+            raise ValueError("invalid scope exposure")
+    except (ValueError, TypeError):
+        raise BudgetAdmissionBlocked("Не подтверждён резерв отдельных кампаний.") from None
+    for selector, cap in campaign_limits.items():
+        _, provider, account, campaign = selector.split(":")
+        if provider != envelope.provider or account != envelope.account_digest or campaign not in scopes:
+            raise BudgetAdmissionBlocked("Настроенная кампания отсутствует в полной сверке.")
+        if scopes[campaign] > cap:
+            raise BudgetAdmissionBlocked("Недельный лимит отдельной кампании исчерпан.")
+
+
 def reserve_execution(*, request_id: int, target_key: str, envelope: SpendEnvelope, now: datetime,
                       connection_factory: Any = None) -> None:
     """Reserve one admitted total exposure; caller must own the live claim.
@@ -267,6 +381,7 @@ def reserve_execution(*, request_id: int, target_key: str, envelope: SpendEnvelo
             week_values = (envelope.week_spent_minor, envelope.week_commitments_minor, envelope.week_required_minor)
             if (policy.version != envelope.policy_version or policy.emergency_stop
                     or envelope.week_start != week_start(now) or any(type(n) is not int or not 0 <= n < 2**63 for n in week_values)
+                    or envelope.week_spent_minor is None or envelope.week_commitments_minor is None or envelope.week_required_minor is None
                     or envelope.week_required_minor != envelope.week_spent_minor + envelope.week_commitments_minor
                     or envelope.week_required_minor > policy.weekly_limit_minor
                     or (policy.monthly_limit_minor is not None and envelope.month_required_minor > policy.monthly_limit_minor)):
@@ -279,6 +394,7 @@ def reserve_execution(*, request_id: int, target_key: str, envelope: SpendEnvelo
                     or observation['proposed_commitments_minor'] != envelope.week_commitments_minor
                     or observation['evidence_digest'] != envelope.week_evidence_digest):
                 raise BudgetAdmissionBlocked("Не подтверждено текущее недельное наблюдение.")
+            _enforce_local_limits(conn, envelope, policy)
         elif global_budget_required():
             raise BudgetAdmissionBlocked("Нет проверенного недельного резерва.")
         owner = conn.execute(
@@ -394,12 +510,17 @@ def read_budget_admin_snapshot() -> dict[str, Any]:
     result = budget_snapshot()
     result.update(policy=None, confirmed_expenses_minor=None, active_commitments_minor=None,
                   pending_reservations_minor=None, available_minor=None, needs_reduction=None, history=[],
-                  observation_at=None, week_start=None)
+                  observation_at=None, week_start=None, local_limits={}, local_limits_history=[])
     now = datetime.now(timezone.utc)
     try:
         with db() as conn:
             policy = _policy_in_conn(conn)
             result['policy'] = asdict(policy)
+            result["local_limits"] = _limits(conn)
+            if table_exists(conn, "growth_budget_limits_history"):
+                result["local_limits_history"] = [dict(r) for r in conn.execute(
+                    "SELECT * FROM growth_budget_limits_history ORDER BY version DESC LIMIT 50").fetchall()]
+
             result['history'] = [dict(r) for r in conn.execute("SELECT * FROM growth_budget_change_history ORDER BY version DESC LIMIT 50").fetchall()]
             row = conn.execute("SELECT * FROM growth_budget_weekly_observation WHERE id=1").fetchone()
             latest = conn.execute("SELECT MAX(b.reserved_at) FROM growth_budget_reservations b JOIN growth_apply_executions e ON b.request_id=e.request_id WHERE e.status IN ('verified','unknown')").fetchone()
@@ -422,6 +543,7 @@ def read_budget_admin_snapshot() -> dict[str, Any]:
                 # Last read is not proof of present external state. An unresolved
                 # operation or other configured provider makes availability unknown.
                 if (not unresolved and not result['unverified_provider_sources'] and not policy.emergency_stop
+                        and not any(key != 'generation' for key in result['local_limits'])
                         and (not latest[0] or str(latest[0]) < str(row['observed_at']))
                         and timedelta(0) <= now - datetime.fromisoformat(row['observed_at']) <= timedelta(seconds=120)):
                     result['available_minor'] = max(0, policy.weekly_limit_minor - exposure)

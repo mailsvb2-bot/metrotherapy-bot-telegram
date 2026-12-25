@@ -56,7 +56,12 @@ def _staff_actor(platform: str, external: str) -> int | None:
 def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
-    if not (text == "/adbudget" or text.startswith("/adbudget ")):
+    budget_command = text == "/adbudget" or text.startswith("/adbudget ")
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id
+
+    funding_intent = is_intent_command(text)
+    shared_command = text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adconnect", "/adconnect direct", "/adconnect metrika"} or funding_intent
+    if not (budget_command or shared_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
     if external is None:
@@ -64,6 +69,26 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     actor = _staff_actor(platform, external)
     if actor is None:
         return None
+    if funding_intent:
+        result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
+        return actor, [MessengerReply(text=result)]
+    if shared_command:
+        from services.growth_funding_requests import FundingRequestBlocked
+        from services.admin_growth_funding_ui import read_funding_view, format_funding_view
+        from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
+        try:
+            if text.startswith("/adfunding"):
+                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast")))
+            else:
+                probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
+                         "/adconnect metrika": "yandex_metrika"}[text]
+                result = format_provider_readiness(build_provider_readiness_snapshot(actor, probe))
+                result += "\n\n/adconnect direct · /adconnect metrika · /adfunding"
+        except PermissionError:
+            result = "Нет права на это действие."
+        except (FundingRequestBlocked, ValueError, OSError):
+            result = "Данные недоступны, никаких изменений."
+        return actor, [MessengerReply(text=result)]
     args = text.split(maxsplit=2)
     op = args[1] if len(args) > 1 else "menu"
     value = args[2] if len(args) > 2 else ""
@@ -71,7 +96,11 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if op in {"menu", "expenses", "allocations", "history"} and not value:
             result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
             result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
-                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock")
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+        elif op == "cap" and value:
+            selector, amount = budget.parse_limit(value)
+            preview, token = budget.make_preview(actor, platform, action="cap", amount=amount, selector=selector)
+            result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
         elif op in {"set", "stop", "unblock", "pauseall"}:
             if (op == "set") != bool(value):
                 raise budget.BudgetAdminError("Команда: /adbudget set 5000,50")

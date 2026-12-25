@@ -71,6 +71,7 @@ def test_provider(monkeypatch, tmp_path, verified_ad_policy):
         "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
         "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
         "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+        "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api",
         "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
         "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000",
         "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
@@ -4829,11 +4830,13 @@ def test_budget_accepted_but_malformed_readback_retains_money_reserve(test_provi
 def test_dynamic_weekly_budget_applies_before_direct_write(test_provider, monkeypatch):
     from services import growth_budget_reservations as budget
     from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
 
     state, calls = test_provider
     state['State'] = 'SUSPENDED'
     with gateway.db() as conn:
         migrate_weekly(conn)
+        migrate_limits(conn)
     monkeypatch.setattr(budget, 'db', gateway.db)
     monkeypatch.delenv('GROWTH_MONTHLY_BUDGET_MINOR', raising=False)
     monkeypatch.delenv('GROWTH_DAILY_BUDGET_MINOR', raising=False)
@@ -4889,8 +4892,10 @@ def test_emergency_pause_plan_creates_actual_guarded_request_without_provider_wr
     campaign, calls = test_provider
     campaign["Name"] = "Разрешённая кампания"
     from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
     with gateway.db() as conn:
         migrate_weekly(conn)
+        migrate_limits(conn)
     monkeypatch.setattr(owner, "db", gateway.db)
     monkeypatch.setattr(settings, "BOT_TOKEN", "synthetic-budget-pause-confirmation")
     # The fixture makes 3 the platform superadmin, 2 the independent reviewer.
@@ -4906,3 +4911,35 @@ def test_emergency_pause_plan_creates_actual_guarded_request_without_provider_wr
     assert budget.confirm(3, "telegram", token) == result
     assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
     assert "suspend" not in calls
+
+
+@pytest.mark.parametrize("kind", ["day","provider","campaign","product"])
+def test_scoped_budget_owner_prevents_real_gateway_provider_write(test_provider, monkeypatch, kind):
+    from services import growth_budget_reservations as budget
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+
+    state, calls = test_provider
+    state["State"]="SUSPENDED"
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+        migrate_limits(conn)
+    monkeypatch.setattr(budget,"db",gateway.db)
+    monkeypatch.delenv("GROWTH_MONTHLY_BUDGET_MINOR", raising=False)
+    monkeypatch.delenv("GROWTH_DAILY_BUDGET_MINOR", raising=False)
+    monkeypatch.delenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", raising=False)
+    account=direct.YandexCampaigns.from_env().account
+    key={"day":"day","provider":"provider:yandex_direct",
+         "campaign":"campaign:yandex_direct:"+budget.account_digest(account)+":765",
+         "product":"product:audio"}[kind]
+    row=_approve(gateway.create_campaign_change(action="budget_change",campaign_id=765,actor=1,
+                                                previous_weekly_minor=50000,weekly_budget_minor=60000))
+    budget.change_budget_limit(expected_version=1,actor_id=3,selector=key,limit_minor=73199)
+    assert gateway.execute_campaign_change(request_id=row["id"],actor=1)["status"]=="blocked"
+    assert "update" not in calls
+    budget.change_budget_limit(expected_version=2,actor_id=3,selector=key,limit_minor=None if kind=="product" else 73200)
+    row=_approve(gateway.create_campaign_change(action="budget_change",campaign_id=765,actor=1,
+                                                previous_weekly_minor=50000,weekly_budget_minor=60000))
+    assert gateway.execute_campaign_change(request_id=row["id"],actor=1)["status"]=="verified"
+    assert calls.count("update")==1
+    assert budget.current_budget_policy().weekly_limit_minor==500000
