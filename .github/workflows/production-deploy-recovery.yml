@@ -23,9 +23,18 @@ permissions:
 
 jobs:
   unblock-audit-queue:
-    # Queue maintenance grants no release proof. Only never-started, same-tree
-    # audit runs ahead of the current material push may be cancelled.
-    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_run'
+    # Queue maintenance grants no release proof. Only exact never-started
+    # obsolete runs ahead of the current material push may be cancelled.
+    # Trusted software completions retry maintenance if the initial push raced
+    # creation of the candidate's live workflow records.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.conclusion == 'success' &&
+         contains(fromJSON('["CI","Pre-deploy Release Gate","Critical Static Surface","User Scenario Matrix"]'), github.event.workflow_run.name)))
     runs-on: [self-hosted, Linux, X64, metrotherapy-ci]
     timeout-minutes: 5
     permissions:
@@ -42,7 +51,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Release only obsolete audit queue leases
+      - name: Release only obsolete never-started queue leases
         env:
           MAIN_TIP: ${{ github.sha }}
           METRO_GITHUB_QUEUE_TOKEN: ${{ github.token }}

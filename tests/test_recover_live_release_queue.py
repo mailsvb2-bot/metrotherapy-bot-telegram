@@ -53,7 +53,7 @@ class LiveQueueRecoveryTest(unittest.TestCase):
 
     def make_run(self, run_id, sha, status, event='push'):
         return dict(id=run_id, head_sha=sha, status=status, event=event, head_branch='main',
-                    path='.github/workflows/'+self.workflow, head_repository={'full_name': gate.REPO})
+                    path='.github/workflows/'+self.workflow, head_repository={'full_name': gate.REPO}, run_attempt=1)
 
     def job(self, run_id, sha, runner=0, steps=None):
         return dict(run_id=run_id, head_sha=sha, status='queued', conclusion=None, runner_id=runner,
@@ -83,13 +83,13 @@ class LiveQueueRecoveryTest(unittest.TestCase):
             return copy.deepcopy(self.runs[int(route.split('/')[-1])])
         raise AssertionError(path)
 
-    def test_only_old_never_started_audit_jobs_are_cancelled(self):
+    def test_only_old_never_started_audit_and_material_jobs_are_cancelled(self):
         self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),
-                         [(self.workflow,10),(self.workflow,11)])
-        self.assertEqual(self.cancelled,[10,11])
+                         [(self.workflow,10),(self.workflow,11),(self.workflow,13),(self.workflow,14)])
+        self.assertEqual(self.cancelled,[10,11,13,14])
 
     def test_dry_run_never_cancels(self):
-        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch), [(self.workflow,10),(self.workflow,11)])
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch), [(self.workflow,10),(self.workflow,11),(self.workflow,13),(self.workflow,14)])
         self.assertEqual(self.cancelled,[])
 
     def test_no_current_material_push_means_no_queue_access(self):
@@ -99,7 +99,7 @@ class LiveQueueRecoveryTest(unittest.TestCase):
 
     def test_never_cancels_a_runner_assigned_after_initial_read(self):
         self.assigned_on_recheck=True
-        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),[(self.workflow,11)])
+        self.assertEqual(queue.recover(self.tip,self.root,fetch=self.fetch,cancel=self.cancelled.append),[(self.workflow,11),(self.workflow,13),(self.workflow,14)])
 
     def test_fail_closed_if_main_advanced_or_group_incomplete(self):
         self.main_ref='0'*40
@@ -128,12 +128,36 @@ class LiveQueueRecoveryTest(unittest.TestCase):
     def test_fork_and_wrong_workflow_cannot_be_cancelled(self):
         self.runs[10]["head_repository"]["full_name"] = "fork/metrotherapy"
         self.runs[11]["path"] = ".github/workflows/CI.yml"
-        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [])
+        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [(self.workflow,13),(self.workflow,14)])
 
     def test_keeps_a_newer_material_even_if_same_tree_audit_subject(self):
         self.runs[10]["head_sha"] = self.tip
         self.jobs[10] = [self.job(10, self.tip)]
-        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [(self.workflow, 11)])
+        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append), [(self.workflow, 11), (self.workflow, 13), (self.workflow, 14)])
+
+    def test_exact_old_material_job_waiting_without_runner_is_released(self):
+        self.runs[13]["status"] = "queued"
+        self.jobs[13] = [self.job(13, self.material_old)]
+        reports = []
+        selected = queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append, report=reports.append)
+        self.assertIn((self.workflow, 13), selected)
+        self.assertIn(13, self.cancelled)
+        self.assertTrue(any("run_id=13 classification=superseded_material" in line for line in reports))
+        self.assertTrue(any("run_id=12 classification=protected" in line for line in reports))
+
+    def test_material_rerun_or_assigned_runner_is_protected(self):
+        self.runs[13]["run_attempt"] = 2
+        self.runs[14]["status"] = "queued"
+        self.jobs[14] = [self.job(14, self.false_audit, runner=42)]
+        selected = queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append)
+        self.assertEqual(selected, [(self.workflow, 10), (self.workflow, 11)])
+
+    def test_material_manual_dispatch_or_completed_step_is_protected(self):
+        self.runs[13]["event"] = "workflow_dispatch"
+        self.runs[14]["status"] = "queued"
+        self.jobs[14] = [self.job(14, self.false_audit, steps=[{"name": "Checkout"}])]
+        self.assertEqual(queue.recover(self.tip, self.root, fetch=self.fetch, cancel=self.cancelled.append),
+                         [(self.workflow, 10), (self.workflow, 11)])
 
     def test_gate_workflow_keeps_exact_release_proof(self):
         workflow = (Path(__file__).resolve().parents[1]/'.github/workflows/production-deploy-recovery.yml').read_text()
