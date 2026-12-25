@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import secrets
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -36,6 +37,7 @@ class DirectBalanceObservation:
     amount_minor: int
     currency: str
     observed_at: datetime
+    credential_digest: str = field(repr=False)
 
 
 def _now() -> datetime:
@@ -44,6 +46,12 @@ def _now() -> datetime:
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _credential_binding(adapter: YandexCampaigns) -> str:
+    # Domain-separated one-way binding; raw credentials never enter storage
+    # or the public view. A rotated capability requires a new observation.
+    return _digest("metrotherapy:direct-balance-credential:v1\0" + adapter.account + "\0" + adapter.token)
 
 
 def _owner(staff_id: int) -> None:
@@ -157,7 +165,7 @@ def _read_live4(adapter: YandexCampaigns, authorize: Callable[[], None]) -> Dire
         # transport exception text.
         raise CampaignUnconfirmed("Ответ о балансе Директа не подтверждён.") from None
     authorize()
-    return DirectBalanceObservation(_digest(adapter.account), account_id, minor, currency, _now())
+    return DirectBalanceObservation(_digest(adapter.account), account_id, minor, currency, _now(), _credential_binding(adapter))
 
 
 def _unknown(state: str) -> dict[str, Any]:
@@ -173,6 +181,12 @@ def _public(observed: Any, *, fresh: bool = False) -> dict[str, Any]:
             "financial_write_authorized": False, "credited_request_proven": False}
 
 
+def _observation_lock(conn: Any, observed_at: datetime) -> None:
+    conn.execute("""INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        ("growth_direct_balance_observation_lock_v1", "locked", int(observed_at.timestamp())))
+
+
 def _record(observation: DirectBalanceObservation, actor_id: int) -> dict[str, Any]:
     observed_at = observation.observed_at.isoformat()
     # Hash only normalized non-secret facts, never whole provider body.
@@ -180,9 +194,7 @@ def _record(observation: DirectBalanceObservation, actor_id: int) -> dict[str, A
                                  observation.amount_minor, observation.currency, observed_at],
                                 separators=(",", ":")))
     with db() as conn, tx(conn):
-        conn.execute("""INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-            ("growth_direct_balance_observation_lock_v1", "locked", int(observation.observed_at.timestamp())))
+        _observation_lock(conn, observation.observed_at)
         prior = conn.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?",
                              (observation.account_digest,)).fetchone()
         if prior is not None and (int(prior["provider_account_id"]) != observation.provider_account_id or prior["identity_conflict"]):
@@ -194,12 +206,12 @@ def _record(observation: DirectBalanceObservation, actor_id: int) -> dict[str, A
         if prior is not None and prior["observed_at"] >= observed_at:
             return _public(prior)
         conn.execute("""INSERT INTO growth_direct_balance_observation
-            (account_digest,provider_account_id,amount_minor,currency,observed_at,observed_by,evidence_digest)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_digest) DO UPDATE SET
+            (account_digest,provider_account_id,amount_minor,currency,observed_at,observed_by,evidence_digest,credential_digest)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(account_digest) DO UPDATE SET
             amount_minor=excluded.amount_minor,currency=excluded.currency,observed_at=excluded.observed_at,
-            observed_by=excluded.observed_by,evidence_digest=excluded.evidence_digest""",
+            observed_by=excluded.observed_by,evidence_digest=excluded.evidence_digest,credential_digest=excluded.credential_digest""",
             (observation.account_digest, observation.provider_account_id, observation.amount_minor,
-             observation.currency, observed_at, actor_id, digest))
+             observation.currency, observed_at, actor_id, digest, observation.credential_digest))
     return _public({"amount_minor": observation.amount_minor, "currency": observation.currency,
                     "observed_at": observed_at}, fresh=True)
 
@@ -265,8 +277,78 @@ def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
     if (not timedelta(0) <= checked - observed_at <= timedelta(seconds=120)
             or checked.astimezone(ZoneInfo("Europe/Moscow")).date() != today):
         return {"balance": latest, "reason": "STALE_EVIDENCE"}
+    # Bind this internal evidence to the exact persisted observation. Neither
+    # the configured login nor this binding is rendered in the admin view.
+    account_digest = _digest(adapter.account)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?", (account_digest,)).fetchone()
+    _reauthorize(staff_id, adapter)
+    checked = _now()
+    if row is None or row["identity_conflict"] or row["credential_digest"] != _credential_binding(adapter) or _public(row) != latest:
+        return {"balance": latest, "reason": "BALANCE_CHANGED"}
+    if (not timedelta(0) <= checked - observed_at <= timedelta(seconds=120)
+            or checked.astimezone(ZoneInfo("Europe/Moscow")).date() != today):
+        return {"balance": latest, "reason": "STALE_EVIDENCE"}
     return {"balance": snapshot, "daily_spend_minor": daily, "weekly_commitments_minor": weekly,
-            "campaigns_total": campaigns, "as_of": checked.isoformat(), "until": until, "reason": None}
+            "campaigns_total": campaigns, "as_of": checked.isoformat(), "until": until, "reason": None,
+            "account_digest": account_digest, "observation_digest": row["evidence_digest"]}
+
+
+def read_direct_account_identity(staff_id: int, account_id: str, *, conn: Any = None,
+                                 now: datetime | None = None) -> dict[str, Any]:
+    """Read the exact sealed local Live4 account observation, never its financial permissions.
+
+    An observed account currency is not a supported funding currency or
+    provider acceptance of a proposed amount. No new provider call is made.
+    """
+    _owner(staff_id)
+    unavailable = {"state": "ACCOUNT_UNVERIFIED", "account_currency": None,
+                   "observed_at": None, "identity_digest": None, "observation_digest": None}
+    try:
+        adapter = _adapter()
+    except (CampaignBlocked, ValueError):
+        return unavailable
+    if adapter.account != account_id:
+        return unavailable
+    _reauthorize(staff_id, adapter)
+    def read_row(connection: Any) -> Any:
+        return connection.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?",
+                                  (_digest(adapter.account),)).fetchone()
+    if conn is None:
+        with db() as connection:
+            row = read_row(connection)
+    else:
+        row = read_row(conn)
+    _reauthorize(staff_id, adapter)
+    if row is None:
+        return unavailable
+    if row["identity_conflict"]:
+        return {**unavailable, "state": "ACCOUNT_ID_CHANGED"}
+    values = dict(row)
+    credential_digest = values.get("credential_digest")
+    if not isinstance(credential_digest, str) or not secrets.compare_digest(credential_digest, _credential_binding(adapter)):
+        return unavailable
+    try:
+        observed = datetime.fromisoformat(values["observed_at"])
+    except (TypeError, ValueError):
+        return unavailable
+    checked = now if now is not None else _now()
+    if (not isinstance(checked, datetime) or observed.utcoffset() != timedelta(0) or checked.utcoffset() != timedelta(0)
+            or observed > checked or type(values["provider_account_id"]) is not int
+            or not 0 < values["provider_account_id"] <= _MAX_MINOR or values["currency"] not in _CURRENCIES
+            or type(values["amount_minor"]) is not int):
+        return unavailable
+    # Validate canonical persisted non-secret facts, and bind identity to
+    # the exact credential that observed them, not only the configured login.
+    expected = _digest(json.dumps([values["account_digest"], values["provider_account_id"], values["amount_minor"],
+                                   values["currency"], values["observed_at"]], separators=(",", ":")))
+    if expected != values["evidence_digest"]:
+        return unavailable
+    recent = checked-observed <= timedelta(minutes=15)
+    binding = _digest(json.dumps([values["account_digest"], values["provider_account_id"], values["currency"], credential_digest], separators=(",", ":")))
+    return {"state": "RECENT_ACCOUNT_IDENTITY" if recent else "HISTORICAL_ACCOUNT_IDENTITY",
+            "account_currency": row["currency"], "observed_at": row["observed_at"],
+            "identity_digest": binding, "observation_digest": expected}
 
 
 def read_direct_balance_snapshot(staff_id: int) -> dict[str, Any]:

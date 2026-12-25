@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.telegram_text import telegram_report_pages
+
 from services import admin_growth_budget_ui as budget
 from services.db import db
 from services.messenger.text_ui import MessengerReply
@@ -70,8 +72,11 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     if actor is None:
         return None
     if funding_intent:
-        result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
-        return actor, [MessengerReply(text=result)]
+        if text.split(maxsplit=2)[1] == "notify":
+            result = execute_intent(actor, platform, text, native_source_id(platform, payload, external), private_recipient=external)
+        else:
+            result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
+        return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
     if shared_command:
         from services.growth_funding_requests import FundingRequestBlocked
         from services.admin_growth_funding_ui import read_funding_view, format_funding_view
@@ -88,6 +93,8 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             result = "Нет права на это действие."
         except (FundingRequestBlocked, ValueError, OSError):
             result = "Данные недоступны, никаких изменений."
+        if text.startswith("/adfunding"):
+            return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
         return actor, [MessengerReply(text=result)]
     args = text.split(maxsplit=2)
     op = args[1] if len(args) > 1 else "menu"

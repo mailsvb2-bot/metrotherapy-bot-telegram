@@ -124,12 +124,23 @@ def _snapshot(conn: Any, request_id: str, actor_id: int) -> dict[str, Any]:
     return dict(row)
 
 
+def _display_status(row: dict[str, Any]) -> str:
+    if row.get("request_kind") == "planning_only" and row["status"] == "created":
+        return "planning_handoff_local_only" if row["confirmed_at"] else "planning_local_only"
+    return row["status"]
+
+
 def _public(row: dict[str, Any], *, token: str | None = None, fresh_handoff: bool = False) -> dict[str, Any]:
     # Only the confirmed handoff reveals the official URL. No credentials,
     # bearer tokens, raw external transaction identifiers or confirmation hash.
     out = {k: row[k] for k in ("request_id", "provider", "amount_minor", "currency", "requested_by",
                                "created_at", "expires_at", "confirmation_expires_at", "status", "version", "confirmed_at", "credited_at")}
     out["account_id"] = row["advertising_account_id"]
+    out["request_kind"] = row.get("request_kind", "provider_validated")
+    out["status"] = _display_status(row)
+    if out["request_kind"] == "planning_only":
+        from services.growth_funding_account import official_cabinet_url
+        out["official_cabinet_url"] = official_cabinet_url(row["provider"]) if fresh_handoff and out["status"] == "planning_handoff_local_only" else None
     out["manual_provider_url"] = row["manual_provider_url"] if fresh_handoff and row["status"] in {
         "manual_provider_payment_required", "awaiting_payment"} else None
     if token is not None:
@@ -139,7 +150,7 @@ def _public(row: dict[str, Any], *, token: str | None = None, fresh_handoff: boo
 
 def _history(conn: Any, row: dict[str, Any], now: datetime, reason: str) -> None:
     conn.execute("INSERT INTO growth_funding_request_history(request_id,version,status,actor_id,observed_at,reason) "
-                 "VALUES(?,?,?,?,?,?)", (row["request_id"], row["version"], row["status"],
+                 "VALUES(?,?,?,?,?,?)", (row["request_id"], row["version"], _display_status(row),
                                          row["requested_by"], now.isoformat(), reason))
 
 
@@ -166,7 +177,7 @@ def _expiry(conn: Any, row: dict[str, Any], now: datetime) -> dict[str, Any]:
     if datetime.fromisoformat(row["expires_at"]) > now:
         return row
     if row["status"] in {"created", "validated"}:
-        return _transition(conn, row, "expired", now, "confirmation_expired")
+        return _transition(conn, row, "expired", now, "local_plan_expired" if row.get("request_kind") == "planning_only" else "confirmation_expired")
     if row["status"] in _UNRESOLVED - {"reconciliation_required"}:
         return _transition(conn, row, "reconciliation_required", now, "handoff_expired_payment_unknown")
     return row
@@ -190,8 +201,9 @@ def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, am
                                 (actor_id, idempotency_key)).fetchone()
         if existing is not None:
             row = _expiry(conn, dict(existing), now)
-            if (row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"]) != (
-                    provider, account_id, amount_minor, currency):
+            if (row.get("request_kind") != "provider_validated" or
+                    (row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"]) != (
+                    provider, account_id, amount_minor, currency)):
                 raise FundingRequestBlocked("Ключ уже привязан к другому запросу.")
             if row["status"] != "validated":
                 return _public(row)
@@ -219,6 +231,98 @@ def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, am
         return _public(result, token=token)
 
 
+def _planning_binding(actor_id: int, provider: str, account_id: str, currency: str, now: datetime, conn: Any = None) -> tuple[str, str]:
+    from services.growth_funding_account import read_funding_account_identity
+    identity = read_funding_account_identity(actor_id, provider, account_id, conn=conn, now=now)
+    binding, observation = identity.get("identity_digest"), identity.get("observation_digest")
+    if (identity.get("state") != "RECENT_ACCOUNT_IDENTITY" or identity.get("account_currency") != currency
+            or not isinstance(binding, str) or not _HEX.fullmatch(binding)
+            or not isinstance(observation, str) or not _HEX.fullmatch(observation)):
+        raise FundingRequestBlocked("Сначала подтвердите свежий баланс и валюту именно этого кабинета.")
+    return binding, observation
+
+
+def prepare_funding_plan(*, actor_id: int, provider: str, account_id: str, amount_minor: int,
+                         currency: str, idempotency_key: str) -> dict[str, Any]:
+    """Record an owner-entered local planning amount, not a validated funding request."""
+    _actor(actor_id)
+    if (provider != "yandex_direct" or not isinstance(account_id, str) or not _ID.fullmatch(account_id)
+            or type(amount_minor) is not int or not 0 < amount_minor < 10**14
+            or not isinstance(currency, str) or not _CURRENCY.fullmatch(currency)
+            or not isinstance(idempotency_key, str) or not _ID.fullmatch(idempotency_key)):
+        raise FundingRequestBlocked("Некорректный локальный план.")
+    from services.growth_yandex_balance import _observation_lock
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        _observation_lock(conn, now)
+        now = _now()
+        binding, observation = _planning_binding(actor_id, provider, account_id, currency, now, conn)
+        _actor(actor_id)
+        existing = conn.execute("SELECT * FROM growth_funding_requests WHERE requested_by=? AND idempotency_key=?",
+                                (actor_id, idempotency_key)).fetchone()
+        token = secrets.token_urlsafe(32)
+        if existing is not None:
+            row = _expiry(conn, dict(existing), now)
+            if (row["request_kind"] != "planning_only" or row["capability_digest"] != binding or
+                    (row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"]) !=
+                    (provider, account_id, amount_minor, currency)):
+                raise FundingRequestBlocked("Ключ уже привязан к другому плану или кабинету.")
+            if row["status"] != "created" or row["confirmed_at"] is not None:
+                return _public(row)
+            result = _transition(conn, row, "created", now, "planning_preview_rotated", token_digest=_digest(token))
+            return _public(result, token=token)
+        active = conn.execute("""SELECT * FROM growth_funding_requests WHERE provider=? AND advertising_account_id=?
+            AND status NOT IN ('expired','cancelled','failed','credited') ORDER BY created_at""", (provider, account_id)).fetchall()
+        for prior in active:
+            if _expiry(conn, dict(prior), now)["status"] not in {"expired", "cancelled", "failed", "credited"}:
+                raise FundingRequestBlocked("Есть незавершённая запись кабинета. Сначала проверьте историю.")
+        request_id = str(uuid4())
+        conn.execute("""INSERT INTO growth_funding_requests(request_id,provider,advertising_account_id,amount_minor,currency,
+            requested_by,idempotency_key,created_at,expires_at,status,capability_digest,confirmation_digest,confirmation_expires_at,
+            version,request_kind,planning_observation_digest)
+            VALUES(?,?,?,?,?,?,?,?,?,'created',?,?,?,1,'planning_only',?)""",
+            (request_id, provider, account_id, amount_minor, currency, actor_id, idempotency_key,
+             now.isoformat(), (now+_MAX_REQUEST_AGE).isoformat(), binding, _digest(token),
+             (now+_MAX_CONFIRMATION_AGE).isoformat(), observation))
+        result = _snapshot(conn, request_id, actor_id)
+        _history(conn, result, now, "planning_preview_local_only")
+        return _public(result, token=token)
+
+
+def confirm_funding_plan(*, actor_id: int, request_id: str, confirmation_token: str) -> dict[str, Any]:
+    """One explicit local cabinet navigation; never admit or execute payment."""
+    _actor(actor_id)
+    if not isinstance(confirmation_token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", confirmation_token):
+        raise FundingRequestBlocked("Некорректное подтверждение.")
+    from services.growth_yandex_balance import _observation_lock
+    now = _now()
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        _observation_lock(conn, now)
+        now = _now()
+        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row["request_kind"] != "planning_only":
+            raise FundingRequestBlocked("Это не локальный план.")
+        if row["status"] != "created" or row["confirmed_at"] is not None:
+            _actor(actor_id)
+            # One-time confirmation cannot be replayed into another handoff.
+            return _public(row)
+        binding, observation = _planning_binding(actor_id, row["provider"], row["advertising_account_id"], row["currency"], now, conn)
+        _actor(actor_id)
+        if binding != row["capability_digest"] or not secrets.compare_digest(
+                row["confirmation_digest"] or "", _digest(confirmation_token)):
+            raise FundingRequestBlocked("Подтверждение устарело или кабинет изменился.")
+        if conn.execute("""UPDATE growth_funding_requests SET confirmation_digest=NULL,confirmation_expires_at=NULL,
+                confirmed_at=?,planning_handoff_digest=?,version=version+1
+                WHERE request_id=? AND requested_by=? AND version=? AND request_kind='planning_only' AND status='created'""",
+                (now.isoformat(), observation, request_id, actor_id, row["version"])).rowcount != 1:
+            raise FundingRequestBlocked("План изменился.")
+        result = _snapshot(conn, request_id, actor_id)
+        _history(conn, result, now, "planning_generic_cabinet_handoff")
+        return _public(result, fresh_handoff=True)
+
+
 def confirm_funding_request(*, actor_id: int, request_id: str, confirmation_token: str) -> dict[str, Any]:
     _actor(actor_id)
     now = _now()
@@ -228,6 +332,8 @@ def confirm_funding_request(*, actor_id: int, request_id: str, confirmation_toke
     # immutable request again under lock. No provider mutation here.
     with db() as conn:
         prior = _snapshot(conn, request_id, actor_id)
+    if prior["request_kind"] != "provider_validated":
+        raise FundingRequestBlocked("Локальный план не является подтверждённым запросом провайдера.")
     capability, url, _ = _capability(prior["provider"], prior["advertising_account_id"], prior["amount_minor"], prior["currency"], now)
     _actor(actor_id)
     with db() as conn, tx(conn):
@@ -248,6 +354,17 @@ def read_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
     with db() as conn, tx(conn):
         _lock(conn, now)
         row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row.get("request_kind") == "planning_only":
+            if row["status"] == "created" and row["confirmed_at"] is not None:
+                from services.growth_yandex_balance import _observation_lock
+                _observation_lock(conn, now)
+                try:
+                    binding, _ = _planning_binding(actor_id, row["provider"], row["advertising_account_id"], row["currency"], _now(), conn)
+                    _actor(actor_id)
+                    return _public(row, fresh_handoff=(binding == row["capability_digest"]))
+                except FundingRequestBlocked:
+                    pass
+            return _public(row)
     if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
         try:
             capability, _, _ = _capability(row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"], now)
@@ -291,7 +408,7 @@ def cancel_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
         if row["status"] not in {"created", "validated", "cancelled", "expired"}:
             raise FundingRequestBlocked("После перехода в кабинет нужна сверка, не отмена платежа.")
         if row["status"] in {"created", "validated"}:
-            row = _transition(conn, row, "cancelled", now, "local_request_cancelled")
+            row = _transition(conn, row, "cancelled", now, "local_plan_cancelled_not_payment" if row.get("request_kind") == "planning_only" else "local_request_cancelled")
         return _public(row)
 
 
@@ -301,6 +418,8 @@ def mark_funding_verification_pending(*, actor_id: int, request_id: str) -> dict
     with db() as conn, tx(conn):
         _lock(conn, now)
         row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        if row.get("request_kind") == "planning_only":
+            raise FundingRequestBlocked("Локальный план не подтверждает оплату и не допускает сверку конкретного платежа.")
         if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
             row = _transition(conn, row, "verification_pending", now, "verification_requested_not_payment_proof")
         elif row["status"] not in {"verification_pending", "reconciliation_required", "credited"}:
@@ -315,7 +434,7 @@ def read_provider_funding_evidence(request: dict[str, Any]) -> FundingProviderEv
 
 
 def _exact_evidence(e: Any, row: dict[str, Any], now: datetime) -> bool:
-    return (isinstance(e, FundingProviderEvidence) and e.provider == row["provider"] and e.account_id == row["advertising_account_id"]
+    return (row.get("request_kind", "provider_validated") == "provider_validated" and isinstance(e, FundingProviderEvidence) and e.provider == row["provider"] and e.account_id == row["advertising_account_id"]
             and e.request_id == row["request_id"] and type(e.amount_minor) is int and e.amount_minor == row["amount_minor"]
             and e.currency == row["currency"] and e.status == "credited" and isinstance(e.transaction_id, str)
             and bool(_ID.fullmatch(e.transaction_id)) and isinstance(e.evidence_digest, str) and bool(_HEX.fullmatch(e.evidence_digest))

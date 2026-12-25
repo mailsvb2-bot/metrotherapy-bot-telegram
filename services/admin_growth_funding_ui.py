@@ -18,6 +18,7 @@ _PROVIDERS = (
 def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_forecast: bool = False) -> dict[str, Any]:
     _actor(actor_id)
     from services.growth_yandex_balance import probe_direct_balance, read_direct_balance_snapshot
+    from services.growth_funding_account import read_funding_account_identity
 
     forecast = None
     if probe_direct and probe_forecast:
@@ -49,14 +50,24 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
                         and 0 < capability.minimum_amount_minor <= capability.maximum_amount_minor
                         and isinstance(capability.supported_currencies, tuple) and capability.supported_currencies
                         and all(isinstance(c, str) and re.fullmatch(r"[A-Z]{3}", c) for c in capability.supported_currencies))
+        try:
+            identity = read_funding_account_identity(actor_id, provider, account, now=now)
+        except (PermissionError, ValueError, OSError):
+            identity = {"state": "ACCOUNT_UNVERIFIED", "account_currency": None, "observed_at": None}
         rows.append({"title": title, "configured": capability is not None, "provider": provider,
+                     "identity": {key: identity.get(key) for key in ("state", "account_currency", "observed_at")},
                      "verified": verified,
                      "balance": direct_balance if provider == "yandex_direct" else None,
                      "currencies": capability.supported_currencies if verified else (),
                      "official_cabinet_url": official_cabinet_url(provider)})
     history = list_funding_requests(actor_id=actor_id, limit=10)
+    from services.growth_funding_warnings import read_warning_policy
+    policy = read_warning_policy(actor_id)
+    from services.growth_funding_notification_preference import read_notification_preference
+    notification = read_notification_preference(actor_id)
     _actor(actor_id)
-    return {"providers": rows, "history": history, "autotopup_enabled": False, "depletion": forecast}
+    return {"providers": rows, "history": history, "autotopup_enabled": False, "depletion": forecast,
+            "warning_policy": policy, "notification_preference": notification}
 
 
 def _forecast_lines(depletion: dict[str, Any]) -> list[str]:
@@ -94,8 +105,78 @@ def _forecast_lines(depletion: dict[str, Any]) -> list[str]:
                    "ESTIMATE_OUT_OF_RANGE": "расчётная сумма вне допустимого диапазона"}
         lines.append("Прогноз и рекомендуемое пополнение недоступны: "
                      + reasons.get(forecast["state"], "недостаточно полных данных по всем дням") + ".")
+    status = depletion.get("warning")
+    if status == "RECORDED":
+        lines.append("Зафиксировано новое локальное предупреждение. Уведомление не отправлено.")
+    elif status == "ALREADY_RECORDED":
+        lines.append("Предупреждение этого периода уже зарегистрировано; повторная запись не создана.")
+    elif status in {"UNVERIFIED", "UNAVAILABLE"}:
+        lines.append("Новое предупреждение не подтверждено; прежний эпизод не закрыт.")
     lines.append("Статистика площадки может уточняться. Локальный бюджет и баланс не изменены.")
     return lines
+
+
+def format_warning_policy(policy: dict[str, Any]) -> str:
+    from services.growth_autopilot_core import money_rub_from_minor
+
+    mode = "ручной" if policy["mode"] == "manual" else "рекомендательный"
+    threshold = policy["threshold_minor"]
+    text = ["Режим пополнения: "+mode+". Автопополнение выключено.",
+            "Минимум баланса: "+(money_rub_from_minor(threshold) if threshold is not None else "не установлен")+".",
+            "Предупреждения локальны; автоматическая отправка не настроена."]
+    if policy["available"]:
+        text.append(f"Изменить: /adfunding policy manual|recommend СУММА_РУБ|off {policy['version']} {policy['account_tag']}")
+        text.append("Рекомендательный режим: ниже/равно минимуму или прогноз исчерпания ≤24 ч. Только после свежей полной сверки.")
+    else:
+        text.append("Сначала подтвердите рублёвый баланс кабинета командой /adfunding balance.")
+    warning = policy["warning"]
+    if warning is not None:
+        text.append("Открытый эпизод по последней подтверждённой сверке: "
+                    + warning["as_of"] + "; рекомендация " + money_rub_from_minor(warning["recommended_minor"])
+                    + ". Это не текущий баланс, не счёт и не отправленное уведомление.")
+        if warning.get("notification_state") == "TRANSPORT_UNPROVEN":
+            text.append("Для эпизода сохранено намерение уведомить; транспорт не подтверждён, в очередь доставки не добавлено.")
+    return "\n".join(text)
+
+
+def format_notification_preference(preference: dict[str, Any]) -> str:
+    lines = ["Уведомления о рекламном балансе: доставка не настроена."]
+    if preference["recipient_verified"]:
+        lines.append("Согласие сохранено для личного чата " + preference["platform"] + ". Отправка не включена.")
+    elif preference.get("consent_saved"):
+        lines.append("Ранее выбранный получатель больше не подтверждён; отправка блокируется.")
+    elif preference["state"] == "OTHER_OWNER":
+        lines.append("Получатель настроен другим владельцем; реквизиты скрыты.")
+    else:
+        lines.append("Согласие на будущую доставку не активно.")
+    states = {
+        "CABINET_UNVERIFIED": "Нет свежего подтверждения текущего кабинета и валюты.",
+        "NO_RECOMMENDATION_POLICY": "Рекомендательный режим не включён.",
+        "NO_OPEN_WARNING": "Нет открытого предупреждения.",
+        "OTHER_OWNER": "Предупреждение или согласие принадлежит другому владельцу.",
+        "CONSENT_VERSION_CHANGED": "Согласие изменилось после создания предупреждения; старый эпизод не переадресуется.",
+        "WARNING_EVIDENCE_CHANGED": "После предупреждения получен другой снимок; старые факты не подтверждают отправку.",
+        "WARNING_EVIDENCE_UNVERIFIED": "Доказательство предупреждения не подтверждено.",
+        "WARNING_EVIDENCE_STALE": "Снимок предупреждения устарел.",
+        "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED": "Локальные факты и получатель подтверждены; безопасный транспорт не готов.",
+        "UNAVAILABLE": "Проверка готовности недоступна.",
+    }
+    state = states.get(preference.get("episode_state"))
+    if state:
+        lines.append(state)
+    blockers = {
+        "NO_UNSOLICITED_OUTBOX": "Нет подтверждённой очереди независимых уведомлений Telegram.",
+        "INBOUND_REPLY_ONLY": "Очередь поддерживает только ответы на входящие события.",
+        "AMBIGUOUS_RETRY_UNSAFE": "Нет безопасной сверки неоднозначного ответа или сбоя отправки.",
+        "ACCEPTANCE_RECONCILIATION_UNPROVEN": "Подтверждение принятия сообщения площадкой не проверено.",
+    }
+    lines.extend(blockers[key] for key in preference.get("transport_blockers", []) if key in blockers)
+    if preference["available"]:
+        lines.append(f"В личном чате: /adfunding notify on|off {preference['version']} {preference['account_tag']}")
+        lines.append("Это только выбор получателя будущих предупреждений, не запуск автоматической рассылки.")
+    else:
+        lines.append("Нужен подтверждённый кабинет и личный аккаунт владельца.")
+    return "\n".join(lines)
 
 
 def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) -> str:
@@ -114,6 +195,15 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
             if observed and observed.get("state") == "ACCOUNT_ID_CHANGED":
                 lines.append("Идентификатор кабинета изменился. Нужна проверка владельцем.")
         lines.append("Кабинет настроен." if row["configured"] else "Кабинет не настроен.")
+        identity = row.get("identity") or {}
+        if identity.get("state") in {"RECENT_ACCOUNT_IDENTITY", "HISTORICAL_ACCOUNT_IDENTITY"}:
+            lines.append(f"Валюта кабинета по подтверждённому снимку: {identity['account_currency']} ({identity['observed_at']}).")
+            if not row.get("verified"):
+                lines.append("Допустимые валюты и минимальная/максимальная сумма пополнения поставщиком не подтверждены.")
+            if identity["state"] == "RECENT_ACCOUNT_IDENTITY" and row["provider"] == "yandex_direct" and not row.get("verified"):
+                lines.append(f"Только локальный план: /adfunding plan direct СУММА {identity['account_currency']} minor.")
+                if identity["account_currency"] == "RUB":
+                    lines.append("Для RUB можно указать сумму в рублях без minor. Переход в общий кабинет, не счёт и не платёжная ссылка.")
         if row.get("verified") and row.get("currencies"):
             alias = "direct" if row["provider"] == "yandex_direct" else "vk"
             lines.append("Подтверждённые валюты запроса: " + ", ".join(row["currencies"]) + ".")
@@ -123,6 +213,10 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
             lines.append("Открыть официальный кабинет: " + row["official_cabinet_url"])
     if snapshot.get("depletion") is not None:
         lines.extend(_forecast_lines(snapshot["depletion"]))
+    if snapshot.get("warning_policy") is not None:
+        lines.extend(["", format_warning_policy(snapshot["warning_policy"])])
+    if snapshot.get("notification_preference") is not None:
+        lines.extend(["", format_notification_preference(snapshot["notification_preference"])])
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
               "Доступно: /adfunding balance — проверка баланса Директа; /adfunding forecast — прогноз; /adbudget — лимиты.",
@@ -131,5 +225,7 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
         lines.append("Нет записей.")
     for row in snapshot["history"]:
         lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
+        if row.get("request_kind") == "planning_only":
+            lines.append("Локальная сумма; платёж не подтверждён.")
         lines.append(f"/adfunding status {row['request_id']}")
     return "\n".join(lines)
