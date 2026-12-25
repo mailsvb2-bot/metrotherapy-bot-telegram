@@ -151,3 +151,14 @@ SOURCE_DIR=/fixture; RUNTIME_ROOT=/fixture/runtime; ENV_FILE=/fixture/env; SCHEM
                               capture_output=True,text=True,timeout=5)
         assert result.returncode==expected
         assert ("PREVIOUS_RELEASE_EXPANDED_SCHEMA_OK" in result.stdout)==(expected==0)
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ("RuntimeError: privacy_manifest_invalid:unknown=growth_funding_requests|invalid=users:undeclared_ownership_columns=actor_id",
+     "privacy_manifest_invalid:unknown=growth_funding_requests|invalid=users:undeclared_ownership_columns=actor_id"),
+    ("privacy_manifest_invalid:unknown=postgresql://fixture:secret@localhost/db", "privacy_manifest_invalid"),
+    ("privacy_manifest_invalid:unknown=" + "a" * 2049, "privacy_manifest_invalid"),
+    ("unrelated child failure", "strict_schema_startup_failed"),
+])
+def test_privacy_failure_reason_is_bounded_and_structured(output, expected):
+    assert rehearsal._privacy_failure_reason(output) == expected
