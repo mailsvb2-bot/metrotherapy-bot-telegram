@@ -15,8 +15,11 @@ from typing import Any, Callable
 
 import requests
 
+from services.growth_yandex_oauth import OAuthBlocked, OAuthCredential, load_yandex_oauth
+
 # Official Direct Campaigns API; personal credentials and URLs never come from a request.
 _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
+_CLIENTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/clients"
 _IMAGES_ENDPOINT = "https://api.direct.yandex.com/json/v501/adimages"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
@@ -38,6 +41,10 @@ DIRECT_VIDEO_SEARCH_NOTE = "Поиск Директа не показывает 
 
 class CampaignBlocked(ValueError):
     """No mutation was attempted, or a provider returned an explicit item rejection."""
+
+
+class CampaignAuthorizationDenied(CampaignBlocked):
+    """Provider explicitly rejected OAuth; an HTTP 200 envelope is not readiness."""
 
 
 class CampaignUnconfirmed(RuntimeError):
@@ -239,38 +246,110 @@ class YandexCampaigns:
     token: str = field(repr=False)
     allowed_ids: frozenset[int]
     max_weekly_minor: int
+    credential: OAuthCredential | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> YandexCampaigns:
         account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
-        token = os.getenv("GROWTH_YANDEX_TOKEN", "").strip()
         raw_ids = os.getenv("GROWTH_YANDEX_CAMPAIGN_IDS", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or not token or not raw_ids:
-            raise CampaignBlocked("Кабинет Директа и список управляемых кампаний не настроены.")
-        ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(","))
-        raw_cap = os.getenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "0").strip()
-        max_daily = bounded_int(raw_cap) if raw_cap != "0" else 0
-        return cls(account, token, ids, max_daily)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account):
+            raise CampaignBlocked("Кабинет Директа не настроен.")
+        try:
+            credential = load_yandex_oauth()
+        except OAuthBlocked:
+            raise CampaignBlocked("OAuth Директа не настроен или недоступен.") from None
+        if not credential.read_allowed:
+            raise CampaignBlocked("Срок OAuth Директа истёк или требуется проверка авторизации.")
+        from services.growth_apply_gateway import verified_managed_campaign_ids
+
+        configured_ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(",")) if raw_ids else frozenset()
+        ids = configured_ids | verified_managed_campaign_ids(account)
+        from services.growth_budget_reservations import BudgetAdmissionBlocked, current_budget_policy
+
+        raw_cap = os.getenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "").strip()
+        independent_cap = bounded_int(raw_cap) if raw_cap and raw_cap != "0" else None
+        try:
+            policy = current_budget_policy()
+        except BudgetAdmissionBlocked:
+            # Read-only inventory and reductions remain possible. The durable
+            # admission gate must verify the policy before increasing spend.
+            max_weekly = independent_cap or 0
+        else:
+            # The canonical policy includes VAT; Direct's weekly budget does not.
+            max_weekly = policy.weekly_limit_minor * 100 // 122
+            if independent_cap is not None:
+                max_weekly = min(max_weekly, independent_cap)
+        return cls(account, credential.access_token, ids, max_weekly, credential)
+
+    def _oauth_access(self, *, write: bool = False) -> str:
+        # A manually constructed adapter is never a way to bypass write lifecycle.
+        if self.credential is None:
+            if write:
+                raise CampaignBlocked("Срок действия OAuth для изменений не подтверждён.")
+            return self.token
+        try:
+            current = load_yandex_oauth(refresh_if_expiring=False)
+        except OAuthBlocked:
+            raise CampaignBlocked("OAuth Директа недоступен.") from None
+        if current.access_token != self.token or not current.read_allowed:
+            raise CampaignBlocked("OAuth Директа изменился или недействителен; откройте операцию заново.")
+        if write and not current.write_lifecycle_ready:
+            raise CampaignBlocked("OAuth Директа доступен только для чтения; срок действия или обновление не подтверждены.")
+        return self.token
+
+    def connection_readiness(self) -> dict[str, Any]:
+        """Actual account identity read; never claims provider financial write authorization."""
+        local = self.credential.safe_status() if self.credential is not None else {
+            "configured": True, "state": "READ_ONLY", "access_mode": "READ_ONLY",
+            "provider_verified": False, "read_allowed": True, "write_lifecycle_ready": False,
+        }
+        try:
+            result = self._call("get", {"FieldNames": ["Login", "ClientId"]}, endpoint=_CLIENTS_ENDPOINT,
+                                include_client_login=False)
+            rows = result.get("Clients")
+            if (not isinstance(rows, list) or len(rows) != 1 or result.get("LimitedBy") is not None
+                    or not isinstance(rows[0], dict) or rows[0].get("Login") != self.account
+                    or type(rows[0].get("ClientId")) is not int or rows[0]["ClientId"] <= 0):
+                raise CampaignUnconfirmed("Рекламный кабинет не совпадает с OAuth.")
+        except CampaignAuthorizationDenied:
+            return {**local, "state": "REAUTHORIZATION_REQUIRED", "access_mode": "READ_ONLY",
+                    "provider_verified": False, "write_lifecycle_ready": False}
+        except (CampaignBlocked, CampaignUnconfirmed):
+            return {**local, "state": "PROVIDER_UNAVAILABLE", "access_mode": "READ_ONLY",
+                    "provider_verified": False, "write_lifecycle_ready": False}
+        return {**local, "provider_verified": True, "write_authorized": False,
+                "managed_campaigns_count": len(self.allowed_ids)}
 
     def require_target(self, campaign_id: int) -> None:
         if campaign_id not in self.allowed_ids:
             raise CampaignBlocked("Кампания не входит в список разрешённых.")
 
-    def _call(self, method: str, params: dict[str, Any], *, endpoint: str = _ENDPOINT) -> dict[str, Any]:
+    def _call(self, method: str, params: dict[str, Any], *, endpoint: str = _ENDPOINT,
+              include_client_login: bool = True) -> dict[str, Any]:
+        token = self._oauth_access(write=method != "get")
+        headers = {"Authorization": f"Bearer {token}", "Accept-Language": "ru"}
+        if include_client_login:
+            headers["Client-Login"] = self.account
         try:
             response = requests.post(
-                endpoint, json={"method": method, "params": params},
-                headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account, "Accept-Language": "ru"},
+                endpoint, json={"method": method, "params": params}, headers=headers,
                 timeout=(3, 10), allow_redirects=False,
             )
-            if response.status_code != 200:
-                raise CampaignUnconfirmed("Ответ Директа не подтверждён.")
+        except requests.RequestException:
+            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from None
+        if response.status_code == 401:
+            raise CampaignAuthorizationDenied("Директ отклонил OAuth.")
+        if response.status_code != 200:
+            raise CampaignUnconfirmed("Ответ Директа не подтверждён.")
+        try:
             result = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from exc
+        except ValueError:
+            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from None
         if not isinstance(result, dict):
             raise CampaignUnconfirmed("Директ вернул неизвестный формат.")
         if isinstance(result.get("error"), dict):
+            if result["error"].get("error_code") == 53:
+                raise CampaignAuthorizationDenied("Директ отклонил OAuth.")
             raise CampaignBlocked("Директ отклонил запрос.")
         data = result.get("result")
         if not isinstance(data, dict):
@@ -554,8 +633,12 @@ class YandexCampaigns:
     def _monthly_campaign_inventory(
         self, *, account_scope: bool, with_limits: bool = False, with_identity: bool = False,
     ) -> dict[int, dict[str, Any]]:
-        if not 1 <= len(self.allowed_ids) <= 50:
-            raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
+        if len(self.allowed_ids) > 50:
+            raise CampaignBlocked("Для сводного отчёта настройте не более 50 разрешённых кампаний.")
+        if not self.allowed_ids and not account_scope:
+            if with_identity and not with_limits:
+                return {}
+            raise CampaignBlocked("Для сводного отчёта выберите разрешённые кампании.")
         # Direct omits CONVERTED campaigns unless their state or IDs are
         # requested explicitly. The write guard's spend scope is wider than
         # its campaign allowlist; it does not gain write access to more IDs.
@@ -573,7 +656,8 @@ class YandexCampaigns:
             params["UnifiedCampaignFieldNames"] = ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"]
         result = self._call("get", params)
         rows = result.get("Campaigns")
-        if not isinstance(rows, list) or not 1 <= len(rows) <= 50 or result.get("LimitedBy") is not None:
+        if (not isinstance(rows, list) or len(rows) > 50 or result.get("LimitedBy") is not None
+                or (not rows and (self.allowed_ids or not with_identity or with_limits))):
             raise CampaignUnconfirmed("Не удалось подтвердить полный список кампаний.")
         verified: dict[int, dict[str, Any]] = {}
         for row in rows:
@@ -597,8 +681,8 @@ class YandexCampaigns:
         ids = frozenset(self._monthly_campaign_inventory(account_scope=account_scope))
         return self._monthly_costs(ids, since, until), ids
 
-    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> tuple[int, ...]:
-        limits: list[int] = []
+    def _ongoing_weekly_limits_by_campaign(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> dict[int, int]:
+        limits: dict[int, int] = {}
         for cid, row in inventory.items():
             state, status = row.get("State"), row.get("Status")
             if state not in ("ARCHIVED", "CONVERTED", "ENDED", "OFF", "ON", "SUSPENDED"):
@@ -618,8 +702,22 @@ class YandexCampaigns:
             limit = self._budget_minor(row) if row.get("Type") == "UNIFIED_CAMPAIGN" else 0
             if limit <= 0:
                 raise CampaignUnconfirmed("Недельный лимит другой кампании не подтверждён.")
-            limits.append(limit)
-        return tuple(limits)
+            limits[cid] = limit
+        return limits
+
+    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> tuple[int, ...]:
+        return tuple(self._ongoing_weekly_limits_by_campaign(inventory, exclude=exclude).values())
+
+    def weekly_budget_admission(self, campaign_id: int, since: date, until: date) -> tuple[dict[int, int], dict[int, int]]:
+        self.require_target(campaign_id)
+        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
+        if campaign_id not in inventory or inventory[campaign_id].get("TimeZone") != "Europe/Moscow":
+            raise CampaignUnconfirmed("Недельный часовой пояс не подтверждён.")
+        limits = self._ongoing_weekly_limits_by_campaign(inventory)
+        costs = self._monthly_costs(frozenset(inventory), since, until)
+        if set(costs) != set(inventory) or any(type(n) is not int or n < 0 for n in costs.values()):
+            raise CampaignUnconfirmed("Не подтверждены расходы всех кампаний за неделю.")
+        return costs, limits
 
     def monthly_spend_overview(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int], tuple[int, ...] | None]:
         """Owner view of spend plus recurring authorized limits; incomplete limits remain unknown."""
@@ -654,6 +752,7 @@ class YandexCampaigns:
         report_key = next(iter(valid_ids)) if len(ids) == 1 else sha256(",".join(valid_ids).encode()).hexdigest()[:20]
         if dimensions:
             report_key += "-" + sha256(",".join(dimensions).encode()).hexdigest()[:12]
+        token = self._oauth_access()
         try:
             response = requests.post(
                 _REPORTS_ENDPOINT,
@@ -666,14 +765,14 @@ class YandexCampaigns:
                     "Format": "TSV", "IncludeVAT": "YES", "IncludeSubscriptionDiscount": "YES",
                 }},
                 headers={
-                    "Authorization": f"Bearer {self.token}", "Client-Login": self.account,
+                    "Authorization": f"Bearer {token}", "Client-Login": self.account,
                     "processingMode": "online", "returnMoneyInMicros": "false",
                     "skipReportHeader": "true", "skipReportSummary": "true",
                 },
                 timeout=(3, 10), allow_redirects=False,
             )
-        except requests.RequestException as exc:
-            raise CampaignUnconfirmed("Отчёт Директа недоступен.") from exc
+        except requests.RequestException:
+            raise CampaignUnconfirmed("Отчёт Директа недоступен.") from None
         if response.status_code in {201, 202}:
             raise CampaignUnconfirmed("Директ ещё готовит отчёт. Запросите позже.")
         if response.status_code != 200 or len(response.content) > 65536:

@@ -70,6 +70,7 @@ def test_provider(monkeypatch, tmp_path, verified_ad_policy):
         "GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
         "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
         "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
+        "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
         "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
         "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000",
         "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
@@ -398,8 +399,10 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
     result = gateway.execute_campaign_change(request_id=create["id"], actor=1)
     assert result["status"] == "verified" and result["draft"] and result["campaign_id"] == 999
     assert calls == ["add", "get"]
+    assert gateway.verified_managed_campaign_ids("test-agency") == frozenset({999})
+    assert 999 in direct.YandexCampaigns.from_env().allowed_ids
     with pytest.raises(ValueError):
-        gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+        gateway.create_campaign_change(action="campaign_pause", campaign_id=998, actor=1)
 
 
 @pytest.mark.parametrize("drift", [
@@ -2894,6 +2897,7 @@ async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypat
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert result["status"] == "unknown"
     assert gateway._verified_draft_idea("test-agency", 999) is None
+    assert 999 not in direct.YandexCampaigns.from_env().allowed_ids
     if missing_id:
         assert "created_campaign_id" not in result
     else:
@@ -2946,8 +2950,10 @@ async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypat
         assert gateway._verified_draft_idea("test-agency", 999) == selected
         assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
         assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        assert gateway.verified_managed_campaign_ids("test-agency") == frozenset({999})
+        assert 999 in direct.YandexCampaigns.from_env().allowed_ids
         with pytest.raises(ValueError):
-            gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+            gateway.create_campaign_change(action="campaign_pause", campaign_id=998, actor=1)
         assert calls == ["add", "get", "get"]
     else:
         assert latest["execution_status"] == "unknown"
@@ -4818,3 +4824,35 @@ def test_budget_accepted_but_malformed_readback_retains_money_reserve(test_provi
     monkeypatch.setattr(direct.requests, "post", original)
     assert gateway.reconcile_campaign_change(request_id=row["id"], actor=1)["observed_only"] is True
     assert calls.count("update") == 1
+
+
+def test_dynamic_weekly_budget_applies_before_direct_write(test_provider, monkeypatch):
+    from services import growth_budget_reservations as budget
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+
+    state, calls = test_provider
+    state['State'] = 'SUSPENDED'
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+    monkeypatch.setattr(budget, 'db', gateway.db)
+    monkeypatch.delenv('GROWTH_MONTHLY_BUDGET_MINOR', raising=False)
+    monkeypatch.delenv('GROWTH_DAILY_BUDGET_MINOR', raising=False)
+    monkeypatch.delenv('GROWTH_YANDEX_MONTHLY_MONITOR_MINOR', raising=False)
+    assert gateway._required_monthly_threshold('budget_change', {'previous_weekly_minor': 50000, 'weekly_budget_minor': 60000}, '') == 3000000
+    row = _approve(gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                                    previous_weekly_minor=50000, weekly_budget_minor=60000))
+    budget.change_budget_policy(expected_version=1, actor_id=3, weekly_limit_minor=50000)
+    assert gateway.execute_campaign_change(request_id=row['id'], actor=1)['status'] == 'blocked'
+    assert 'update' not in calls
+    with pytest.raises(direct.CampaignBlocked, match='превышает разрешённый лимит'):
+        gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                       previous_weekly_minor=50000, weekly_budget_minor=60000)
+    assert 'update' not in calls
+    budget.change_budget_policy(expected_version=2, actor_id=3, weekly_limit_minor=500000)
+    row = _approve(gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                                    previous_weekly_minor=50000, weekly_budget_minor=60000))
+    assert gateway.execute_campaign_change(request_id=row['id'], actor=1)['status'] == 'verified'
+    assert calls.count('update') == 1
+    with gateway.db() as conn:
+        receipt = conn.execute('SELECT policy_version,week_spent_minor,week_commitments_minor,week_required_minor FROM growth_budget_reservations WHERE request_id=?', (row['id'],)).fetchone()
+        assert tuple(receipt) == (3,0,73200,73200)

@@ -49,5 +49,5 @@ def external_delivery_policy(conversion_type: Any, provider: Any) -> tuple[str, 
 
 def desired_site_goals() -> tuple[dict[str, Any], ...]:
     """Official Metrika action-goal shape, used only to compare readback."""
-    return tuple({"name": code, "type": "action", "conditions": [{"type": "action", "url": code}]}
+    return tuple({"name": code, "type": "action", "conditions": [{"type": "exact", "url": code}]}
                  for code in SITE_GOALS)

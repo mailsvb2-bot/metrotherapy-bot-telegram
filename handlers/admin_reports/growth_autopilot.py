@@ -188,6 +188,9 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="report")
     rows.extend(_growth_nav(active)[:3])
     rows.append([InlineKeyboardButton(text="🔄 Коммерческий цикл", callback_data="admin:growth:autopilot:cycle")])
+    from handlers.admin_shared_growth_budget import menu_button as shared_budget_button
+
+    rows.append([shared_budget_button()])
     rows.append([InlineKeyboardButton(text="💳 Денежный резерв", callback_data="admin:growth:autopilot:spend")])
     rows.append([InlineKeyboardButton(text="📣 Подготовить рекламную кампанию", callback_data="admin:growth:autopilot:campaigns")])
     from handlers.admin_growth_placement_preview import menu_button
@@ -901,7 +904,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     data = str(getattr(cb, "data", "") or "")
     period = _period_from_callback(data)
 
-    from handlers import admin_growth_placement_preview
+    from handlers import admin_growth_placement_preview, admin_shared_growth_budget
+
+    if data.startswith(admin_shared_growth_budget.PREFIX + ":"):
+        return await admin_shared_growth_budget.run(cb, state, ctx)
 
     if data == admin_growth_placement_preview.PREFIX or data.startswith(admin_growth_placement_preview.PREFIX + ":"):
         return await admin_growth_placement_preview.run(cb, ctx)

@@ -156,6 +156,8 @@ def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
     lines = [
         "📊 Яндекс Метрика — подтверждённое чтение API",
         f"Счётчик: {evidence['counter_id']}",
+        f"Статус счётчика: {'активен' if evidence.get('counter_status') == 'active' else 'не подтверждён'}",
+        f"Права владельца: {'подтверждены' if evidence.get('owner_permission_verified') else 'не подтверждены'}; уровень: {evidence.get('counter_permission', 'unknown')}",
         f"Завершённые дни: {begin.isoformat()} — {end.isoformat()} (до вчера UTC; даты в часовом поясе счётчика)",
         "Все периоды ограничены максимум 93 днями.",
         f"Выборка: {'возможна' if report['sampled'] else 'нет'}",
