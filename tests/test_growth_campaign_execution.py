@@ -2529,13 +2529,13 @@ async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["catalog", "manual", "bad_id", "unready", "revoked", "stale_draft",
+@pytest.mark.parametrize("kind", ["catalog", "manual", "workspace", "bad_id", "unready", "revoked", "stale_draft",
                                   "catalog_changed", "duplicate_ids", "multiple_ads", "cancel", "group"])
 async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
-    from handlers import admin_campaign_video as form, admin_inline
+    from handlers import admin_campaign_video as form, admin_inline, admin_visual_creatives
 
     campaign, calls = test_provider
     campaign.update(State="OFF", Status="DRAFT", Name="Метро <видео>")
@@ -2569,6 +2569,11 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
     ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
                    allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("creative_attach")})
     monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    if kind == "workspace":
+        ctx.allowed_perms.add("admin:visual:creative")
+        for key in ("VISUAL_CREATIVE_ENABLED", "VISUAL_CREATIVE_STUDIO_ENABLED", "VISUAL_GATEWAY_URL", "VISUAL_GATEWAY_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setattr(admin_visual_creatives, "safe_edit_admin", edit)
     state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
     cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
                          message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
@@ -2578,8 +2583,15 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
         return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
                     for b in row if b.text.startswith(label))
 
-    await admin_inline.admin_gate(cb, state)
-    cb.data = control(edit, "Прикрепить готовое видео")
+    if kind == "workspace":
+        cb.data = "admin:visual:creative"
+        await admin_inline.admin_gate(cb, state)
+        assert "Генерация отключена" in edit.await_args.args[2]
+        assert not calls
+        cb.data = control(edit, "🎞 Готовое видео Директа")
+    else:
+        await admin_inline.admin_gate(cb, state)
+        cb.data = control(edit, "Прикрепить готовое видео")
     await admin_inline.admin_gate(cb, state)
     if kind == "group":
         assert not calls and alert.await_count == 1
@@ -2621,7 +2633,7 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
         monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "[]")
     await admin_inline.admin_gate(cb, state)
     latest = gateway.apply_gateway_snapshot()["latest"]
-    if kind in {"manual", "catalog"}:
+    if kind in {"manual", "catalog", "workspace"}:
         row, = latest
         assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
         assert "Объявление не менялось" in edit.await_args.args[1]
