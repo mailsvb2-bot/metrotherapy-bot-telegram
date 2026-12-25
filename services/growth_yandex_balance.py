@@ -138,18 +138,22 @@ def _read_live4(adapter: YandexCampaigns, authorize: Callable[[], None]) -> Dire
         }, timeout=(3, 10), allow_redirects=False, stream=True)
         try:
             if response.status_code != 200:
-                raise ValueError("unconfirmed_response")
+                raise CampaignUnconfirmed("Ответ о балансе Директа не подтверждён.")
             parts = bytearray()
             for chunk in response.iter_content(chunk_size=8192):
                 parts.extend(chunk)
                 if len(parts) > _MAX_RESPONSE_BYTES:
-                    raise ValueError("oversized_response")
-            account_id, minor, currency = _parse(bytes(parts), adapter.account)
+                    raise CampaignUnconfirmed("Ответ о балансе Директа не подтверждён.")
+            try:
+                account_id, minor, currency = _parse(bytes(parts), adapter.account)
+            except (ValueError, RecursionError, ArithmeticError):
+                # Untrusted JSON/decimal input, not a transport retry.
+                raise CampaignUnconfirmed("Ответ о балансе Директа не подтверждён.") from None
         finally:
             response.close()
-    except (requests.RequestException, ValueError, UnicodeError, RecursionError, OverflowError):
+    except requests.RequestException:
         # Never communicate provider payloads, credential values, or raw
-        # exception text (the response may include private account data).
+        # transport exception text.
         raise CampaignUnconfirmed("Ответ о балансе Директа не подтверждён.") from None
     authorize()
     return DirectBalanceObservation(_digest(adapter.account), account_id, minor, currency, _now())

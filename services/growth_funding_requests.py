@@ -90,7 +90,7 @@ def read_funding_account(provider: str, account_id: str) -> Any:
 def _capability(provider: str, account_id: str, amount: int, currency: str, now: datetime) -> tuple[str, str, bool]:
     try:
         c = read_funding_account(provider, account_id)
-    except (OSError, RuntimeError, ImportError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise FundingRequestBlocked("Возможности кабинета сейчас не подтверждены.") from exc
     if (getattr(c, "provider", None) != provider or getattr(c, "account_id", None) != account_id
             or getattr(c, "account_identity_verified", None) is not True or getattr(c, "verified", None) is not True
@@ -336,7 +336,7 @@ def verify_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
                                                   pending["amount_minor"], pending["currency"], now)
         if supports_transactions:
             evidence = read_provider_funding_evidence(pending)
-    except (FundingRequestBlocked, OSError, RuntimeError, ValueError):
+    except (FundingRequestBlocked, OSError, ValueError):
         pass
     # Only readback is permitted after ambiguity; never re-create an invoice,
     # charge, change budget, or retry a provider write.

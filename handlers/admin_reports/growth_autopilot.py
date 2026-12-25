@@ -951,7 +951,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
     except PermissionError:
         await safe_answer_callback(cb, "Нет доступа.", show_alert=True)
         return True
-    except (FundingRequestBlocked, ValueError, sqlite3.Error, OSError):
+    except (FundingRequestBlocked, sqlite3.Error, OSError):
         await safe_answer_callback(cb, "Данные пополнения недоступны.", show_alert=True)
         return True
     rows = [[InlineKeyboardButton(text="Открыть " + row["title"], url=row["official_cabinet_url"])]
