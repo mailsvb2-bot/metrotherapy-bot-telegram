@@ -33,6 +33,7 @@ from services.growth_apply_gateway import (
 from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
     MetrotherapyStudioVariant,
+    build_campaign_creative_brief,
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
 )
@@ -142,6 +143,12 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
         lines.append("Генерация отключена. Для включения нужен отдельный Visual Creative Gateway: "
                      "HTTPS-адрес, доступ, страна развёртывания и разрешение на расходы. "
                      "Локальная подготовка не расходует бюджет.")
+    elif status.get("visual_creative_budget_blocked"):
+        reason = str(status.get("visual_creative_paid_block_reason") or "")
+        if reason.startswith(("compliance_", "visual_compliance_", "telegram_advertising_blocked_")):
+            lines.append("Платная генерация заблокирована: нет подтверждённой юридической допустимости выбранной площадки и страны. Локальная подготовка доступна.")
+        else:
+            lines.append("Платные операции заблокированы общим режимом или отсутствием подтверждённого резерва. Локальная подготовка доступна.")
     elif not status.get("visual_creative_ready"):
         issues = [_CONFIG_ISSUES[item] for item in status.get("visual_creative_configuration_errors", ())
                   if item in _CONFIG_ISSUES]
@@ -176,6 +183,7 @@ def _local_concept_payload(raw: str) -> tuple[str, str]:
 def _local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...]) -> str:
     if len(variants) != 3 or any(v.safety_score < 70 or v.safety_issues for v in variants):
         raise ValueError("unsafe_metrotherapy_creative_variant")
+    campaign = build_campaign_creative_brief(variants)
     first = variants[0]
     composition = first.composition
     brand = composition["brand"]
@@ -187,6 +195,10 @@ def _local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...]) -> st
         "", f"Заголовок: {escape(str(composition['headline']))}",
         f"Текст: {escape(str(composition['body']))}", f"Призыв: {escape(str(composition['cta']))}",
         "Форматы: " + ", ".join(first.formats),
+        f"Коммерческая гипотеза: {campaign['hypothesis']}",
+        "Цель: первая подтверждённая покупка. Контрольный вариант: №1; рекламная площадка пока не выбрана.",
+        f"Окно наблюдения: {campaign['minimum_observation_hours']} ч; минимум {campaign['minimum_receipts_per_variant']} переходов на вариант.",
+        "Бюджет генерации в этом задании: 0 ₽. Распределение аудитории и запуск не подтверждены.",
         f"Исходный формат: {first.brief.aspect_ratio}" +
         (f", длительность {first.brief.duration_seconds} с" if first.kind == "video" else ""),
         "Цвета: " + " / ".join(str(brand[key]) for key in ("primary_color", "accent_color", "text_color")),
@@ -202,7 +214,7 @@ def _local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...]) -> st
         "Материалы не сгенерированы, не отправлены в рекламный кабинет и не оплачены.",
     ))
     status = visual_creative_configuration_snapshot()
-    if status.get("visual_creative_ready") and status.get("visual_creative_studio_enabled"):
+    if status.get("visual_creative_ready") and status.get("visual_creative_studio_enabled") and not status.get("visual_creative_budget_blocked"):
         lines.append(f"Если внешняя генерация разрешена: /creative_pack {first.kind} 1 <та же идея>.")
     return "\n".join(lines)
 

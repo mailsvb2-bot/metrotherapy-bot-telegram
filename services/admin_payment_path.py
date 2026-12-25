@@ -93,8 +93,11 @@ def _human_delta(start: Any, end: Any) -> str:
 
 
 def _amount_rub(amount_minor: Any, currency: Any = "RUB") -> str:
-    amount = _safe_int(amount_minor) / 100
-    return f"{amount:.0f} {currency or 'RUB'}"
+    currency = str(currency or "UNKNOWN").upper()
+    amount = _safe_int(amount_minor)
+    if currency == "RUB":
+        return f"{amount // 100}.{amount % 100:02d} RUB"
+    return f"{amount} {currency}"
 
 
 def _meta_dict(value: Any) -> dict[str, Any]:
@@ -173,7 +176,7 @@ def payment_path_report(period: str = "today", *, limit: int = 10) -> dict[str, 
 
     if start:
         total_sql = (
-            "SELECT COUNT(1) AS n, COALESCE(SUM(amount), 0) AS amount "
+            "SELECT COUNT(1) AS n "
             "FROM payments p WHERE COALESCE(p.created_at, '') >= ?"
         )
         payments_sql = """
@@ -188,7 +191,7 @@ def payment_path_report(period: str = "today", *, limit: int = 10) -> dict[str, 
         total_params: tuple[Any, ...] = (start,)
         payments_params: tuple[Any, ...] = (start, int(limit))
     else:
-        total_sql = "SELECT COUNT(1) AS n, COALESCE(SUM(amount), 0) AS amount FROM payments p"
+        total_sql = "SELECT COUNT(1) AS n FROM payments p"
         payments_sql = """
             SELECT p.id, p.user_id, p.amount, p.currency, p.created_at, p.provider_status,
                    u.username, u.first_name, u.joined_at
@@ -201,6 +204,9 @@ def payment_path_report(period: str = "today", *, limit: int = 10) -> dict[str, 
         payments_params = (int(limit),)
 
     with db() as conn:
+        from services.growth_unit_economics import read_commercial_economics_in_conn
+
+        economics = read_commercial_economics_in_conn(conn, start=start)
         total = _rowdict(conn.execute(total_sql, total_params).fetchone()) or {}
         payments = _rows(conn.execute(payments_sql, payments_params).fetchall())
         rows: list[dict[str, Any]] = []
@@ -218,7 +224,8 @@ def payment_path_report(period: str = "today", *, limit: int = 10) -> dict[str, 
                 (user_id, paid_at, paid_at),
             ).fetchall()) if user_id else []
             rows.append(_path_row(payment, events))
-    return {"period": period, "count": _safe_int(total.get("n")), "amount": _safe_int(total.get("amount")), "rows": rows}
+    return {"period": period, "count": _safe_int(total.get("n")), "amount": None,
+            "commercial_economics": economics, "rows": rows}
 
 
 def format_payment_path_report(report: dict[str, Any]) -> str:
@@ -228,14 +235,20 @@ def format_payment_path_report(report: dict[str, Any]) -> str:
     lines = [
         f"📉 Путь до оплаты — {labels.get(period, period)}",
         "",
-        f"Оплат: {report.get('count', 0)}",
-        f"Сумма: {_amount_rub(report.get('amount'), 'RUB')}",
+        f"Записей об оплатах: {report.get('count', 0)}",
+        "Подтверждённые денежные факты (по валютам):",
         "",
     ]
+    economics = report.get("commercial_economics") or {}
+    for currency, bucket in (economics.get("currencies") or {}).items():
+        net = bucket.get("net_receipts_before_fees_minor")
+        lines.append(f"{currency}: после известных возвратов, до комиссий: " + ("неизвестно" if net is None else _amount_rub(net, currency)))
+    if not economics.get("evidence_available"):
+        lines.append("Недостаточно проверенных данных платёжного реестра.")
     if not rows:
-        lines.append("Оплат за этот период пока нет. Когда появятся оплаты, здесь будет путь каждого клиента: источник → демо → предложение → клик оплаты → оплата.")
+        lines.append("Записей об оплатах за этот период пока нет. Когда появятся оплаты, здесь будет путь каждого клиента: источник → демо → предложение → клик оплаты → оплата.")
         return "\n".join(lines)
-    lines.append("Последние клиенты, которые дошли до оплаты:")
+    lines.append("Последние записи платёжного реестра (статусы нужно учитывать):")
     for row in rows[:10]:
         attr = row.get("attribution") or {}
         path = " → ".join([
@@ -249,8 +262,8 @@ def format_payment_path_report(report: dict[str, Any]) -> str:
         lines.extend([
             "",
             f"#{row.get('payment_id')} — {row.get('client')} — {row.get('amount')} — {row.get('status')}",
-            f"Откуда: {attr.get('source')} / {attr.get('campaign')} / {attr.get('creative')}",
-            f"Расход на привлечение: {attr.get('ad_spend')}",
+            f"Историческая метка (не проверенная атрибуция): {attr.get('source')} / {attr.get('campaign')} / {attr.get('creative')}",
+            f"Заявленный расход (не подтверждён): {attr.get('ad_spend')}",
             f"От /start до оплаты: {row.get('time_to_payment')}",
             f"Путь: {path}",
         ])

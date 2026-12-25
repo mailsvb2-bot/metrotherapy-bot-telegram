@@ -11,7 +11,7 @@ def test_click_redirect_target_points_to_telegram_start(monkeypatch):
     assert target == "https://t.me/metrotherapybot?start=src_telegram_ads__camp_may"
 
 
-def test_record_click_redirect_logs_sanitized_non_user_event(monkeypatch):
+def test_legacy_redirect_without_receipt_never_logs_attribution(monkeypatch):
     captured = {}
 
     def fake_log_runtime_event(user_id, *, event_type, payload, source, correlation_id=None, decision_id=None, conn=None):
@@ -32,13 +32,5 @@ def test_record_click_redirect_logs_sanitized_non_user_event(monkeypatch):
         first_party_opt_in=True,
     )
 
-    assert captured["user_id"] == 0
-    assert captured["event_type"] == "ad_click_redirect"
-    assert captured["source"] == "growth_redirect"
-    assert captured["payload"]["payload"] == "src_telegram_ads__camp_may__creative_reels1"
-    assert captured["payload"]["source"] == "telegram_ads"
-    assert captured["payload"]["campaign"] == "may"
-    assert captured["payload"]["creative"] == "reels1"
-    assert captured["payload"]["measurement_scope"] == "first_party_link_v1"
-    assert not ({"ip", "user_agent", "referer"} & captured["payload"].keys())
-    assert meta == captured["payload"]
+    assert captured == {}
+    assert meta == {"click_event": "ad_click_redirect", "redirect_target": "telegram_start"}

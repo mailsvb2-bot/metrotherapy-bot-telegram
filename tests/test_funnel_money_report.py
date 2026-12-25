@@ -26,7 +26,7 @@ def test_commercial_funnel_index_is_selective_and_concurrent() -> None:
     spec = funnel_analytics_indexes.ONLINE_INDEX_SPECS[0]
     normalized = " ".join(spec.ddl.split())
 
-    assert spec.name == "idx_events_commercial_funnel_v1"
+    assert spec.name == "idx_events_commercial_funnel_v2"
     assert "CREATE INDEX CONCURRENTLY" in normalized
     assert "ON events (name, created_at, user_id)" in normalized
     assert "WHERE name IN" in normalized

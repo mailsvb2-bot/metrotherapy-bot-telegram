@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -8,11 +9,17 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote_plus
 
+from services.commercial_funnel_contract import AD_PROVIDERS, AD_PLACEMENTS, DESTINATION_MESSENGERS
 from services.db import db
 
 _ALLOWED_SOURCES = {
     "telegram_ads": "Telegram Ads",
     "yandex_direct": "Яндекс Директ",
+    "vk_ads": "VK Реклама",
+    "direct_placement": "Прямое размещение",
+    "unknown": "Неизвестный источник",
+    "organic": "Органический трафик",
+    "referral": "Реферальный переход",
     "telegram_post": "Пост в Telegram",
     "vk_post": "Пост во ВКонтакте",
     "max_post": "Пост в MAX",
@@ -21,7 +28,50 @@ _ALLOWED_SOURCES = {
     "partner": "Партнёр/посев",
 }
 _TELEGRAM_START_MAX_LEN = 64
-_SHORT_PAYLOAD_RE = re.compile(r"^ad_(\d+)$")
+_SHORT_PAYLOAD_RE = re.compile(r"^ad_([1-9][0-9]{0,17})$")
+_DIMENSION_FIELDS = frozenset({"utm_medium", "utm_content", "utm_term", "campaign_id",
+                              "ad_group_id", "ad_id", "creative_id", "placement", "ad_placement", "destination_messenger", "experiment_id", "variant_id"})
+_DIMENSION_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,120}")
+
+
+def _registered_dimensions(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid registered ad dimensions")
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        if key not in _DIMENSION_FIELDS or type(value) not in {str, int} or not _DIMENSION_TOKEN.fullmatch(str(value)):
+            raise ValueError("Invalid registered ad dimension")
+        name = "ad_placement" if key == "placement" else key
+        value = str(value)
+        if name == "ad_placement" and value not in AD_PLACEMENTS:
+            raise ValueError("Invalid registered ad placement")
+        if name == "destination_messenger" and value not in DESTINATION_MESSENGERS:
+            raise ValueError("Invalid registered destination messenger")
+        if name in result and result[name] != value:
+            raise ValueError("Conflicting registered placement")
+        result[name] = value
+    return result
+
+
+def _dimensions_from_row(item: dict[str, Any]) -> dict[str, str]:
+    try:
+        dimensions = _registered_dimensions(json.loads(str(item.get("dimensions_json") or "{}")))
+    except (ValueError, TypeError):
+        # Legacy or corrupted dimensions are not silently advertised as proof.
+        dimensions = {}
+    source = str(item.get("source") or "")
+
+    # Campaign-scoped Direct links created by the original owner have a
+    # stable account hash and a deterministic campaign label. Preserve them.
+    direct = re.fullmatch(r"direct_([1-9][0-9]*)_([0-9a-f]{12})", str(item.get("campaign") or ""))
+    scope = str(item.get("provider_scope") or "")
+    if source == "yandex_direct" and direct and re.fullmatch(r"[0-9a-f]{64}", scope) and direct[2] == scope[:12]:
+        dimensions.update(campaign_id=direct[1])
+    return {**dimensions,
+            "ad_provider": source if source in AD_PROVIDERS else "unknown",
+            "ad_placement": dimensions.get("ad_placement", "unknown"),
+            "registered_link_id": str(item["id"])}
+
 
 
 def ad_link_sources() -> dict[str, str]:
@@ -131,6 +181,10 @@ def build_click_tracking_url(payload: str, *, base_url: str | None = None) -> st
 def _attach_tracking_url(item: dict[str, Any]) -> dict[str, Any]:
     payload = str(item.get("payload") or item.get("start_payload") or "")
     item["tracking_url"] = build_click_tracking_url(payload)
+    from services.messenger.links import build_entry_targets
+    direct_targets = build_entry_targets("acq_" + payload) if _SHORT_PAYLOAD_RE.fullmatch(payload) else []
+    destination = (item.get("dimensions") or {}).get("destination_messenger")
+    item["direct_targets"] = [t for t in direct_targets if destination in (None, "", t["platform"])]
     return item
 
 
@@ -152,13 +206,14 @@ def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[st
         except sqlite3.Error:
             return None
     row = conn.execute(
-        "SELECT source,campaign,creative,ad_spend FROM admin_ad_links WHERE id=? LIMIT 1",
+        "SELECT * FROM admin_ad_links WHERE id=? LIMIT 1",
         (int(match.group(1)),),
     ).fetchone()
     item = _rowdict(row)
-    if not item:
+    if not item or item.get("start_payload") != payload:
         return None
     return {
+        **_dimensions_from_row(item),
         "utm_source": str(item.get("source") or ""),
         "source": str(item.get("source") or ""),
         "utm_campaign": str(item.get("campaign") or ""),
@@ -169,11 +224,13 @@ def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[st
     }
 
 
-def create_ad_link(source: str, *, campaign: str | None = None, creative: str | None = None, ad_spend: str = "") -> dict[str, Any]:
+def create_ad_link(source: str, *, campaign: str | None = None, creative: str | None = None,
+                   ad_spend: str = "", dimensions: dict[str, str | int] | None = None) -> dict[str, Any]:
+    registered = _registered_dimensions({} if dimensions is None else dimensions)
     now = _utc_now()
-    src = _safe_token(source, fallback="telegram_ads")
+    src = _safe_token(source, fallback="unknown")
     if src not in _ALLOWED_SOURCES:
-        src = "telegram_ads"
+        src = "unknown"
     campaign_token = _safe_token(campaign or f"campaign_{now:%Y%m%d}", fallback=f"campaign_{now:%Y%m%d}")
     creative_token = _safe_token(creative or "creative_1", fallback="creative_1")
     spend = _safe_token(ad_spend, fallback="", limit=32)
@@ -186,13 +243,17 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
     created_at = now.isoformat()
 
     with db() as conn:
-        conn.execute(
-            """
-            INSERT INTO admin_ad_links(source, campaign, creative, ad_spend, start_payload, url, created_at)
-            VALUES(?,?,?,?,?,?,?)
-            """.strip(),
-            (src, campaign_token, creative_token, spend, attribution_payload, build_start_url(attribution_payload), created_at),
-        )
+        # Historical databases without the dimensions migration still allow
+        # legacy link creation, but may never silently discard supplied IDs.
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(admin_ad_links)").fetchall()}
+        fields = "source, campaign, creative, ad_spend, start_payload, url, created_at"
+        values = (src, campaign_token, creative_token, spend, attribution_payload, build_start_url(attribution_payload), created_at)
+        if "dimensions_json" in columns:
+            fields += ", dimensions_json"
+            values += (json.dumps(registered, sort_keys=True),)
+        elif registered:
+            raise RuntimeError("Registered ad dimensions migration required")
+        conn.execute(f"INSERT INTO admin_ad_links({fields}) VALUES({','.join('?' for _ in values)})", values)
         row = conn.execute("SELECT last_insert_rowid() AS id").fetchone()
         rid = _rowdict(row) or {}
         link_id = int(rid.get("id") or 0)
@@ -205,6 +266,7 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
 
     return _attach_tracking_url({
         "id": link_id,
+        "dimensions": registered,
         "source": src,
         "source_label": _ALLOWED_SOURCES.get(src, src),
         "campaign": campaign_token,
@@ -271,7 +333,7 @@ def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
         try:
             rows = conn.execute(
                 """
-                SELECT id, source, campaign, creative, ad_spend, start_payload, url, created_at, provider_scope
+                SELECT *
                 FROM admin_ad_links
                 ORDER BY id DESC
                 LIMIT ?
@@ -284,6 +346,8 @@ def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
     for row in rows or []:
         item = _rowdict(row)
         if item:
+            item["dimensions"] = _dimensions_from_row(item)
+            item.pop("dimensions_json", None)
             item["source_label"] = "Яндекс Директ (кампания)" if item.pop("provider_scope", "") else _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
             out.append(_attach_tracking_url(item))
     return out
@@ -304,14 +368,14 @@ def format_ad_links_report(report: dict[str, Any]) -> str:
     lines = [
         "📣 Рекламные ссылки",
         "",
-        "Здесь можно создать ссылку для рекламы. Когда человек нажмёт её и потом оплатит, в карточке клиента будет видно: откуда пришёл, кампания, креатив и расход.",
+        "Здесь можно создать ссылку для рекламы. Источник, кампания и креатив связываются с входом после явного согласия. Расход в названии ссылки — пометка, не подтверждённая сумма.",
         "",
         "Нажмите кнопку ниже, чтобы создать ссылку.",
     ]
     if tracking_enabled:
-        lines += ["", "Click tracking: включён. В рекламу ставьте tracking-ссылку /pay/r/<payload>."]
+        lines += ["", "Tracking через сайт: /pay/r/<payload>. Прямые ссылки в боты тоже доступны."]
     else:
-        lines += ["", "Click tracking: не настроен. Укажите GROWTH_CLICK_BASE_URL, чтобы считать click→start."]
+        lines += ["", "Tracking через сайт не настроен. Прямые ссылки в боты работают без него."]
     if links:
         lines += ["", "Последние ссылки:"]
         for item in links[:8]:
@@ -319,7 +383,10 @@ def format_ad_links_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"#{item.get('id')} — {item.get('source_label')}: {item.get('campaign')} / {item.get('creative')} / {spend}\n{_display_url(item)}"
             )
-            if item.get("tracking_url"):
+            if item.get("direct_targets"):
+                lines.append(f"Прямая Telegram-ссылка: {item.get('url')}")
+                lines.append("Прямые ссылки VK/MAX доступны при создании ссылки.")
+            elif item.get("tracking_url"):
                 lines.append(f"Прямая Telegram-ссылка: {item.get('url')}")
     else:
         lines += ["", "Пока ссылок нет."]
@@ -336,6 +403,8 @@ def format_created_ad_link(item: dict[str, Any]) -> str:
         f"Расход: {item.get('ad_spend') or 'можно добавить позже в названии ссылки'}",
         "",
     ]
+    if item.get("direct_targets"):
+        lines.extend(["Прямые ссылки без сайта (если разрешены рекламной площадкой):", *[f"{target['title']}: {target['url']}" for target in item["direct_targets"]], ""])
     if item.get("tracking_url"):
         lines += [
             "Tracking-ссылка для рекламы:",
@@ -350,5 +419,5 @@ def format_created_ad_link(item: dict[str, Any]) -> str:
             "",
             "Чтобы считать click→start, укажите GROWTH_CLICK_BASE_URL и используйте tracking-ссылку.",
         ]
-    lines += ["", "Эту ссылку можно ставить в рекламу. Данные попадут в путь до оплаты у новых пользователей."]
+    lines += ["", "Эту ссылку можно ставить в рекламу. Локальный учёт возможен после явного согласия пользователя."]
     return "\n".join(lines)

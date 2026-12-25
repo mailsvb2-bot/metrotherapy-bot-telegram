@@ -304,3 +304,44 @@ def test_payment_evidence_missing_aggregate_is_unavailable_not_zero(monkeypatch,
         growth_autopilot._payment_evidence("today")
     with pytest.raises(TypeError, match="broken payment contract"):
         admin_growth_ops.access_alerts()
+
+
+def test_growth_cycle_persists_bounded_aggregate_checkpoint_and_restarts(tmp_path, monkeypatch):
+    from datetime import datetime, timezone, timedelta
+    from concurrent.futures import ThreadPoolExecutor
+    from services import growth_apply_gateway
+
+    path = tmp_path / "commercial-cycle.db"
+    with _fake_db(path) as conn:
+        conn.execute("CREATE TABLE engine_state(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER)")
+    monkeypatch.setattr(growth_autopilot, "db", lambda: _fake_db(path))
+    calls = []
+    def collect(period):
+        calls.append(period)
+        return {"payments": {"evidence_available": True, "refund_review_count": 1},
+                "verified_acquisition": {"complete": False, "choices": 10, "starts": 6, "paid": 2},
+                "access_alerts": {"count": 1}, "data_quality": {"confidence": "low"},
+                "recommendations": [{"kind": "payment_access_guard", "evidence": ["user private details"]}]}
+    monkeypatch.setattr(growth_autopilot, "build_growth_autopilot_snapshot", collect)
+    monkeypatch.setattr(growth_apply_gateway, "apply_gateway_snapshot", lambda **kw: {
+        "ok": True, "counts": {"approved": 1}, "latest": [{"execution_status": "unknown", "target_ref": "private campaign"}]})
+    now = datetime(2026, 12, 25, 10, 15, tzinfo=timezone.utc)
+    a = growth_autopilot.run_growth_cycle(now_utc=now)
+    assert a["mode"] == "observe" and a["dispatch_allowed"] is False
+    assert a["verified_choices"] is None and a["verified_paid"] is None
+    assert "previous_action_requires_reconciliation" in a["blockers"]
+    assert a["gateway_review_counts"] == {"approved": 1}
+    assert a["latest_execution_counts"] == {"unknown": 1}
+    assert growth_autopilot.run_growth_cycle(now_utc=now + timedelta(minutes=10)) == a
+    assert calls == ["week"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: growth_autopilot.run_growth_cycle(now_utc=now + timedelta(hours=1)), range(2)))
+    assert results[0] == results[1]
+    assert results[0]["previous_cycle_hour_utc"] == a["hour_utc"]
+    assert growth_autopilot.run_growth_cycle(now_utc=now) == results[0]
+    with _fake_db(path) as conn:
+        value, count = conn.execute("SELECT value, COUNT(*) FROM engine_state").fetchone()
+        assert count == 1 and "user private details" not in value and "private campaign" not in value
+    text = growth_autopilot.build_growth_cycle_report()
+    assert "Режим: наблюдение" in text and "предыдущая операция требует сверки" in text
+    assert "user private details" not in text

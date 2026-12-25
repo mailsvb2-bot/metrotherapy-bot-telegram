@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("verified_ad_policy")
+
 from services import visual_creative_gateway as gateway
 
 
@@ -356,3 +358,17 @@ def test_gateway_metadata_rejects_markup(monkeypatch):
     )
     with pytest.raises(gateway.VisualCreativeGatewayError, match="invalid_job"):
         gateway.poll_visual("j12", scope_id="tenant-1")
+
+
+@pytest.mark.parametrize("env,value,reason", [
+    ("GROWTH_EXECUTION_MODE", "observe", "commercial_observe_only"),
+    ("GROWTH_GLOBAL_KILL_SWITCH", "1", "commercial_global_kill_switch"),
+    ("GROWTH_MONTHLY_BUDGET_MINOR", "10000", "visual_global_budget_reservation_unavailable"),
+    ("GROWTH_DAILY_BUDGET_MINOR", "0", "visual_global_budget_reservation_unavailable"),
+])
+def test_paid_generation_is_blocked_before_network_when_commercial_policy_blocks(monkeypatch, env, value, reason):
+    monkeypatch.setenv(env, value)
+    monkeypatch.setattr(gateway, "_json", lambda *a, **k: pytest.fail("unreserved paid call"))
+    with pytest.raises(gateway.VisualCreativeGatewayError, match=reason):
+        gateway.submit_visual(gateway.VisualCreativeBrief(kind="image", prompt="calm city"),
+                              scope_id="tenant-1", idempotency_key="request-0001")

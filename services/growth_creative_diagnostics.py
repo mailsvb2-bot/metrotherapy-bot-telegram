@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any
 
+from services.acquisition_attribution import registered_acquisition_dimensions
+from services.commercial_funnel_contract import GROUP_BY_DIMENSIONS
 from services.growth_autopilot_core import fmt_pct, money_rub_from_minor, parse_ad_spend_to_minor, pct, safe_int
 
 _ATTR_KEYS = ("source", "campaign", "creative")
@@ -181,7 +183,7 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         return value
 
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars", "withdrawn")
-    buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    buckets: dict[tuple[str, ...], dict[str, Any]] = {}
     seen: set[str] = set()
     bridge_pending_choices = 0
     pending_maturity = 0
@@ -202,8 +204,14 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         if platform not in {"telegram", "vk", "max"}:
             complete = False
             continue
-        key = cast(tuple[str, str, str, str], tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,))
-        bucket = buckets.setdefault(key, {**dict(zip((*_ATTR_KEYS, "platform"), key, strict=True)),
+        if meta.get("destination_messenger") not in (None, "", "unknown", platform):
+            complete = False
+            continue
+        dimensions = registered_acquisition_dimensions(meta, actual_messenger=platform)
+        # Keep whole-funnel denominators in an unknown-plan cohort. A payment's
+        # plan cannot retroactively classify everyone who did not pay.
+        key = tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,) + tuple(dimensions[k] for k in GROUP_BY_DIMENSIONS)
+        bucket = buckets.setdefault(key, {**dict(zip((*_ATTR_KEYS, "platform", *GROUP_BY_DIMENSIONS), key, strict=True)),
                                          **dict.fromkeys(fields, 0), **{"mature_"+f:0 for f in fields}})
         try:
             created = datetime.fromisoformat(str(row.get("created_at") or ""))
@@ -266,6 +274,78 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
             "horizon_hours": horizon_hours, "pending_maturity": pending_maturity}
 
 
+def build_cross_platform_attribution(verified_acquisition: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate only verified mature receipt cohorts by canonical dimensions.
+
+    No provider impression/spend data is present in this owner. An absent cost
+    is None, never 0 or a sum of manually entered link budgets. It cannot
+    trigger financial recommendations or compare profitability.
+    """
+    result: dict[str, Any] = {
+        "complete": verified_acquisition.get("complete") is True,
+        "group_by": GROUP_BY_DIMENSIONS,
+        "items": [],
+        "cost_evidence": "unknown_no_verified_exact_slice_cost",
+        "profitability_comparison_allowed": False,
+    }
+    if not result["complete"]:
+        return result
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    fields = ("mature_choices", "mature_starts", "mature_demo_ack", "mature_tariff_open",
+              "mature_paid", "mature_paid_yookassa", "mature_paid_stars")
+    for row in verified_acquisition.get("items") or []:
+        if not all(type(row.get(field)) is int for field in fields):
+            result["complete"] = False
+            return result
+        choices, starts, demo, tariff, paid, rub, stars = (row[field] for field in fields)
+        if not (0 <= starts <= choices and 0 <= demo <= starts and 0 <= tariff <= starts and
+                0 <= paid <= starts and 0 <= rub <= paid and 0 <= stars <= paid and max(rub, stars) <= paid <= rub+stars):
+            result["complete"] = False
+            return result
+        dimensions = registered_acquisition_dimensions(row, actual_messenger=str(row.get("platform") or ""))
+        if row.get("destination_messenger") not in (None, "", "unknown", dimensions["destination_messenger"]):
+            result["complete"] = False
+            return result
+        key = tuple(dimensions[k] for k in GROUP_BY_DIMENSIONS)
+        bucket = groups.setdefault(key, {**dimensions, **dict.fromkeys(fields, 0),
+                                         "verified_ad_spend_minor": None,
+                                         "verified_impressions": None,
+                                         "verified_revenue_minor": None,
+                                         "cac_minor": None, "cpa_minor": None,
+                                         "roas": None, "romi": None, "profit_minor": None})
+        for field in fields:
+            bucket[field] += row[field]
+    for bucket in groups.values():
+        choices = bucket["mature_choices"]
+        starts = bucket["mature_starts"]
+        bucket["observed_entry_rate_pct"] = pct(starts, choices) if choices else None
+        bucket["observed_paid_rate_pct"] = pct(bucket["mature_paid"], choices) if choices else None
+        bucket["sufficient_observed_sample"] = choices >= 20
+    # Stable dimensional ordering, intentionally not a winner ranking.
+    result["items"] = [groups[key] for key in sorted(groups)]
+    return result
+
+
+def format_cross_platform_attribution(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
+    lines = ["📊 Рекламная система → место показа → конечный мессенджер"]
+    if summary.get("complete") is not True:
+        return lines + ["Доказательства неполны; сравнение недоступно."]
+    for item in (summary.get("items") or [])[:limit]:
+        rate = item.get("observed_paid_rate_pct")
+        rate_text = fmt_pct(rate) if rate is not None else "нет знаменателя"
+        lines.append(
+            f"• {item['ad_provider']} → {item['ad_placement']} → {item['destination_messenger']} "
+            f"(кампания {item['campaign_id']}, креатив {item['creative_id']}, тариф {item['plan_id']}): "
+            f"согласованных зрелых переходов {item['mature_choices']}, входов {item['mature_starts']}, "
+            f"оплативших {item['mature_paid']} ({rate_text}).")
+    if not summary.get("items"):
+        lines.append("Нет зрелых согласованных переходов с такой разметкой.")
+    lines.append("unknown — данных нет, а не нулевое значение. Место показа не доказывает фактический показ. "
+                 "Нет подтверждённых расходов, показов и выручки по точной комбинации; CAC/ROAS/ROMI/прибыль не рассчитаны. "
+                 "Никакая площадка или мессенджер не объявлены выгоднее.")
+    return lines
+
+
 def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int = 5) -> list[str]:
     lines = ["🔎 Подтверждённые переходы с согласием (не все рекламные клики)"]
     if not summary.get("complete"):
@@ -281,7 +361,7 @@ def format_verified_acquisition_cohorts(summary: dict[str, Any], *, limit: int =
         lines.append("Нет подтверждённых переходов с такой разметкой. Отсутствие данных не означает нулевую эффективность.")
         return lines
     for item in summary["items"][:limit]:
-        lines.append(f"• {item['campaign']} / {item['creative']} / {item['platform']}: "
+        lines.append(f"• {item['campaign']} / {item['creative']} / {item['platform']} (площадка: {item.get('ad_placement', 'unknown')}): "
                      f"выбор {item['choices']}, вход {item['starts']}, демо {item['demo_ack']}, "
                      f"тарифы {item['tariff_open']}, оплата {item['paid']}; пригодны для анализа старше 24 ч: {item['mature_choices']}.")
     lines.append("Счёт ведётся на один подтверждённый переход; способы оплаты могут пересекаться. Отказы исключены из рекомендаций. Расход и ROMI требуют отдельной сверки в рекламном кабинете.")
@@ -337,7 +417,7 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
               if horizon else "Накопительный анализ: зрелые переходы ≥24 ч без отзыва согласия; время наблюдения неодинаково.")
     header = ("🎯 Анализ креативов · только локальные согласованные переходы\n"
               f"Период выбора (UTC): {period}. {window}\n"
-              "Сравнение только внутри одинаковых меток источника, кампании и мессенджера.")
+              "Сравнение только внутри одинаковых меток источника, кампании, площадки и мессенджера.")
     payment_scope = ("Оплаты — подтверждённые локальным исполнением в этом окне, не время списания у провайдера и не прибыль. "
                      if horizon else "Оплаты — валовые оплаченные переходы на момент отчёта, не прибыль. ")
     footer = ("Это не случайный A/B-тест и не атрибуция рекламного кабинета. "
@@ -347,7 +427,7 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
     if summary.get("complete") is not True:
         pending = "Ещё не обработаны события согласованных переходов. Обновите анализ после фоновой сверки. " if summary.get("bridge_pending_choices") else ""
         return f"{header}\n\n{pending}Доказательства неполны. Сравнение и рекомендации заблокированы.\n\n{footer}", False
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     fields = ("mature_choices", "mature_starts", "mature_demo_ack", "mature_tariff_open", "mature_paid",
               "mature_paid_yookassa", "mature_paid_stars")
     for row in summary.get("items", []):
@@ -359,7 +439,9 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
             return f"{header}\n\nДоказательства непротиворечивой воронки отсутствуют. Сравнение заблокировано.\n\n{footer}", False
         if not choices or any(not isinstance(row.get(key), str) or row[key] in ("", "unknown") for key in (*_ATTR_KEYS, "platform")):
             continue
-        key = (row["source"], row["campaign"], row["platform"])
+        key = (row["source"], row["campaign"], row["platform"],
+               str(row.get("ad_provider") or "unknown"), str(row.get("ad_placement") or "unknown"),
+               str(row.get("campaign_id") or "unknown"))
         groups.setdefault(key, []).append(row)
     pages = []
     for key, rows in sorted(groups.items()):
@@ -370,8 +452,11 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
         return f"{header}\n\nНет зрелых переходов с полной разметкой. Это не доказательство нулевой эффективности.\n\n{footer}", False
     if page >= len(pages):
         raise ValueError("Страница изменилась. Откройте анализ заново.")
-    (source, campaign, platform), group, offset = pages[page]
-    lines = [header, f"\n{_review_label(source)} / {_review_label(campaign)} / {_review_label(platform)} · страница {page+1}/{len(pages)}"]
+    (source, campaign, platform, provider, placement, campaign_id), group, offset = pages[page]
+    def dimension_label(value: str) -> str:
+        return "неизвестно" if value == "unknown" else _review_label(value)
+    lines = [header, f"\n{_review_label(source)} / {_review_label(campaign)} / {_review_label(platform)} · страница {page+1}/{len(pages)}\n"
+                     f"Рекламная система: {dimension_label(provider)}; площадка: {dimension_label(placement)}; ID кампании: {dimension_label(campaign_id)}"]
     for row in group[offset:offset+4]:
         choices, starts, demo, tariff, paid, rub, stars = (row[field] for field in fields)
         def rates(count: int, total: int) -> str:
@@ -392,6 +477,15 @@ def format_local_creative_review(summary: dict[str, Any], *, period: str, page: 
             lines.append("Проверить доступность тарифа, актуальность цены и переход к покупке.")
         else:
             lines.append("Сверить текст и обещание креатива с реальным маршрутом; проверить вручную.")
+    if horizon is not None:
+        from services.metrotherapy_creative_experiments import MarketingVariantPerformance, evaluate_marketing_experiment
+
+        entry = evaluate_marketing_experiment(tuple(
+            MarketingVariantPerformance(variant_id=row["creative"], messenger_choices=row["mature_choices"],
+                                        messenger_starts=row["mature_starts"])
+            for row in group), objective="messenger_start_rate", minimum_impressions=20)
+        if entry.leader and len(entry.ranking) >= 2:
+            lines.append(f"Наблюдаемый лидер вход/выбор: {_review_label(entry.leader)}. Не победитель эксперимента.")
     lines.extend(("\n" + _creative_pair_signal(group, "mature_starts", "Вход/выбор"),
                   _creative_pair_signal(group, "mature_paid", "Оплата/выбор"), "\n" + footer))
     return "\n".join(lines), page+1 < len(pages)

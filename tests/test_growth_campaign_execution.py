@@ -27,7 +27,7 @@ def _search_keyword_rows(phrase):
 
 
 @pytest.fixture
-def test_provider(monkeypatch, tmp_path):
+def test_provider(monkeypatch, tmp_path, verified_ad_policy):
     import sqlite3
     from contextlib import contextmanager
 

@@ -172,6 +172,7 @@ def render_visual_pack(
     if not isinstance(composition, dict):
         raise ValueError("visual_render_composition_required")
 
+    gateway.require_paid_visual_admission()
     return _render_pack(
         gateway._json(
             "POST",

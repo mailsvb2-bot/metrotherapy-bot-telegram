@@ -107,6 +107,7 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
         requester_id=int(request.get("requested_by") or 0),
         approver_id=reviewer_id,
         policy=current_apply_policy(),
+        target_platform=str(request.get("target_platform") or "") if payload.get("intent") == "direct_campaign_weekly_v2" else None,
     )
     status = str(request.get("status") or "")
     can_execute = False

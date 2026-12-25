@@ -227,3 +227,49 @@ def test_funnel_copy_reads_current_package_price_without_rewriting_stored_templa
     assert funnel_copies.list_latest("offer")[0]["preview"] == template
     funnel_copies.upsert_copy("offer", "A", "Устаревший пакет [[price:practice_5:wrong]].", created_by=7)
     assert funnel_copies.get_active_copy("offer", "A") is None
+
+
+def test_commercial_experiment_uses_receipt_denominators_not_impressions():
+    a = MarketingVariantPerformance("a", messenger_choices=100, messenger_starts=80, first_purchases=8)
+    b = MarketingVariantPerformance("b", messenger_choices=100, messenger_starts=40, first_purchases=12)
+    start = evaluate_marketing_experiment((a, b), objective="messenger_start_rate", minimum_impressions=20)
+    first = evaluate_marketing_experiment((a, b), objective="first_purchase_rate", minimum_impressions=20)
+    assert start.values == {"a": .8, "b": .4} and start.leader == "a"
+    assert first.values == {"a": .1, "b": .3} and first.leader == "b"
+    assert start.winner is first.winner is None
+    assert start.reason == "observed_commercial_leader_no_causal_or_budget_claim"
+    unobserved = evaluate_marketing_experiment((MarketingVariantPerformance("x", impressions=100, purchases=10),),
+                                               objective="first_purchase_rate", minimum_impressions=1)
+    assert unobserved.values == {"x": None} and not unobserved.eligible
+
+
+def test_commercial_financial_objectives_require_exact_rub_evidence_and_no_fake_winner():
+    common = dict(messenger_choices=100, messenger_starts=80, first_purchases=10, financial_currency="RUB")
+    a = MarketingVariantPerformance("a", **common, verified_ad_spend_minor=1000, verified_net_revenue_minor=5000,
+                                    verified_contribution_after_ads_minor=-100)
+    b = MarketingVariantPerformance("b", **common, verified_ad_spend_minor=3000, verified_net_revenue_minor=9000,
+                                    verified_contribution_after_ads_minor=200)
+    cac = evaluate_marketing_experiment((a, b), objective="cac", minimum_impressions=1)
+    roas = evaluate_marketing_experiment((a, b), objective="roas", minimum_impressions=1)
+    margin = evaluate_marketing_experiment((a, b), objective="contribution_after_ads", minimum_impressions=1)
+    assert cac.values == {"a": 100.0, "b": 300.0} and cac.leader == "a"
+    assert roas.values == {"a": 5.0, "b": 3.0} and roas.leader == "a"
+    assert margin.values == {"a": -100.0, "b": 200.0} and margin.leader == "b"
+    assert not any(result.winner for result in (cac, roas, margin))
+    with pytest.raises(ValueError, match="currency"):
+        MarketingVariantPerformance("x", financial_currency="XTR", verified_ad_spend_minor=1).normalized()
+    with pytest.raises(ValueError, match="denominator"):
+        MarketingVariantPerformance("x", messenger_choices=4, messenger_starts=5).normalized()
+
+
+def test_campaign_creative_brief_reuses_studio_identity_without_spend_or_fake_experiment_assignment():
+    variants = build_metrotherapy_studio_variants("Тихий вечер")
+    brief = studio.build_campaign_creative_brief(variants, provider="vk_ads")
+    assert brief["experiment_id"] == variants[0].experiment_id
+    assert brief["control_variant_id"] == variants[0].variant_id
+    assert brief["variant_ids"] == tuple(v.variant_id for v in variants)
+    assert brief["objective"] == "first_purchase_rate"
+    assert brief["generation_budget_minor"] == 0
+    assert not any(brief[key] for key in ("generation_authorized", "assignment_confirmed", "publication_authorized"))
+    with pytest.raises(ValueError):
+        studio.build_campaign_creative_brief(variants, provider="invented")

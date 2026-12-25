@@ -192,3 +192,16 @@ def test_report_degrades_when_optional_schema_is_missing(tmp_path, monkeypatch):
     text = growth_apply_gateway.build_apply_gateway_report()
     assert "DEGRADED" in text
     assert "dispatch_allowed=False" in text
+
+
+def test_explicit_commercial_observe_and_kill_switch_never_authorize_writes(monkeypatch):
+    from services.growth_apply_gateway_core import commercial_explicit_write_block
+    monkeypatch.setenv("GROWTH_EXECUTION_MODE", "observe")
+    assert commercial_explicit_write_block() == "commercial_observe_only"
+    monkeypatch.setenv("GROWTH_EXECUTION_MODE", "autonomous")
+    monkeypatch.setenv("GROWTH_GLOBAL_KILL_SWITCH", "1")
+    assert commercial_explicit_write_block() == "commercial_global_kill_switch"
+    monkeypatch.setenv("GROWTH_GLOBAL_KILL_SWITCH", "0")
+    assert commercial_explicit_write_block() is None  # Existing approvals are still mandatory.
+    monkeypatch.setenv("GROWTH_EXECUTION_MODE", "mistyped")
+    assert commercial_explicit_write_block() == "commercial_execution_mode_invalid"

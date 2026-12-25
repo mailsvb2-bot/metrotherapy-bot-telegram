@@ -338,7 +338,7 @@ async def test_background_loop_schedules_all_owners(monkeypatch: pytest.MonkeyPa
         await scheduler._background_loop(SimpleNamespace())
     assert set(names) == {
         "SelfHealingEngine.tick", "auto_audio.tick", "engine.tick", "RewardEngine.tick",
-        "GrowthConversionBridge.tick", "PaymentReconciliationRetry.tick",
+        "GrowthConversionBridge.tick", "GrowthCommercialCycle.tick", "PaymentReconciliationRetry.tick",
         "TechnicalEventRetention.tick", "UXGuard.tick",
     }
 
@@ -386,3 +386,13 @@ async def test_start_and_stop_scheduler(monkeypatch: pytest.MonkeyPatch) -> None
     assert scheduler._bg_started_at_monotonic == 0.0
     assert scheduler._owner_tasks == {}
     assert precise.stopped == 1
+
+
+@pytest.mark.asyncio
+async def test_growth_commercial_cycle_tick_uses_existing_autopilot_owner(monkeypatch):
+    from services import growth_autopilot
+    called = []
+    monkeypatch.setattr(growth_autopilot, "run_growth_cycle",
+                        lambda: called.append("cycle") or {"hour_utc": "2026-12-25T10:00:00+00:00", "recommendation_kinds": []})
+    await scheduler._run_growth_commercial_cycle_tick()
+    assert called == ["cycle"]

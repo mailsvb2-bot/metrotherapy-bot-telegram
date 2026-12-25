@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -31,8 +32,8 @@ DEFAULT_STEPS: list[str] = [
 ]
 
 _MONEY_CHAIN: tuple[tuple[str, str], ...] = (
-    ("demo", "Получили демо"),
-    ("listened", "Подтвердили/прослушали демо"),
+    ("demo", "Открыли/получили демо"),
+    ("listened", "Подтвердили демо"),
     ("offer", "Открыли предложение/тарифы"),
     ("checkout", "Создан checkout"),
     ("paid", "Оплатили пакет"),
@@ -327,6 +328,128 @@ def _rate_chain(points: list[tuple[str, int]]) -> list[dict[str, Any]]:
     return rates
 
 
+def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict:
+    """Anonymous consented choices are distinct receipts, never user counts."""
+    where = [f"name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})",
+             "name IN ('ad_click_redirect','messenger_choice','funnel_start_command')",
+             "correlation_id LIKE 'growth-measurement:%'"]
+    params: list[Any] = []
+    if start_utc:
+        where.append("created_at>=?")
+        params.append(start_utc)
+    if end_utc:
+        where.append("created_at<?")
+        params.append(end_utc)
+    with db() as conn:
+        rows = conn.execute("SELECT user_id,name,meta,source,correlation_id FROM events WHERE "
+                            + " AND ".join(where), tuple(params)).fetchall()
+    counts = {platform: {"choices": 0, "starts": 0} for platform in ("telegram", "vk", "max")}
+    # This is a choice-date cohort: starts count only when a matching
+    # receipt/route choice occurred in the same reporting window.
+    choices: set[tuple[str, str]] = set()
+    starts: set[tuple[str, str]] = set()
+    for row in rows:
+        try:
+            meta = json.loads(row["meta"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("measurement_scope") != "first_party_link_v2":
+            continue
+        platform = meta.get("messenger") or meta.get("platform")
+        if platform not in counts:
+            continue
+        receipt = str(row["correlation_id"])
+        if not re.fullmatch(r"growth-measurement:[0-9a-f]{64}", receipt):
+            continue
+        if row["name"] == "messenger_choice" and row["source"] == "growth_redirect" and int(row["user_id"]) == 0:
+            choices.add((platform, receipt))
+        elif row["name"] == "funnel_start_command" and row["source"] == platform and int(row["user_id"]) > 0:
+            starts.add((platform, receipt))
+    for platform, receipt in choices:
+        counts[platform]["choices"] += 1
+        if (platform, receipt) in starts:
+            counts[platform]["starts"] += 1
+    return counts
+
+
+def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict[str, Any]:
+    """Strict direct-bot cohort, not a count of website visits or ad clicks."""
+    from services.growth_conversion_event_bridge import _unique_entry_choice
+    from services.acquisition_attribution import registered_acquisition_dimensions
+    from services.commercial_funnel_contract import GROUP_BY_DIMENSIONS
+    from services.growth_conversion_event_bridge_core import parse_event_meta
+
+    counts = {platform: {"starts": 0, "demo_ack": 0, "tariff_open": 0, "paid": 0}
+              for platform in ("telegram", "vk", "max")}
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    pending = 0
+    where = ["c.name='growth_direct_consent'", "s.name='funnel_start_command'",
+             "c.user_id=s.user_id", "s.id>c.id", "s.source=c.source",
+             "c.source IN ('telegram','vk','max')",
+             "c.correlation_id LIKE 'growth-measurement:%'", "s.user_id>0"]
+    params: list[Any] = []
+    if start_utc:
+        where.append("c.created_at>=?")
+        params.append(start_utc)
+    if end_utc:
+        where.append("c.created_at<?")
+        params.append(end_utc)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id FROM events c JOIN events s "
+            "ON s.correlation_id=c.correlation_id WHERE " + " AND ".join(where)
+            + " ORDER BY c.id DESC LIMIT 2001", tuple(params),
+        ).fetchall()
+        if len(rows) > 2000:
+            return {"complete": False, "platforms": counts, "reason": "bounded_evidence_limit"}
+        for row in rows:
+            entry = dict(row)
+            if parse_event_meta(entry["meta"]).get("entry_kind") != "direct_bot" or not _unique_entry_choice(conn, entry):
+                continue
+            if conn.execute(
+                "SELECT 1 FROM events WHERE user_id=? AND id>? AND "
+                "(name='growth_measurement_withdrawn' OR (name='funnel_start_command' AND source=? AND meta LIKE ?)) LIMIT 1",
+                (entry["user_id"], entry["id"], entry["source"], '%"measurement_declined"%'),
+            ).fetchone():
+                continue
+            platform = entry["source"]
+            dimensions = registered_acquisition_dimensions(parse_event_meta(entry["meta"]), actual_messenger=platform)
+            group_key = tuple(dimensions[key] for key in GROUP_BY_DIMENSIONS)
+            group = groups.setdefault(group_key, {**dimensions, **dict.fromkeys(("starts","demo_ack","tariff_open","paid"), 0),
+                                                   "verified_ad_spend_minor": None, "profit_minor": None})
+            counts[platform]["starts"] += 1
+            group["starts"] += 1
+            if conn.execute("SELECT 1 FROM events WHERE user_id=? AND id>=? AND growth_conversion_processed=0 AND name IN ('funnel_start_command','sub_menu_open','audio_listened','payment_started') LIMIT 1",
+                            (entry["user_id"], entry["id"])).fetchone():
+                pending += 1
+            converted = conn.execute(
+                "SELECT DISTINCT conversion_type FROM growth_conversion_outbox "
+                "WHERE measurement_receipt=? AND user_id=? AND mode='dry_run' AND status='planned' "
+                "AND dispatch_allowed=0 AND measurement_scope='first_party_link_v2'",
+                (entry["correlation_id"], entry["user_id"]),
+            ).fetchall()
+            kinds = {str(r[0]) for r in converted}
+            for kind in ("demo_ack", "tariff_open"):
+                counts[platform][kind] += int(kind in kinds)
+                group[kind] += int(kind in kinds)
+            paid = int(bool(kinds & {"payment_success", "gift_paid"}))
+            counts[platform]["paid"] += paid
+            group["paid"] += paid
+    return {"complete": pending == 0, "platforms": counts, "bridge_pending": pending, "groups": [groups[key] for key in sorted(groups)]}
+
+
+def format_direct_entry_breakdown(report: dict[str, Any]) -> str:
+    lines = ["Прямой вход в боты (согласованный локальный учёт, без сайта):"]
+    if not report.get("complete"):
+        lines.append("Доказательства пока неполны; результаты не для оптимизации.")
+    for platform, row in report.get("platforms", {}).items():
+        lines.append(f"• {platform.upper()}: входы {row['starts']}, демо подтверждено {row['demo_ack']}, тариф {row['tariff_open']}, оплата {row['paid']}")
+    for group in report.get("groups", [])[:5]:
+        lines.append(f"• {group['ad_provider']} → {group['ad_placement']} → {group['destination_messenger']}, кампания {group['campaign_id']}, креатив {group['creative_id']}: входы {group['starts']}, оплаты {group['paid']}")
+    lines.append("Показы, клики и прибыль рекламных площадок здесь не подтверждаются.")
+    return "\n".join(lines)
+
+
 def conversion_report(
     start_utc: str | None = None,
     end_utc: str | None = None,
@@ -334,6 +457,8 @@ def conversion_report(
     steps: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read-only commercial conversion report over canonical telemetry/money state."""
+
+    from services.demo_analytics import ordered_demo_evidence
 
     selected_steps = list(steps or DEFAULT_STEPS)
     counts = _counts(selected_steps, start_utc, end_utc)
@@ -361,6 +486,9 @@ def conversion_report(
         "counts": counts,
         "chain": legacy_chain,
         "money_chain": money_chain,
+        "ordered_demo_evidence": ordered_demo_evidence(start_utc, end_utc),
+        "measured_entry": measured_entry_breakdown(start_utc, end_utc),
+        "direct_entry": direct_entry_breakdown(start_utc, end_utc),
         "paid_users": strict["paid_total"],
         "strict_paid_users": strict["paid"],
         "start_utc": start_utc,
@@ -413,6 +541,19 @@ def format_conversion_report(report: dict[str, Any], *, title: str = "за 30 д
     elif chain:
         lines.extend(["", "🎯 Явной точки потери в строгой демо-цепочке пока нет."])
 
+    if "ordered_demo_evidence" in report:
+        evidence = report["ordered_demo_evidence"]
+        lines.extend(["", "Доставки демо / подтверждения пользователем:",
+                      f"• Первое: {evidence['first_delivered']} / {evidence['first_confirmed']}",
+                      f"• Второе: {evidence['second_delivered']} / {evidence['second_confirmed']}",
+                      "Доставкой считается также отправленная ссылка доступа. Подтверждение не доказывает воспроизведение."])
+    if "measured_entry" in report:
+        lines.extend(["", "Согласованные рекламные переходы (выбор / вход по той же квитанции):"])
+        for platform, evidence in report["measured_entry"].items():
+            lines.append(f"• {platform.upper()}: {evidence['choices']} / {evidence['starts']}")
+        lines.append("Пассивные просмотры лендинга не измеряются.")
+    if "direct_entry" in report:
+        lines.extend(["", format_direct_entry_breakdown(report["direct_entry"])])
     lines.extend(
         [
             "",

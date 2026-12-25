@@ -440,6 +440,25 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "",
     ]
 
+    economics = payments.get("commercial_economics")
+    if isinstance(economics, dict):
+        lines.append("📒 Подтверждённая экономика когорты оплат")
+        currencies = economics.get("currencies") or {}
+        for currency in ("RUB", "XTR"):
+            row = currencies.get(currency)
+            if not isinstance(row, dict):
+                continue
+            def measured(field: str) -> str:
+                amount = row.get(field)
+                if type(amount) is not int:
+                    return "не подтверждено"
+                return money_rub_from_minor(amount) if currency == "RUB" else f"{amount} XTR"
+            lines.append(f"— {currency}: получено {measured('gross_captured_minor')}; возвраты {measured('confirmed_refund_minor')}; остаток до комиссий {measured('net_receipts_before_fees_minor')}.")
+            kinds = row.get("purchase_kinds") or {}
+            lines.append(f"  Первые покупки: {kinds.get('first_purchase', 'не подтверждено')}; повторные пакеты: {kinds.get('repeat_package_purchase', 'не подтверждено')}; подарки: {kinds.get('gift_paid', 'не подтверждено')}.")
+        lines.extend(["Комиссии, рекламные и переменные расходы, прибыль, CAC и LTV: не подтверждены до получения соответствующих фактов.",
+                      "Повторная покупка пакета не доказывает продление истекающей подписки. RUB и XTR отдельно.", ""])
+
     gaps = list(dq.get("gaps") or [])
     if gaps:
         lines.append("🧩 Дыры в данных")

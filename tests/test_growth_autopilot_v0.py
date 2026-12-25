@@ -202,3 +202,17 @@ def test_optimization_cards_require_mature_same_receipt_campaign_evidence():
     snapshot["verified_acquisition"]["complete"] = True
     snapshot["access_alerts"] = {"count":1}
     assert not any(c["kind"].startswith("verified_") or c["kind"]=="observed_payments" for c in diagnose_growth_snapshot(snapshot))
+
+
+def test_growth_report_displays_verified_money_and_unknown_costs_without_mixing_stars():
+    snapshot = {"period": "week", "payments": {"evidence_available": True, "commercial_economics": {
+        "evidence_available": True, "currencies": {
+            "RUB": {"gross_captured_minor": 125000, "confirmed_refund_minor": 25000,
+                    "net_receipts_before_fees_minor": 100000, "purchase_kinds": {"first_purchase": 1}},
+            "XTR": {"gross_captured_minor": 50, "confirmed_refund_minor": None,
+                    "net_receipts_before_fees_minor": None, "purchase_kinds": {"repeat_package_purchase": 1}},
+        }}}}
+    text = format_growth_autopilot_report(snapshot)
+    assert "RUB: получено 1250 ₽; возвраты 250 ₽; остаток до комиссий 1000 ₽" in text
+    assert "XTR: получено 50 XTR; возвраты не подтверждено; остаток до комиссий не подтверждено" in text
+    assert "прибыль, CAC и LTV: не подтверждены" in text
