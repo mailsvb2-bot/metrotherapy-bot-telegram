@@ -4856,3 +4856,53 @@ def test_dynamic_weekly_budget_applies_before_direct_write(test_provider, monkey
     with gateway.db() as conn:
         receipt = conn.execute('SELECT policy_version,week_spent_minor,week_commitments_minor,week_required_minor FROM growth_budget_reservations WHERE request_id=?', (row['id'],)).fetchone()
         assert tuple(receipt) == (3,0,73200,73200)
+
+
+@pytest.mark.parametrize("kind", ["ok", "missing", "duplicate", "foreign", "unknown", "limited"])
+def test_emergency_pause_inventory_requires_every_allowlisted_state(monkeypatch, kind):
+    adapter = direct.YandexCampaigns("fixture", "account", frozenset({101, 102}), 100000)
+    rows = [{"Id":101, "Name":"A", "State":"ON"}, {"Id":102, "Name":"B", "State":"SUSPENDED"}]
+    if kind == "missing":
+        rows.pop()
+    elif kind == "duplicate":
+        rows[1] = dict(rows[0])
+    elif kind == "foreign":
+        rows[1]["Id"] = 999
+    elif kind == "unknown":
+        rows[1]["State"] = "UNKNOWN"
+    calls = []
+    def read(_self, method, params, **kwargs):
+        calls.append((method, params))
+        return {"Campaigns": rows, **({"LimitedBy": 2} if kind == "limited" else {})}
+    monkeypatch.setattr(direct.YandexCampaigns, "_call", read)
+    if kind == "ok":
+        assert adapter.active_pause_candidates() == [{"account":"fixture", "campaign_id":101, "name":"A"}]
+    else:
+        with pytest.raises(direct.CampaignUnconfirmed):
+            adapter.active_pause_candidates()
+    assert calls == [("get", {"SelectionCriteria":{"Ids":[101,102]}, "FieldNames":["Id","Name","State"]})]
+
+
+def test_emergency_pause_plan_creates_actual_guarded_request_without_provider_write(test_provider, monkeypatch):
+    from config.settings import settings
+    from services import admin_growth_budget_ui as budget, growth_budget_reservations as owner
+    campaign, calls = test_provider
+    campaign["Name"] = "Разрешённая кампания"
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+    monkeypatch.setattr(owner, "db", gateway.db)
+    monkeypatch.setattr(settings, "BOT_TOKEN", "synthetic-budget-pause-confirmation")
+    # The fixture makes 3 the platform superadmin, 2 the independent reviewer.
+    _, stop = budget.make_preview(3, "telegram", action="stop")
+    budget.confirm(3, "telegram", stop)
+    _, token = budget.make_preview(3, "telegram", action="pauseall")
+    assert gateway.apply_gateway_snapshot()["latest"] == []
+    result = budget.confirm(3, "telegram", token)
+    [row] = gateway.apply_gateway_snapshot()["latest"]
+    assert row["status"] == "pending_review" and row["action_type"] == "campaign_pause"
+    assert result["pause_requests"] == [(765, row["id"], "pending_review")]
+    assert campaign["State"] == "ON" and all(method == "get" for method in calls)
+    assert budget.confirm(3, "telegram", token) == result
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+    assert "suspend" not in calls

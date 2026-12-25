@@ -666,6 +666,12 @@ def list_campaign_control_choices(*, actor: int, action: str, offset: int) -> tu
     return _list_campaign_choices(offset)
 
 
+def preview_emergency_pause_candidates(*, actor: int) -> list[dict[str, Any]]:
+    """Read the same configured/verified targets as individual pause requests."""
+    _require_campaign_control(actor, "campaign_pause")
+    return _campaign_adapter().active_pause_candidates()
+
+
 def preview_campaign_control(*, actor: int, action: str, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
