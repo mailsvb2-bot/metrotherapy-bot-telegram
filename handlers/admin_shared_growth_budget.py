@@ -36,6 +36,7 @@ def _keyboard(*rows: list[InlineKeyboardButton]) -> InlineKeyboardMarkup:
 def _menu() -> InlineKeyboardMarkup:
     return _keyboard(
         [_button("Изменить недельный бюджет", "edit")],
+        [_button("Изменить раздельный лимит", "cap")],
         [_button("Фактические расходы", "expenses"), _button("Распределение", "allocations")],
         [_button("История изменений", "history")],
         [InlineKeyboardButton(text="Эффективность рекламы", callback_data="admin:growth:autopilot:report:week")],
@@ -70,17 +71,17 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             snapshot = await asyncio.to_thread(budget.read_snapshot, ctx.uid)
             await _close(state)
             await safe_edit_report(cb, budget.format_snapshot(snapshot, view=action), reply_markup=_menu())
-        elif action == "edit" and not value:
+        elif action in {"edit", "cap"} and not value:
             await asyncio.to_thread(budget.require_access, ctx.uid, action="set")
             if await state.get_state() not in (None, _STATE.state):
                 raise budget.BudgetAdminError("Завершите или отмените текущее административное действие.")
             message = cb.message
             if not isinstance(message, Message):
                 raise budget.BudgetAdminError("Откройте свежий экран бюджета.")
-            prompt = await message.answer("Ответьте на это сообщение новой общей суммой в неделю с НДС, например 5000,50 ₽ (без знака ₽).",
+            prompt = await message.answer(("Ответьте: day 1000, month 20000, provider:yandex_direct 3000, campaign:123 1000, product:audio 1000, generation 100; off удаляет локальный лимит." if action == "cap" else "Ответьте на это сообщение новой общей суммой в неделю с НДС, например 5000,50 ₽ (без знака ₽)."),
                                           reply_markup=ForceReply())
             await state.set_state(_STATE)
-            await state.update_data({_KEY: {"actor": ctx.uid, "reply_to": prompt.message_id, "expires": time()+300}})
+            await state.update_data({_KEY: {"actor": ctx.uid, "reply_to": prompt.message_id, "expires": time()+300, "op": action}})
         elif action in {"stop", "unblock", "pauseall"} and not value:
             if await state.get_state() not in (None, _STATE.state):
                 raise budget.BudgetAdminError("Завершите или отмените текущее административное действие.")
@@ -122,8 +123,14 @@ async def handle_text(message: Message, state: FSMContext) -> None:
         await message.answer("Запрос суммы устарел. Откройте общий бюджет заново.")
         return
     try:
-        amount = budget.parse_amount(message.text)
-        text, signed = await asyncio.to_thread(budget.make_preview, message.from_user.id, "telegram", action="set", amount=amount)
+        if flow.get("op") == "cap":
+            selector, amount = budget.parse_limit(message.text)
+            text, signed = await asyncio.to_thread(budget.make_preview, message.from_user.id, "telegram",
+                                                   action="cap", amount=amount, selector=selector)
+        else:
+            amount = budget.parse_amount(message.text)
+            text, signed = await asyncio.to_thread(budget.make_preview, message.from_user.id, "telegram",
+                                                   action="set", amount=amount)
         nonce = token_hex(8)
         await state.update_data({_KEY: {"actor": message.from_user.id, "nonce": nonce, "signed": signed}})
         await message.answer(text, reply_markup=_confirmation(nonce))
@@ -132,4 +139,4 @@ async def handle_text(message: Message, state: FSMContext) -> None:
         await message.answer("Нет права на изменение общего бюджета.")
     except budget.BudgetAdminError as exc:
         prompt = await message.answer(str(exc) + " Повторите ввод суммы в этом ответе.", reply_markup=ForceReply())
-        await state.update_data({_KEY: {"actor": message.from_user.id, "reply_to": prompt.message_id, "expires": time()+300}})
+        await state.update_data({_KEY: {"actor": message.from_user.id, "reply_to": prompt.message_id, "expires": time()+300, "op": flow.get("op")}})

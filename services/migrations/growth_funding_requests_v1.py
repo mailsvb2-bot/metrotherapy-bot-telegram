@@ -13,7 +13,7 @@ def apply(conn: sqlite3.Connection) -> None:
         return
     conn.execute("""CREATE TABLE IF NOT EXISTS growth_funding_requests (
         request_id TEXT PRIMARY KEY, provider TEXT NOT NULL CHECK(provider IN ('yandex_direct','vk_ads')),
-        account_id TEXT NOT NULL, amount_minor BIGINT NOT NULL CHECK(amount_minor>0),
+        advertising_account_id TEXT NOT NULL, amount_minor BIGINT NOT NULL CHECK(amount_minor>0),
         currency TEXT NOT NULL CHECK(length(currency)=3), requested_by BIGINT NOT NULL CHECK(requested_by>0),
         idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('created','validated','invoice_created','payment_link_created',
@@ -23,7 +23,7 @@ def apply(conn: sqlite3.Connection) -> None:
         confirmed_at TEXT, version BIGINT NOT NULL CHECK(version>0),
         external_transaction_digest TEXT, evidence_digest TEXT, credited_at TEXT,
         UNIQUE(requested_by,idempotency_key),
-        UNIQUE(provider,account_id,external_transaction_digest),
+        UNIQUE(provider,advertising_account_id,external_transaction_digest),
         CHECK (status NOT IN ('validated') OR (confirmation_digest IS NOT NULL AND confirmation_expires_at IS NOT NULL)),
         CHECK (status NOT IN ('manual_provider_payment_required','awaiting_payment','verification_pending',
                  'reconciliation_required','credited','invoice_created','payment_link_created') OR confirmed_at IS NOT NULL),
@@ -35,5 +35,5 @@ def apply(conn: sqlite3.Connection) -> None:
         version BIGINT NOT NULL, status TEXT NOT NULL, actor_id BIGINT NOT NULL,
         observed_at TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(request_id,version))""")
     conn.execute("""CREATE INDEX IF NOT EXISTS growth_funding_request_account_idx
-        ON growth_funding_requests(provider,account_id,status)""")
+        ON growth_funding_requests(provider,advertising_account_id,status)""")
     mark_migration(conn, NAME)

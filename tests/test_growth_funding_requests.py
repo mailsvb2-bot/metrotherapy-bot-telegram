@@ -138,3 +138,20 @@ def test_invalid_capability_permissions_expiry_and_concurrency(monkeypatch):
         actual=read_funding_account(provider,"123")
         assert not actual.verified and not actual.account_identity_verified and actual.manual_provider_url is None
         assert actual.official_cabinet_url and not actual.supported_currencies
+
+
+def test_privacy_export_uses_staff_not_numeric_external_cabinet_identity(monkeypatch):
+    from services.privacy_controls import export_user_data_snapshot
+    from services.privacy_manifest import validate_privacy_manifest
+
+    args, _, caps = _setup(monkeypatch)
+    args["account_id"] = "885400"
+    caps[0] = replace(caps[0], account_id=args["account_id"])
+    item = funding.prepare_funding_request(**args)
+    own = export_user_data_snapshot(1)["tables"]
+    foreign = export_user_data_snapshot(885400)["tables"]
+    assert item["request_id"] in {row["request_id"] for row in own["growth_funding_requests"]}
+    assert foreign["growth_funding_requests"] == []
+    assert foreign["growth_funding_request_history"] == []
+    with db() as conn:
+        assert validate_privacy_manifest(conn).ok

@@ -127,8 +127,9 @@ def _snapshot(conn: Any, request_id: str, actor_id: int) -> dict[str, Any]:
 def _public(row: dict[str, Any], *, token: str | None = None, fresh_handoff: bool = False) -> dict[str, Any]:
     # Only the confirmed handoff reveals the official URL. No credentials,
     # bearer tokens, raw external transaction identifiers or confirmation hash.
-    out = {k: row[k] for k in ("request_id", "provider", "account_id", "amount_minor", "currency", "requested_by",
+    out = {k: row[k] for k in ("request_id", "provider", "amount_minor", "currency", "requested_by",
                                "created_at", "expires_at", "confirmation_expires_at", "status", "version", "confirmed_at", "credited_at")}
+    out["account_id"] = row["advertising_account_id"]
     out["manual_provider_url"] = row["manual_provider_url"] if fresh_handoff and row["status"] in {
         "manual_provider_payment_required", "awaiting_payment"} else None
     if token is not None:
@@ -189,7 +190,7 @@ def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, am
                                 (actor_id, idempotency_key)).fetchone()
         if existing is not None:
             row = _expiry(conn, dict(existing), now)
-            if (row["provider"], row["account_id"], row["amount_minor"], row["currency"]) != (
+            if (row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"]) != (
                     provider, account_id, amount_minor, currency):
                 raise FundingRequestBlocked("Ключ уже привязан к другому запросу.")
             if row["status"] != "validated":
@@ -200,7 +201,7 @@ def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, am
             # confirmation and never creates another request.
             return _public(_transition(conn, row, "validated", now, "confirmation_rotated",
                                        token_digest=_digest(token)), token=token)
-        active = conn.execute("""SELECT * FROM growth_funding_requests WHERE provider=? AND account_id=?
+        active = conn.execute("""SELECT * FROM growth_funding_requests WHERE provider=? AND advertising_account_id=?
             AND status NOT IN ('expired','cancelled','failed','credited') ORDER BY created_at""",
                               (provider, account_id)).fetchall()
         for prior in active:
@@ -208,7 +209,7 @@ def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, am
             if row["status"] not in {"expired", "cancelled", "failed", "credited"}:
                 raise FundingRequestBlocked("Есть незавершённый запрос этого кабинета. Сначала сверка.")
         request_id = str(uuid4())
-        conn.execute("""INSERT INTO growth_funding_requests(request_id,provider,account_id,amount_minor,currency,
+        conn.execute("""INSERT INTO growth_funding_requests(request_id,provider,advertising_account_id,amount_minor,currency,
             requested_by,idempotency_key,created_at,expires_at,status,capability_digest,confirmation_digest,confirmation_expires_at,version)
             VALUES(?,?,?,?,?,?,?,?,?,'validated',?,?,?,1)""",
             (request_id, provider, account_id, amount_minor, currency, actor_id, idempotency_key,
@@ -227,7 +228,7 @@ def confirm_funding_request(*, actor_id: int, request_id: str, confirmation_toke
     # immutable request again under lock. No provider mutation here.
     with db() as conn:
         prior = _snapshot(conn, request_id, actor_id)
-    capability, url, _ = _capability(prior["provider"], prior["account_id"], prior["amount_minor"], prior["currency"], now)
+    capability, url, _ = _capability(prior["provider"], prior["advertising_account_id"], prior["amount_minor"], prior["currency"], now)
     _actor(actor_id)
     with db() as conn, tx(conn):
         _lock(conn, now)
@@ -249,7 +250,7 @@ def read_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
         row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
     if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
         try:
-            capability, _, _ = _capability(row["provider"], row["account_id"], row["amount_minor"], row["currency"], now)
+            capability, _, _ = _capability(row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"], now)
             _actor(actor_id)
             return _public(row, fresh_handoff=(capability == row["capability_digest"]))
         except FundingRequestBlocked:
@@ -314,7 +315,7 @@ def read_provider_funding_evidence(request: dict[str, Any]) -> FundingProviderEv
 
 
 def _exact_evidence(e: Any, row: dict[str, Any], now: datetime) -> bool:
-    return (isinstance(e, FundingProviderEvidence) and e.provider == row["provider"] and e.account_id == row["account_id"]
+    return (isinstance(e, FundingProviderEvidence) and e.provider == row["provider"] and e.account_id == row["advertising_account_id"]
             and e.request_id == row["request_id"] and type(e.amount_minor) is int and e.amount_minor == row["amount_minor"]
             and e.currency == row["currency"] and e.status == "credited" and isinstance(e.transaction_id, str)
             and bool(_ID.fullmatch(e.transaction_id)) and isinstance(e.evidence_digest, str) and bool(_HEX.fullmatch(e.evidence_digest))
@@ -350,8 +351,8 @@ def verify_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
             raise FundingRequestBlocked("Запрос изменился.")
         if _exact_evidence(evidence, row, checked):
             assert isinstance(evidence, FundingProviderEvidence)
-            duplicate = conn.execute("SELECT request_id FROM growth_funding_requests WHERE provider=? AND account_id=? "
-                                     "AND external_transaction_digest=?", (row["provider"], row["account_id"],
+            duplicate = conn.execute("SELECT request_id FROM growth_funding_requests WHERE provider=? AND advertising_account_id=? "
+                                     "AND external_transaction_digest=?", (row["provider"], row["advertising_account_id"],
                                                                          _digest(evidence.transaction_id))).fetchone()
             if duplicate is None:
                 return _public(_transition(conn, row, "credited", checked, "exact_provider_transaction_verified",

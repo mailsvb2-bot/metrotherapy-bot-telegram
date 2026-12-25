@@ -416,3 +416,57 @@ async def test_telegram_funding_menu_is_direct_cabinet_only(budget_owner, monkey
     set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, False)
     assert await growth_autopilot.run(cb, None, ctx, None)
     assert answer.await_count == 1
+
+
+@pytest.mark.parametrize("platform",["vk","max"])
+def test_scoped_budget_native_real_repository_same_admin_owner(platform, monkeypatch):
+    monkeypatch.setattr(settings, "BOT_TOKEN", "test-token-budget-confirmation")
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    external = ACTOR + 100
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    token=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    assert register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+token).user_id==ACTOR
+    assert _native(platform,external,"/adbudget cap day 1000",group=True) is None
+    _,preview = _native(platform,external,"/adbudget cap day 1000")
+    command=preview[0].text.split("\n")[-1]
+    assert command.startswith("/adbudget confirm ")
+    assert owner.current_budget_policy().daily_limit_minor is None
+    _,result = _native(platform,external,command)
+    assert "повторное чтение подтверждено" in result[0].text
+    assert owner.current_budget_policy().daily_limit_minor==100000
+    assert owner.current_budget_policy().weekly_limit_minor==500000
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR,"telegram",command.split()[-1])
+    _,again=_native(platform,external,command)
+    assert "изменились" in again[0].text
+    _,erase=budget.make_preview(ACTOR,"telegram",action="cap",selector="day",amount=None)
+    assert budget.confirm(ACTOR,"telegram",erase)["local_limits"] == {}
+    assert owner.read_budget_admin_snapshot()["local_limits_history"][0]["new_limit_minor"] is None
+
+
+@pytest.mark.asyncio
+async def test_real_telegram_scoped_budget_reply_and_confirmation(monkeypatch):
+    monkeypatch.setattr(settings, "BOT_TOKEN", "test-token-budget-confirmation")
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Message,"edit_text",edit)
+    monkeypatch.setattr(Message,"answer",answer)
+    monkeypatch.setattr(handler,"safe_answer_callback",AsyncMock())
+    ctx=SimpleNamespace(uid=ACTOR,is_superadmin=False,allowed_perms={"admin:growth:autopilot",GROWTH_AD_BUDGET_PERMISSION})
+    fsm=FSMContext(MemoryStorage(),StorageKey(bot_id=1,chat_id=ACTOR,user_id=ACTOR))
+    answer.return_value=SimpleNamespace(message_id=88)
+    await growth_autopilot.run(_cb(handler.PREFIX+":cap"),fsm,ctx,None)
+    msg=_message(text="month 10000").model_copy(update={"reply_to_message":_message().model_copy(update={"message_id":88})})
+    await handler.handle_text(msg,fsm)
+    assert "10 000 ₽" in answer.await_args.args[0]
+    assert owner.current_budget_policy().monthly_limit_minor is None
+    markup=answer.await_args.kwargs["reply_markup"]
+    confirm=next(b.callback_data for row in markup.inline_keyboard for b in row if "confirm:" in b.callback_data)
+    await growth_autopilot.run(_cb(confirm),fsm,ctx,None)
+    assert owner.current_budget_policy().monthly_limit_minor==1000000
+    assert "повторное чтение подтверждено" in edit.await_args.args[0]
+    assert owner.current_budget_policy().weekly_limit_minor==500000

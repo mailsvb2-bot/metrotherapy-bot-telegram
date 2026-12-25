@@ -55,3 +55,30 @@ prevents a second unresolved request per cabinet. Test proofs use isolated
 SQLite/PostgreSQL and synthetic account capabilities and provider evidence.
 They do not demonstrate a real invoice, payment, cabinet balance, credit or
 production user journey.
+
+## Direct balance read-only capability (Live4)
+
+The existing Direct OAuth/configuration owner now has a subordinate read-only
+balance observer. It uses the official [AccountManagement Get contract](https://yandex.ru/dev/direct/doc/dg-v4/ru/live/AccountManagement_Get)
+and [Live4 JSON protocol](https://yandex.ru/dev/direct/doc/dg-v4/ru/concepts/JSON):
+a single POST with Action Get and exact configured advertiser login, no redirect,
+no refresh or repeat, owner/credential recheck before and after the provider read.
+Only one exact login and positive provider account ID, supported ISO currency
+and exact decimal minor-unit value are accepted. This is not a v5 micro-unit
+amount. Negative and zero balances are observations, not authorizations.
+The complete response and private fields are never stored. Last exact
+observation is scoped by a hash of the configured login and provider account ID.
+A changed account ID permanently quarantines the prior observation pending an
+owner review, rather than silently presenting the old cabinet funds.
+The read-only observer exposes no credentials, login or account ID in its
+operator result. Ordinary menu reads retrieve an explicitly historical snapshot;
+only the separate owner probe reads the provider.
+
+This tests the documented contract with synthetic HTTP responses, SQLite,
+PostgreSQL and the existing owner/OAuth boundary. No live balance has been
+observed by this change. A successful observed balance is never payment
+confirmation, individual transaction evidence, spend authorization, fee/tax
+calculation, or proof that invoice creation/autotopup is supported.
+[Invoice contract](https://yandex.ru/dev/direct/doc/dg-v4/ru/live/AccountManagement_Invoice)
+requires a separate financial token and unique operation number and is not
+enabled or invoked. Funding capabilities remain unverified.

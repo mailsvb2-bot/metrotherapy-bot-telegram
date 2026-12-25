@@ -57,7 +57,7 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    shared_command = text in {"/adfunding", "/adconnect", "/adconnect direct", "/adconnect metrika"}
+    shared_command = text in {"/adfunding", "/adfunding balance", "/adconnect", "/adconnect direct", "/adconnect metrika"}
     if not (budget_command or shared_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
@@ -71,8 +71,8 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         from services.admin_growth_funding_ui import read_funding_view, format_funding_view
         from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
         try:
-            if text == "/adfunding":
-                result = format_funding_view(read_funding_view(actor))
+            if text.startswith("/adfunding"):
+                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance")))
             else:
                 probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
                          "/adconnect metrika": "yandex_metrika"}[text]
@@ -90,7 +90,11 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if op in {"menu", "expenses", "allocations", "history"} and not value:
             result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
             result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
-                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock")
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+        elif op == "cap" and value:
+            selector, amount = budget.parse_limit(value)
+            preview, token = budget.make_preview(actor, platform, action="cap", amount=amount, selector=selector)
+            result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
         elif op in {"set", "stop", "unblock", "pauseall"}:
             if (op == "set") != bool(value):
                 raise budget.BudgetAdminError("Команда: /adbudget set 5000,50")
