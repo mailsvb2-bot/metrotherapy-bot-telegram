@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Remove only obsolete, never-started audit jobs ahead of the material release.
+"""Remove only obsolete, never-started queue leases ahead of the material release.
 
 This never issues release evidence, changes required devices, or deploys code.
 Use the canonical release identity resolver and recheck all destructive inputs
@@ -106,30 +106,39 @@ def _current_run(fetch: Fetch, workflow: str, candidate: str) -> int | None:
     return matching[0]["id"]
 
 
-def _prior_audit(fetch: Fetch, workflow: str, run_id: int, tip: str, candidate: str, source: Path) -> bool:
+def _prior_release(fetch: Fetch, workflow: str, run_id: int, tip: str, candidate: str, source: Path) -> str | None:
     run = fetch(f"{_ROOT}/actions/runs/{run_id}")
     if (not _owned_run(run, workflow, run_id) or run.get("status") not in _WAITING
-            or run.get("event") not in {"push", "schedule"} or run.get("head_sha") in {candidate, tip}):
-        return False
+            or run.get("event") not in {"push", "schedule"} or run.get("run_attempt") != 1
+            or run.get("head_sha") in {candidate, tip}):
+        return None
     sha = run["head_sha"]
-    # Only canonical, same-tree audit commits that are actual main ancestors.
-    # A real material release, a misleading audit-like message, and any fork
-    # or newer branch remain untouched.
-    if not _ancestor(sha, tip, source) or gate.resolve_release_sha(sha, source) == sha:
-        return False
+    if not _ancestor(sha, tip, source):
+        return None
+    resolved = gate.resolve_release_sha(sha, source)
+    kind = "obsolete_audit"
+    if resolved == sha:
+        # Only an exact older material main push is superseded. Never cancel
+        # manual dispatch, reruns, or jobs for the candidate being admitted.
+        if run.get("event") != "push" or not _ancestor(sha, candidate, source):
+            return None
+        kind = "superseded_material"
     data = fetch(f"{_ROOT}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = data.get("jobs")
     if not isinstance(jobs, list) or type(data.get("total_count")) is not int or data["total_count"] != len(jobs):
-        return False
+        return None
     for job in jobs:
         if (not isinstance(job, dict) or job.get("run_id") != run_id or job.get("head_sha") != sha
                 or job.get("runner_id") not in (0, None) or job.get("runner_name") not in ("", None)
                 or job.get("steps") not in ([], None)):
-            return False
-        if job.get("status") not in _WAITING and not (job.get("status") == "completed" and job.get("conclusion") == "skipped"):
-            return False
-    # An empty jobs array is only safe on a workflow that has not started yet.
-    return bool(jobs) or run.get("status") in {"pending", "requested", "waiting"}
+            return None
+        if job.get("status") not in _WAITING and not (kind == "obsolete_audit"
+                and job.get("status") == "completed" and job.get("conclusion") == "skipped"):
+            return None
+    # Empty jobs are safe only before the workflow has entered its job stage.
+    if not jobs and run.get("status") not in {"pending", "requested", "waiting"}:
+        return None
+    return kind
 
 
 def _ahead(fetch: Fetch, workflow: str, current: int) -> list[int]:
@@ -149,7 +158,8 @@ def _ahead(fetch: Fetch, workflow: str, current: int) -> list[int]:
     return ids[:-1]
 
 
-def recover(tip: str, source: Path, *, fetch: Fetch = _get, cancel: Cancel | None = None) -> list[tuple[str, int]]:
+def recover(tip: str, source: Path, *, fetch: Fetch = _get, cancel: Cancel | None = None,
+            report: Callable[[str], None] | None = None) -> list[tuple[str, int]]:
     if gate._git_output(source, "rev-parse", "HEAD") != tip:
         raise gate.LiveReleaseBlocked("queue_checkout_mismatch")
     gate.verify_current_main_tip(tip, fetch)
@@ -160,7 +170,10 @@ def recover(tip: str, source: Path, *, fetch: Fetch = _get, cancel: Cancel | Non
         if current is None:
             continue  # no exact current material push waiting; do nothing
         for run_id in _ahead(fetch, workflow, current):
-            if not _prior_audit(fetch, workflow, run_id, tip, candidate, source):
+            kind = _prior_release(fetch, workflow, run_id, tip, candidate, source)
+            if report is not None:
+                report(f"LIVE_QUEUE_BLOCKER workflow={workflow} current={current} run_id={run_id} classification={kind or 'protected'}")
+            if kind is None:
                 continue
             if cancel is not None:
                 # Revalidate the exact release, ordered queue and runner state.
@@ -169,7 +182,7 @@ def recover(tip: str, source: Path, *, fetch: Fetch = _get, cancel: Cancel | Non
                     raise gate.LiveReleaseBlocked("queue_current_run_changed")
                 if run_id not in _ahead(fetch, workflow, current):
                     continue
-                if not _prior_audit(fetch, workflow, run_id, tip, candidate, source):
+                if _prior_release(fetch, workflow, run_id, tip, candidate, source) != kind:
                     continue
                 cancel(run_id)
             selected.append((workflow, run_id))
@@ -180,10 +193,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--main-tip", required=True)
     parser.add_argument("--source-dir", type=Path, default=Path.cwd())
-    parser.add_argument("--apply", action="store_true", help="Cancel only proved obsolete audit jobs; otherwise report")
+    parser.add_argument("--apply", action="store_true", help="Cancel only proved obsolete, never-started jobs; otherwise report")
     args = parser.parse_args()
     try:
-        selected = recover(args.main_tip, args.source_dir, cancel=_cancel if args.apply else None)
+        selected = recover(args.main_tip, args.source_dir, cancel=_cancel if args.apply else None, report=print)
     except gate.LiveReleaseBlocked as exc:
         if str(exc) == "recovery_main_advanced":
             # The newer main push has its own queue-maintenance run.
