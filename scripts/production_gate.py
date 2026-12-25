@@ -40,13 +40,13 @@ _STAGE_HEADERS = {
     "auto-audio load dry-run": "auto_audio_load_dry_run",
 }
 _GATE_COMMANDS = {
-    "scripts/handler_db_boundary_audit.py": "handler_db_boundary",
-    "scripts/handler_exception_boundary_audit.py": "handler_exception_boundary",
-    "scripts/runtime_contract.py": "runtime_contract",
-    "scripts/post_deploy_verify.py": "post_deploy_verify",
-    "scripts/probe_postgres_job_concurrency.py": "postgres_job_concurrency",
-    "scripts/probe_postgres_messenger_outbox.py": "postgres_messenger_outbox_concurrency",
-    "scripts/probe_auto_audio_load_dry_run.py": "auto_audio_load_dry_run",
+    "handler_db_boundary_audit.py": "handler_db_boundary",
+    "handler_exception_boundary_audit.py": "handler_exception_boundary",
+    "runtime_contract.py": "runtime_contract",
+    "post_deploy_verify.py": "post_deploy_verify",
+    "probe_postgres_job_concurrency.py": "postgres_job_concurrency",
+    "probe_postgres_messenger_outbox.py": "postgres_messenger_outbox_concurrency",
+    "probe_auto_audio_load_dry_run.py": "auto_audio_load_dry_run",
 }
 
 
@@ -154,7 +154,8 @@ def _print_clean_output(output: str) -> None:
 
 
 def _run(cmd: list[str], *, env: Mapping[str, str] | None = None) -> None:
-    stage = _GATE_COMMANDS.get(cmd[1]) if len(cmd) >= 2 else None
+    command = Path(cmd[1]) if len(cmd) >= 2 else None
+    stage = _GATE_COMMANDS.get(command.name) if command is not None and command.parent == Path("scripts") else None
     if stage is not None:
         _record_stage(stage, "started")
     # Reviewed: commands are statically declared production gate checks and run without shell.

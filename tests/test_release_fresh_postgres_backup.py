@@ -32,7 +32,9 @@ def test_exact_fresh_backup_and_old_retention(monkeypatch, tmp_path, capsys):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(backup.subprocess, "run", fake_dump)
-    monkeypatch.setattr(sys, "argv", ["postgres_backup.py", "--backup-dir", str(tmp_path), "--keep", "0", "--json"])
+    env_file = tmp_path / "isolated.env"
+    env_file.write_text("")
+    monkeypatch.setattr(sys, "argv", ["postgres_backup.py", "--env-file", str(env_file), "--backup-dir", str(tmp_path), "--keep", "0", "--json"])
     assert backup.main() == 0
     receipt = json.loads(capsys.readouterr().out)
     fresh = Path(receipt["path"])
