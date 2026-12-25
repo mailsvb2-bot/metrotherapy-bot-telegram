@@ -70,10 +70,25 @@ def current_apply_policy() -> ApplyPolicy:
         allow_campaign_launch=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", False),
         allow_campaign_create=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", False),
         allow_metrika_goal_create=_env_bool("GROWTH_METRIKA_GOAL_WRITES_ENABLED", False),
+        allow_metrika_owner_approval=_env_bool("GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED", False),
         allow_creative_rotate=_env_bool("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", False),
         require_distinct_approver=_env_bool("GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER", True),
         kill_switch_enabled=_env_bool("GROWTH_APPLY_KILL_SWITCH", True),
     )
+
+
+def metrika_owner_goal_approval_enabled(actor: int, *, policy: ApplyPolicy | None = None) -> bool:
+    """Explicit, current immutable superadmin only; no staff or other action inherits this."""
+    from services.admin import is_superadmin
+
+    return bool(type(actor) is int and actor > 0 and (policy or current_apply_policy()).allow_metrika_owner_approval
+                and is_superadmin(actor))
+
+
+def metrika_owner_review_allowed(request: dict[str, Any], actor: int, *, policy: ApplyPolicy) -> bool:
+    return bool(request.get("action_type") == "metrika_goal_create" and request.get("target_platform") == "yandex_metrika"
+                and type(request.get("requested_by")) is int and request["requested_by"] == actor
+                and metrika_owner_goal_approval_enabled(actor, policy=policy))
 
 
 def ensure_schema(conn: Any) -> None:
@@ -221,6 +236,7 @@ def decide_apply_request(
     decision: str,
     decided_by: int,
     reason: str,
+    confirmation_token_hash: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     expired = False
@@ -269,6 +285,26 @@ def decide_apply_request(
             else:
                 payload = json.loads(str(data.get("payload_json") or "{}"))
                 policy = current_apply_policy()
+                owner_approval = decision == "approve" and metrika_owner_review_allowed(data, decided_by, policy=policy)
+                if owner_approval:
+                    ref = f"{payload.get('counter_id')}:{payload.get('goal_code')}" if isinstance(payload, dict) else ""
+                    if (not ref or data.get("target_ref") != ref or data.get("request_key") != action_request_key(
+                            action_type="metrika_goal_create", target_platform="yandex_metrika", target_ref=ref, payload=payload)):
+                        raise ValueError("metrika_request_binding_invalid")
+                    # Generic review calls cannot invent this exception. A consumed, unexpired
+                    # one-time confirmation must be bound to the exact request and owner.
+                    receipt = _rowdict(conn.execute(
+                        "SELECT * FROM growth_apply_confirmations WHERE token_hash=?", (confirmation_token_hash or "",),
+                    ).fetchone())
+                    if (reason != "telegram_two_step_approve" or not receipt
+                            or receipt.get("request_id") != request_id or receipt.get("admin_id") != decided_by
+                            or receipt.get("decision") != "approve" or receipt.get("status") != "consumed"
+                            or not receipt.get("consumed_at")
+                            or not datetime.fromisoformat(receipt["created_at"]) <= datetime.fromisoformat(receipt["consumed_at"]) <= now < datetime.fromisoformat(receipt["expires_at"])):
+                        raise ValueError("metrika_owner_confirmation_required")
+                    reason = "telegram_metrika_owner_two_step_approve"
+                elif reason == "telegram_metrika_owner_two_step_approve":
+                    raise ValueError("metrika_owner_confirmation_required")
                 evaluation = evaluate_apply_policy(
                     action_type=str(data.get("action_type") or ""),
                     payload=payload if isinstance(payload, dict) else {},
@@ -276,6 +312,7 @@ def decide_apply_request(
                     approver_id=int(decided_by),
                     policy=policy,
                     target_platform=str(data.get("target_platform") or "") if isinstance(payload, dict) and payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
+                    metrika_owner_verified=owner_approval,
                 )
                 target_status = next_status(
                     current_status=current_status,
@@ -309,7 +346,8 @@ def decide_apply_request(
                     actor_id=int(decided_by),
                     before_status=current_status,
                     after_status=target_status,
-                    details={"reason": reason, "policy_passed": evaluation["policy_passed"]},
+                    details={"reason": reason, "policy_passed": evaluation["policy_passed"],
+                             **({"metrika_owner_approval": True} if owner_approval else {})},
                 )
                 updated = conn.execute(
                     "SELECT * FROM growth_apply_requests WHERE id=? LIMIT 1",
@@ -2182,18 +2220,30 @@ def _authorized_metrika(request: dict[str, Any], actor: int, *, recovery: bool =
     requester = int(request.get("requested_by") or 0)
     reviewer = int(request.get("decided_by") or 0)
     require_campaign_operator(requester, "metrika_goal_create")
+    policy = current_apply_policy()
+    recorded_owner_approval = False
+    if request.get("decision_reason") == "telegram_metrika_owner_two_step_approve":
+        try:
+            record = json.loads(request.get("policy_json") or "{}")
+            recorded_evaluation = record.get("evaluation") if isinstance(record, dict) else None
+            recorded_owner_approval = isinstance(recorded_evaluation, dict) and recorded_evaluation.get("metrika_owner_approval") is True
+        except (TypeError, ValueError):
+            pass  # Corrupt approval evidence never authorizes a write.
+    owner_approval = bool(reviewer == requester == actor and metrika_owner_review_allowed(request, actor, policy=policy)
+                          and recorded_owner_approval)
+    distinct_approval = reviewer != requester and request.get("decision_reason") == "telegram_two_step_approve"
     if (request.get("action_type") != "metrika_goal_create"
             or request.get("target_platform") != "yandex_metrika"
             or request.get("status") != "approved"
-            or request.get("decision_reason") != "telegram_two_step_approve"
-            or requester <= 0 or reviewer <= 0 or reviewer == requester or not can_review_growth_apply(reviewer)
+            or not (distinct_approval or owner_approval)
+            or requester <= 0 or reviewer <= 0 or not can_review_growth_apply(reviewer)
             or not request.get("expires_at")
             or (not recovery and datetime.fromisoformat(request["expires_at"]) <= _utc_now())):
-        raise MetrikaBlocked("metrika_current_distinct_approval_required")
+        raise MetrikaBlocked("metrika_current_distinct_or_owner_approval_required")
     payload = json.loads(request["payload_json"])
     if not evaluate_apply_policy(action_type="metrika_goal_create", payload=payload, requester_id=requester,
-                                 approver_id=reviewer, policy=current_apply_policy(),
-                                 target_platform="yandex_metrika")["policy_passed"]:
+                                 approver_id=reviewer, policy=policy, target_platform="yandex_metrika",
+                                 metrika_owner_verified=owner_approval)["policy_passed"]:
         raise MetrikaBlocked("metrika_current_policy_blocked")
     ref = f"{payload['counter_id']}:{payload['goal_code']}"
     if request["target_ref"] != ref or request["request_key"] != action_request_key(

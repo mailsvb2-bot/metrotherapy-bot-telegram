@@ -1442,7 +1442,7 @@ def _exercise_metrika_goal_claim_and_reconciliation() -> None:
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(), "scope": "metrika:read metrika:write"}))
         token.chmod(0o600)
         env = {"GROWTH_METRIKA_ENABLED": "1", "GROWTH_METRIKA_COUNTER_ID": str(counter),
-               "GROWTH_METRIKA_GOAL_WRITES_ENABLED": "1", "GROWTH_YANDEX_OAUTH_TOKEN_FILE": str(token),
+               "GROWTH_METRIKA_GOAL_WRITES_ENABLED": "1", "GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED": "0", "GROWTH_YANDEX_OAUTH_TOKEN_FILE": str(token),
                "GROWTH_APPLY_KILL_SWITCH": "0", "GROWTH_GLOBAL_KILL_SWITCH": "0", "GROWTH_EXECUTION_MODE": "approval_required"}
         with patch.dict(os.environ, env), patch("services.admin.is_superadmin", side_effect=lambda uid: uid in {101,102}), \
                 patch("services.growth_apply_review.is_superadmin", side_effect=lambda uid: uid in {101,102}), \
@@ -1470,7 +1470,23 @@ def _exercise_metrika_goal_claim_and_reconciliation() -> None:
             assert gateway.execute_metrika_goal(request_id=uncertain, actor=102)["status"] == "unknown"
             assert gateway.reconcile_metrika_goal_execution(request_id=uncertain, actor=102)["status"] == "verified"
             assert len(posts) == 2
+            lost = False
+            with patch.dict(os.environ, {"GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED": "1", "GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER": "1"}):
+                own_request = gateway.create_metrika_goal_request(actor=101, counter_id=counter, code=SITE_GOALS[2])["id"]
+                own_confirmation = review.prepare_review_confirmation(request_id=own_request, decision="approve", admin_id=101, owner_private=True)
+                own_approved = review.consume_review_confirmation(token=own_confirmation["token"], admin_id=101, owner_private=True)["request"]
+                assert own_approved["decision_reason"] == "telegram_metrika_owner_two_step_approve"
+                assert not own_approved["dispatch_allowed"] and len(posts) == 2
+                try:
+                    gateway.execute_metrika_goal(request_id=own_request, actor=102)
+                except MetrikaBlocked:
+                    pass
+                else:
+                    raise AssertionError("separate actor cannot execute owner approval")
+                assert gateway.execute_metrika_goal(request_id=own_request, actor=101)["status"] == "verified"
+                assert len(posts) == 3
     print("POSTGRES_CI_METRIKA_GOAL_CLAIM_RECONCILIATION_OK")
+    print("POSTGRES_CI_METRIKA_OWNER_PRIVATE_APPROVAL_OK")
 
 
 def main() -> int:

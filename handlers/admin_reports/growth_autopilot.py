@@ -368,6 +368,8 @@ def _confirmation_text(prepared: dict[str, Any]) -> str:
         f"Заявка: #{request.get('id')} {request.get('action_type')}",
         f"Платформа: {request.get('target_platform')}",
         f"Цель: {request.get('target_ref')}",
+        *(["Согласование владельцем: только техническая цель Метрики, без расходов или передачи конверсий."]
+           if decision == "approve" and (prepared.get("evaluation") or {}).get("metrika_owner_approval") is True else []),
         f"Токен истекает: {prepared.get('expires_at')}",
         "",
         "После подтверждения изменится только review-статус.",
@@ -1259,6 +1261,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 request_id=_request_id_from_callback(data),
                 decision=_decision_from_callback(data),
                 admin_id=ctx.uid,
+                owner_private=_private_callback(cb) and getattr(getattr(cb, "from_user", None), "id", None) == ctx.uid,
             )
         except PermissionError:
             await safe_answer_callback(cb, "Нет права review Growth Apply.", show_alert=True)
@@ -1282,6 +1285,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
                 _review_consume_builder(),
                 token=_token_from_callback(data, "confirm"),
                 admin_id=ctx.uid,
+                owner_private=_private_callback(cb) and getattr(getattr(cb, "from_user", None), "id", None) == ctx.uid,
             )
         except PermissionError:
             await safe_answer_callback(cb, "Нет права review Growth Apply.", show_alert=True)

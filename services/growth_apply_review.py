@@ -11,7 +11,7 @@ from typing import Any
 from services.admin import is_staff, is_superadmin
 from services.admin_permissions import GROWTH_APPLY_REVIEW_PERMISSION, has_explicit_allowed_perm
 from services.db import db, tx
-from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, current_apply_policy, decide_apply_request
+from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, current_apply_policy, decide_apply_request, metrika_owner_review_allowed
 from services.growth_apply_gateway_core import evaluate_apply_policy
 from services.migrations._helpers import table_exists
 
@@ -101,13 +101,15 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
     if not isinstance(payload, dict):
         payload = {}
 
+    policy = current_apply_policy()
     evaluation = evaluate_apply_policy(
         action_type=str(request.get("action_type") or ""),
         payload=payload,
         requester_id=int(request.get("requested_by") or 0),
         approver_id=reviewer_id,
-        policy=current_apply_policy(),
+        policy=policy,
         target_platform=str(request.get("target_platform") or "") if payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
+        metrika_owner_verified=metrika_owner_review_allowed(request, reviewer_id, policy=policy),
     )
     status = str(request.get("status") or "")
     can_execute = False
@@ -152,6 +154,7 @@ def prepare_review_confirmation(
     decision: str,
     admin_id: int,
     ttl_seconds: int = 120,
+    owner_private: bool = False,
 ) -> dict[str, Any]:
     reviewer_id = _require_reviewer(admin_id)
     normalized_decision = str(decision or "").strip().lower()
@@ -159,6 +162,8 @@ def prepare_review_confirmation(
         raise ValueError("invalid_review_decision")
 
     preview = review_request_preview(request_id=int(request_id), admin_id=reviewer_id)
+    if normalized_decision == "approve" and preview["evaluation"].get("metrika_owner_approval") is True and owner_private is not True:
+        raise GrowthApplyReviewDenied("metrika_owner_private_confirmation_required")
     if normalized_decision == "approve" and not preview["can_approve"]:
         violations = ",".join(str(x) for x in preview["evaluation"].get("violations") or [])
         raise ValueError(f"apply_policy_blocked:{violations}")
@@ -211,7 +216,7 @@ def prepare_review_confirmation(
     }
 
 
-def consume_review_confirmation(*, token: str, admin_id: int) -> dict[str, Any]:
+def consume_review_confirmation(*, token: str, admin_id: int, owner_private: bool = False) -> dict[str, Any]:
     reviewer_id = _require_reviewer(admin_id)
     token_hash = _token_hash(token)
     now = _utc_now()
@@ -232,6 +237,10 @@ def consume_review_confirmation(*, token: str, admin_id: int) -> dict[str, Any]:
                 raise GrowthApplyReviewDenied("review_confirmation_admin_mismatch")
             if str(confirmation.get("status") or "") != "pending":
                 raise ValueError("review_confirmation_not_pending")
+            request = _load_request(conn, int(confirmation["request_id"]))
+            if (request.get("action_type") == "metrika_goal_create" and request.get("requested_by") == reviewer_id
+                    and confirmation.get("decision") == "approve" and owner_private is not True):
+                raise GrowthApplyReviewDenied("metrika_owner_private_confirmation_required")
 
             expires_at = datetime.fromisoformat(str(confirmation.get("expires_at") or ""))
             if expires_at <= now:
@@ -266,6 +275,7 @@ def consume_review_confirmation(*, token: str, admin_id: int) -> dict[str, Any]:
         decision=decision,
         decided_by=reviewer_id,
         reason=f"telegram_two_step_{decision}",
+        confirmation_token_hash=token_hash,
     )
     return {
         "decision": decision,

@@ -36,6 +36,11 @@ DELIVERY_STATUSES = frozenset({
 # Only an inventory of possible site-side goals. No goal creation or site-side
 # reachGoal is performed by this module.
 SITE_GOALS = tuple(dict.fromkeys((*METRIKA_GOAL_MAPPING.values(), *MESSENGER_CLICK_GOALS.values())))
+# Explicit owner-only authorization is deliberately narrower than any future
+# expansion of the ordinary site goal catalog. New codes need separate review.
+OWNER_CONFIRMABLE_SITE_GOALS = frozenset({
+    "cta_click", "pricing_view", "messenger_click", "telegram_click", "vk_click", "max_click",
+})
 
 
 def external_delivery_policy(conversion_type: Any, provider: Any) -> tuple[str, str]:

@@ -67,6 +67,7 @@ class ApplyPolicy:
     allow_campaign_create: bool = False
     allow_campaign_launch: bool = False
     allow_metrika_goal_create: bool = False
+    allow_metrika_owner_approval: bool = False
 
 
 def _clean(value: Any, *, limit: int = 160) -> str:
@@ -219,6 +220,7 @@ def evaluate_apply_policy(
     approver_id: int | None,
     policy: ApplyPolicy,
     target_platform: str | None = None,
+    metrika_owner_verified: bool = False,
 ) -> dict[str, Any]:
     normalized_type = normalize_action_type(action_type)
     normalized_payload = normalize_payload(payload)
@@ -227,24 +229,27 @@ def evaluate_apply_policy(
     if policy.kill_switch_enabled:
         violations.append("global_kill_switch_enabled")
 
-    if policy.require_distinct_approver and approver_id is not None and int(approver_id) == int(requester_id):
-        violations.append("requester_cannot_self_approve")
-
+    same_reviewer = approver_id is not None and int(approver_id) == int(requester_id)
+    metrika_owner_approval = False
     if normalized_type == "metrika_goal_create":
-        from services.growth_goal_mapping import SITE_GOALS
+        from services.growth_goal_mapping import OWNER_CONFIRMABLE_SITE_GOALS, SITE_GOALS
 
+        valid_goal = (set(normalized_payload) == {"intent", "counter_id", "goal_code", "risk"}
+                      and normalized_payload.get("intent") == "metrika_site_goal_v1"
+                      and type(normalized_payload.get("counter_id")) is int
+                      and 0 < normalized_payload["counter_id"] < 10**18
+                      and normalized_payload.get("goal_code") in SITE_GOALS
+                      and normalized_payload.get("risk") == "high"
+                      and target_platform in (None, "yandex_metrika"))
+        metrika_owner_approval = bool(same_reviewer and int(requester_id) > 0 and valid_goal
+                                       and target_platform == "yandex_metrika"
+                                       and normalized_payload.get("goal_code") in OWNER_CONFIRMABLE_SITE_GOALS
+                                       and metrika_owner_verified is True and policy.allow_metrika_owner_approval)
         if not policy.allow_metrika_goal_create:
             violations.append("metrika_goal_creation_disabled")
-        if approver_id is not None and int(approver_id) == int(requester_id):
-            if "requester_cannot_self_approve" not in violations:
-                violations.append("requester_cannot_self_approve")
-        if (set(normalized_payload) != {"intent", "counter_id", "goal_code", "risk"}
-                or normalized_payload.get("intent") != "metrika_site_goal_v1"
-                or type(normalized_payload.get("counter_id")) is not int
-                or not 0 < normalized_payload["counter_id"] < 10**18
-                or normalized_payload.get("goal_code") not in SITE_GOALS
-                or normalized_payload.get("risk") != "high"
-                or target_platform not in (None, "yandex_metrika")):
+        if same_reviewer and not metrika_owner_approval:
+            violations.append("requester_cannot_self_approve")
+        if not valid_goal:
             violations.append("metrika_goal_intent_invalid")
         if commercial_explicit_write_block():
             violations.append("commercial_write_disabled")
@@ -267,6 +272,9 @@ def evaluate_apply_policy(
         violations.append("campaign_create_disabled")
     elif normalized_type in {"creative_rotate", "creative_attach", "creative_upload_video"} and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
+
+    if normalized_type != "metrika_goal_create" and policy.require_distinct_approver and same_reviewer:
+        violations.insert(1 if policy.kill_switch_enabled else 0, "requester_cannot_self_approve")
 
     compliance = None
     if target_platform is not None and normalized_type != "metrika_goal_create":
@@ -293,6 +301,7 @@ def evaluate_apply_policy(
         "risk": risk,
         "compliance_reason": compliance.reason if compliance is not None else "not_a_provider_write",
         "payload": normalized_payload,
+        **({"metrika_owner_approval": True} if metrika_owner_approval else {}),
     }
 
 

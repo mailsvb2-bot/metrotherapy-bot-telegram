@@ -65,11 +65,18 @@ the protected shared OAuth file (known expiry outside refresh margin, explicitly
 recorded `metrika:read metrika:write` scopes), active owned counter, the existing
 Apply kill switch explicitly off, `GROWTH_METRIKA_GOAL_WRITES_ENABLED=1`, no
 commercial global kill switch/observe-only policy, and explicit
-`admin:growth:metrika:goals` permission (or superadmin). A distinct current
-Guarded Apply reviewer must approve each missing goal; a private-message nonce
-then binds the execution confirmation to the actor, request and message.
-A lone administrator cannot self-approve, even if the global distinct-review
-setting is disabled.
+`admin:growth:metrika:goals` permission (or superadmin). By default a distinct
+current Guarded Apply reviewer must approve each missing goal. The separately
+approved, opt-in `GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED=1` allows only the
+immutable configured superadmin who requested an exact canonical neutral goal
+to approve it themselves in a private chat, through the same one-time durable
+review confirmation. The approval is recorded as owner-only, and the same
+owner must still separately confirm execution using the existing private-message
+nonce bound to actor, request and message. Current owner rights, policy and the
+recorded approval are rechecked before execution and reconciliation. The switch
+is off by default, does not rely on disabling the global distinct-review policy,
+and never changes the rules for campaigns, budgets, creative uploads or user
+conversion delivery.
 
 The existing durable execution ledger claims each immutable counter/code,
 records the dispatch marker before the single official

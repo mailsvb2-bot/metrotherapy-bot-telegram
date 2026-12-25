@@ -12,9 +12,9 @@ from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import safe_edit_report
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable, create_metrika_goal_request, execute_metrika_goal,
-    preview_metrika_goal_setup, preview_metrika_goal_execution, reconcile_metrika_goal_execution,
+    preview_metrika_goal_setup, preview_metrika_goal_execution, reconcile_metrika_goal_execution, metrika_owner_goal_approval_enabled,
 )
-from services.growth_goal_mapping import SITE_GOALS
+from services.growth_goal_mapping import OWNER_CONFIRMABLE_SITE_GOALS, SITE_GOALS
 from services.growth_yandex_metrika import MetrikaGoalUnknown, MetrikaUnavailable
 
 PREFIX = "admin:growth:autopilot:mg"
@@ -49,7 +49,9 @@ async def run(cb, state, ctx) -> bool:
                 raise ValueError("invalid goal")
             created = await asyncio.to_thread(create_metrika_goal_request, actor=ctx.uid,
                                               counter_id=int(args[1]), code=SITE_GOALS[index])
-            text = f"Заявка #{created['id']}. Статус: {created['status']}. Нужен другой уполномоченный сотрудник. Цель ещё не создана."
+            reviewer = ("Владелец может отдельно согласовать только эту техническую цель." if metrika_owner_goal_approval_enabled(ctx.uid) and SITE_GOALS[index] in OWNER_CONFIRMABLE_SITE_GOALS
+                        else "Нужен другой уполномоченный сотрудник.")
+            text = f"Заявка #{created['id']}. Статус: {created['status']}. {reviewer} Цель ещё не создана."
             rows.append(_button("Guarded Apply", f"admin:growth:autopilot:apply:req:{created['id']}:today"))
         elif len(args) == 2 and args[0] == "run":
             request_id = int(args[1])
