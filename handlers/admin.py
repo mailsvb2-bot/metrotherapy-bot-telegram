@@ -68,7 +68,13 @@ async def ad_funding_cmd(message: Message) -> None:
         return
     text = message.text or ""
     if is_intent_command(text):
-        result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
+        # Only an authenticated private sender/chat equality may bind a
+        # notification recipient. Other funding requests retain their API.
+        if text.split(maxsplit=2)[1] == "notify":
+            recipient = str(uid) if message.chat.id == uid and message.message_id > 0 else ""
+            result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id), private_recipient=recipient)
+        else:
+            result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
     elif text in {"/adfunding", "/adfunding balance", "/adfunding forecast"}:
         try:
             snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
@@ -79,7 +85,9 @@ async def ad_funding_cmd(message: Message) -> None:
             result = "Данные недоступны, никаких изменений."
     else:
         return
-    await message.answer(result)
+    from core.telegram_text import telegram_report_pages
+    for page in telegram_report_pages(result):
+        await message.answer(page)
 
 
 @router.message(Command("ad_request"))

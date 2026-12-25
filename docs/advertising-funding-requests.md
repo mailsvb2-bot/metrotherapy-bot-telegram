@@ -82,3 +82,43 @@ calculation, or proof that invoice creation/autotopup is supported.
 [Invoice contract](https://yandex.ru/dev/direct/doc/dg-v4/ru/live/AccountManagement_Invoice)
 requires a separate financial token and unique operation number and is not
 enabled or invoked. Funding capabilities remain unverified.
+
+## Local Direct funding planning
+
+An exact recent Live4 observation can establish the cabinet identity and its
+observed currency without establishing provider funding capabilities. The
+separate `/adfunding plan direct AMOUNT CURRENCY minor` command (RUB decimal
+amounts also accepted without `minor`) records an owner-entered planning amount,
+not a supported provider amount. `/adfunding plan-confirm ID TOKEN` consumes the
+local confirmation and may reveal the exact generic official cabinet root.
+The current account, observed currency, credential fingerprint, owner and
+confirmation are rechecked under the existing locks. Historical observations
+without the credential fingerprint cannot authorize this operation. The same
+record cannot become a provider-validated request, invoice, credit or actual
+payment verification; cancelling it cancels only the local plan. Budget and
+customer purchase state are unaffected.
+
+## Advisory and notification readiness
+
+`/adfunding forecast` reads the existing Direct inventory and exact confirmed
+spend by completed Moscow calendar day; no missing observations are imputed as
+zero, and the total cabinet scope is not misrepresented as Metrotherapy-only
+spend. `/adfunding policy` controls the local manual/recommendation threshold
+using the current account and version. `/adfunding notify` binds opt-in to a
+verified private owner identity (Telegram sender/chat or exact consumed VK/MAX
+bridge proof). A warning is a deduplicated local episode. Its notification
+readiness requires the same consent version, current owner and recipient,
+current sealed account observation, recommendation policy and fresh evidence.
+The independent notification transport remains unproven: the existing VK/MAX
+outbox is an inbound-reply owner and ambiguous provider responses must not be
+blindly retried as independent notifications. No unsolicited messages are
+queued or sent, no automatic top-up is enabled.
+
+The funding admin report is explicitly typed on native VK/MAX replies. The
+native dispatcher must not convert its credit-card emoji into a subscriber
+checkout or attach listener/audio actions. Native cabinets are offered only
+as exact official navigation links; the owner and channel binding are checked
+again before delivery. Report pagination preserves commands and UTF-16 limits
+across Telegram, VK and MAX. These are isolated functional/transport tests;
+production credentials, provider funding and real-device delivery remain
+separate acceptance steps.

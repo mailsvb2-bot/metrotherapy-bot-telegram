@@ -139,6 +139,15 @@ def test_report_splitter_preserves_long_line_and_unicode():
     assert "".join(pages) == text
     assert all(0 < len(page.encode("utf-16-le")) // 2 <= 3900 for page in pages)
 
+def test_report_splitter_boundary_does_not_overflow_after_early_newline():
+    # A two-unit character after a one-unit early newline cannot fit in
+    # the partial next page unless the newline preference is suppressed.
+    text = "\n" + "x" * 3899 + "🙂"
+    pages = telegram_report_pages(text)
+    assert "".join(pages) == text
+    assert all(0 < len(page.encode("utf-16-le")) // 2 <= 3900 for page in pages)
+
+
 @pytest.mark.asyncio
 async def test_creative_workspace_button_reads_actual_current_price_and_returns(monkeypatch):
     from services.admin_permissions import GROWTH_AD_CREATIVE_PERMISSION, required_permission_for_callback

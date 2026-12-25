@@ -197,7 +197,8 @@ class MaxBotSender:
         require_candidate_actor("max", external_user_id)
         token = self._token()
         url = f"{self._api_base()}/messages?user_id={urllib.parse.quote(str(external_user_id))}"
-        attachments = list(kwargs.get("attachments") or max_ui.native_keyboard_attachments(str(text or "")))
+        attachments = (list(kwargs.get("attachments") or []) if kwargs.get("administrative_funding") else
+                       list(kwargs.get("attachments") or max_ui.native_keyboard_attachments(str(text or ""))))
         payload: dict[str, Any] = {"text": max_ui.prepare_text(text, has_native_keyboard=bool(attachments))}
         if attachments:
             payload["attachments"] = attachments

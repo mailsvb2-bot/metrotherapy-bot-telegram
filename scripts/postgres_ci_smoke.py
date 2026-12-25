@@ -1621,6 +1621,73 @@ def _exercise_direct_balance_observation() -> None:
         assert result["state"]=="OBSERVED" and result["amount_minor"]==90100
         assert balance.read_direct_balance_snapshot(101)=={**result,"state":"HISTORICAL_OBSERVATION"}
         assert post.call_count==1 and not result["financial_write_authorized"]
+        from services import growth_funding_requests as funding
+        from services.growth_funding_account import read_funding_account_identity
+        with patch("services.admin.is_platform_admin", return_value=True), patch("services.growth_apply_gateway.require_campaign_operator"):
+            identity=read_funding_account_identity(101,"yandex_direct",account)
+            assert identity["state"]=="RECENT_ACCOUNT_IDENTITY" and identity["account_currency"]=="RUB"
+            args=dict(actor_id=101,provider="yandex_direct",account_id=account,amount_minor=50000,currency="RUB",idempotency_key="pg-plan-"+uuid.uuid4().hex)
+            plan=funding.prepare_funding_plan(**args)
+            assert plan["status"]=="planning_local_only" and plan["manual_provider_url"] is None
+            plan_gate=Barrier(2)
+            def handoff(_):
+                plan_gate.wait(timeout=10)
+                return funding.confirm_funding_plan(actor_id=101,request_id=plan["request_id"],confirmation_token=plan["confirmation_token"])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(handoff,(1,2)))
+            assert sum(item["official_cabinet_url"]=="https://direct.yandex.ru/" for item in results)==1
+            try:
+                funding.verify_funding_request(actor_id=101,request_id=plan["request_id"])
+            except funding.FundingRequestBlocked:
+                pass
+            else:
+                raise AssertionError("local plan entered payment verification")
+            cancelled=funding.cancel_funding_request(actor_id=101,request_id=plan["request_id"])
+            assert cancelled["status"]=="cancelled" and cancelled["credited_at"] is None
+            assert post.call_count==1
+        print("POSTGRES_CI_FUNDING_LOCAL_PLANNING_OK")
+        from datetime import datetime, timedelta, timezone
+        from services.growth_autopilot_core import direct_depletion_forecast
+        from services.growth_funding_warnings import change_warning_policy, read_warning_policy, record_verified_forecast
+        with patch("services.admin.is_platform_admin", return_value=True), patch("services.growth_apply_gateway.require_campaign_operator"):
+            settings = read_warning_policy(101)
+            updated = change_warning_policy(101, mode="recommend", threshold_minor=100000,
+                expected_version=settings["version"], account_tag=settings["account_tag"])
+            assert updated["version"] == 1 and not updated["autotopup_enabled"]
+            from services.growth_funding_notification_preference import change_notification_preference, read_notification_preference
+            from services.messenger.entrypoints import register_user_entry
+            register_user_entry(101, platform="telegram", external_user_id="101")
+            preference = read_notification_preference(101)
+            assert not preference["opt_in"] and not preference["delivery_supported"]
+            consent = change_notification_preference(101, enabled=True, expected_version=preference["version"],
+                account_tag=preference["account_tag"], platform="telegram", private_recipient="101", source_id="pg-ci-consent")
+            assert consent["opt_in"] and not consent["delivery_queued"] and not consent["delivered"]
+            with db() as conn:
+                outbox_count=conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0]
+                bound=conn.execute("SELECT evidence_digest FROM growth_direct_balance_observation WHERE account_digest=?",
+                                   (balance._digest(account),)).fetchone()[0]
+            now=datetime.now(timezone.utc)
+            until=now.astimezone(balance.ZoneInfo("Europe/Moscow")).date()-timedelta(days=1)
+            daily={until-timedelta(days=i):10000 for i in range(30)}
+            evidence={"balance":result,"reason":None,"account_digest":balance._digest(account),"observation_digest":bound,
+                      "as_of":now.isoformat(),"until":until,"daily_spend_minor":daily,"weekly_commitments_minor":70000}
+            forecast=direct_depletion_forecast(balance_minor=90100,daily_spend_minor=daily,weekly_commitments_minor=70000,until=until)
+            gate=Barrier(2)
+            def warning(_):
+                gate.wait(timeout=10)
+                return record_verified_forecast(101,evidence=evidence,forecast=forecast)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert sorted(pool.map(warning,(1,2)))==["ALREADY_RECORDED","RECORDED"]
+            assert read_warning_policy(101)["warning"]["notification_state"]=="TRANSPORT_UNPROVEN" and post.call_count==1
+            readiness=read_notification_preference(101)
+            assert readiness["episode_state"]=="LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED"
+            assert "ACCEPTANCE_RECONCILIATION_UNPROVEN" in readiness["transport_blockers"]
+            assert not readiness["delivery_supported"] and not readiness["delivery_queued"] and not readiness["delivered"]
+            with db() as conn:
+                assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0]==outbox_count
+            disabled=change_notification_preference(101, enabled=False, expected_version=consent["version"],
+                account_tag=consent["account_tag"], platform="telegram", private_recipient="101", source_id="pg-ci-revoke")
+            assert not disabled["opt_in"] and not disabled["delivery_supported"] and disabled["episode_state"]=="CONSENT_OFF"
     with db() as conn:
         row=conn.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?",
                          (balance._digest(account),)).fetchone()
@@ -1628,11 +1695,30 @@ def _exercise_direct_balance_observation() -> None:
         assert account not in str(dict(row)) and "synthetic-balance-oauth" not in str(dict(row))
     assert current_budget_policy()==policy
     print("POSTGRES_CI_DIRECT_BALANCE_OBSERVATION_OK")
+    print("POSTGRES_CI_FUNDING_WARNING_POLICY_CONCURRENCY_OK")
+    print("POSTGRES_CI_FUNDING_NOTIFICATION_CONSENT_OK")
+
+
+def _exercise_nested_postgres_scope() -> None:
+    marker = "pg-ci-nested-transaction-" + uuid.uuid4().hex
+    try:
+        with db() as outer:
+            outer.execute("INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?)", (marker,"outer",0))
+            with db() as inner:
+                assert inner.execute("SELECT value FROM engine_state WHERE key=?", (marker,)).fetchone() is None
+            assert outer.execute("SELECT value FROM engine_state WHERE key=?", (marker,)).fetchone()[0] == "outer"
+            raise RuntimeError("synthetic_outer_rollback")
+    except RuntimeError as exc:
+        assert str(exc) == "synthetic_outer_rollback"
+    with db() as conn:
+        assert conn.execute("SELECT value FROM engine_state WHERE key=?", (marker,)).fetchone() is None
+    print("POSTGRES_CI_NESTED_SCOPE_ISOLATION_OK")
 
 
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
+    _exercise_nested_postgres_scope()
     _exercise_exclusive_candidate_actor_scope()
     _exercise_wide_messenger_account()
     _, charge_id = _exercise_payment_and_refund()

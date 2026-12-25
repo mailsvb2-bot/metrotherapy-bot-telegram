@@ -20,7 +20,7 @@ _ROUTES = {"telegram", "vk", "max"}
 _HELP = ("Формат: /adfunding request direct 500,00 RUB или /adfunding request vk 50000 RUB minor. "
          "Для валют без подтверждённого формата используйте целое число в минимальных единицах с minor. "
          "Оплата только на официальной площадке; бюджет не меняется.")
-_COMMANDS = {"request", "confirm", "status", "cancel", "verify"}
+_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "plan", "plan-confirm"}
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -85,6 +85,15 @@ def _result(row: dict[str, Any]) -> str:
     text = (f"Запрос {identifier}\nСумма: {row['amount_minor']} минимальных единиц {row['currency']}.\n"
             f"Статус: {status}.\nЛимит расходов не изменён.")
     token = row.get("confirmation_token")
+    if row.get("request_kind") == "planning_only":
+        text += "\nЭто только локальный план суммы. Площадка не подтвердила допустимость суммы, счёт или платёж; зачисление не проверено."
+        if status == "planning_local_only" and token:
+            text += f"\nПодтвердите только переход: /adfunding plan-confirm {identifier} {token}"
+        elif status == "planning_handoff_local_only" and row.get("official_cabinet_url") == official_cabinet_url(row["provider"]):
+            text += "\nОфициальный кабинет (не платёжная ссылка): " + row["official_cabinet_url"]
+        if status in {"planning_local_only", "planning_handoff_local_only"}:
+            text += f"\nОтмена только записи плана: /adfunding cancel {identifier}"
+        return text
     if status == "validated" and token:
         text += ("\nЭто только локальный запрос, не выставленный счёт и не платёж.\n"
                  f"Подтвердите переход: /adfunding confirm {identifier} {token}\n"
@@ -101,7 +110,7 @@ def _result(row: dict[str, Any]) -> str:
     return text
 
 
-def execute_intent(actor_id: int, route: str, text: str, source_id: str = "") -> str:
+def execute_intent(actor_id: int, route: str, text: str, source_id: str = "", *, private_recipient: str = "") -> str:
     """Dispatch an owner request, with no independent storage or payment path."""
     try:
         funding._actor(actor_id)
@@ -109,7 +118,42 @@ def execute_intent(actor_id: int, route: str, text: str, source_id: str = "") ->
         if not is_intent_command(text):
             return _HELP
         op = parts[1]
-        if op == "request" and len(parts) in (5, 6):
+        if op == "notify":
+            from services.admin_growth_funding_ui import format_notification_preference
+            from services.growth_funding_notification_preference import change_notification_preference, read_notification_preference
+            if len(parts) == 2:
+                return format_notification_preference(read_notification_preference(actor_id))
+            if len(parts) != 5 or parts[2] not in {"on", "off"} or not re.fullmatch(r"[0-9]{1,12}", parts[3]):
+                return "Откройте /adfunding notify; нужен актуальный кабинет и версия."
+            try:
+                preference = change_notification_preference(actor_id, enabled=parts[2] == "on",
+                    expected_version=int(parts[3]), account_tag=parts[4], platform=route,
+                    private_recipient=private_recipient, source_id=source_id)
+            except ValueError:
+                return "Настройки не изменены: проверьте личный чат, кабинет и версию в /adfunding notify."
+            return format_notification_preference(preference)
+        if op == "policy":
+            from services.admin_growth_funding_ui import format_warning_policy
+            from services.growth_funding_warnings import change_warning_policy, read_warning_policy
+            if len(parts) == 2:
+                return format_warning_policy(read_warning_policy(actor_id))
+            if len(parts) != 6 or not re.fullmatch(r"[0-9]{1,12}", parts[4]):
+                return "Откройте /adfunding policy; нужен актуальный кабинет и версия."
+            try:
+                policy = change_warning_policy(actor_id, mode=parts[2],
+                    threshold_minor=None if parts[3] == "off" else _amount(parts[3], "RUB", ""),
+                    expected_version=int(parts[4]), account_tag=parts[5])
+            except ValueError:
+                return "Настройки не изменены: проверьте сумму, кабинет и версию в /adfunding policy."
+            return format_warning_policy(policy)
+        if op == "plan" and len(parts) in (5, 6) and parts[2] == "direct" and re.fullmatch(r"[A-Z]{3}", parts[4]):
+            account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
+            row = funding.prepare_funding_plan(actor_id=actor_id, provider="yandex_direct", account_id=account,
+                amount_minor=_amount(parts[3], parts[4], parts[5] if len(parts) == 6 else ""),
+                currency=parts[4], idempotency_key=_key(route, source_id))
+        elif op == "plan-confirm" and len(parts) == 4 and _UUID.fullmatch(parts[2]) and _TOKEN.fullmatch(parts[3]):
+            row = funding.confirm_funding_plan(actor_id=actor_id, request_id=parts[2], confirmation_token=parts[3])
+        elif op == "request" and len(parts) in (5, 6):
             if parts[2] not in _PROVIDERS or not re.fullmatch(r"[A-Z]{3}", parts[4]):
                 raise ValueError(_HELP)
             provider, env = _PROVIDERS[parts[2]]

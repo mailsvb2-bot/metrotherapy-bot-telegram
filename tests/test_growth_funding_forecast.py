@@ -90,6 +90,322 @@ def direct_fixture(monkeypatch, tmp_path):
     return state
 
 
+def test_local_warning_policy_episode_dedup_recovery_and_stale(direct_fixture):
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy
+    from services.admin_growth_funding_intent import execute_intent
+    state = direct_fixture
+    original = current_budget_policy()
+    assert read_warning_policy(ACTOR)["mode"] == "manual"
+    assert not read_warning_policy(ACTOR)["available"]
+    balance.probe_direct_balance(ACTOR)
+    cfg = read_warning_policy(ACTOR)
+    assert cfg["available"] and cfg["version"] == 0 and not cfg["autotopup_enabled"]
+    text = execute_intent(ACTOR, "telegram", f"/adfunding policy recommend 600 0 {cfg['account_tag']}", "1")
+    assert "рекомендательный" in text
+    cfg = read_warning_policy(ACTOR)
+    assert cfg["version"] == 1 and cfg["threshold_minor"] == 60000
+    with pytest.raises(ValueError):
+        change_warning_policy(ACTOR, mode="manual", threshold_minor=None, expected_version=0, account_tag=cfg["account_tag"])
+    with pytest.raises(ValueError):
+        change_warning_policy(ACTOR, mode="manual", threshold_minor=None, expected_version=1, account_tag="a"*24)
+    with pytest.raises(PermissionError):
+        change_warning_policy(ACTOR+1, mode="manual", threshold_minor=None, expected_version=1, account_tag=cfg["account_tag"])
+
+    def probe():
+        state.clock += timedelta(seconds=1)
+        return funding_ui.read_funding_view(ACTOR, probe_forecast=True)
+    view = probe()
+    assert view["depletion"]["warning"] == "RECORDED"
+    assert "Уведомление не отправлено" in funding_ui.format_funding_view(view)
+    view = probe()
+    assert view["depletion"]["warning"] == "ALREADY_RECORDED"
+    # Unknown forecast cannot clear a warning even with a seemingly ample balance.
+    state.balance = 2000
+    state.omission = (766,0)
+    assert probe()["depletion"]["warning"] == "UNVERIFIED"
+    assert read_warning_policy(ACTOR)["warning"] is not None
+    state.omission = None
+    assert probe()["depletion"]["warning"] == "NOT_TRIGGERED"
+    assert read_warning_policy(ACTOR)["warning"] is None
+    state.balance = 550
+    assert probe()["depletion"]["warning"] == "RECORDED"
+    result = change_warning_policy(ACTOR, mode="manual", threshold_minor=None, expected_version=1, account_tag=cfg["account_tag"])
+    assert result["version"] == 2 and result["warning"] is None
+    assert probe()["depletion"]["warning"] == "MANUAL"
+    with db() as conn:
+        rows = conn.execute("SELECT close_reason FROM growth_funding_warning_evidence ORDER BY as_of").fetchall()
+        assert [r["close_reason"] for r in rows] == ["RECOVERED", "POLICY_CHANGED"]
+        assert conn.execute("SELECT count(*) FROM growth_funding_requests").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM growth_apply_requests").fetchone()[0] == 0
+    assert current_budget_policy() == original
+
+
+def test_concurrent_exact_observation_one_warning_and_identity_change(direct_fixture):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy, record_verified_forecast
+    state = direct_fixture
+    balance.probe_direct_balance(ACTOR)
+    cfg = read_warning_policy(ACTOR)
+    change_warning_policy(ACTOR, mode="recommend", threshold_minor=60000, expected_version=0, account_tag=cfg["account_tag"])
+    state.clock += timedelta(seconds=1)
+    evidence = balance.probe_direct_funding_evidence(ACTOR)
+    forecast = direct_depletion_forecast(balance_minor=evidence["balance"]["amount_minor"],
+        daily_spend_minor=evidence["daily_spend_minor"], weekly_commitments_minor=evidence["weekly_commitments_minor"], until=evidence["until"])
+    gate = Barrier(2)
+    def submit(_):
+        gate.wait(timeout=10)
+        return record_verified_forecast(ACTOR, evidence=evidence, forecast=forecast)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, (1, 2))) == ["ALREADY_RECORDED", "RECORDED"]
+    assert record_verified_forecast(ACTOR, evidence=evidence, forecast={**forecast, "daily_rate_minor": 1}) == "UNVERIFIED"
+    for malformed in (None, {}, {**evidence, "daily_spend_minor": []},
+                      {**evidence, "daily_spend_minor": {**evidence["daily_spend_minor"], evidence["until"]+timedelta(days=1): 0}},
+                      {**evidence, "until": evidence["until"]-timedelta(days=1)},
+                      {**evidence, "weekly_commitments_minor": True}):
+        assert record_verified_forecast(ACTOR, evidence=malformed, forecast=forecast) == "UNVERIFIED"
+
+    state.account_id = 43
+    state.clock += timedelta(seconds=1)
+    assert balance.probe_direct_balance(ACTOR)["state"] == "ACCOUNT_ID_CHANGED"
+    assert record_verified_forecast(ACTOR, evidence=evidence, forecast=forecast) == "UNVERIFIED"
+    assert not read_warning_policy(ACTOR)["available"]
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_funding_warning_evidence").fetchone()[0] == 1
+        assert conn.execute("SELECT closed_at FROM growth_funding_warning_evidence").fetchone()[0] is None
+    rendered = funding_ui.format_funding_view(funding_ui.read_funding_view(ACTOR))
+    for forbidden in ("test-cabinet", "fixture-oauth-secret", "private@example.invalid"):
+        assert forbidden not in rendered
+
+
+@pytest.mark.parametrize("platform", ["vk", "max"])
+def test_notification_consent_exact_private_owner_binding_no_dispatch(direct_fixture, platform):
+    from services.growth_funding_notification_preference import read_notification_preference
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+    from services.messenger.admin_growth_budget import handle_native_budget_command
+    from services.admin_growth_funding_intent import execute_intent
+
+    state = direct_fixture
+    external = ACTOR + 100
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    token = issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+token)
+    balance.probe_direct_balance(ACTOR)
+    cfg = read_warning_policy(ACTOR)
+    change_warning_policy(ACTOR, mode="recommend", threshold_minor=60000, expected_version=cfg["version"], account_tag=cfg["account_tag"])
+    pref = read_notification_preference(ACTOR)
+    assert pref["available"] and pref["state"] == "OFF" and not pref["opt_in"]
+    text = f"/adfunding notify on 0 {pref['account_tag']}"
+    if platform == "vk":
+        payload={"object":{"message":{"id":7,"from_id":external,"peer_id":external,"text":text}}}
+        group={"object":{"message":{"id":8,"from_id":external,"peer_id":2000000001,"text":text}}}
+    else:
+        payload={"message":{"sender":{"user_id":external},"recipient":{"chat_type":"dialog"},"body":{"mid":"mid.7","text":text}}}
+        group={"message":{"sender":{"user_id":external},"recipient":{"chat_type":"chat"},"body":{"mid":"mid.8","text":text}}}
+    extracted={"external_user_id":str(external),"text":text}
+    assert handle_native_budget_command(platform=platform,payload=group,extracted=extracted,text=text) is None
+    assert not read_notification_preference(ACTOR)["opt_in"]
+    assert handle_native_budget_command(platform=platform,payload=payload,extracted=extracted,text=text)[0] == ACTOR
+    pref = read_notification_preference(ACTOR)
+    assert pref["opt_in"] and pref["recipient_verified"] and pref["platform"] == platform
+    assert pref["version"] == 1 and not pref["delivery_supported"] and not pref["delivery_queued"] and not pref["delivered"]
+    # Replay old version doesn't create another consent. Unproven recipient string cannot replace it.
+    handle_native_budget_command(platform=platform,payload=payload,extracted=extracted,text=text)
+    assert read_notification_preference(ACTOR)["version"] == 1
+    assert "Нет права" in execute_intent(ACTOR,platform,f"/adfunding notify on 1 {pref['account_tag']}","other",private_recipient=str(external+1))
+    state.clock += timedelta(seconds=1)
+    view = funding_ui.read_funding_view(ACTOR,probe_forecast=True)
+    assert view["depletion"]["warning"] == "RECORDED"
+    assert view["warning_policy"]["warning"]["notification_state"] == "TRANSPORT_UNPROVEN"
+    assert "в очередь доставки не добавлено" in funding_ui.format_funding_view(view)
+    state.clock += timedelta(seconds=1)
+    assert funding_ui.read_funding_view(ACTOR,probe_forecast=True)["depletion"]["warning"] == "ALREADY_RECORDED"
+    # Retired exact bridge evidence invalidates consent without raw IDs or any send.
+    with db() as conn:
+        conn.execute("DELETE FROM user_channel_bridge_tokens WHERE token=?",(token,))
+    assert read_notification_preference(ACTOR)["state"] == "RECIPIENT_UNVERIFIED"
+    assert not read_notification_preference(ACTOR)["opt_in"]
+    state.balance = 2000
+    state.clock += timedelta(seconds=1)
+    assert funding_ui.read_funding_view(ACTOR,probe_forecast=True)["depletion"]["warning"] == "NOT_TRIGGERED"
+    state.balance = 550
+    state.clock += timedelta(seconds=1)
+    fresh = funding_ui.read_funding_view(ACTOR,probe_forecast=True)
+    assert fresh["warning_policy"]["warning"]["notification_state"] == "RECIPIENT_UNVERIFIED"
+    # Disable from the exact canonical Telegram owner, even if former native proof expired.
+    assert "не активно" in execute_intent(ACTOR,"telegram",f"/adfunding notify off 1 {pref['account_tag']}","9",private_recipient=str(ACTOR))
+    assert not read_notification_preference(ACTOR)["opt_in"]
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM growth_funding_notification_preference").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM growth_funding_warning_evidence").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM growth_funding_requests").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_notification_consent_telegram_requires_exact_private_sender(direct_fixture, monkeypatch):
+    from aiogram.types import Chat, Message, User
+    from handlers.admin import ad_funding_cmd
+    from services.growth_funding_notification_preference import read_notification_preference
+    from services.messenger.entrypoints import register_user_entry
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    balance.probe_direct_balance(ACTOR)
+    pref = read_notification_preference(ACTOR)
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    def msg(text, chat, kind="private"):
+        return Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=chat,type=kind),
+            from_user=User(id=ACTOR,is_bot=False,first_name="staff"),text=text)
+    command = f"/adfunding notify on 0 {pref['account_tag']}"
+    await ad_funding_cmd(msg(command, ACTOR, "group"))
+    assert not answer.await_count
+    await ad_funding_cmd(msg(command, ACTOR+1))
+    assert not read_notification_preference(ACTOR)["opt_in"]
+    await ad_funding_cmd(msg(command, ACTOR))
+    assert read_notification_preference(ACTOR)["opt_in"]
+    assert "Отправка не включена" in answer.await_args.args[0]
+    # Simulate a recovered migration marker on an isolated fixture: existing
+    # opted-in owner data must be retained, and columns must not be added twice.
+    from services.db import tx
+    from services.migrations.growth_funding_notification_preference_v1 import apply, NAME
+    with db() as conn, tx(conn):
+        conn.execute("DELETE FROM schema_migrations WHERE name=?", (NAME,))
+        apply(conn)
+        assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
+    assert read_notification_preference(ACTOR)["opt_in"]
+
+
+def test_confirmed_account_currency_allows_only_local_planning_handoff(direct_fixture, monkeypatch):
+    from services import growth_funding_requests as funding
+    from services.growth_funding_account import read_funding_account, read_funding_account_identity
+    from services.admin_growth_funding_intent import execute_intent
+    state = direct_fixture
+    monkeypatch.setattr(funding, "_now", lambda: state.clock)
+    args = dict(actor_id=ACTOR, provider="yandex_direct", account_id="test-cabinet",
+                amount_minor=50000, currency="RUB", idempotency_key="test-plan-identity")
+    policy = current_budget_policy()
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**args)
+    assert balance.probe_direct_balance(ACTOR)["state"] == "OBSERVED"
+    identity = read_funding_account_identity(ACTOR, "yandex_direct", "test-cabinet", now=state.clock)
+    assert identity["state"] == "RECENT_ACCOUNT_IDENTITY" and identity["account_currency"] == "RUB"
+    capability = read_funding_account("yandex_direct", "test-cabinet")
+    assert not capability.verified and capability.minimum_amount_minor is None and capability.maximum_amount_minor is None
+    # Fresh balance never grants the hard provider request.
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_request(**args)
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args, "currency":"USD"})
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args, "account_id":"other"})
+    first = funding.prepare_funding_plan(**args)
+    assert first["status"] == "planning_local_only" and first["manual_provider_url"] is None
+    replay = funding.prepare_funding_plan(**args)
+    assert replay["request_id"] == first["request_id"] and replay["confirmation_token"] != first["confirmation_token"]
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_plan(actor_id=ACTOR, request_id=first["request_id"], confirmation_token=first["confirmation_token"])
+    with pytest.raises(PermissionError):
+        funding.confirm_funding_plan(actor_id=ACTOR+1, request_id=first["request_id"], confirmation_token=replay["confirmation_token"])
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_request(actor_id=ACTOR, request_id=first["request_id"], confirmation_token=replay["confirmation_token"])
+    plan = funding.confirm_funding_plan(actor_id=ACTOR, request_id=first["request_id"], confirmation_token=replay["confirmation_token"])
+    assert plan["status"] == "planning_handoff_local_only" and plan["official_cabinet_url"] == "https://direct.yandex.ru/"
+    assert plan["manual_provider_url"] is None and plan["credited_at"] is None
+    assert funding.confirm_funding_plan(actor_id=ACTOR, request_id=first["request_id"], confirmation_token=replay["confirmation_token"])["official_cabinet_url"] is None
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.verify_funding_request(actor_id=ACTOR, request_id=first["request_id"])
+    view = funding_ui.read_funding_view(ACTOR)
+    rendered = funding_ui.format_funding_view(view)
+    assert "Только локальный план" in rendered and "минимальная/максимальная сумма" in rendered
+    assert "test-cabinet" not in rendered and "fixture-oauth-secret" not in rendered
+    state.clock += timedelta(minutes=16)
+    assert funding.read_funding_request(actor_id=ACTOR, request_id=first["request_id"])["official_cabinet_url"] is None
+    assert funding.cancel_funding_request(actor_id=ACTOR, request_id=first["request_id"])["status"] == "cancelled"
+    assert state.calls == ["balance"] and current_budget_policy() == policy
+    with db() as conn:
+        row = conn.execute("SELECT * FROM growth_funding_requests WHERE request_id=?", (first["request_id"],)).fetchone()
+        assert row["request_kind"] == "planning_only" and row["status"] == "cancelled"
+        assert row["external_transaction_digest"] is None and row["manual_provider_url"] is None and row["credited_at"] is None
+        assert conn.execute("SELECT count(*) FROM growth_apply_requests").fetchone()[0] == 0
+    assert "Запрос недоступен" in execute_intent(ACTOR,"telegram","/adfunding plan direct 500 RUB","17")
+    assert state.calls == ["balance"]
+
+
+def test_planning_concurrency_and_account_identity_conflict(direct_fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from services import growth_funding_requests as funding
+    state = direct_fixture
+    monkeypatch.setattr(funding, "_now", lambda: state.clock)
+    balance.probe_direct_balance(ACTOR)
+    args = dict(actor_id=ACTOR, provider="yandex_direct", account_id="test-cabinet",
+                amount_minor=50000, currency="RUB", idempotency_key="test-concurrent-plan")
+    gate=Barrier(2)
+    def prepare(_):
+        gate.wait(timeout=10)
+        return funding.prepare_funding_plan(**args)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(prepare,(1,2)))
+    assert results[0]["request_id"] == results[1]["request_id"]
+    row=funding.prepare_funding_plan(**args)
+    gate=Barrier(2)
+    def confirm(_):
+        gate.wait(timeout=10)
+        return funding.confirm_funding_plan(actor_id=ACTOR,request_id=row["request_id"],confirmation_token=row["confirmation_token"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result=list(pool.map(confirm,(1,2)))
+    assert sum(item["official_cabinet_url"] == "https://direct.yandex.ru/" for item in result) == 1
+    state.account_id = 43
+    state.clock += timedelta(seconds=1)
+    assert balance.probe_direct_balance(ACTOR)["state"] == "ACCOUNT_ID_CHANGED"
+    assert funding.read_funding_request(actor_id=ACTOR,request_id=row["request_id"])["official_cabinet_url"] is None
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**args)
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_funding_requests").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM growth_funding_request_history WHERE reason='planning_generic_cabinet_handoff'").fetchone()[0] == 1
+    assert state.calls == ["balance","balance"]
+
+
+@pytest.mark.asyncio
+async def test_planning_telegram_command_handoff_only(direct_fixture, monkeypatch):
+    from aiogram.types import Chat, Message, User
+    from handlers.admin import ad_funding_cmd
+    from services import growth_funding_requests as funding
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+    grant_role(ACTOR, ROLE_ADMIN)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, True)
+    set_perm(ACTOR, "admin:growth:autopilot", True)
+    state = direct_fixture
+    monkeypatch.setattr(funding, "_now", lambda: state.clock)
+    balance.probe_direct_balance(ACTOR)
+    answer=AsyncMock()
+    monkeypatch.setattr(Message,"answer",answer)
+    def msg(text, mid, private=True):
+        return Message(message_id=mid,date=datetime.now(timezone.utc),chat=Chat(id=ACTOR,type="private" if private else "group"),
+                       from_user=User(id=ACTOR,is_bot=False,first_name="staff"),text=text)
+    await ad_funding_cmd(msg("/adfunding plan direct 500 RUB", 1, False))
+    assert not answer.await_count
+    await ad_funding_cmd(msg("/adfunding plan direct 500 RUB", 2))
+    text=answer.await_args.args[0]
+    assert "planning_local_only" in text and "не подтвердила допустимость" in text
+    line=next(line for line in text.splitlines() if "/adfunding plan-confirm" in line)
+    await ad_funding_cmd(msg(line.split(": ",1)[1],3))
+    text=answer.await_args.args[0]
+    assert "planning_handoff_local_only" in text and "не платёжная ссылка" in text
+    assert "https://direct.yandex.ru/" in text
+    assert state.calls == ["balance"]
+    assert current_budget_policy().weekly_limit_minor == 500000
+
+
 def test_owner_forecast_actual_daily_matrix_and_separate_nominal_recommendation(direct_fixture):
     state=direct_fixture
     policy=current_budget_policy()
@@ -258,6 +574,20 @@ def test_native_forecast_private_verified_binding_and_persisted_reply_no_payment
     assert len(state.calls)==4
     assert _process_and_persist(platform=platform,event_key=key,payload=payload,extracted=extracted,normalized_text=text,event_type=event_type)==(False,0,0)
     assert len(state.calls)==4
+    from services.growth_funding_warnings import read_warning_policy
+    settings = read_warning_policy(ACTOR)
+    command = f"/adfunding policy recommend 600 0 {settings['account_tag']}"
+    if platform == "vk":
+        payload["object"]["message"]["text"] = command
+    else:
+        payload["message"]["body"]["text"] = command
+    extracted["text"] = command
+    assert _process_and_persist(platform=platform,event_key=key+"-policy",payload=payload,
+        extracted=extracted,normalized_text=command,event_type=event_type)==(True,ACTOR,1)
+    assert _process_and_persist(platform=platform,event_key=key+"-policy",payload=payload,
+        extracted=extracted,normalized_text=command,event_type=event_type)==(False,0,0)
+    assert read_warning_policy(ACTOR)["version"] == 1
+    assert len(state.calls)==4  # policy command never probes providers
 
 
 @pytest.mark.asyncio
@@ -280,3 +610,81 @@ async def test_telegram_forecast_button_is_private_explicit_and_never_opens_paym
     assert await ui.run(cb(prefix+":forecast"),None,ctx,None)
     assert len(state.calls)==4 and "Расчётная нехватка на 7 дней: 220 ₽" in edit.await_args.args[1]
     assert all(len(b.callback_data.encode())<=64 for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row if b.callback_data)
+
+
+def test_local_plan_requires_same_credential_as_observed_identity(direct_fixture, monkeypatch):
+    from pathlib import Path
+    import os
+    from services import growth_funding_requests as funding
+    state=direct_fixture
+    monkeypatch.setattr(funding,"_now",lambda:state.clock)
+    balance.probe_direct_balance(ACTOR)
+    args=dict(actor_id=ACTOR,provider="yandex_direct",account_id="test-cabinet",amount_minor=50000,currency="RUB",idempotency_key="rotate-plan")
+    plan=funding.prepare_funding_plan(**args)
+    path=Path(os.environ["GROWTH_YANDEX_OAUTH_TOKEN_FILE"])
+    obj=json.loads(path.read_text())
+    obj["access_token"]="synthetic-changed-token"
+    path.write_text(json.dumps(obj))
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_plan(actor_id=ACTOR,request_id=plan["request_id"],confirmation_token=plan["confirmation_token"])
+    state.clock+=timedelta(seconds=1)
+    balance.probe_direct_balance(ACTOR)
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_plan(actor_id=ACTOR,request_id=plan["request_id"],confirmation_token=plan["confirmation_token"])
+    assert funding.read_funding_request(actor_id=ACTOR,request_id=plan["request_id"])["status"]=="planning_local_only"
+    assert state.calls==["balance","balance"]
+
+
+@pytest.mark.parametrize("platform", ["telegram", "vk", "max"])
+def test_warning_dispatch_readiness_is_local_and_never_queues(direct_fixture, platform):
+    from services.growth_funding_notification_preference import read_notification_preference, change_notification_preference
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+    state = direct_fixture
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    external = ACTOR
+    if platform != "telegram":
+        external = ACTOR + 100
+        bridge = issue_bridge_token(ACTOR, target_platform=platform, created_from_platform="telegram",
+                                    created_from_external_user_id=str(ACTOR))
+        register_user_entry(external, platform=platform, external_user_id=str(external), start_payload="bridge_"+bridge)
+    balance.probe_direct_balance(ACTOR)
+    pref = read_notification_preference(ACTOR)
+    tag = pref["account_tag"]
+    assert pref["episode_state"] == "CONSENT_OFF"
+    change_notification_preference(ACTOR, enabled=True, expected_version=0, account_tag=tag,
+                                   platform=platform, private_recipient=str(external), source_id="fixture.1")
+    assert read_notification_preference(ACTOR)["episode_state"] == "NO_RECOMMENDATION_POLICY"
+    change_warning_policy(ACTOR, mode="recommend", threshold_minor=60000, expected_version=0, account_tag=tag)
+    assert read_notification_preference(ACTOR)["episode_state"] == "NO_OPEN_WARNING"
+    state.clock += timedelta(seconds=1)
+    view = funding_ui.read_funding_view(ACTOR, probe_forecast=True)
+    assert view["depletion"]["warning"] == "RECORDED"
+    pref = view["notification_preference"]
+    assert pref["episode_state"] == "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED"
+    assert "ACCEPTANCE_RECONCILIATION_UNPROVEN" in pref["transport_blockers"]
+    assert not any(pref[key] for key in ("delivery_supported", "delivery_queued", "delivered"))
+    assert "безопасный транспорт не готов" in funding_ui.format_funding_view(view)
+    calls = list(state.calls)
+    assert read_notification_preference(ACTOR)["episode_state"] == "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED"
+    state.clock += timedelta(seconds=121)
+    assert read_notification_preference(ACTOR)["episode_state"] == "WARNING_EVIDENCE_STALE"
+    assert state.calls == calls
+    balance.probe_direct_balance(ACTOR)
+    assert read_notification_preference(ACTOR)["episode_state"] == "WARNING_EVIDENCE_CHANGED"
+    # Explicit revocation and new opt-in cannot retarget an existing warning.
+    change_notification_preference(ACTOR, enabled=False, expected_version=1, account_tag=tag,
+                                   platform="telegram", private_recipient=str(ACTOR), source_id="fixture.2")
+    assert read_notification_preference(ACTOR)["episode_state"] == "CONSENT_OFF"
+    change_notification_preference(ACTOR, enabled=True, expected_version=2, account_tag=tag,
+                                   platform="telegram", private_recipient=str(ACTOR), source_id="fixture.3")
+    assert read_notification_preference(ACTOR)["episode_state"] == "CONSENT_VERSION_CHANGED"
+    state.account_id = 43
+    state.clock += timedelta(seconds=1)
+    assert balance.probe_direct_balance(ACTOR)["state"] == "ACCOUNT_ID_CHANGED"
+    assert read_notification_preference(ACTOR)["episode_state"] == "CABINET_UNVERIFIED"
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM growth_funding_warning_evidence").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM growth_funding_requests").fetchone()[0] == 0
