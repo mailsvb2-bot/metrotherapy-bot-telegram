@@ -71,6 +71,7 @@ def test_provider(monkeypatch, tmp_path, verified_ad_policy):
         "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
         "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
         "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+        "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api",
         "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
         "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000",
         "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",

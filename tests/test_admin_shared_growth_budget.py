@@ -374,3 +374,45 @@ async def test_telegram_pauseall_has_private_confirmation_and_journal_receipt(bu
     assert len(seen) == 1 and not calls
     await growth_autopilot.run(_cb(confirm), fsm, ctx, None)
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize("platform", ["vk", "max"])
+def test_native_funding_view_requires_verified_binding_and_routes_to_official_cabinet(platform, budget_owner):
+    _, calls = budget_owner
+    external = ACTOR + 180
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    register_user_entry(external, platform=platform, external_user_id=str(external))
+    assert _native(platform, external, "/adfunding") is None
+    external += 1
+    token = issue_bridge_token(ACTOR, target_platform=platform, created_from_platform="telegram",
+                               created_from_external_user_id=str(ACTOR))
+    register_user_entry(external, platform=platform, external_user_id=str(external), start_payload="bridge_"+token)
+    assert _native(platform, external, "/adfunding", group=True) is None
+    actor, replies = _native(platform, external, "/adfunding")
+    assert actor == ACTOR
+    text = replies[0].text
+    assert "баланс неизвестен" in text and "Автопополнение выключено" in text
+    assert "https://direct.yandex.ru/" in text and "https://ads.vk.com/" in text
+    assert "История запросов" in text and not calls
+    assert _native(platform, external, "/adfunding 5000") is None
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, False)
+    _, denied = _native(platform, external, "/adfunding")
+    assert denied[0].text == "Нет права на это действие."
+
+
+@pytest.mark.asyncio
+async def test_telegram_funding_menu_is_direct_cabinet_only(budget_owner, monkeypatch):
+    _, calls = budget_owner
+    edit, answer = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(growth_autopilot, "safe_edit_report", edit)
+    monkeypatch.setattr(growth_autopilot, "safe_answer_callback", answer)
+    ctx = SimpleNamespace(uid=ACTOR)
+    cb = _cb("admin:growth:autopilot:funding")
+    assert await growth_autopilot.run(cb, None, ctx, None)
+    assert "баланс неизвестен" in edit.await_args.args[1] and not calls
+    buttons = [b for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert {b.url for b in buttons if b.url} == {"https://direct.yandex.ru/", "https://ads.vk.com/"}
+    assert not any(b.callback_data and "confirm" in b.callback_data for b in buttons)
+    set_perm(ACTOR, GROWTH_AD_BUDGET_PERMISSION, False)
+    assert await growth_autopilot.run(cb, None, ctx, None)
+    assert answer.await_count == 1

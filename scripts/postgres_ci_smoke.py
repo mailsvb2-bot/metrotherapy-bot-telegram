@@ -1013,6 +1013,7 @@ def _exercise_direct_configuration_review() -> None:
            "GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH": "true", "GROWTH_APPLY_KILL_SWITCH": "false",
            "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
            "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+        "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api",
            "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
            "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
     # Explicit, current synthetic policy only for the patched local provider.
@@ -1489,6 +1490,49 @@ def _exercise_metrika_goal_claim_and_reconciliation() -> None:
     print("POSTGRES_CI_METRIKA_OWNER_PRIVATE_APPROVAL_OK")
 
 
+
+def _exercise_advertising_funding_requests() -> None:
+    from datetime import datetime, timezone
+    from services import growth_funding_requests as funding
+    from services.growth_funding_account import AdvertisingFundingCapabilities
+    from services.growth_budget_reservations import current_budget_policy
+
+    account = "synthetic-funding-" + uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+    policy = current_budget_policy()
+    cap = AdvertisingFundingCapabilities("yandex_direct", account, transactions_read_supported=True,
+        supported_currencies=("RUB",), minimum_amount_minor=100, maximum_amount_minor=100000,
+        verified=True, verified_at=now, account_identity_verified=True,
+        manual_provider_url="https://direct.yandex.ru/")
+    args = dict(actor_id=101, provider="yandex_direct", account_id=account,
+                amount_minor=50000, currency="RUB")
+    gate=Barrier(2)
+    with patch.object(funding, "_now", return_value=now), patch.object(funding, "read_funding_account", return_value=cap), \
+         patch("services.admin.is_platform_admin", return_value=True), \
+         patch("services.growth_apply_gateway.require_campaign_operator"):
+        def submit(key: int):
+            gate.wait(timeout=10)
+            try:
+                return funding.prepare_funding_request(**args, idempotency_key=f"request-{account}-{key}")
+            except funding.FundingRequestBlocked:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result, = [r for r in pool.map(submit, (1, 2)) if r is not None]
+        request = result["request_id"]
+        confirmed=funding.confirm_funding_request(actor_id=101,request_id=request,confirmation_token=result["confirmation_token"])
+        assert confirmed["status"]=="manual_provider_payment_required"
+        assert funding.verify_funding_request(actor_id=101,request_id=request)["status"]=="reconciliation_required"
+        evidence=funding.FundingProviderEvidence("yandex_direct",account,request,50000,"RUB",
+            "transaction-"+account,"credited",now,now,"a"*64)
+        with patch.object(funding,"read_provider_funding_evidence",return_value=replace(evidence,request_id="foreign")):
+            assert funding.verify_funding_request(actor_id=101,request_id=request)["status"]=="reconciliation_required"
+        with patch.object(funding,"read_provider_funding_evidence",return_value=evidence):
+            verified=funding.verify_funding_request(actor_id=101,request_id=request)
+        assert verified["status"]=="credited" and funding.read_funding_request(actor_id=101,request_id=request)==verified
+        assert current_budget_policy()==policy
+    print("POSTGRES_CI_ADVERTISING_FUNDING_REQUESTS_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -1512,6 +1556,7 @@ def main() -> int:
     _exercise_native_direct_measurement()
     _exercise_atomic_global_budget_reservation()
     _exercise_versioned_weekly_budget_policy()
+    _exercise_advertising_funding_requests()
     _exercise_admin_destination_link_concurrency()
     _exercise_metrika_goal_claim_and_reconciliation()
     _exercise_gift_payment_claim_and_refund_ltv()

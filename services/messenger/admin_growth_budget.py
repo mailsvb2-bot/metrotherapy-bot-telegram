@@ -56,7 +56,9 @@ def _staff_actor(platform: str, external: str) -> int | None:
 def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
-    if not (text == "/adbudget" or text.startswith("/adbudget ")):
+    budget_command = text == "/adbudget" or text.startswith("/adbudget ")
+    shared_command = text in {"/adfunding", "/adconnect", "/adconnect direct", "/adconnect metrika"}
+    if not (budget_command or shared_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
     if external is None:
@@ -64,6 +66,23 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     actor = _staff_actor(platform, external)
     if actor is None:
         return None
+    if shared_command:
+        from services.growth_funding_requests import FundingRequestBlocked
+        from services.admin_growth_funding_ui import read_funding_view, format_funding_view
+        from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
+        try:
+            if text == "/adfunding":
+                result = format_funding_view(read_funding_view(actor))
+            else:
+                probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
+                         "/adconnect metrika": "yandex_metrika"}[text]
+                result = format_provider_readiness(build_provider_readiness_snapshot(actor, probe))
+                result += "\n\n/adconnect direct · /adconnect metrika · /adfunding"
+        except PermissionError:
+            result = "Нет права на это действие."
+        except (FundingRequestBlocked, ValueError, OSError):
+            result = "Данные недоступны, никаких изменений."
+        return actor, [MessengerReply(text=result)]
     args = text.split(maxsplit=2)
     op = args[1] if len(args) > 1 else "menu"
     value = args[2] if len(args) > 2 else ""

@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+
+from services import growth_funding_requests as funding
+from services.growth_funding_account import AdvertisingFundingCapabilities, read_funding_account
+from services.growth_budget_reservations import current_budget_policy
+from services.db import db
+
+
+def _setup(monkeypatch, provider="yandex_direct"):
+    account = "synthetic-" + uuid4().hex
+    now = datetime.now(timezone.utc)
+    clock = [now]
+    monkeypatch.setattr(funding, "_now", lambda: clock[0])
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda actor: actor in (1, 2))
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda actor, action: None)
+    hostname = "direct.yandex.ru" if provider == "yandex_direct" else "ads.vk.com"
+    cap = AdvertisingFundingCapabilities(provider, account, transactions_read_supported=True,
+        supported_currencies=("RUB",), minimum_amount_minor=100, maximum_amount_minor=100_000,
+        verified=True, verified_at=now, account_identity_verified=True, manual_provider_url=f"https://{hostname}/")
+    capability = [cap]
+    monkeypatch.setattr(funding, "read_funding_account", lambda p, a: capability[0])
+    args = dict(actor_id=1, provider=provider, account_id=account, amount_minor=50_000, currency="RUB",
+                idempotency_key="test-key-" + uuid4().hex)
+    return args, clock, capability
+
+
+@pytest.mark.parametrize("provider", ["yandex_direct", "vk_ads"])
+def test_funding_manual_exact_evidence_lifecycle(monkeypatch, provider):
+    args, clock, caps = _setup(monkeypatch, provider)
+    budget = current_budget_policy()
+    first = funding.prepare_funding_request(**args)
+    assert first["status"] == "validated" and first["manual_provider_url"] is None
+    request_id = first["request_id"]
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["status"] == "validated"
+    assert "confirmation_token" not in funding.read_funding_request(actor_id=1,request_id=request_id)
+    again = funding.prepare_funding_request(**args)
+    assert again["request_id"] == request_id and again["confirmation_token"] != first["confirmation_token"]
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=first["confirmation_token"])
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_request(**{**args,"amount_minor":50_001})
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_request(actor_id=2,request_id=request_id,confirmation_token=again["confirmation_token"])
+    with pytest.raises(PermissionError):
+        funding.read_funding_request(actor_id=3,request_id=request_id)
+    handoff = funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=again["confirmation_token"])
+    assert handoff["status"] == "manual_provider_payment_required"
+    assert handoff["manual_provider_url"] == caps[0].manual_provider_url
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["manual_provider_url"] == caps[0].manual_provider_url
+    assert funding.list_funding_requests(actor_id=1)[0]["manual_provider_url"] is None
+    assert not funding.list_funding_requests(actor_id=2)
+    assert current_budget_policy() == budget
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.cancel_funding_request(actor_id=1,request_id=request_id)
+    assert funding.mark_funding_verification_pending(actor_id=1,request_id=request_id)["status"] == "verification_pending"
+    assert funding.verify_funding_request(actor_id=1,request_id=request_id)["status"] == "reconciliation_required"
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_request(**{**args,"idempotency_key":"another"})
+    # Balance and unrelated transaction evidence can never mark this paid.
+    proof = funding.FundingProviderEvidence(provider,args["account_id"],request_id,50_000,"RUB","synthetic-tx",
+        "credited",clock[0],clock[0],"f"*64)
+    for wrong in (replace(proof,request_id="foreign"),replace(proof,account_id="other"),replace(proof,amount_minor=50_001),
+                  replace(proof,currency="USD"),replace(proof,status="pending"),replace(proof,observed_at=clock[0]+timedelta(seconds=1))):
+        monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda request: wrong)
+        assert funding.verify_funding_request(actor_id=1,request_id=request_id)["status"] == "reconciliation_required"
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda request: proof)
+    credited = funding.verify_funding_request(actor_id=1,request_id=request_id)
+    assert credited["status"] == "credited" and credited["credited_at"] == clock[0].isoformat()
+    assert funding.verify_funding_request(actor_id=1,request_id=request_id) == credited
+    assert current_budget_policy() == budget
+    assert funding.read_funding_request_history(actor_id=1,request_id=request_id)[0]["status"] == "credited"
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.read_funding_request_history(actor_id=2,request_id=request_id)
+    with db() as conn:
+        row=conn.execute("SELECT * FROM growth_funding_requests WHERE request_id=?",(request_id,)).fetchone()
+        assert row["external_transaction_digest"] != proof.transaction_id
+        assert row["confirmation_digest"] is None and row["evidence_digest"] == "f"*64
+        history=conn.execute("SELECT status FROM growth_funding_request_history WHERE request_id=? ORDER BY version",(request_id,)).fetchall()
+        assert [r["status"] for r in history] == ["validated","validated","manual_provider_payment_required",
+            "verification_pending","reconciliation_required","credited"]
+    # One provider transaction cannot mark a second request credited.
+    second = funding.prepare_funding_request(**{**args,"idempotency_key":"other"})
+    request2 = second["request_id"]
+    funding.confirm_funding_request(actor_id=1,request_id=request2,confirmation_token=second["confirmation_token"])
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda request: replace(proof,request_id=request2))
+    assert funding.verify_funding_request(actor_id=1,request_id=request2)["status"] == "reconciliation_required"
+
+
+def test_invalid_capability_permissions_expiry_and_concurrency(monkeypatch):
+    args, clock, caps = _setup(monkeypatch)
+    original=caps[0]
+    for wrong in (replace(original,verified=False),replace(original,account_identity_verified=False),
+                  replace(original,account_id="foreign"),replace(original,verified_at=clock[0]-timedelta(hours=1)),
+                  replace(original,manual_provider_url="https://direct.yandex.ru/?redirect=https://example.com"),
+                  replace(original,manual_provider_url="https://direct.yandex.ru.evil/")):
+        caps[0]=wrong
+        with pytest.raises(funding.FundingRequestBlocked):
+            funding.prepare_funding_request(**args)
+    caps[0]=original
+    for overrides in ({"currency":"USD"},{"amount_minor":True},{"amount_minor":99},{"amount_minor":100001}):
+        with pytest.raises(funding.FundingRequestBlocked):
+            funding.prepare_funding_request(**{**args,**overrides})
+    # Two distinct operations cannot create concurrent unresolved requests.
+    def prepare(key):
+        try:return funding.prepare_funding_request(**{**args,"idempotency_key":key})
+        except funding.FundingRequestBlocked:return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results=list(pool.map(prepare,["race-one","race-two"]))
+    first,=[r for r in results if r is not None]
+    request_id=first["request_id"]
+    clock[0]+=timedelta(minutes=16)
+    caps[0]=replace(original,verified_at=clock[0])
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["status"]=="expired"
+    second=funding.prepare_funding_request(**args)
+    request_id=second["request_id"]
+    caps[0]=replace(caps[0],maximum_amount_minor=90_000)
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=second["confirmation_token"])
+    caps[0]=replace(original,verified_at=clock[0])
+    ack=funding.confirm_funding_request(actor_id=1,request_id=request_id,confirmation_token=second["confirmation_token"])
+    assert ack["status"]=="manual_provider_payment_required"
+    caps[0]=replace(caps[0],verified=False)
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["manual_provider_url"] is None
+    clock[0]+=timedelta(days=2)
+    assert funding.read_funding_request(actor_id=1,request_id=request_id)["status"]=="reconciliation_required"
+    caps[0]=replace(original,verified_at=clock[0])
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_request(**{**args,"idempotency_key":"unsafe-repeat"})
+    # The actual unverified default never exposes an account-bound payment method.
+    for provider in ("yandex_direct","vk_ads"):
+        actual=read_funding_account(provider,"123")
+        assert not actual.verified and not actual.account_identity_verified and actual.manual_provider_url is None
+        assert actual.official_cabinet_url and not actual.supported_currencies

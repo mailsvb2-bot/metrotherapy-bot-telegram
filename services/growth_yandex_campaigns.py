@@ -249,13 +249,13 @@ class YandexCampaigns:
     credential: OAuthCredential | None = field(default=None, repr=False)
 
     @classmethod
-    def from_env(cls) -> YandexCampaigns:
+    def from_env(cls, *, refresh_if_expiring: bool = True) -> YandexCampaigns:
         account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
         raw_ids = os.getenv("GROWTH_YANDEX_CAMPAIGN_IDS", "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account):
             raise CampaignBlocked("Кабинет Директа не настроен.")
         try:
-            credential = load_yandex_oauth()
+            credential = load_yandex_oauth(refresh_if_expiring=refresh_if_expiring)
         except OAuthBlocked:
             raise CampaignBlocked("OAuth Директа не настроен или недоступен.") from None
         if not credential.read_allowed:
@@ -293,7 +293,7 @@ class YandexCampaigns:
             raise CampaignBlocked("OAuth Директа недоступен.") from None
         if current.access_token != self.token or not current.read_allowed:
             raise CampaignBlocked("OAuth Директа изменился или недействителен; откройте операцию заново.")
-        if write and not current.write_lifecycle_ready:
+        if write and (not current.write_lifecycle_ready or "direct:api" not in current.scopes):
             raise CampaignBlocked("OAuth Директа доступен только для чтения; срок действия или обновление не подтверждены.")
         return self.token
 
@@ -310,15 +310,19 @@ class YandexCampaigns:
             if (not isinstance(rows, list) or len(rows) != 1 or result.get("LimitedBy") is not None
                     or not isinstance(rows[0], dict) or rows[0].get("Login") != self.account
                     or type(rows[0].get("ClientId")) is not int or rows[0]["ClientId"] <= 0):
-                raise CampaignUnconfirmed("Рекламный кабинет не совпадает с OAuth.")
+                return {**local, "state": "ACCOUNT_UNVERIFIED", "access_mode": "READ_ONLY",
+                        "provider_verified": False, "write_lifecycle_ready": False}
         except CampaignAuthorizationDenied:
             return {**local, "state": "REAUTHORIZATION_REQUIRED", "access_mode": "READ_ONLY",
                     "provider_verified": False, "write_lifecycle_ready": False}
         except (CampaignBlocked, CampaignUnconfirmed):
             return {**local, "state": "PROVIDER_UNAVAILABLE", "access_mode": "READ_ONLY",
                     "provider_verified": False, "write_lifecycle_ready": False}
+        scope_ready = bool(self.credential and "direct:api" in self.credential.scopes
+                           and self.credential.write_lifecycle_ready)
         return {**local, "provider_verified": True, "write_authorized": False,
-                "managed_campaigns_count": len(self.allowed_ids)}
+                "access_mode": "WRITE_READY" if scope_ready else "READ_ONLY",
+                "write_lifecycle_ready": scope_ready, "managed_campaigns_count": len(self.allowed_ids)}
 
     def require_target(self, campaign_id: int) -> None:
         if campaign_id not in self.allowed_ids:
