@@ -57,3 +57,30 @@ eligibility review, and if a genuinely lawful event type is found, design
 a durable no-duplicate delivery/reconciliation contract before external
 submission. Don't turn on goal creation or offline conversion mutation just
 by changing an environment variable.
+
+## Guarded creation of neutral site goal definitions
+
+The default remains read-only. For configuration-only writes, an operator needs
+the protected shared OAuth file (known expiry outside refresh margin, explicitly
+recorded `metrika:read metrika:write` scopes), active owned counter, the existing
+Apply kill switch explicitly off, `GROWTH_METRIKA_GOAL_WRITES_ENABLED=1`, no
+commercial global kill switch/observe-only policy, and explicit
+`admin:growth:metrika:goals` permission (or superadmin). A distinct current
+Guarded Apply reviewer must approve each missing goal; a private-message nonce
+then binds the execution confirmation to the actor, request and message.
+A lone administrator cannot self-approve, even if the global distinct-review
+setting is disabled.
+
+The existing durable execution ledger claims each immutable counter/code,
+records the dispatch marker before the single official
+[addGoal POST](https://yandex.com/dev/metrika/en/management/openapi/goal/addGoal),
+and independently verifies the same returned ID and exact action condition.
+Existing exact goals are no-ops; overlapping/ambiguous/deleted goals are never
+edited or deleted. A lost or ambiguous response is not retried. The review
+screen offers read-only reconciliation; if exact readback is unavailable it
+remains unresolved, and if an exact goal is found after a lost response it is
+reported as observation, not proof of who created it. This creates only six
+neutral definitions; no `reachGoal`, offline-conversion upload, identifier,
+advertising campaign, or expenditure is authorized. Live creation and site
+instrumentation are separate acceptance steps; synthetic provider tests are not
+evidence of live creation.

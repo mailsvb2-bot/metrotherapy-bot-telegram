@@ -225,8 +225,11 @@ def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[st
 
 
 def create_ad_link(source: str, *, campaign: str | None = None, creative: str | None = None,
-                   ad_spend: str = "", dimensions: dict[str, str | int] | None = None) -> dict[str, Any]:
+                   ad_spend: str = "", dimensions: dict[str, str | int] | None = None,
+                   request_digest: str = "") -> dict[str, Any]:
     registered = _registered_dimensions({} if dimensions is None else dimensions)
+    if request_digest and not re.fullmatch(r"[0-9a-f]{64}", request_digest):
+        raise ValueError("Invalid link request identity")
     now = _utc_now()
     src = _safe_token(source, fallback="unknown")
     if src not in _ALLOWED_SOURCES:
@@ -253,16 +256,32 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
             values += (json.dumps(registered, sort_keys=True),)
         elif registered:
             raise RuntimeError("Registered ad dimensions migration required")
-        conn.execute(f"INSERT INTO admin_ad_links({fields}) VALUES({','.join('?' for _ in values)})", values)
-        row = conn.execute("SELECT last_insert_rowid() AS id").fetchone()
-        rid = _rowdict(row) or {}
-        link_id = int(rid.get("id") or 0)
-        payload = _short_start_payload(link_id)
-        url = build_start_url(payload)
-        conn.execute(
-            "UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=?",
-            (payload, url, link_id),
-        )
+        created = True
+        if request_digest:
+            if "request_digest" not in columns:
+                raise RuntimeError("Link request identity migration required")
+            fields += ", request_digest"
+            values += (request_digest,)
+            inserted = conn.execute(f"INSERT INTO admin_ad_links({fields}) VALUES({','.join('?' for _ in values)}) ON CONFLICT DO NOTHING", values)
+            row = _rowdict(conn.execute("SELECT * FROM admin_ad_links WHERE request_digest=?", (request_digest,)).fetchone())
+            if not row or row.get("source") != src or _registered_dimensions(json.loads(row.get("dimensions_json") or "{}")) != registered:
+                raise ValueError("Conflicting link request identity")
+            link_id = int(row["id"])
+            created = inserted.rowcount == 1
+            if not created:
+                payload = _short_start_payload(link_id)
+                if row.get("start_payload") != payload:
+                    raise ValueError("Invalid stored link request")
+                url = str(row["url"])
+                campaign_token, creative_token, spend, created_at = (row["campaign"], row["creative"], row["ad_spend"], row["created_at"])
+        else:
+            conn.execute(f"INSERT INTO admin_ad_links({fields}) VALUES({','.join('?' for _ in values)})", values)
+            row = conn.execute("SELECT last_insert_rowid() AS id").fetchone()
+            link_id = int(_rowdict(row).get("id") or 0)
+        if created:
+            payload = _short_start_payload(link_id)
+            url = build_start_url(payload)
+            conn.execute("UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=?", (payload, url, link_id))
 
     return _attach_tracking_url({
         "id": link_id,
@@ -278,40 +297,137 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
     })
 
 
-def direct_campaign_link(account: str, campaign_id: int, *, create: bool = False) -> dict[str, Any] | None:
-    """One exact first-party link per Direct account/campaign, not a user id or a provider click id."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or type(campaign_id) is not int or campaign_id <= 0:
+def available_ad_link_destinations() -> dict[str, str]:
+    from services.messenger.links import build_entry_targets
+
+    choices = {target["platform"]: target["title"] for target in build_entry_targets("acq_ad_1")}
+    if choices and build_click_tracking_url("ad_1"):
+        choices["site"] = "Страница выбора мессенджера"
+    return choices
+
+
+def _require_link_actor(actor_id: int) -> None:
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import admin_callback_allowed, get_allowed_perms
+
+    if type(actor_id) is not int or actor_id <= 0:
+        raise ValueError("Invalid admin link request")
+    if not admin_callback_allowed(callback_data="admin:adlinks", roles=staff_roles(actor_id),
+                                  is_superadmin=is_superadmin(actor_id), allowed_perms=get_allowed_perms(actor_id)):
+        raise PermissionError("Нет доступа к рекламным ссылкам")
+
+
+def create_selected_ad_link(source: str, destination: str, *, actor_id: int, callback_id: str) -> dict[str, Any]:
+    """One registered, platform-bound link per verified admin callback, no provider mutation."""
+    _require_link_actor(actor_id)
+    if not isinstance(callback_id, str) or not 1 <= len(callback_id) <= 128:
+        raise ValueError("Invalid admin link request")
+    if source not in ad_link_sources() or destination not in available_ad_link_destinations():
+        raise ValueError("Источник или назначение не настроены")
+    digest = hashlib.sha256(f"admin-ad-link:v1:{actor_id}:{callback_id}".encode()).hexdigest()
+    dimensions = {"destination_messenger": destination} if destination in DESTINATION_MESSENGERS else {}
+    result = create_ad_link(source, dimensions=dimensions, request_digest=digest)
+    if destination in DESTINATION_MESSENGERS and not result["direct_targets"]:
+        raise ValueError("Настройка выбранного мессенджера изменилась")
+    return result
+
+
+def _verified_direct_link_cabinet(actor_id: int):
+    from services.growth_autopilot import _require_provider_report, _check_report_scope
+    from services.growth_yandex_campaigns import YandexCampaigns, CampaignBlocked
+
+    _require_link_actor(actor_id)
+    owner = _require_provider_report(actor_id)
+    cabinet = YandexCampaigns.from_env()
+    if cabinet.connection_readiness().get("provider_verified") is not True:
+        raise CampaignBlocked("Владение рекламным кабинетом не подтверждено")
+    _check_report_scope(actor_id, owner, cabinet)
+    _require_link_actor(actor_id)
+    return owner, cabinet
+
+
+def direct_link_campaign_choices(*, actor_id: int, offset: int = 0) -> tuple[list[tuple[int, str]], bool]:
+    from services.growth_autopilot import _check_report_scope
+
+    if type(offset) is not int or not 0 <= offset <= 10000:
+        raise ValueError("Invalid campaign page")
+    owner, cabinet = _verified_direct_link_cabinet(actor_id)
+    rows, more = cabinet.campaign_choices(offset)
+    _check_report_scope(actor_id, owner, cabinet)
+    _require_link_actor(actor_id)
+    return rows, more
+
+
+def create_selected_direct_campaign_link(campaign_id: int, destination: str, *, actor_id: int) -> dict[str, Any]:
+    from services.growth_autopilot import _check_report_scope
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    if destination not in available_ad_link_destinations():
+        raise ValueError("Назначение не настроено")
+    owner, cabinet = _verified_direct_link_cabinet(actor_id)
+    cabinet.require_target(campaign_id)
+    if cabinet.read(campaign_id).get("Id") != campaign_id:
+        raise CampaignBlocked("Кампания не подтверждена")
+    _check_report_scope(actor_id, owner, cabinet)
+    _require_link_actor(actor_id)
+    link = direct_campaign_link(cabinet.account, campaign_id, create=True,
+                                destination=destination if destination in DESTINATION_MESSENGERS else None)
+    if link is None:
+        raise ValueError("Назначение не настроено")
+    if destination == "site":
+        # Preserve the existing site-scoped campaign binding and rendering.
+        link = _attach_tracking_url({**link, "url": build_start_url(link["payload"]), "dimensions": {}})
+    return {**link, "source_label": "Яндекс Директ (кампания)", "ad_spend": ""}
+
+
+def direct_campaign_link(account: str, campaign_id: int, *, create: bool = False, destination: str | None = None) -> dict[str, Any] | None:
+    """Exact first-party provider campaign link; native variants never depend on the site."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or type(campaign_id) is not int or not 0 < campaign_id < 10**18:
         raise ValueError("Invalid Direct campaign scope")
-    # Account login must not appear in public URLs or acquisition events.
-    scope = hashlib.sha256(f"yandex_direct:{account}:{campaign_id}".encode()).hexdigest()
+    if destination is not None and destination not in DESTINATION_MESSENGERS:
+        raise ValueError("Invalid Direct campaign destination")
+    # Keep the original site scope immutable; separate native variants have a
+    # stable account/campaign/destination hash, without account login in URLs.
+    scope_seed = f"yandex_direct:{account}:{campaign_id}" + (f":{destination}" if destination else "")
+    scope = hashlib.sha256(scope_seed.encode()).hexdigest()
     campaign = f"direct_{campaign_id}_{scope[:12]}"
-    # Manual labels can match; only this exact provider_scope can establish the binding.
     origin = growth_measurement_origin()
-    if not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru", origin):
+    if destination is None and not re.fullmatch(r"https://(?:www[.])?metrotherapy[.]ru", origin):
         return None
+    if destination is not None and destination not in available_ad_link_destinations():
+        return None
+    dimensions = {"destination_messenger": destination} if destination else {}
     with db() as conn:
         if create:
-            conn.execute(
-                """INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at,provider_scope)
-                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-                ("yandex_direct", campaign, "campaign", "", "", "", _utc_now().isoformat(), scope),
-            )
-        item = _rowdict(conn.execute(
-            "SELECT id,source,campaign,creative,start_payload,created_at FROM admin_ad_links WHERE provider_scope=?",
-            (scope,),
-        ).fetchone())
+            if destination:
+                conn.execute(
+                    """INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at,provider_scope,dimensions_json)
+                       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                    ("yandex_direct", campaign, "campaign", "", "", "", _utc_now().isoformat(), scope, json.dumps(dimensions, sort_keys=True)),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at,provider_scope)
+                       VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                    ("yandex_direct", campaign, "campaign", "", "", "", _utc_now().isoformat(), scope),
+                )
+        item = _rowdict(conn.execute("SELECT * FROM admin_ad_links WHERE provider_scope=?", (scope,)).fetchone())
         if not item:
             return None
         if (item["source"], item["campaign"], item["creative"]) != ("yandex_direct", campaign, "campaign"):
             raise ValueError("Invalid Direct campaign link")
+        if destination and _registered_dimensions(json.loads(item.get("dimensions_json") or "{}")) != dimensions:
+            raise ValueError("Invalid Direct campaign destination binding")
         payload = _short_start_payload(int(item["id"]))
         if create and not item["start_payload"]:
-            conn.execute("UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=? AND start_payload=''",
-                         (payload, build_start_url(payload), item["id"]))
+            conn.execute("UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=? AND start_payload=''", (payload, build_start_url(payload), item["id"]))
         elif item["start_payload"] != payload:
             raise ValueError("Invalid Direct campaign payload")
-        return {"payload": payload, "source": item["source"], "campaign": item["campaign"], "creative": item["creative"],
-                "created_at": item["created_at"], "tracking_url": build_click_tracking_url(payload, base_url=origin)}
+        result = {"payload": payload, "source": item["source"], "campaign": item["campaign"], "creative": item["creative"],
+                  "created_at": item["created_at"], "tracking_url": build_click_tracking_url(payload, base_url=origin)}
+        if destination:
+            return _attach_tracking_url({**result, "id": item["id"], "url": build_start_url(payload), "dimensions": dimensions})
+        return result
 
 
 def manual_tracking_link(payload: str) -> dict[str, str] | None:
@@ -348,6 +464,7 @@ def list_ad_links(*, limit: int = 10) -> list[dict[str, Any]]:
         if item:
             item["dimensions"] = _dimensions_from_row(item)
             item.pop("dimensions_json", None)
+            item.pop("request_digest", None)
             item["source_label"] = "Яндекс Директ (кампания)" if item.pop("provider_scope", "") else _ALLOWED_SOURCES.get(str(item.get("source") or ""), str(item.get("source") or ""))
             out.append(_attach_tracking_url(item))
     return out
@@ -359,6 +476,10 @@ def ad_links_report() -> dict[str, Any]:
 
 
 def _display_url(item: dict[str, Any]) -> str:
+    destination = (item.get("dimensions") or {}).get("destination_messenger")
+    if destination in DESTINATION_MESSENGERS:
+        return next((target["url"] for target in item.get("direct_targets", []) if target["platform"] == destination),
+                    "Выбранный мессенджер больше не настроен")
     return str(item.get("tracking_url") or item.get("url") or "")
 
 
@@ -383,7 +504,9 @@ def format_ad_links_report(report: dict[str, Any]) -> str:
             lines.append(
                 f"#{item.get('id')} — {item.get('source_label')}: {item.get('campaign')} / {item.get('creative')} / {spend}\n{_display_url(item)}"
             )
-            if item.get("direct_targets"):
+            if (item.get("dimensions") or {}).get("destination_messenger") in DESTINATION_MESSENGERS:
+                lines.append("Прямое назначение: " + item["dimensions"]["destination_messenger"])
+            elif item.get("direct_targets"):
                 lines.append(f"Прямая Telegram-ссылка: {item.get('url')}")
                 lines.append("Прямые ссылки VK/MAX доступны при создании ссылки.")
             elif item.get("tracking_url"):
@@ -403,6 +526,11 @@ def format_created_ad_link(item: dict[str, Any]) -> str:
         f"Расход: {item.get('ad_spend') or 'можно добавить позже в названии ссылки'}",
         "",
     ]
+    destination = (item.get("dimensions") or {}).get("destination_messenger")
+    if destination in DESTINATION_MESSENGERS:
+        lines += ["Прямая ссылка без сайта (разрешение площадки проверяется отдельно):", _display_url(item),
+                  "Локальная атрибуция — после согласия, без вымышленного клика; сайт и Метрика не обязательны."]
+        return "\n".join(lines)
     if item.get("direct_targets"):
         lines.extend(["Прямые ссылки без сайта (если разрешены рекламной площадкой):", *[f"{target['title']}: {target['url']}" for target in item["direct_targets"]], ""])
     if item.get("tracking_url"):

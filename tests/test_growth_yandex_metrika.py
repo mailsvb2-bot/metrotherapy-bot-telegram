@@ -181,3 +181,58 @@ def test_nonexact_or_nonactive_goal_is_not_verified_and_never_mutated(condition,
     assert result["goals"]["cta_click"] == {"status": "conflict"}
     assert not result["writes_allowed"] and len(calls) == 2
     assert desired_site_goals()[0]["conditions"] == [{"type": "exact", "url": "cta_click"}]
+
+
+@pytest.mark.parametrize("rows,reason", [
+    (None, "goals_unverified"), (["invalid"], "goal_unverified"),
+    ([{"id": 0, "name": "x", "type": "action"}], "goal_identity_unverified"),
+    ([{"id": 1, "name": "x", "type": "action"}, {"id": 1, "name": "y", "type": "action"}], "goal_inventory_ambiguous"),
+])
+def test_invalid_goal_inventory_never_permits_creation(rows, reason):
+    cabinet, calls = adapter(Reply({"goals": rows}))
+    with pytest.raises(MetrikaUnavailable, match=reason):
+        cabinet.list_goals(strict_mutation=True)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("conditions,conflicts", [
+    (None, "all"), ([], "all"), (["invalid"], "all"), ([{"type": "exact"}], "all"),
+    ([{"type": "regexp", "url": "provider-private-pattern"}], "all"),
+    ([{"type": "unknown", "url": "unconfirmed"}], "all"),
+    ([{"type": "contain", "url": "click"}], "click"),
+    ([{"type": "start", "url": "vk"}], "vk"),
+])
+def test_strict_goal_conflict_is_conservative_without_exposing_provider_names(conditions, conflicts):
+    from services.growth_goal_mapping import SITE_GOALS
+
+    row = {"id": 82, "name": "provider private goal", "type": "action", "status": "Active", "conditions": conditions}
+    cabinet, calls = adapter(Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}), Reply({"goals": [row]}))
+    result = cabinet.reconcile_goals(strict_mutation=True)
+    for code in SITE_GOALS:
+        expected = "conflict" if conflicts == "all" or conflicts in code else "missing"
+        assert result["goals"][code]["status"] == expected
+    assert "provider private" not in repr(result) and "provider-private-pattern" not in repr(result)
+    assert len(calls) == 2
+
+
+def test_read_retries_transient_http_but_rejects_malformed_and_nonretryable_errors():
+    cabinet, calls = adapter(Reply({}, 503), Reply({"counter": {"id": 123, "status": "Active", "permission": "own"}}))
+    assert cabinet.get_counter()["owner_permission_verified"] and len(calls) == 2
+    cabinet, calls = adapter(requests.RequestException("fixture-secret"))
+    with pytest.raises(MetrikaUnavailable, match="transport_unavailable") as exc:
+        cabinet.get_counter()
+    assert "fixture-secret" not in str(exc.value) and len(calls) == 1
+    class InvalidJson:
+        status_code = 200
+        def json(self):
+            raise ValueError("fixture-secret")
+    cabinet, calls = adapter(InvalidJson())
+    with pytest.raises(MetrikaUnavailable, match="invalid_json"):
+        cabinet.get_counter()
+    cabinet, calls = adapter(Reply({"errors": ["fixture-secret"]}))
+    with pytest.raises(MetrikaUnavailable, match="response_unverified"):
+        cabinet.get_counter()
+    with pytest.raises(MetrikaBlocked, match="invalid_id"):
+        YandexMetrika("123", "fixture")
+    with pytest.raises(MetrikaBlocked, match="invalid_token"):
+        YandexMetrika(123, "fixture token")

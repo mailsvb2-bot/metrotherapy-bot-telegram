@@ -180,3 +180,160 @@ def test_direct_telegram_stars_purchase_is_fulfilled_and_attributed_without_site
         row = conn.execute("SELECT attribution_json,dispatch_allowed FROM growth_conversion_outbox "
                            "WHERE conversion_type='payment_success' AND user_id=?", (buyer,)).fetchone()
         assert json.loads(row[0])["campaign"] == "native_paid" and row[1] == 0
+
+
+@pytest.mark.parametrize("channel", ["telegram", "vk", "max"])
+@pytest.mark.asyncio
+async def test_admin_selects_native_destination_and_actual_entry_is_bound(channel, direct_settings, monkeypatch):
+    from handlers.admin_reports import ad_links
+    from handlers.admin_inline_reports import handle
+    from services.admin_permissions import set_perm
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_ad_links import list_ad_links, resolve_ad_link_payload
+
+    actor = 789900
+    grant_role(actor, ROLE_ADMIN)
+    set_perm(actor, "admin:adlinks", True)
+    callback = SimpleNamespace(data="admin:adlinks:create:vk_ads", id="select-source")
+    ctx = SimpleNamespace(uid=actor)
+    edit = AsyncMock()
+    monkeypatch.setattr(ad_links, "safe_edit", edit)
+    assert await handle(callback, None, callback.data, ctx)
+    buttons = [b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert f"admin:adlinks:create:vk_ads:{channel}" in buttons
+    assert list_ad_links() == []
+    callback.data = f"admin:adlinks:create:vk_ads:{channel}"
+    callback.id = "confirm-destination"
+    assert await handle(callback, None, callback.data, ctx)
+    text = edit.await_args.args[1]
+    link, = list_ad_links()
+    assert resolve_ad_link_payload(link["start_payload"])["destination_messenger"] == channel
+    target, = link["direct_targets"]
+    assert target["platform"] == channel and target["url"] in text
+    assert "Локальная атрибуция" in text and "Tracking-ссылка" not in text
+    if channel != "telegram":
+        assert "https://t.me/" not in text
+    assert await handle(callback, None, callback.data, ctx)
+    assert len(list_ad_links()) == 1
+    uid = _account(channel, 843790)
+    other = "telegram" if channel != "telegram" else "max"
+    foreign = _account(other, 843791)
+    payload = "acq_" + link["start_payload"]
+    assert growth.handle_direct_measurement_entry(foreign, platform=other, payload=payload) == ""
+    foreign_rows = _evidence(foreign)
+    assert len(foreign_rows) == 1 and json.loads(foreign_rows[0]["meta"]) == {"platform": other, "measurement_declined": True}
+    prompt = growth.handle_direct_measurement_entry(uid, platform=channel, payload=payload)
+    assert "включён" in growth.handle_direct_measurement_entry(uid, platform=channel, payload=_token(prompt))
+    assert direct_entry_breakdown()["platforms"][channel]["starts"] == 1
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE name='ad_click_redirect'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM admin_ad_links WHERE request_digest<>''").fetchone()[0] == 1
+    set_perm(actor, "admin:adlinks", False)
+    callback.id = "revoked-owner"
+    assert await handle(callback, None, callback.data, ctx)
+    assert len(list_ad_links()) == 1
+    assert "не подтверждена" in edit.await_args.args[1]
+
+
+def test_destination_replay_conflict_and_missing_native_never_registers(direct_settings, monkeypatch):
+    from services.admin_ad_links import create_selected_ad_link, list_ad_links, format_ad_links_report, ad_links_report
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_permissions import set_perm
+
+    actor = 789901
+    grant_role(actor, ROLE_ADMIN)
+    set_perm(actor, "admin:adlinks", True)
+    link = create_selected_ad_link("organic", "vk", actor_id=actor, callback_id="same")
+    assert link["id"] == create_selected_ad_link("organic", "vk", actor_id=actor, callback_id="same")["id"]
+    with pytest.raises(ValueError, match="Conflicting"):
+        create_selected_ad_link("organic", "max", actor_id=actor, callback_id="same")
+    monkeypatch.setattr(settings, "MAX_BOT_LINK_BASE", "")
+    with pytest.raises(ValueError, match="не настроены"):
+        create_selected_ad_link("organic", "max", actor_id=actor, callback_id="new")
+    assert len(list_ad_links()) == 1
+    assert "https://vk.me/" in format_ad_links_report(ad_links_report())
+    assert "https://t.me/" not in format_ad_links_report(ad_links_report())
+
+
+def test_site_choice_is_separate_and_replayed_callback_does_not_duplicate(direct_settings, monkeypatch):
+    from services.admin_ad_links import create_selected_ad_link, list_ad_links, format_created_ad_link, resolve_ad_link_payload
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_permissions import set_perm
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("GROWTH_CLICK_BASE_URL", "https://metrotherapy.ru")
+    actor = 789902
+    grant_role(actor, ROLE_ADMIN)
+    set_perm(actor, "admin:adlinks", True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        links = list(pool.map(lambda _: create_selected_ad_link("yandex_direct", "site", actor_id=actor, callback_id="site-callback"), range(2)))
+    assert links[0]["id"] == links[1]["id"] and len(list_ad_links()) == 1
+    assert "destination_messenger" not in resolve_ad_link_payload(links[0]["payload"])
+    assert "Tracking-ссылка для рекламы" in format_created_ad_link(links[0])
+    assert growth.issue_measurement_ticket(links[0]["payload"], platform="vk")
+    assert growth.issue_measurement_ticket(links[0]["payload"], platform="max")
+
+
+@pytest.mark.asyncio
+async def test_specific_direct_campaign_admin_selects_verified_native_with_no_site(direct_settings, monkeypatch):
+    from services import growth_yandex_campaigns as direct
+    from services.admin_ad_links import create_selected_direct_campaign_link, list_ad_links, resolve_ad_link_payload, manual_tracking_link
+    from services.roles import ROLE_ADMIN, grant_role
+    from services.admin_permissions import set_perm
+    from handlers.admin_inline_reports import handle
+    from handlers.admin_reports import ad_links
+
+    for key in ("GROWTH_CLICK_BASE_URL", "METRO_GROWTH_CLICK_BASE_URL", "MESSENGER_PUBLIC_BASE_URL", "PAYMENT_PUBLIC_BASE_URL", "PUBLIC_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    actor = 789903
+    grant_role(actor, ROLE_ADMIN)
+    set_perm(actor, "admin:adlinks", True)
+    set_perm(actor, "admin:growth:autopilot", True)
+    cabinet = direct.YandexCampaigns("fixture-owner", "fixture-token", frozenset({17}), 100000)
+    monkeypatch.setattr(direct.YandexCampaigns, "from_env", lambda: cabinet)
+    calls = []
+    foreign = False
+    revoked = False
+
+    def provider(url, *, json, **kwargs):
+        assert json["method"] == "get" and kwargs["allow_redirects"] is False
+        calls.append(url)
+        if url.endswith("/clients"):
+            return SimpleNamespace(status_code=200, json=lambda: {"result": {"Clients": [{"Login": "foreign" if foreign else "fixture-owner", "ClientId": 8}]}})
+        assert json["params"]["SelectionCriteria"] == {"Ids": [17]}
+        if revoked and "UnifiedCampaignFieldNames" in json["params"]:
+            set_perm(actor, "admin:adlinks", False)
+        return SimpleNamespace(status_code=200, json=lambda: {"result": {"Campaigns": [{"Id": 17, "Name": "Synthetic"}]}})
+
+    monkeypatch.setattr(direct.requests, "post", provider)
+    callback = SimpleNamespace(data="admin:adlinks:create:campaign", id="campaign-source")
+    ctx = SimpleNamespace(uid=actor)
+    edit = AsyncMock()
+    monkeypatch.setattr(ad_links, "safe_edit", edit)
+    assert await handle(callback, None, callback.data, ctx)
+    assert "admin:adlinks:create:campaign:17" in [b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    callback.data = "admin:adlinks:create:campaign:17"
+    assert await handle(callback, None, callback.data, ctx)
+    buttons = [b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+    assert "admin:adlinks:create:campaign:17:max" in buttons and not any(b.endswith(":site") for b in buttons)
+    callback.data = "admin:adlinks:create:campaign:17:max"
+    assert await handle(callback, None, callback.data, ctx)
+    link, = list_ad_links()
+    assert "https://max.ru/metrotherapy?start=acq_" in edit.await_args.args[1] and "fixture-owner" not in edit.await_args.args[1]
+    resolved = resolve_ad_link_payload(link["start_payload"])
+    assert resolved["campaign_id"] == "17" and resolved["destination_messenger"] == "max"
+    assert manual_tracking_link(link["start_payload"]) is None
+    assert create_selected_direct_campaign_link(17, "max", actor_id=actor)["payload"] == link["start_payload"]
+    assert create_selected_direct_campaign_link(17, "vk", actor_id=actor)["payload"] != link["start_payload"]
+    assert len(list_ad_links()) == 2
+    with pytest.raises(direct.CampaignBlocked):
+        create_selected_direct_campaign_link(99, "vk", actor_id=actor)
+    foreign = True
+    with pytest.raises(direct.CampaignBlocked):
+        create_selected_direct_campaign_link(17, "telegram", actor_id=actor)
+    foreign = False
+    revoked = True
+    with pytest.raises(PermissionError):
+        create_selected_direct_campaign_link(17, "telegram", actor_id=actor)
+    assert len(list_ad_links()) == 2
+    assert all(url.endswith(("/clients", "/campaigns")) for url in calls)

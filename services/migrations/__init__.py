@@ -25,6 +25,7 @@ from services.migrations.user_delivery_preferences_v6 import apply as _apply_del
 from services.migrations.admin_ad_links_v1 import apply as _apply_admin_ad_links_v1
 from services.migrations.admin_ad_links_provider_scope_v2 import apply as _apply_admin_ad_links_provider_scope_v2
 from services.migrations.admin_ad_links_dimensions_v3 import apply as _apply_admin_ad_links_dimensions_v3
+from services.migrations.admin_ad_links_request_v4 import apply as _apply_admin_ad_links_request_v4
 from services.migrations.growth_measurement_cohort_v1 import apply as _apply_growth_measurement_cohort_v1
 from services.migrations.growth_measurement_ticket_v1 import apply as _apply_growth_measurement_ticket_v1
 from services.migrations.growth_conversion_outbox_v1 import apply as _apply_growth_conversion_outbox_v1
@@ -82,6 +83,7 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_admin_ad_links_v1(conn)
     _apply_admin_ad_links_provider_scope_v2(conn)
     _apply_admin_ad_links_dimensions_v3(conn)
+    _apply_admin_ad_links_request_v4(conn)
     _apply_growth_conversion_outbox_v1(conn)
     _apply_growth_measurement_ticket_v1(conn)
     _apply_growth_measurement_cohort_v1(conn)

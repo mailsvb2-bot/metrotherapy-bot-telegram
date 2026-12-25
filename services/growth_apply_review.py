@@ -107,7 +107,7 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
         requester_id=int(request.get("requested_by") or 0),
         approver_id=reviewer_id,
         policy=current_apply_policy(),
-        target_platform=str(request.get("target_platform") or "") if payload.get("intent") == "direct_campaign_weekly_v2" else None,
+        target_platform=str(request.get("target_platform") or "") if payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
     )
     status = str(request.get("status") or "")
     can_execute = False
@@ -121,7 +121,23 @@ def review_request_preview(*, request_id: int, admin_id: int) -> dict[str, Any]:
             pass
         except (GrowthApplyGatewayUnavailable, sqlite3.Error):
             log.exception("Campaign execution preview unavailable: request=%s", request_id)
+    can_execute_metrika = can_reconcile_metrika = False
+    if status == "approved" and payload.get("intent") == "metrika_site_goal_v1":
+        from services.growth_apply_gateway import preview_metrika_goal_execution, metrika_reconciliation_available, require_campaign_operator
+        from services.growth_yandex_metrika import MetrikaUnavailable
+        try:
+            require_campaign_operator(reviewer_id, "metrika_goal_create")
+            can_reconcile_metrika = metrika_reconciliation_available(request_id, actor=reviewer_id)
+            if not can_reconcile_metrika:
+                preview_metrika_goal_execution(request_id=request_id, actor=reviewer_id)
+                can_execute_metrika = True
+        except (ValueError, PermissionError, MetrikaUnavailable):
+            pass  # The current authorization or provider proof is unavailable.
+        except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+            log.warning("Metrika execution preview unavailable: request=%s", request_id)
     return {
+        "can_execute_metrika": can_execute_metrika,
+        "can_reconcile_metrika": can_reconcile_metrika,
         "request": request,
         "evaluation": evaluation,
         "can_approve": status == "pending_review" and bool(evaluation.get("policy_passed")),

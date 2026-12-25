@@ -122,7 +122,11 @@ def kb_staff_menu(
 def kb_admin_ad_links() -> InlineKeyboardMarkup:
     return _kb([
         [InlineKeyboardButton(text="➕ Telegram Ads", callback_data="admin:adlinks:create:telegram_ads")],
-        [InlineKeyboardButton(text="➕ Яндекс Директ", callback_data="admin:adlinks:create:yandex_direct")],
+        [InlineKeyboardButton(text="📌 Кампания Директа", callback_data="admin:adlinks:create:campaign")],
+        [InlineKeyboardButton(text="➕ Яндекс Директ", callback_data="admin:adlinks:create:yandex_direct"),
+         InlineKeyboardButton(text="➕ VK Реклама", callback_data="admin:adlinks:create:vk_ads")],
+        [InlineKeyboardButton(text="Органический трафик", callback_data="admin:adlinks:create:organic"),
+         InlineKeyboardButton(text="Прямое размещение", callback_data="admin:adlinks:create:direct_placement")],
         [InlineKeyboardButton(text="➕ Пост в Telegram", callback_data="admin:adlinks:create:telegram_post")],
         [InlineKeyboardButton(text="➕ Пост во ВКонтакте", callback_data="admin:adlinks:create:vk_post")],
         [InlineKeyboardButton(text="➕ Пост в MAX", callback_data="admin:adlinks:create:max_post")],
@@ -131,6 +135,27 @@ def kb_admin_ad_links() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="➕ Партнёр/посев", callback_data="admin:adlinks:create:partner")],
         [InlineKeyboardButton(text="⬅️ Админка", callback_data="admin:menu")],
     ])
+
+
+def kb_admin_ad_link_destinations(source: str, choices: dict[str, str]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=title, callback_data=f"admin:adlinks:create:{source}:{key}")]
+            for key, title in choices.items()]
+    rows.append([InlineKeyboardButton(text="⬅️ Рекламные ссылки", callback_data="admin:adlinks")])
+    return _kb(rows)
+
+
+def kb_admin_ad_link_campaigns(campaigns: list[tuple[int, str]], offset: int, more: bool) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=f"#{cid} {name[:32]}", callback_data=f"admin:adlinks:create:campaign:{cid}")]
+            for cid, name in campaigns]
+    navigation = []
+    if offset > 0:
+        navigation.append(InlineKeyboardButton(text="← Назад", callback_data=f"admin:adlinks:create:campaign:p:{max(0, offset - 8)}"))
+    if more:
+        navigation.append(InlineKeyboardButton(text="Далее →", callback_data=f"admin:adlinks:create:campaign:p:{offset + 8}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="⬅️ Рекламные ссылки", callback_data="admin:adlinks")])
+    return _kb(rows)
 
 
 def kb_admin_money_periods(active: str = "today") -> InlineKeyboardMarkup:

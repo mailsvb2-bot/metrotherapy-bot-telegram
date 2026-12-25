@@ -100,3 +100,21 @@ Windows/Android E2E и точный SHA рабочего процесса. Не 
 нулевым. Никаких платных вызовов для приёмки. Внешний hard cap и фактический
 контракт оплачиваемой визуальной операции остаются обязательными для
 расширения резерва на эти провайдеры.
+
+## Additional marketing-contour acceptance
+
+The current candidate adds protected OAuth, a persisted 5000 RUB gross weekly
+policy, admin confirmation/history, registered native destination selection and
+owned-campaign link variants, and guarded creation of canonical neutral Metrika
+goal definitions. Local SQLite/isolated PostgreSQL and simulated provider
+flows are not live production acceptance. The production checklist must still
+confirm: deployed SHA and messenger journeys; actual protected OAuth scope,
+expiry and account/counter; complete expenses/commitments for every enabled
+provider; lawful separately authorized conversion eligibility; verified
+campaign ownership, eligible advertisement/creative materials, exact external
+readback and observed spend; confirmed payments linked to source without
+fabricated clicks; real analytics and bounded autopilot. An unknown provider
+expense, actual unapproved publication, or unverified production version must
+never be presented as complete. No real paid operation is necessary to test the
+local mechanisms. Production changes and paid operations remain separate,
+explicitly authorized steps.

@@ -43,6 +43,7 @@ _ALLOWED_ACTION_TYPES = frozenset({
     "creative_rotate",
     "creative_attach",
     "creative_upload_video",
+    "metrika_goal_create",
 })
 
 _ALLOWED_STATUSES = frozenset({
@@ -65,6 +66,7 @@ class ApplyPolicy:
     kill_switch_enabled: bool = True
     allow_campaign_create: bool = False
     allow_campaign_launch: bool = False
+    allow_metrika_goal_create: bool = False
 
 
 def _clean(value: Any, *, limit: int = 160) -> str:
@@ -228,7 +230,25 @@ def evaluate_apply_policy(
     if policy.require_distinct_approver and approver_id is not None and int(approver_id) == int(requester_id):
         violations.append("requester_cannot_self_approve")
 
-    if normalized_type == "budget_change":
+    if normalized_type == "metrika_goal_create":
+        from services.growth_goal_mapping import SITE_GOALS
+
+        if not policy.allow_metrika_goal_create:
+            violations.append("metrika_goal_creation_disabled")
+        if approver_id is not None and int(approver_id) == int(requester_id):
+            if "requester_cannot_self_approve" not in violations:
+                violations.append("requester_cannot_self_approve")
+        if (set(normalized_payload) != {"intent", "counter_id", "goal_code", "risk"}
+                or normalized_payload.get("intent") != "metrika_site_goal_v1"
+                or type(normalized_payload.get("counter_id")) is not int
+                or not 0 < normalized_payload["counter_id"] < 10**18
+                or normalized_payload.get("goal_code") not in SITE_GOALS
+                or normalized_payload.get("risk") != "high"
+                or target_platform not in (None, "yandex_metrika")):
+            violations.append("metrika_goal_intent_invalid")
+        if commercial_explicit_write_block():
+            violations.append("commercial_write_disabled")
+    elif normalized_type == "budget_change":
         delta_minor = abs(safe_int(normalized_payload.get("delta_minor")))
         delta_pct = abs(safe_float(normalized_payload.get("delta_pct")))
         if policy.max_abs_budget_delta_minor <= 0:
@@ -249,7 +269,7 @@ def evaluate_apply_policy(
         violations.append("creative_rotate_disabled")
 
     compliance = None
-    if target_platform is not None:
+    if target_platform is not None and normalized_type != "metrika_goal_create":
         from services.growth_ad_compliance import compliance_for_action
 
         compliance = compliance_for_action(normalized_type, target_platform, normalized_payload)
