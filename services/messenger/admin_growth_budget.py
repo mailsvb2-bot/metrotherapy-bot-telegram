@@ -71,16 +71,15 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if op in {"menu", "expenses", "allocations", "history"} and not value:
             result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
             result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
-                       " · /adbudget history · /adbudget stop · /adbudget unblock")
-        elif op in {"set", "stop", "unblock"}:
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock")
+        elif op in {"set", "stop", "unblock", "pauseall"}:
             if (op == "set") != bool(value):
                 raise budget.BudgetAdminError("Команда: /adbudget set 5000,50")
             preview, token = budget.make_preview(actor, platform, action=op,
                                                 amount=budget.parse_amount(value) if op == "set" else None)
             result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
         elif op == "confirm" and value:
-            result = "✅ Политика сохранена, повторное чтение подтверждено.\n\n" + budget.format_snapshot(
-                budget.confirm(actor, platform, value))
+            result = budget.format_confirmation_result(budget.confirm(actor, platform, value))
         else:
             result = "Откройте /adbudget."
     except PermissionError:

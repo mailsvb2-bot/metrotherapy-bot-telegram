@@ -9,6 +9,8 @@ import hashlib
 import hmac
 import json
 import re
+import sqlite3
+from html import escape
 from time import time
 from typing import Any
 
@@ -162,12 +164,81 @@ def _decode(token: str) -> dict[str, Any]:
         raise BudgetAdminError("Подтверждение неверно или устарело.") from None
 
 
+def _pause_plan(actor: int) -> list[dict[str, Any]]:
+    from services.growth_apply_gateway import preview_emergency_pause_candidates
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    try:
+        return preview_emergency_pause_candidates(actor=actor)
+    except (CampaignBlocked, CampaignUnconfirmed) as exc:
+        raise BudgetAdminError(str(exc)) from None
+
+
+def _pause_digest(plan: list[dict[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _pause_preview(actor: int, route: str, policy: dict[str, Any]) -> tuple[str, str]:
+    if policy.get("emergency_stop") is not True:
+        raise BudgetAdminError("Сначала включите аварийную блокировку новых расходов.")
+    plan = _pause_plan(actor)
+    if not plan:
+        raise BudgetAdminError("В подтверждённом разрешённом списке Директа нет кампаний в состоянии ON. Другие площадки и кампании не сверены.")
+    lines = ["Остановка: заявки для всех подтверждённых активных кампаний разрешённого списка Директа.",
+             *[f"• #{row['campaign_id']} · {escape(row['name']) if route == 'telegram' else row['name']}" for row in plan],
+             "Подтверждение создаёт только отдельные заявки. Для каждой сохраняются согласование другим сотрудником и отдельное исполнение. Показы не остановятся сейчас."]
+    token = _encode({"a": actor, "r": route, "v": policy["version"], "op": "pauseall", "h": _pause_digest(plan), "e": int(time()) + _TTL})
+    return "\n".join(lines), token
+
+
+def _confirm_pause_plan(actor: int, policy: dict[str, Any], data: dict[str, Any], token: str) -> dict[str, Any]:
+    from services.growth_apply_gateway import create_campaign_change, GrowthApplyGatewayUnavailable
+    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
+
+    if policy.get("emergency_stop") is not True:
+        raise BudgetAdminError("Сначала включите аварийную блокировку новых расходов.")
+    plan = _pause_plan(actor)
+    if _pause_digest(plan) != data.get("h") or not plan:
+        raise BudgetAdminError("Список активных кампаний изменился. Откройте свежий предварительный расчёт.")
+    submission = "stop-all:" + hashlib.sha256(token.encode()).hexdigest()[:32]
+    created: list[tuple[int, int, str]] = []
+    for row in plan:
+        try:
+            # Canonical per-campaign owner rechecks actor, current provider target,
+            # exact preview and policy. This is only a local request, not execution.
+            if _policy(read_snapshot(actor))["version"] != policy["version"]:
+                raise BudgetAdminError("Аварийная политика изменилась.")
+            request = create_campaign_change(action="campaign_pause", campaign_id=row["campaign_id"],
+                                             actor=actor, submission_id=submission, reviewed_control=row)
+            created.append((row["campaign_id"], int(request["id"]), str(request.get("status") or "unknown")))
+        except (CampaignBlocked, CampaignUnconfirmed, GrowthApplyGatewayUnavailable):
+            break
+        except (BudgetAdminError, sqlite3.Error, OSError):
+            break
+    # Never repeat a possibly recorded request automatically; expose the
+    # unfinished part and direct the owner to the existing journal.
+    return {"pause_requests": created, "pause_remaining": [r["campaign_id"] for r in plan[len(created):]]}
+
+
+def format_confirmation_result(result: dict[str, Any]) -> str:
+    if "pause_requests" not in result:
+        return "✅ Политика сохранена, повторное чтение подтверждено.\n\n" + format_snapshot(result)
+    rows = result["pause_requests"]
+    lines = ["Заявки на остановку Директа:", *[f"• Кампания #{cid}: заявка #{rid} · {status}" for cid, rid, status in rows]]
+    if result["pause_remaining"]:
+        lines.append("Не подтверждена запись заявок для: " + ", ".join(f"#{cid}" for cid in result["pause_remaining"]) + ". Проверьте журнал, не повторяйте автоматически.")
+    lines.append("Показы не остановлены этим действием. Откройте журнал заявок для отдельного согласования и исполнения.")
+    return "\n".join(lines)
+
+
 def make_preview(actor: int, route: str, *, action: str, amount: int | None = None) -> tuple[str, str]:
-    if route not in _ROUTES or action not in {"set", "stop", "unblock"}:
+    if route not in _ROUTES or action not in {"set", "stop", "unblock", "pauseall"}:
         raise BudgetAdminError("Неизвестная операция.")
     require_access(actor, action=action)
     snapshot = read_snapshot(actor)
     policy = _policy(snapshot)
+    if action == "pauseall":
+        return _pause_preview(actor, route, policy)
     old = policy["weekly_limit_minor"]
     if action == "set":
         if type(amount) is not int or not 0 < amount <= _MAX_MINOR or amount == old:
@@ -200,14 +271,18 @@ def confirm(actor: int, route: str, token: str) -> dict[str, Any]:
     data = _decode(token)
     if (data.get("a") != actor or data.get("r") != route or type(data.get("e")) is not int
             or not int(time()) < data["e"] <= int(time()) + _TTL
-            or data.get("op") not in {"set", "stop", "unblock"}):
+            or data.get("op") not in {"set", "stop", "unblock", "pauseall"}):
         raise BudgetAdminError("Подтверждение неверно или устарело.")
     action = data["op"]
     require_access(actor, action=action)
     snapshot = read_snapshot(actor)
     policy = _policy(snapshot)
-    if policy["version"] != data.get("v") or _exposure(snapshot) != data.get("x"):
+    if policy["version"] != data.get("v") or (action in {"set", "unblock"} and _exposure(snapshot) != data.get("x")):
         raise BudgetAdminError("Бюджет или обязательства изменились. Откройте свежий предварительный расчёт.")
+    if action == "pauseall":
+        return _confirm_pause_plan(actor, policy, data, token)
+    # A monotonic local stop may proceed despite a changed exposure snapshot:
+    # the exact policy version, actor, route and expiry still must match.
     try:
         result = change_budget_policy(expected_version=policy["version"], actor_id=actor,
                                       weekly_limit_minor=data["n"] if action == "set" else None,

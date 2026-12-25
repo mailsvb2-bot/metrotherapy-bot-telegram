@@ -381,6 +381,32 @@ class YandexCampaigns:
             offset + page_size < len(self.allowed_ids)
         )
 
+    def active_pause_candidates(self) -> list[dict[str, Any]]:
+        """Strict complete read of allowlisted campaigns; never infer absent as OFF."""
+        ids = sorted(self.allowed_ids)
+        if not ids or len(ids) > 24:
+            raise CampaignBlocked("Нет ограниченного списка разрешённых кампаний. Используйте отдельные заявки на остановку.")
+        active = []
+        for offset in range(0, len(ids), 8):
+            selected = ids[offset:offset + 8]
+            result = self._call("get", {"SelectionCriteria": {"Ids": selected}, "FieldNames": ["Id", "Name", "State"]})
+            rows = result.get("Campaigns")
+            if not isinstance(rows, list) or result.get("LimitedBy") is not None:
+                raise CampaignUnconfirmed("Неполный список состояний кампаний Директа.")
+            observed: set[int] = set()
+            for row in rows:
+                if (not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] not in selected
+                        or row["Id"] in observed or not isinstance(row.get("Name"), str)
+                        or row.get("State") not in {"ON", "OFF", "SUSPENDED", "ENDED", "ARCHIVED", "CONVERTED"}):
+                    raise CampaignUnconfirmed("Не подтверждены точные состояния разрешённых кампаний.")
+                observed.add(row["Id"])
+                if row["State"] == "ON":
+                    active.append({"account": self.account, "campaign_id": row["Id"],
+                                   "name": " ".join(row["Name"].split())[:120]})
+            if observed != set(selected):
+                raise CampaignUnconfirmed("Не все разрешённые кампании подтверждены Директом.")
+        return sorted(active, key=lambda row: row["campaign_id"])
+
     def target_regions(self, query: str) -> list[tuple[int, str]]:
         def key(value: str) -> str:
             return " ".join(value.casefold().replace("ё", "е").split())

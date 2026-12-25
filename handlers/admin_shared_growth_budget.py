@@ -40,7 +40,8 @@ def _menu() -> InlineKeyboardMarkup:
         [_button("История изменений", "history")],
         [InlineKeyboardButton(text="Эффективность рекламы", callback_data="admin:growth:autopilot:report:week")],
         [_button("⏸ Блокировать новые расходы", "stop"), _button("Снять блокировку", "unblock")],
-        [InlineKeyboardButton(text="Заявки на остановку кампаний", callback_data="admin:growth:autopilot:pause:list:0")],
+        [_button("Заявки на остановку всех активных кампаний", "pauseall")],
+        [InlineKeyboardButton(text="Отдельная заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")],
     )
 
 
@@ -80,7 +81,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
                                           reply_markup=ForceReply())
             await state.set_state(_STATE)
             await state.update_data({_KEY: {"actor": ctx.uid, "reply_to": prompt.message_id, "expires": time()+300}})
-        elif action in {"stop", "unblock"} and not value:
+        elif action in {"stop", "unblock", "pauseall"} and not value:
             if await state.get_state() not in (None, _STATE.state):
                 raise budget.BudgetAdminError("Завершите или отмените текущее административное действие.")
             text, signed = await asyncio.to_thread(budget.make_preview, ctx.uid, "telegram", action=action)
@@ -99,8 +100,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             else:
                 result = await asyncio.to_thread(budget.confirm, ctx.uid, "telegram", flow["signed"])
                 await _close(state)
-                await safe_edit_report(cb, "✅ Политика сохранена, повторное чтение подтверждено.\n\n"
-                                       + budget.format_snapshot(result), reply_markup=_menu())
+                await safe_edit_report(cb, budget.format_confirmation_result(result), reply_markup=_menu())
         else:
             raise budget.BudgetAdminError("Откройте свежий экран бюджета.")
     except PermissionError:

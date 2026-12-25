@@ -254,3 +254,123 @@ def test_budget_preview_refuses_unavailable_or_invalid_and_unblock_requires_conf
     monkeypatch.setattr(settings, "BOT_TOKEN", "")
     with pytest.raises(budget.BudgetAdminError, match="защищённая конфигурация"):
         budget.make_preview(ACTOR, "telegram", action="set", amount=100000)
+
+
+def test_emergency_stop_is_monotonic_when_exposure_changes(budget_owner):
+    state, calls = budget_owner
+    _, token = budget.make_preview(ACTOR, "telegram", action="stop")
+    state["pending_reservations_minor"] += 1000  # new reservation while owner is reading the screen
+    state["available_minor"] -= 1000
+    assert budget.confirm(ACTOR, "telegram", token)["policy"]["emergency_stop"] is True
+    assert calls == [(ACTOR, None, True)]
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR, "telegram", token)
+    _, unblock = budget.make_preview(ACTOR, "telegram", action="unblock")
+    state["pending_reservations_minor"] += 1
+    with pytest.raises(budget.BudgetAdminError, match="изменились"):
+        budget.confirm(ACTOR, "telegram", unblock)
+    assert state["policy"]["emergency_stop"] is True
+
+
+def test_pause_all_requires_local_stop_and_exact_plan_and_is_replay_bound(budget_owner, monkeypatch):
+    from services import growth_apply_gateway as gateway
+    state, calls = budget_owner
+    plan = [{"account": "fake", "campaign_id": 11, "name": "Тест 11"},
+            {"account": "fake", "campaign_id": 12, "name": "Тест 12"}]
+    requests = {}
+    def create(**kwargs):
+        assert kwargs["action"] == "campaign_pause" and kwargs["reviewed_control"] in plan
+        key = (kwargs["submission_id"], kwargs["campaign_id"])
+        return requests.setdefault(key, {"id": 100 + kwargs["campaign_id"], "status": "pending_review"})
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: copy.deepcopy(plan))
+    monkeypatch.setattr(gateway, "create_campaign_change", create)
+    with pytest.raises(budget.BudgetAdminError, match="Сначала"):
+        budget.make_preview(ACTOR, "telegram", action="pauseall")
+    state["policy"]["emergency_stop"] = True
+    preview, token = budget.make_preview(ACTOR, "telegram", action="pauseall")
+    assert "#11" in preview and "#12" in preview and "Показы не остановятся сейчас" in preview
+    assert not calls and not requests
+    with pytest.raises(budget.BudgetAdminError):
+        budget.confirm(ACTOR, "vk", token)
+    plan[0]["name"] = "Изменённая"
+    with pytest.raises(budget.BudgetAdminError, match="Список активных кампаний изменился"):
+        budget.confirm(ACTOR, "telegram", token)
+    assert not requests
+    plan[0]["name"] = "Тест 11"
+    result = budget.confirm(ACTOR, "telegram", token)
+    assert result == {"pause_requests": [(11, 111, "pending_review"), (12, 112, "pending_review")], "pause_remaining": []}
+    assert budget.confirm(ACTOR, "telegram", token) == result and len(requests) == 2
+    assert "Показы не остановлены" in budget.format_confirmation_result(result)
+    assert not calls  # only local guarded requests, no policy/financial mutation
+
+
+@pytest.mark.parametrize("failure", ["provider", "local_db", "policy_change"])
+def test_pause_all_partial_failure_never_claims_the_remaining_campaigns(budget_owner, monkeypatch, failure):
+    from services import growth_apply_gateway as gateway
+    from services.growth_yandex_campaigns import CampaignUnconfirmed
+    import sqlite3
+    state, _ = budget_owner
+    state["policy"]["emergency_stop"] = True
+    plan = [{"account": "fake", "campaign_id": n, "name": f"Test {n}"} for n in (1, 2, 3)]
+    seen = []
+    def create(**kwargs):
+        seen.append(kwargs["campaign_id"])
+        if kwargs["campaign_id"] == 1 and failure == "policy_change":
+            state["policy"]["version"] += 1
+        if kwargs["campaign_id"] == 2:
+            if failure == "local_db":
+                raise sqlite3.OperationalError("uncertain")
+            raise CampaignUnconfirmed("uncertain")
+        return {"id": 111, "status": "pending_review"}
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: plan)
+    monkeypatch.setattr(gateway, "create_campaign_change", create)
+    _, token = budget.make_preview(ACTOR, "max", action="pauseall")
+    result = budget.confirm(ACTOR, "max", token)
+    assert seen == ([1] if failure == "policy_change" else [1, 2]) and result["pause_remaining"] == [2, 3]
+    assert "#2, #3" in budget.format_confirmation_result(result) and "не повторяйте автоматически" in budget.format_confirmation_result(result)
+
+
+@pytest.mark.parametrize("platform", ["vk", "max"])
+def test_native_pauseall_preview_confirmation_reuses_same_guarded_service(platform, budget_owner, monkeypatch):
+    from services import growth_apply_gateway as gateway
+    state, calls = budget_owner
+    state["policy"]["emergency_stop"] = True
+    external = ACTOR + 300
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    token = issue_bridge_token(ACTOR, target_platform=platform, created_from_platform="telegram", created_from_external_user_id=str(ACTOR))
+    register_user_entry(external, platform=platform, external_user_id=str(external), start_payload="bridge_" + token)
+    plan = [{"account": "fake", "campaign_id": 44, "name": "Тест"}]
+    seen = []
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: plan)
+    monkeypatch.setattr(gateway, "create_campaign_change", lambda **kw: seen.append(kw) or {"id": 88, "status":"pending_review"})
+    assert _native(platform, external, "/adbudget pauseall", group=True) is None
+    _, preview = _native(platform, external, "/adbudget pauseall")
+    assert "#44" in preview[0].text and not seen
+    _, result = _native(platform, external, preview[0].text.split("\n")[-1])
+    assert "#88" in result[0].text and "Показы не остановлены" in result[0].text
+    assert len(seen) == 1 and seen[0]["reviewed_control"] == plan[0] and not calls
+
+
+@pytest.mark.asyncio
+async def test_telegram_pauseall_has_private_confirmation_and_journal_receipt(budget_owner, monkeypatch):
+    from services import growth_apply_gateway as gateway
+    state, calls = budget_owner
+    state["policy"]["emergency_stop"] = True
+    edit = AsyncMock()
+    monkeypatch.setattr(Message, "edit_text", edit)
+    monkeypatch.setattr(handler, "safe_answer_callback", AsyncMock())
+    plan = [{"account": "fake", "campaign_id": 44, "name": "Тест"}]
+    seen = []
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: plan)
+    monkeypatch.setattr(gateway, "create_campaign_change", lambda **kw: seen.append(kw) or {"id": 88, "status":"pending_review"})
+    ctx = SimpleNamespace(uid=ACTOR, is_superadmin=False, allowed_perms={"admin:growth:autopilot", GROWTH_AD_BUDGET_PERMISSION})
+    fsm = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=ACTOR, user_id=ACTOR))
+    await growth_autopilot.run(_cb(handler.PREFIX+":pauseall"), fsm, ctx, None)
+    assert "#44" in edit.await_args.args[0] and not seen
+    confirm = next(b.callback_data for row in edit.await_args.kwargs["reply_markup"].inline_keyboard for b in row if "confirm:" in b.callback_data)
+    assert len(confirm.encode()) <= 64
+    await growth_autopilot.run(_cb(confirm), fsm, ctx, None)
+    assert "#88" in edit.await_args.args[0] and "Показы не остановлены" in edit.await_args.args[0]
+    assert len(seen) == 1 and not calls
+    await growth_autopilot.run(_cb(confirm), fsm, ctx, None)
+    assert len(seen) == 1
