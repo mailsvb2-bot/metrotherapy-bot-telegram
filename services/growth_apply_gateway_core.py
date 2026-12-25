@@ -2,11 +2,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from enum import StrEnum
 from dataclasses import dataclass
 from typing import Any
 
 GATEWAY_MODE = "approval_only"
 DISPATCH_ALLOWED = False
+
+
+class GrowthExecutionMode(StrEnum):
+    OBSERVE = "observe"
+    APPROVAL_REQUIRED = "approval_required"
+    AUTONOMOUS = "autonomous"
+
+
+def commercial_explicit_write_block() -> str | None:
+    """The new policy only narrows existing explicit approval/rollout gates.
+
+    Unset mode preserves the legacy gates. AUTONOMOUS never grants an
+    approval; the existing two-person admission is still mandatory.
+    """
+    raw = os.getenv("GROWTH_EXECUTION_MODE", "").strip().lower()
+    kill = os.getenv("GROWTH_GLOBAL_KILL_SWITCH", "").strip().lower()
+    if kill and kill not in ("0", "false", "no", "off"):
+        return "commercial_global_kill_switch"
+    if raw and raw not in {mode.value for mode in GrowthExecutionMode}:
+        return "commercial_execution_mode_invalid"
+    if raw == GrowthExecutionMode.OBSERVE:
+        return "commercial_observe_only"
+    return None
 
 _ALLOWED_ACTION_TYPES = frozenset({
     "budget_change",
@@ -120,6 +145,7 @@ def normalize_direct_targeting(value: Any) -> dict[str, Any]:
 
 def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
     source = dict(value or {})
+    fingerprint = source.pop("compliance_fingerprint", None)
     out: dict[str, Any] = {}
     for key, raw in source.items():
         clean_key = _clean(key, limit=64)
@@ -160,6 +186,8 @@ def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
                 out[clean_key] = cleaned
         if len(out) >= 32:
             break
+    if isinstance(fingerprint, str) and len(fingerprint) == 64:
+        out["compliance_fingerprint"] = fingerprint
     return out
 
 
@@ -188,6 +216,7 @@ def evaluate_apply_policy(
     requester_id: int,
     approver_id: int | None,
     policy: ApplyPolicy,
+    target_platform: str | None = None,
 ) -> dict[str, Any]:
     normalized_type = normalize_action_type(action_type)
     normalized_payload = normalize_payload(payload)
@@ -219,6 +248,16 @@ def evaluate_apply_policy(
     elif normalized_type in {"creative_rotate", "creative_attach", "creative_upload_video"} and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
 
+    compliance = None
+    if target_platform is not None:
+        from services.growth_ad_compliance import compliance_for_action
+
+        compliance = compliance_for_action(normalized_type, target_platform, normalized_payload)
+        if not compliance.allowed:
+            violations.append(compliance.reason)
+        elif compliance.policy_fingerprint != normalized_payload.get("compliance_fingerprint", ""):
+            violations.append("compliance_policy_changed_or_unbound")
+
     risk = _clean(normalized_payload.get("risk"), limit=16).lower() or "high"
     if risk not in _RISK_ORDER:
         risk = "high"
@@ -232,6 +271,7 @@ def evaluate_apply_policy(
         "policy_passed": not violations,
         "violations": violations,
         "risk": risk,
+        "compliance_reason": compliance.reason if compliance is not None else "not_a_provider_write",
         "payload": normalized_payload,
     }
 

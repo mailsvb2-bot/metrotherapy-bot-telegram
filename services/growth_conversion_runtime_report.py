@@ -36,6 +36,11 @@ def format_event_bridge_status(snapshot: dict[str, Any]) -> str:
 def build_growth_conversion_runtime_report(period: str = "today") -> str:
     base = build_conversion_hub_report(period)
     bridge = format_event_bridge_status(event_conversion_bridge_snapshot())
+    from services.growth_yandex_metrika import metrika_configuration
+
+    config = metrika_configuration()
+    readiness = "настроено, OAuth не проверен" if config["enabled"] and config["token_present"] and config["counter_id"] else "чтение не настроено"
+    bridge += f"\n— Яндекс Метрика: {readiness}; запись и отправка заблокированы."
     return base + "\n\n" + bridge + "\n\n" + (
         "📥 Локальная сверка — CSV по кампаниям и мессенджерам; "
         "только подтверждённые переходы старше 24 часов без отзыва согласия. "
@@ -114,3 +119,50 @@ def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, ho
     if _require_provider_report(staff_id) != owner:
         raise PermissionError("Права изменились во время проверки.")
     return result
+
+
+def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
+    """Explicit, freshly authorized read of official counter/goal/report APIs."""
+    from datetime import datetime, timedelta, timezone
+
+    from services.growth_autopilot import _require_provider_report, normalize_period
+    from services.growth_yandex_metrika import MetrikaBlocked, MetrikaUnavailable, YandexMetrika
+
+    owner = _require_provider_report(staff_id)
+    if period != normalize_period(period):
+        raise ValueError("Некорректный период отчёта.")
+    try:
+        cabinet = YandexMetrika.from_env()
+
+        def recheck() -> None:
+            if _require_provider_report(staff_id) != owner or YandexMetrika.from_env() != cabinet:
+                raise PermissionError("Права или счётчик изменились во время проверки.")
+
+        recheck()
+        evidence = cabinet.reconcile_goals()
+        recheck()
+        end = datetime.now(timezone.utc).date() - timedelta(days=1)
+        days = {"today": 1, "week": 7, "month": 30, "all": 93}[period]
+        begin = end - timedelta(days=days - 1)
+        verified = [(name, item["id"]) for name, item in evidence["goals"].items() if item["status"] == "verified"]
+        metrics = ["ym:s:visits", "ym:s:users", *(f"ym:s:goal{goal_id}reaches" for _, goal_id in verified)]
+        report = cabinet.get_report({"date1": begin.isoformat(), "date2": end.isoformat(), "metrics": ",".join(metrics)})
+        recheck()
+    except (MetrikaBlocked, MetrikaUnavailable) as exc:
+        if _require_provider_report(staff_id) != owner:
+            raise PermissionError("Права изменились во время проверки.") from None
+        return f"📊 Яндекс Метрика: данные недоступны ({exc}).\nВнешняя отправка и запись целей заблокированы."
+
+    lines = [
+        "📊 Яндекс Метрика — подтверждённое чтение API",
+        f"Счётчик: {evidence['counter_id']}",
+        f"Завершённые дни: {begin.isoformat()} — {end.isoformat()} (до вчера UTC; даты в часовом поясе счётчика)",
+        "Все периоды ограничены максимум 93 днями.",
+        f"Выборка: {'возможна' if report['sampled'] else 'нет'}",
+        f"Визиты: {report['totals'][0]}; посетители: {report['totals'][1]}",
+        "Цели сайта (конфигурация, не доказательство срабатывания):",
+        *[f"— {name}: {item['status']}" for name, item in evidence["goals"].items()],
+        *[f"— {name}: достижений {count}" for (name, _), count in zip(verified, report["totals"][2:], strict=True)],
+        "Запись целей и выгрузка конверсий: blocked. Ни одна индивидуальная конверсия не подтверждена.",
+    ]
+    return "\n".join(lines)

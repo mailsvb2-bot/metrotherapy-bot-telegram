@@ -83,7 +83,7 @@ def required_permission_for_callback(callback_data: str) -> str | None:
         return "admin:money:today"
     if data.startswith("admin:adlinks:create:"):
         return "admin:adlinks"
-    if data.startswith(VISUAL_CREATIVE_PERMISSION + ":image:"):
+    if data.startswith((VISUAL_CREATIVE_PERMISSION + ":image:", VISUAL_CREATIVE_PERMISSION + ":concepts:", VISUAL_CREATIVE_PERMISSION + ":intake:")):
         return VISUAL_CREATIVE_PERMISSION
     if data.startswith("admin:growth:autopilot:"):
         return "admin:growth:autopilot"

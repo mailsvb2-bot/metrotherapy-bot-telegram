@@ -14,6 +14,8 @@ _ALLOWED_CONVERSION_TYPES = frozenset({
     "tariff_open",
     "payment_success",
     "gift_paid",
+    "bot_start",
+    "payment_started",
 })
 
 _CONVERSION_ALIASES = {
@@ -213,6 +215,8 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         "Подтверждённые покупки и подарки (валовые события, не выручка после возвратов):",
         f"— YooKassa: {safe_int(yookassa.get('payment_success'))} / {safe_int(yookassa.get('gift_paid'))}",
         f"— Telegram Stars: {safe_int(stars.get('payment_success'))} / {safe_int(stars.get('gift_paid'))}",
+        f"Подтверждённый переход в бот: {safe_int(counts.get('bot_start'))}",
+        f"Создание платёжной формы (события, не продажи): {safe_int(counts.get('payment_started'))}",
         f"Demo ack: {safe_int(counts.get('demo_ack'))}",
         f"Tariff open: {safe_int(counts.get('tariff_open'))}",
         f"Исторически записано с подтверждённым согласием (не проверка текущего согласия): демо {safe_int(consent_counts.get('demo_ack'))}, тарифы {safe_int(consent_counts.get('tariff_open'))}, покупки {safe_int(consent_counts.get('payment_success'))}, подарки {safe_int(consent_counts.get('gift_paid'))}.",
@@ -224,6 +228,8 @@ def format_conversion_hub_report(snapshot: dict[str, Any]) -> str:
         f"— mode={DRY_RUN_MODE}",
         f"— dispatch_allowed={DISPATCH_ALLOWED}",
         "— sender/flush наружу отсутствует;",
+        "— внешние доставки: blocked (нет разрешённого контракта); submitted/confirmed: не подтверждены;",
+        "— клики и начала покупок не являются оплатой; события состояния и терапии только внутренние;",
         "— ошибки Growth-контура не влияют на оплату и выдачу доступа.",
     ]
     return "\n".join(lines)

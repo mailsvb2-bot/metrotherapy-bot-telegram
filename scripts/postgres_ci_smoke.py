@@ -1014,6 +1014,23 @@ def _exercise_direct_configuration_review() -> None:
            "GROWTH_YANDEX_CAMPAIGN_IDS": str(cid), "GROWTH_YANDEX_CLIENT_LOGIN": account,
            "GROWTH_YANDEX_TOKEN": "isolated-ci-no-provider", "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000",
            "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000", "GROWTH_YANDEX_LANDING_URL": landing}
+    # Explicit, current synthetic policy only for the patched local provider.
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc).date()
+    env.update({
+        "GROWTH_MONTHLY_BUDGET_MINOR": "10000000", "GROWTH_DAILY_BUDGET_MINOR": "1000000",
+        "GROWTH_VK_ADS_ENABLED": "0", "GROWTH_VK_ADS_WRITES_ENABLED": "0",
+        "GROWTH_VK_ADS_ACCESS_TOKEN": "", "GROWTH_VK_ADS_ACCOUNT_ID": "",
+        "VISUAL_CREATIVE_ENABLED": "0", "VISUAL_GATEWAY_URL": "", "VISUAL_GATEWAY_TOKEN": "",
+        "GROWTH_TELEGRAM_ADS_ENABLED": "0", "GROWTH_TELEGRAM_ADS_WRITES_ENABLED": "0",
+        "GROWTH_AD_COMPLIANCE_POLICY_JSON": json.dumps([{
+            "provider": "yandex_direct", "placement": "yandex_search", "account": account,
+            "advertiser_country": "RU", "target_country": "RU", "policy_verified": True,
+            "verified_on": today.isoformat(), "valid_until": (today + timedelta(days=1)).isoformat(),
+            "evidence_reference": "isolated CI synthetic policy review", "territory_scope_verified": True,
+            "allowed_region_ids": [47],
+        }]),
+    })
     methods: list[str] = []
     audit = False
 
@@ -1063,8 +1080,9 @@ def _exercise_direct_configuration_review() -> None:
             decisions = list(pool.map(confirm, range(2)))
         if sum(decisions) != 1:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED exactly-once configuration review approval")
-        if gateway.execute_campaign_change(request_id=row["id"], actor=actor)["status"] != "verified" or methods.count("moderate") != 1:
-            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration review execution receipt")
+        execution_result = gateway.execute_campaign_change(request_id=row["id"], actor=actor)
+        if execution_result["status"] != "verified" or methods.count("moderate") != 1:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED configuration review execution receipt: " + str(execution_result.get("status")) + ": " + str(execution_result.get("reason") or "")[:200])
         with db() as conn:
             request = conn.execute("SELECT requested_by,decided_by FROM growth_apply_requests WHERE id=?", (row["id"],)).fetchone()
             audit_rows = conn.execute("SELECT actor_id FROM growth_apply_audit WHERE request_id=?", (row["id"],)).fetchall()
@@ -1073,6 +1091,8 @@ def _exercise_direct_configuration_review() -> None:
             assert request["requested_by"] == actor and request["decided_by"] == reviewer
             assert {actor, reviewer} <= {r["actor_id"] for r in audit_rows}
             assert execution["executor_id"] == actor and confirmation["admin_id"] == reviewer
+            budget_receipt = conn.execute("SELECT scope,day_required_minor FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()
+            assert budget_receipt is not None and budget_receipt["scope"] == "global" and budget_receipt["day_required_minor"] == 61000
         audit = True
         methods.clear()
         campaign["Status"] = "MODERATION"
@@ -1120,6 +1140,90 @@ def _exercise_direct_configuration_review() -> None:
     print("POSTGRES_CI_DIRECT_CONFIGURATION_REVIEW_OK")
 
 
+
+
+def _exercise_native_direct_measurement() -> None:
+    """A native opt-in has no fictional website click or chooser on PG."""
+    import re
+    from services.admin_ad_links import create_ad_link
+    from services.events import log_runtime_event
+    from services.funnel_analytics import direct_entry_breakdown
+    from services.growth_click_tracking import handle_direct_measurement_entry
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+    from services.messenger.entrypoints import register_user_entry
+
+    campaign = "pg-native-" + uuid.uuid4().hex[:12]
+    link = create_ad_link("organic", campaign=campaign, creative="native")
+    for offset, channel in enumerate(("telegram", "vk", "max")):
+        external = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000 + offset
+        uid = int(register_user_entry(external, platform=channel, external_user_id=str(external)).user_id)
+        prompt = handle_direct_measurement_entry(uid, platform=channel, payload="acq_" + link["payload"])
+        match = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", prompt or "")
+        if not match:
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED native direct consent prompt")
+        token = match.group(1)
+        if "включён" not in (handle_direct_measurement_entry(uid, platform=channel, payload=token) or ""):
+            raise SystemExit("POSTGRES_CI_SMOKE_FAILED native direct consent receipt")
+        log_runtime_event(uid, event_type="sub_menu_open", source=channel, payload={})
+    result = run_event_conversion_bridge_once(batch_size=500)
+    assert not result.error
+    report = direct_entry_breakdown()
+    assert report["complete"]
+    assert all(report["platforms"][channel]["starts"] == 1 and report["platforms"][channel]["tariff_open"] == 1
+               for channel in ("telegram", "vk", "max"))
+    print("POSTGRES_CI_NATIVE_DIRECT_MEASUREMENT_OK")
+
+
+def _exercise_atomic_global_budget_reservation() -> None:
+    """Two competing claims in separate real PostgreSQL transactions."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from services import growth_budget_reservations as budget
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    day = now.astimezone(ZoneInfo("Europe/Moscow")).date().isoformat()
+    identities = []
+    for index in (1, 2):
+        account = "ci-spend-" + uuid.uuid4().hex
+        target = f"yandex_direct:{account}:{index}"
+        with db() as conn:
+            request_id = int(conn.execute(
+                """INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,payload_json,
+                   policy_json,status,requested_by,requested_at) VALUES(?,?,?,?,?,?,'approved',?,?) RETURNING id""",
+                (uuid.uuid4().hex, "budget_change", "yandex_direct", str(index), "{}", "{}", 101, now.isoformat()),
+            ).fetchone()[0])
+            conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,claimed_at) VALUES(?,?,?,'claimed',?)",
+                         (request_id, 102, target, now.isoformat()))
+        identities.append((request_id, account, target))
+    barrier = Barrier(2)
+
+    def admit(identity: tuple[int, str, str]) -> bool:
+        request_id, account, target = identity
+        envelope = budget.SpendEnvelope(
+            provider="yandex_direct", account_digest=budget.account_digest(account), scope="global", observed_day=day,
+            observed_at=now, month_spent_minor=1000, day_spent_minor=100, month_required_minor=75200,
+            day_required_minor=12300, weekly_gross_minor=12200, month_cap_minor=100000, day_cap_minor=20000,
+            provider_evidence_digest=budget.evidence_digest({1: 1000}, {1: 100}, (), requested_weekly_minor=10000),
+        )
+        barrier.wait(timeout=10)
+        try:
+            budget.reserve_execution(request_id=request_id, target_key=target, envelope=envelope, now=now)
+            return True
+        except budget.BudgetAdmissionBlocked:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(admit, identities))
+    if results.count(True) != 1:
+        raise SystemExit("POSTGRES_CI_SMOKE_FAILED global spend reservation concurrency")
+    with db() as conn:
+        ids = tuple(item[0] for item in identities)
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id IN (?,?)", ids).fetchone()[0] == 1
+        # These synthetic claims do not execute any provider operation.
+        conn.execute("UPDATE growth_apply_executions SET status='blocked' WHERE request_id IN (?,?)", ids)
+    print("POSTGRES_CI_GLOBAL_BUDGET_RESERVATION_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -1140,6 +1244,8 @@ def main() -> int:
     _exercise_direct_campaign_measurement()
     _exercise_public_package_sales_report()
     _exercise_direct_configuration_review()
+    _exercise_native_direct_measurement()
+    _exercise_atomic_global_budget_reservation()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

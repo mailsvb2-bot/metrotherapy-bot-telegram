@@ -6,7 +6,6 @@ from html import escape
 from typing import Any
 from urllib.parse import quote
 
-from services.acquisition_attribution import start_attribution_meta
 from services.admin_ad_links import build_start_url, resolve_ad_link_payload
 from services.events import log_runtime_event
 from services.messenger.links import build_entry_targets
@@ -115,15 +114,14 @@ def record_click_redirect(
     redirect_target: str = "telegram_start",
     first_party_opt_in: bool = False,
 ) -> dict[str, Any]:
-    cleaned_payload = clean_click_payload(payload)
-    meta = start_attribution_meta(cleaned_payload)
-    meta["payload"] = cleaned_payload
-    meta["click_event"] = "ad_click_redirect"
-    if first_party_opt_in:
-        meta["measurement_scope"] = "first_party_link_v1"
-    meta["redirect_target"] = "messenger_choice" if redirect_target == "messenger_choice" else "telegram_start"
-    log_runtime_event(0, event_type="ad_click_redirect", payload=meta, source="growth_redirect")
-    return meta
+    """Legacy call surface: a redirect without a ticket proves no opt-in.
+
+    Retain the safe structural result for old callers. No persistent event or
+    caller-supplied source/click token is allowed through this pre-ticket API.
+    Only issue_measurement_ticket owns consented choice logging.
+    """
+    return {"click_event": "ad_click_redirect",
+            "redirect_target": "messenger_choice" if redirect_target == "messenger_choice" else "telegram_start"}
 
 
 def record_choice_landing(
@@ -140,16 +138,11 @@ def record_messenger_choice(
     platform: str,
     first_party_opt_in: bool = False,
 ) -> dict[str, Any]:
-    cleaned_payload = clean_click_payload(payload)
-    cleaned_platform = str(platform or "").strip().lower()[:32]
-    meta = start_attribution_meta(cleaned_payload)
-    meta["payload"] = cleaned_payload
-    meta["messenger"] = cleaned_platform
-    meta["choice_event"] = "messenger_choice"
-    if first_party_opt_in:
-        meta["measurement_scope"] = "first_party_link_v1"
-    log_runtime_event(0, event_type="messenger_choice", payload=meta, source="growth_redirect")
-    return meta
+    """Legacy no-op; a Boolean flag is not an authenticated measurement ticket."""
+    cleaned_platform = str(platform or "").strip().lower()
+    return {"messenger": cleaned_platform if cleaned_platform in _PLATFORM_ORDER else "unknown",
+            "choice_event": "messenger_choice"}
+
 
 # A user may enter via any messenger or forward a link. A public campaign ID
 # is not proof of consent. Only the single-use token issued after a validated
@@ -199,7 +192,9 @@ def issue_measurement_ticket(payload: str, *, platform: str, now_epoch: int | No
         attribution = resolve_ad_link_payload(payload, conn=conn)
         if not attribution:
             return ""
-        meta = {**attribution, "payload": payload, "measurement_scope": "first_party_link_v2"}
+        if attribution.get("destination_messenger") not in (None, "", platform):
+            return ""
+        meta = {**attribution, "payload": payload, "measurement_scope": "first_party_link_v2", "destination_messenger": platform}
         prune_measurement_tickets(conn=conn, now_epoch=now)
         conn.execute(
             "INSERT INTO growth_measurement_tickets(token_hash,platform,attribution_json,expires_at) VALUES(?,?,?,?)",
@@ -207,10 +202,10 @@ def issue_measurement_ticket(payload: str, *, platform: str, now_epoch: int | No
         )
         receipt = "growth-measurement:" + _ticket_hash(token)
         log_runtime_event(0, event_type="ad_click_redirect",
-                          payload={**meta, "click_event": "ad_click_redirect", "redirect_target": "messenger_choice"},
+                          payload={**meta, "click_event": "ad_click_redirect", "redirect_target": "messenger_choice", "commercial_step": "cta"},
                           source="growth_redirect", correlation_id=receipt, conn=conn, strict=True)
         log_runtime_event(0, event_type="messenger_choice",
-                          payload={**meta, "messenger": platform, "choice_event": "messenger_choice"},
+                          payload={**meta, "messenger": platform, "choice_event": "messenger_choice", "commercial_step": "messenger_choice"},
                           source="growth_redirect", correlation_id=receipt, conn=conn, strict=True)
     return token
 
@@ -219,7 +214,7 @@ MEASUREMENT_WITHDRAWAL_TEXT = (
     "✅ Локальный рекламный учёт отключён для Вашего аккаунта. "
     "Новые действия не будут связаны с прежними рекламными переходами; "
     "они исключены из рекомендаций. Исторические записи и оплаченный доступ сохранены. "
-    "Учёт возобновится только после нового явного выбора на странице перехода. "
+    "Учёт возобновится только после нового явного выбора на странице перехода или в боте. "
     "Рекламным площадкам данные не передаются."
 )
 MEASUREMENT_WITHDRAWAL_FAILED = "Не удалось подтвердить отключение учёта. Повторите /measurementoff позже."
@@ -293,7 +288,7 @@ def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_ep
         if not isinstance(metadata, dict) or metadata.get("measurement_scope") != "first_party_link_v2":
             raise ValueError("invalid_measurement_ticket")
         log_runtime_event(int(user_id), event_type="funnel_start_command", source=platform,
-                          payload={**metadata, "platform": platform}, correlation_id=receipt, conn=conn, strict=True)
+                          payload={**metadata, "platform": platform, "messenger": platform, "commercial_step": "start"}, correlation_id=receipt, conn=conn, strict=True)
     return True
 
 
@@ -318,3 +313,147 @@ def record_measured_start_safe(user_id: int | None, *, platform: str, payload: s
             meta["measurement_declined"] = True
         log_runtime_event(int(user_id), event_type="funnel_start_command", payload=meta, source=platform)
     return True
+
+
+_DIRECT_ENTRY_RE = re.compile(r"(?:acq_)?ad_([1-9][0-9]{0,17})")
+_DIRECT_CONFIRM_RE = re.compile(r"acq_d_([a-f0-9]{16})_([0-9]{1,10})_([a-f0-9]{12})_([A-Z2-7]{16})")
+
+
+def is_direct_ad_entry(payload: str) -> bool:
+    return _DIRECT_ENTRY_RE.fullmatch(str(payload or "")) is not None
+
+
+def is_direct_ad_consent(payload: str) -> bool:
+    return str(payload or "").startswith("acq_d_")
+
+
+def _direct_signature(user_id: int, platform: str, message: str) -> str:
+    import base64
+    import hashlib
+    import hmac
+    from config.settings import settings
+
+    key = str(settings.BOT_TOKEN or "").strip()
+    if not key:
+        return ""
+    signed = f"metrotherapy/direct-consent/v1:{int(user_id)}:{platform}:{message}"
+    # Base32 has no underscore, so the separator is unambiguous. 80 bits
+    # truncated from HMAC-SHA256, plus account, route and expiry binding.
+    return base64.b32encode(hmac.new(key.encode(), signed.encode(), hashlib.sha256).digest()[:10]).decode()
+
+
+def _direct_mask(user_id: int, platform: str, expiry: str, nonce: str) -> int:
+    import base64
+
+    # A domain-separated keyed mask keeps the public ad ID out of the
+    # persisted delivery prompt until consent. Authentication is verified
+    # separately before decoding any masked value.
+    seed = _direct_signature(user_id, platform, f"mask:{expiry}:{nonce}")
+    return int.from_bytes(base64.b32decode(seed)[:8], "big") if seed else 0
+
+
+def _direct_prompt(user_id: int, *, platform: str, link_id: str, now: int) -> str:
+    from secrets import token_hex
+
+    nonce = token_hex(6)
+    expiry = str(now + _TICKET_TTL_SECONDS)
+    masked = int(link_id) ^ _direct_mask(user_id, platform, expiry, nonce)
+    body = f"{masked:016x}_{expiry}_{nonce}"
+    signature = _direct_signature(user_id, platform, body)
+    if not signature:
+        return ""
+    return (
+        "Необязательно: разрешить Метротерапии локально связать этот рекламный переход "
+        "с входом, открытием тарифов и оплатой. Рекламным площадкам эти данные не передаются. "
+        "Услуги доступны и без согласия. Чтобы явно разрешить учёт, отправьте эту команду "
+        "(действует 20 минут):\n/start acq_d_" + body + "_" + signature +
+        "\nОтключить учёт позже: /measurementoff."
+    )
+
+
+def _redeem_direct_consent(user_id: int, *, platform: str, payload: str, now: int) -> bool:
+    import hmac
+    from services.db import db, tx
+
+    match = _DIRECT_CONFIRM_RE.fullmatch(payload)
+    if match is None:
+        return False
+    masked, expiry, nonce, tag = match.groups()
+    if not now < int(expiry) <= now + _TICKET_TTL_SECONDS:
+        return False
+    signature = _direct_signature(user_id, platform, f"{masked}_{expiry}_{nonce}")
+    if not signature or not hmac.compare_digest(tag, signature):
+        return False
+    link_id = int(masked, 16) ^ _direct_mask(user_id, platform, expiry, nonce)
+    if not 0 < link_id < 10**18:
+        return False
+    receipt = "growth-measurement:" + _ticket_hash(payload)
+    ad_payload = f"ad_{link_id}"
+    with db() as conn, tx(conn):
+        locked = conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=?", (user_id,))
+        if locked.rowcount != 1:
+            return False
+        previous = conn.execute(
+            "SELECT 1 FROM events WHERE user_id=? AND name='funnel_start_command' AND source=? AND correlation_id=? LIMIT 1",
+            (user_id, platform, receipt),
+        ).fetchone()
+        if previous is not None:
+            # A replay cannot restore withdrawn consent or count a second entry.
+            return False
+        # A consent capability issued before a later explicit withdrawal
+        # cannot silently restore the earlier campaign relationship.
+        withdrawn = conn.execute(
+            "SELECT created_at FROM events WHERE user_id=? AND name='growth_measurement_withdrawn' ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if withdrawn is not None:
+            from datetime import datetime
+            if datetime.fromisoformat(str(withdrawn[0])).timestamp() >= int(expiry) - _TICKET_TTL_SECONDS:
+                return False
+        attribution = resolve_ad_link_payload(ad_payload, conn=conn)
+        if not attribution or attribution.get("destination_messenger") not in (None, "", platform):
+            return False
+        meta = {**attribution, "payload": ad_payload, "measurement_scope": "first_party_link_v2",
+                "entry_kind": "direct_bot", "platform": platform, "messenger": platform, "destination_messenger": platform}
+        # No fictitious landing, ad click or messenger chooser. The consent
+        # acknowledgement and native bot start are one durable transaction.
+        log_runtime_event(user_id, event_type="growth_direct_consent", source=platform,
+                          payload=meta, correlation_id=receipt, conn=conn, strict=True)
+        log_runtime_event(user_id, event_type="funnel_start_command", source=platform,
+                          payload={**meta, "commercial_step": "start"}, correlation_id=receipt, conn=conn, strict=True)
+    return True
+
+
+def handle_direct_measurement_entry(user_id: int, *, platform: str, payload: str,
+                                    now_epoch: int | None = None) -> str | None:
+    """Optional bot-native measurement, independent of the website/provider."""
+    from time import time
+
+    if platform not in _PLATFORM_ORDER or int(user_id) <= 0:
+        return None
+    now = int(time()) if now_epoch is None else int(now_epoch)
+    raw = str(payload or "")
+    match = _DIRECT_ENTRY_RE.fullmatch(raw)
+    if match:
+        # The original entry is deliberately not attributed before consent.
+        log_runtime_event(user_id, event_type="funnel_start_command", source=platform,
+                          payload={"platform": platform, "measurement_declined": True})
+        try:
+            attribution = resolve_ad_link_payload(f"ad_{match.group(1)}")
+        except (sqlite3.Error, OSError):
+            attribution = None
+        except RuntimeError:
+            attribution = None
+        if attribution and attribution.get("destination_messenger") in (None, "", platform):
+            return _direct_prompt(user_id, platform=platform, link_id=match.group(1), now=now)
+        return ""
+    if not is_direct_ad_consent(raw):
+        return None
+    try:
+        if _redeem_direct_consent(user_id, platform=platform, payload=raw, now=now):
+            return "✅ Локальный учёт этого перехода включён. Данные не отправляются рекламным площадкам."
+    except (sqlite3.Error, OSError):
+        pass
+    except (RuntimeError, ValueError):
+        pass
+    return "Не удалось подтвердить рекламный учёт. Можно пользоваться Метротерапией без него."

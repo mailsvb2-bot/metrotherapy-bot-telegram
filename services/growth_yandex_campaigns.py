@@ -436,6 +436,8 @@ class YandexCampaigns:
         if minor > min(self.max_weekly_minor, 10**12):
             raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
         binding: dict[str, Any] = {}
+        if placement == "max":
+            require_max_placement_contract()
         if placement == "network":
             if not direct_network_drafts_enabled():
                 raise CampaignBlocked("Черновики для РСЯ отключены.")
@@ -550,7 +552,7 @@ class YandexCampaigns:
                 "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
 
     def _monthly_campaign_inventory(
-        self, *, account_scope: bool, with_limits: bool = False,
+        self, *, account_scope: bool, with_limits: bool = False, with_identity: bool = False,
     ) -> dict[int, dict[str, Any]]:
         if not 1 <= len(self.allowed_ids) <= 50:
             raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
@@ -564,8 +566,10 @@ class YandexCampaigns:
         params: dict[str, Any] = {"SelectionCriteria": selection, "FieldNames": ["Id", "Currency"]}
         if account_scope:
             params["Page"] = {"Limit": 51}
+        if with_identity:
+            params["FieldNames"] += ["Name", "State", "Status", "StatusPayment", "Type"]
         if with_limits:
-            params["FieldNames"] += ["State", "Status", "Type", "TimeZone"]
+            params["FieldNames"] = list(dict.fromkeys([*params["FieldNames"], "State", "Status", "Type", "TimeZone"]))
             params["UnifiedCampaignFieldNames"] = ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"]
         result = self._call("get", params)
         rows = result.get("Campaigns")
@@ -636,14 +640,20 @@ class YandexCampaigns:
         ids = frozenset(inventory)
         return self._monthly_costs(ids, since, until), ids, other_limits
 
-    def _report_totals(
-        self, ids: tuple[int, ...], since: date, until: date,
-    ) -> dict[int, dict[str, int]]:
-        if not 0 <= (until - since).days <= 31:
+    def _report_rows(
+        self, ids: tuple[int, ...], since: date, until: date, *, dimensions: tuple[str, ...] = (),
+        report_type: str = "CAMPAIGN_PERFORMANCE_REPORT",
+    ) -> list[tuple[int, tuple[str, ...], dict[str, int]]]:
+        """Shared strict transport/parser for totals and documented segmented Reports."""
+        if type(since) is not date or type(until) is not date or not 0 <= (until - since).days <= 31:
             raise CampaignBlocked("Отчёт поддерживает период до 32 дней.")
-        fields = ["CampaignId", "Impressions", "Clicks", "Cost"]
+        if not ids or len(ids) != len(set(ids)) or any(type(cid) is not int or cid <= 0 for cid in ids):
+            raise CampaignBlocked("Не подтверждены кампании для отчёта.")
+        fields = ["CampaignId", *dimensions, "Impressions", "Clicks", "Cost"]
         valid_ids = {str(campaign_id): campaign_id for campaign_id in ids}
         report_key = next(iter(valid_ids)) if len(ids) == 1 else sha256(",".join(valid_ids).encode()).hexdigest()[:20]
+        if dimensions:
+            report_key += "-" + sha256(",".join(dimensions).encode()).hexdigest()[:12]
         try:
             response = requests.post(
                 _REPORTS_ENDPOINT,
@@ -652,7 +662,7 @@ class YandexCampaigns:
                                           "Filter": [{"Field": "CampaignId", "Operator": "IN",
                                                       "Values": list(valid_ids)}]},
                     "FieldNames": fields, "ReportName": f"metro-{report_key}-{since}-{until}",
-                    "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "DateRangeType": "CUSTOM_DATE",
+                    "ReportType": report_type, "DateRangeType": "CUSTOM_DATE",
                     "Format": "TSV", "IncludeVAT": "YES", "IncludeSubscriptionDiscount": "YES",
                 }},
                 headers={
@@ -672,25 +682,141 @@ class YandexCampaigns:
             rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
             if rows.fieldnames != fields:
                 raise ValueError("unexpected report header")
-            aggregates: dict[int, dict[str, int]] = {}
+            parsed = []
+            seen = set()
             for row in rows:
                 if None in row or any(value is None for value in row.values()) or row["CampaignId"] not in valid_ids:
                     raise ValueError("unexpected campaign")
                 campaign_id = valid_ids[row["CampaignId"]]
-                if len(ids) > 1 and campaign_id in aggregates:
-                    raise ValueError("duplicate campaign total")
-                totals = aggregates.setdefault(campaign_id, {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0})
+                key = (campaign_id, *(row[field] for field in dimensions))
+                if (dimensions or len(ids) > 1) and key in seen:
+                    raise ValueError("duplicate report row")
+                seen.add(key)
                 if not all(re.fullmatch(r"[0-9]{1,18}", row[k]) for k in ("Impressions", "Clicks")):
                     raise ValueError("invalid counters")
                 if not re.fullmatch(r"[0-9]{1,15}(?:[.][0-9]{1,2})?", row["Cost"]):
                     raise ValueError("invalid cost")
-                totals["row_count"] += 1
-                totals["impressions"] += int(row["Impressions"])
-                totals["clicks"] += int(row["Clicks"])
-                totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
-            return aggregates
+                parsed.append((campaign_id, tuple(row[field] for field in dimensions), {
+                    "impressions": int(row["Impressions"]), "clicks": int(row["Clicks"]),
+                    "spend_minor": int(Decimal(row["Cost"]) * 100),
+                }))
+            return parsed
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
+
+    def _report_totals(
+        self, ids: tuple[int, ...], since: date, until: date,
+    ) -> dict[int, dict[str, int]]:
+        aggregates: dict[int, dict[str, int]] = {}
+        for campaign_id, _, metrics in self._report_rows(ids, since, until):
+            totals = aggregates.setdefault(campaign_id, {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0})
+            totals["row_count"] += 1
+            for key, value in metrics.items():
+                totals[key] += value
+        return aggregates
+
+    @staticmethod
+    def _provider_text(value: Any, *, limit: int = 120) -> str:
+        if not isinstance(value, str) or not value.strip() or len(value) > 1000:
+            raise CampaignUnconfirmed("Поле рекламного объекта не подтверждено.")
+        return " ".join(value.split())[:limit]
+
+    def list_campaign_inventory(self, *, account_scope: bool = False) -> list[dict[str, Any]]:
+        """Read exact bounded inventory; account-wide scope does not confer write access."""
+        inventory = self._monthly_campaign_inventory(account_scope=account_scope, with_identity=True)
+        return [{
+            "campaign_id": cid, "name": self._provider_text(row.get("Name")),
+            "state": self._provider_text(row.get("State")), "moderation": self._provider_text(row.get("Status")),
+            "payment_status": self._provider_text(row.get("StatusPayment")),
+            "currency": row["Currency"], "type": self._provider_text(row.get("Type")),
+            "manageable": cid in self.allowed_ids,
+        } for cid, row in sorted(inventory.items())]
+
+    def _campaign_children(self, campaign_id: int, *, ads: bool) -> list[dict[str, Any]]:
+        self.require_target(campaign_id)
+        fields = ["Id", "CampaignId", "Type", "Status"]
+        fields += ["AdGroupId", "State"] if ads else ["Name"]
+        collection = "Ads" if ads else "AdGroups"
+        result = self._call("get", {"SelectionCriteria": {"CampaignIds": [campaign_id]},
+                                   "FieldNames": fields, "Page": {"Limit": 101}},
+                            endpoint=_ADS_ENDPOINT if ads else _GROUPS_ENDPOINT)
+        rows = result.get(collection)
+        if not isinstance(rows, list) or len(rows) > 100 or result.get("LimitedBy") is not None:
+            raise CampaignUnconfirmed("Не подтверждён полный список объявлений или групп (до 100).")
+        verified = {}
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] <= 0
+                    or row["Id"] in verified or type(row.get("CampaignId")) is not int
+                    or row["CampaignId"] != campaign_id):
+                raise CampaignUnconfirmed("Ответ не соответствует выбранной кампании.")
+            item = {"ad_id" if ads else "ad_group_id": row["Id"], "campaign_id": campaign_id,
+                    "type": self._provider_text(row.get("Type")), "moderation": self._provider_text(row.get("Status"))}
+            if ads:
+                if type(row.get("AdGroupId")) is not int or row["AdGroupId"] <= 0:
+                    raise CampaignUnconfirmed("Группа объявления не подтверждена.")
+                item.update(ad_group_id=row["AdGroupId"], state=self._provider_text(row.get("State")))
+            else:
+                item["name"] = self._provider_text(row.get("Name"))
+            verified[row["Id"]] = item
+        return list(verified.values())
+
+    def list_ad_groups(self, campaign_id: int) -> list[dict[str, Any]]:
+        return self._campaign_children(campaign_id, ads=False)
+
+    def list_ads(self, campaign_id: int) -> list[dict[str, Any]]:
+        return self._campaign_children(campaign_id, ads=True)
+
+    @staticmethod
+    def _dimension_id(value: str) -> int | None:
+        # Direct documents a dash for unavailable or historical criterion IDs.
+        if value in ("", "-"):
+            return None
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            raise CampaignUnconfirmed("Некорректный ID в отчёте Директа.")
+        return int(value)
+
+    @staticmethod
+    def _performance_ratios(metrics: dict[str, int]) -> dict[str, float | None]:
+        return {
+            "ctr_pct": round(metrics["clicks"] * 100 / metrics["impressions"], 2) if metrics["impressions"] else None,
+            "cpc_minor": round(metrics["spend_minor"] / metrics["clicks"], 2) if metrics["clicks"] else None,
+        }
+
+    def _segmented_performance(self, campaign_id: int, since: date, until: date, *,
+                               dimensions: tuple[str, ...], report_type: str) -> list[dict[str, Any]]:
+        self.require_target(campaign_id)
+        if self.read(campaign_id).get("Currency") != "RUB":
+            raise CampaignBlocked("Отчёт поддерживает только рубли.")
+        report = []
+        seen = set()
+        for cid, values, metrics in self._report_rows((campaign_id,), since, until,
+                                                     dimensions=dimensions, report_type=report_type):
+            keys = {"AdGroupId": "ad_group_id", "AdId": "ad_id", "CriteriaId": "criterion_id",
+                    "CriteriaType": "criterion_type", "AdNetworkType": "network_type", "Placement": "placement"}
+            row = {keys[name]: self._dimension_id(value) if name.endswith("Id") else
+                   (None if value in ("", "-") else self._provider_text(value))
+                   for name, value in zip(dimensions, values, strict=True)}
+            if row.get("network_type") not in (None, "SEARCH", "AD_NETWORK"):
+                raise CampaignUnconfirmed("Площадка показа не подтверждена.")
+            key = tuple(row.values())
+            if key in seen:
+                raise CampaignUnconfirmed("Повтор измерения в отчёте Директа.")
+            seen.add(key)
+            report.append({"campaign_id": cid, **row, **metrics, **self._performance_ratios(metrics)})
+        return report
+
+    def get_ad_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
+        return self._segmented_performance(campaign_id, since, until, dimensions=("AdGroupId", "AdId"),
+                                           report_type="AD_PERFORMANCE_REPORT")
+
+    def get_keyword_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
+        # Includes all criterion types distinctly; never mislabel autotargeting as manual keywords.
+        return self._segmented_performance(campaign_id, since, until, dimensions=("AdGroupId", "CriteriaId", "CriteriaType"),
+                                           report_type="CRITERIA_PERFORMANCE_REPORT")
+
+    def get_placement_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
+        return self._segmented_performance(campaign_id, since, until, dimensions=("AdNetworkType", "Placement"),
+                                           report_type="CUSTOM_REPORT")
 
     def campaign_control_candidate(self, campaign_id: int, action: str) -> dict[str, Any]:
         current = self.read(campaign_id)
@@ -784,13 +910,15 @@ class YandexCampaigns:
         # An action receipt is insufficient; verify the exact desired state.
         try:
             after = self.read(campaign_id)
+            if after.get("State") != desired or (
+                action != "campaign_pause" and (self._budget_minor(after) != desired_minor
+                                                 or self._placement_binding(after) != binding)
+            ):
+                raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         except CampaignBlocked as exc:
+            # Once the provider accepted the write, malformed strategy or
+            # placement in readback is uncertainty, not a proven rejection.
             raise CampaignUnconfirmed("Повторное чтение кампании не подтвердилось.") from exc
-        if after.get("State") != desired or (
-            action != "campaign_pause" and (self._budget_minor(after) != desired_minor
-                                             or self._placement_binding(after) != binding)
-        ):
-            raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor, **binding} if action != "campaign_pause" else {})}
 
@@ -1572,3 +1700,33 @@ class YandexCampaigns:
             or not 0 < desired <= min(self.max_weekly_minor, 10**12)
         ):
             raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")
+
+
+MAX_PLACEMENT_EVIDENCE_URLS = (
+    "https://yandex.ru/support/direct/ru/efficiency/messengers-ads",
+    "https://yandex.ru/dev/direct/doc/en/campaigns/add-unified-campaign",
+    "https://yandex.ru/dev/direct/doc/en/adgroups/get",
+)
+
+
+def max_placement_status() -> dict[str, object]:
+    """Public MAX formats are not a documented v501 placement selector.
+
+    Campaigns.add UnifiedCampaign specifies Search and Network (Network/Maps);
+    AdGroups.get and Ads.get do not expose a documented MAX-only scope here.
+    Consequently no ordinary network strategy can authorize MAX-only delivery.
+    """
+    return {
+        "provider": "yandex_direct",
+        "placement": "max",
+        "cabinet_supported": True,
+        "contract_verified": False,
+        "read_supported": False,
+        "write_supported": False,
+        "reason": "max_cabinet_only_api_unverified",
+        "evidence_urls": MAX_PLACEMENT_EVIDENCE_URLS,
+    }
+
+
+def require_max_placement_contract() -> None:
+    raise CampaignBlocked(str(max_placement_status()["reason"]))

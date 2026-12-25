@@ -322,8 +322,11 @@ async def test_telegram_actual_start_handler_redeems_and_declined_marker_does_no
     assert all("Выберите пакет практик" in text for text, _ in delivered)
     run_event_conversion_bridge_once(batch_size=500)
     with db() as conn:
-        rows=conn.execute("SELECT measurement_scope FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (account,)).fetchall()
-        assert [row[0] for row in rows] == ["first_party_link_v2",""]
+        rows=conn.execute("SELECT conversion_type,measurement_scope,dispatch_allowed FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (account,)).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("bot_start", "first_party_link_v2", 0), ("tariff_open", "first_party_link_v2", 0),
+            ("tariff_open", "", 0),
+        ]
 
 
 def test_measurement_never_outlives_selected_channel_and_acquisition_window():
@@ -342,8 +345,9 @@ def test_measurement_never_outlives_selected_channel_and_acquisition_window():
                      ((datetime.now(timezone.utc)-timedelta(days=31)).isoformat(),account))
     run_event_conversion_bridge_once(batch_size=500)
     with db() as conn:
-        rows=conn.execute("SELECT measurement_scope,attribution_json FROM growth_conversion_outbox WHERE user_id=?", (account,)).fetchall()
-        assert len(rows)==2 and all(row[0]=="" and json.loads(row[1])=={} for row in rows)
+        rows=conn.execute("SELECT conversion_type,measurement_scope,attribution_json,dispatch_allowed FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (account,)).fetchall()
+        assert len(rows) == 3 and tuple(rows[0])[0:2] == ("bot_start", "first_party_link_v2") and rows[0][3] == 0
+        assert all(row[0]=="tariff_open" and row[1]=="" and json.loads(row[2])=={} and row[3]==0 for row in rows[1:])
 
 
 def test_strict_receipt_never_silently_uses_legacy_schema(monkeypatch):
@@ -603,8 +607,11 @@ def test_outstanding_ticket_cannot_restore_account_consent_after_withdrawal():
     log_runtime_event(buyer, event_type="sub_menu_open", source="telegram")
     run_event_conversion_bridge_once(batch_size=500)
     with db() as conn:
-        rows = conn.execute("SELECT measurement_scope FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (buyer,)).fetchall()
-        assert [row[0] for row in rows] == ["", "first_party_link_v2"]
+        rows = conn.execute("SELECT conversion_type,measurement_scope,dispatch_allowed FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (buyer,)).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("bot_start", "first_party_link_v2", 0), ("tariff_open", "", 0),
+            ("bot_start", "first_party_link_v2", 0), ("tariff_open", "first_party_link_v2", 0),
+        ]
         assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (buyer,)).fetchone()[0] == 2
         event = conn.execute("SELECT name,meta FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'", (buyer,)).fetchone()
         assert json.loads(event[1]) == {"measurement_declined": True}

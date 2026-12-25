@@ -4,7 +4,7 @@ import os
 import re
 from typing import Any
 
-from services.visual_creative_gateway import gateway_snapshot
+from services.visual_creative_gateway import gateway_snapshot, paid_visual_block_reason
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -89,6 +89,7 @@ def visual_creative_configuration_snapshot(*, app_env: str | None = None) -> dic
             errors.append("secure_transport")
 
     ready = bool(flag_valid and studio_flag_valid and not errors)
+    paid_block_reason = paid_visual_block_reason()
     return {
         "visual_creative_enabled": bool(enabled and flag_valid),
         "visual_creative_activation_mode": mode,
@@ -97,6 +98,8 @@ def visual_creative_configuration_snapshot(*, app_env: str | None = None) -> dic
         ),
         "visual_creative_studio_activation_mode": studio_mode,
         "visual_creative_ready": ready,
+        "visual_creative_budget_blocked": paid_block_reason is not None,
+        "visual_creative_paid_block_reason": paid_block_reason,
         "visual_creative_gateway_configured": bool(gateway.get("configured")),
         "visual_creative_gateway_secure_transport": bool(gateway.get("secure_transport")),
         "visual_creative_gateway_token_configured": bool(gateway.get("token_configured")),

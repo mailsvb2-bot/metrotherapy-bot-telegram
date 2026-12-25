@@ -10,6 +10,7 @@ from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
     map_event_to_conversion,
     bounded_start_attribution,
+    parse_event_meta,
     supported_event_names,
 )
 from services.growth_conversion_hub import enqueue_conversion_dry_run_tx
@@ -73,24 +74,38 @@ def _last_event_id(conn: Any) -> int:
         return 0
 
 
-def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
+def _event_selection(conn: Any) -> tuple[str, tuple[str, ...], str, str]:
     names = supported_event_names()
-    placeholders = ",".join("?" for _ in names)
     columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     source_column = "source" if "source" in columns else "NULL AS source"
+    correlation_column = "correlation_id" if "correlation_id" in columns else "NULL AS correlation_id"
+    event_name = "COALESCE(NULLIF(name, ''), event, '')"
+    if not {"source", "correlation_id"} <= columns:
+        names = tuple(n for n in names if n != "funnel_start_command")
+    placeholders = ",".join("?" for _ in names)
+    selection = f"growth_conversion_processed=0 AND {event_name} IN ({placeholders})"
+    if "funnel_start_command" in names:
+        selection += (
+            f" AND ({event_name} <> 'funnel_start_command' OR "
+            "(source IN ('telegram','vk','max') AND correlation_id LIKE ?))"
+        )
+    parameters = (*names, "growth-measurement:%") if "funnel_start_command" in names else names
+    return selection, parameters, source_column, correlation_column
+
+
+def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
+    selection, parameters, source_column, correlation_column = _event_selection(conn)
     rows = conn.execute(
         f"""
-        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}
+        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}, {correlation_column}
         FROM events
-        WHERE growth_conversion_processed=0
-          AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
+        WHERE {selection}
         ORDER BY id ASC
         LIMIT ?
         """.strip(),
-        tuple([*names, int(batch_size)]),
+        (*parameters, int(batch_size)),
     ).fetchall()
     return [_rowdict(row) for row in rows]
-
 
 def _latest_start_attribution(
     conn: Any, *, user_id: int, event_id: int, platform: str, occurred_at: Any,
@@ -110,6 +125,37 @@ def _latest_start_attribution(
         row.get("meta"), source=row.get("source"), correlation_id=row.get("correlation_id"),
         created_at=row.get("created_at"), platform=platform, observed_at=occurred_at,
     )
+
+
+def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
+    """A syntactically valid start marker alone is not proof of acquisition."""
+    receipt = row["correlation_id"]
+    entry = parse_event_meta(row["meta"])
+    if entry.get("entry_kind") == "direct_bot":
+        choices = conn.execute(
+            "SELECT id,meta FROM events WHERE correlation_id=? AND name='growth_direct_consent' "
+            "AND source=? AND user_id=? ORDER BY id LIMIT 2",
+            (receipt, row["source"], row["user_id"]),
+        ).fetchall()
+    else:
+        choices = conn.execute(
+            "SELECT id,meta FROM events WHERE correlation_id=? AND name='messenger_choice' "
+            "AND source='growth_redirect' AND user_id=0 ORDER BY id LIMIT 2", (receipt,),
+        ).fetchall()
+    starts = conn.execute(
+        "SELECT id FROM events WHERE correlation_id=? AND name='funnel_start_command' "
+        "AND source IN ('telegram','vk','max') AND user_id>0 ORDER BY id LIMIT 2", (receipt,),
+    ).fetchall()
+    if (len(choices) != 1 or len(starts) != 1 or int(starts[0][0]) != int(row["id"])
+            or int(choices[0][0]) >= int(row["id"])):
+        return False
+    choice = parse_event_meta(choices[0][1])
+    return (choice.get("messenger") == row["source"] == entry.get("platform")
+            and entry.get("entry_kind") == choice.get("entry_kind")
+            and all(entry.get(key) and entry[key] == choice.get(key)
+                    for key in ("source", "campaign", "creative", "payload", "measurement_scope"))
+            and all(entry.get(key) == choice.get(key) for key in
+                    ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id")))
 
 
 def _save_state(
@@ -183,6 +229,12 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     platform=mapped["source_platform"],
                     occurred_at=row.get("created_at") or row.get("ts"),
                 )
+                if mapped["conversion_type"] == "bot_start" and (
+                    not mapped["attribution"].get("measurement_receipt") or not _unique_entry_choice(conn, row)
+                ):
+                    # Malformed or ambiguous historical evidence cannot be
+                    # confirmed, and must not permanently poison later events.
+                    continue
                 result = enqueue_conversion_dry_run_tx(conn, **mapped, event_bridge_owner=True)
                 if result.error or not result.row_id:
                     raise GrowthBridgeUnavailable("conversion_projection_not_confirmed")
@@ -239,14 +291,12 @@ def event_conversion_bridge_snapshot() -> dict[str, Any]:
             ensure_bridge_schema(conn)
             # Worker and reports use the same event markers. The largest ID
             # is diagnostic only; a lower ID can commit while this job runs.
-            names = supported_event_names()
-            placeholders = ",".join("?" for _ in names)
+            selection, names, _, _ = _event_selection(conn)
             row = conn.execute(
                 """
                 SELECT st.bridge_name, st.last_event_id, st.last_batch_size, st.last_inserted,
                        st.last_duplicates, st.last_error, st.updated_at,
-                       EXISTS(SELECT 1 FROM events e WHERE e.growth_conversion_processed=0
-                           AND COALESCE(NULLIF(e.name,''),e.event,'') IN (""" + placeholders + """)) AS pending_events
+                       EXISTS(SELECT 1 FROM events WHERE """ + selection + """) AS pending_events
                 FROM (SELECT 1 AS anchor) anchor
                 LEFT JOIN growth_conversion_bridge_state st ON st.bridge_name=?
                 """.strip(),
