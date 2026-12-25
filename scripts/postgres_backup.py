@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import shutil
 # Reviewed: operator backup script invokes pg_dump with a resolved local binary and no shell.
 import subprocess  # nosec B404
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -88,43 +90,46 @@ def _safe_backup_dir(backup_dir: Path) -> Path:
     return resolved
 
 
-def create_backup(*, backup_dir: Path = DEFAULT_BACKUP_DIR) -> Path:
+def create_backup(*, backup_dir: Path = DEFAULT_BACKUP_DIR, quiet: bool = False) -> Path:
     url = _database_url()
     backup_dir = _safe_backup_dir(backup_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = backup_dir / f"{_db_name(url)}_{stamp}.dump"
     pg_dump = _required_bin("pg_dump", env_name="PG_DUMP_BIN")
-    # Reviewed: pg_dump path is resolved by shutil.which, arguments are fixed, and shell is disabled.
-    proc = subprocess.run(  # nosec B603
-        [
-            pg_dump,
-            "--format=custom",
-            "--no-owner",
-            "--no-privileges",
-            "--exclude-table=public.*manual_backup*",
-            "--exclude-table=public.*_backup_*",
-            "--file",
-            str(out),
-            url,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        try:
-            out.unlink(missing_ok=True)
-        except OSError:
-            pass
-        detail = (proc.stderr or proc.stdout or "").strip() or str(proc.returncode)
-        raise SystemExit("POSTGRES_BACKUP_FAILED " + detail)
-    if not out.exists() or out.stat().st_size <= 0:
-        raise SystemExit("POSTGRES_BACKUP_FAILED backup file was not created or is empty")
+    fd, filename = tempfile.mkstemp(prefix=f"{_db_name(url)}_{stamp}_", suffix=".partial", dir=backup_dir)
+    os.close(fd)
+    partial = Path(filename)
+    out = partial.with_suffix(".dump")
     try:
-        out.chmod(0o600)
-    except OSError:
-        pass
-    print(f"POSTGRES_BACKUP_OK path={out} bytes={out.stat().st_size}")
+        # Never expose an unfinished/overwritten dump as latest, even if a
+        # scheduled backup overlaps the release-specific snapshot.
+        proc = subprocess.run(  # nosec B603
+            [
+                pg_dump,
+                "--format=custom",
+                "--no-owner",
+                "--no-privileges",
+                "--exclude-table=public.*manual_backup*",
+                "--exclude-table=public.*_backup_*",
+                "--file",
+                str(partial),
+                url,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or str(proc.returncode)
+            raise SystemExit("POSTGRES_BACKUP_FAILED " + detail)
+        if partial.stat().st_size <= 0:
+            raise SystemExit("POSTGRES_BACKUP_FAILED backup file is empty")
+        partial.chmod(0o600)
+        # Same-directory link is atomic and refuses to replace an older backup.
+        os.link(partial, out)
+    finally:
+        partial.unlink(missing_ok=True)
+    if not quiet:
+        print(f"POSTGRES_BACKUP_OK path={out} bytes={out.stat().st_size}")
     return out
 
 
@@ -152,10 +157,15 @@ def main() -> int:
     parser.add_argument("--env-file", default=os.getenv("METROTHERAPY_ENV_FILE", str(DEFAULT_ENV_FILE)))
     parser.add_argument("--backup-dir", default=str(DEFAULT_BACKUP_DIR))
     parser.add_argument("--keep", type=int, default=int(os.getenv("METRO_POSTGRES_BACKUP_KEEP", "3")))
+    parser.add_argument("--json", action="store_true", help="Emit a single exact backup receipt (requires --keep 0)")
     args = parser.parse_args()
+    if args.json and args.keep != 0:
+        parser.error("--json requires --keep 0 to preserve existing backups")
 
     _apply_env(_load_env_file(args.env_file))
-    create_backup(backup_dir=Path(args.backup_dir))
+    backup = create_backup(backup_dir=Path(args.backup_dir), quiet=args.json)
+    if args.json:
+        print(json.dumps({"path": str(backup), "size_bytes": backup.stat().st_size}))
     prune_backups(backup_dir=Path(args.backup_dir), keep=args.keep)
     return 0
 

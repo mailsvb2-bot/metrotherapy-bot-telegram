@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 # Reviewed: operator production gate invokes fixed local gate commands without shell.
 import subprocess  # nosec B404
@@ -14,6 +15,56 @@ from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE_MUTATION_AUTH_ENV = "METRO_PROBE_ALLOW_LIVE_DB_MUTATION"
+# Only static, non-secret stage identifiers are allowed into the system journal.
+_STAGE_HEADERS = {
+    "handler DB boundary audit": "handler_db_boundary",
+    "handler exception boundary audit": "handler_exception_boundary",
+    "runtime contract": "runtime_contract",
+    "prod validator": "prod_validator",
+    "smoke": "smoke",
+    "storage legacy audit": "storage_legacy_audit",
+    "disaster recovery status": "disaster_recovery_status",
+    "scheduler job probe": "scheduler_job_probe",
+    "auto-audio dry-run probe": "auto_audio_dry_run_probe",
+    "payment entitlement probe": "payment_entitlement_probe",
+    "user journey E2E probe": "user_journey_e2e_probe",
+    "Telegram live smoke": "telegram_live_smoke",
+    "postgres release backup": "postgres_release_backup",
+    "prepare postgres restore drill database": "postgres_restore_prepare",
+    "postgres restore drill": "postgres_restore_drill",
+    "postgres restore drill cleanup": "postgres_restore_cleanup",
+    "health": "health",
+    "ready": "ready",
+    "postgres job concurrency": "postgres_job_concurrency",
+    "postgres messenger outbox concurrency": "postgres_messenger_outbox_concurrency",
+    "auto-audio load dry-run": "auto_audio_load_dry_run",
+}
+_GATE_COMMANDS = {
+    "scripts/handler_db_boundary_audit.py": "handler_db_boundary",
+    "scripts/handler_exception_boundary_audit.py": "handler_exception_boundary",
+    "scripts/runtime_contract.py": "runtime_contract",
+    "scripts/post_deploy_verify.py": "post_deploy_verify",
+    "scripts/probe_postgres_job_concurrency.py": "postgres_job_concurrency",
+    "scripts/probe_postgres_messenger_outbox.py": "postgres_messenger_outbox_concurrency",
+    "scripts/probe_auto_audio_load_dry_run.py": "auto_audio_load_dry_run",
+}
+
+
+def _record_stage(stage: str, state: str) -> None:
+    """Keep a secret-free record for manual launches without captured consoles."""
+    if sys.platform != "linux" or not re.fullmatch(r"[a-f0-9]{40}", ROOT.name):
+        return
+    if stage not in {*_STAGE_HEADERS.values(), *_GATE_COMMANDS.values()}:
+        return
+    if not re.fullmatch(r"started|reached|exit_-?[0-9]{1,3}", state):
+        return
+    import syslog
+
+    try:
+        syslog.openlog("metrotherapy-production-gate", syslog.LOG_PID)
+        syslog.syslog(syslog.LOG_INFO, f"release={ROOT.name} stage={stage} state={state}")
+    except OSError:
+        print("WARNING: production gate journal unavailable", file=sys.stderr, flush=True)
 
 
 def _load_env_file(path: str | Path | None) -> dict[str, str]:
@@ -84,6 +135,9 @@ def _print_clean_output(output: str) -> None:
         if not line:
             continue
         if line.startswith("==> "):
+            stage = _STAGE_HEADERS.get(line[4:])
+            if stage is not None:
+                _record_stage(stage, "reached")
             if pending_header:
                 print(pending_header, flush=True)
             pending_header = line
@@ -100,6 +154,9 @@ def _print_clean_output(output: str) -> None:
 
 
 def _run(cmd: list[str], *, env: Mapping[str, str] | None = None) -> None:
+    stage = _GATE_COMMANDS.get(cmd[1]) if len(cmd) >= 2 else None
+    if stage is not None:
+        _record_stage(stage, "started")
     # Reviewed: commands are statically declared production gate checks and run without shell.
     proc = subprocess.run(  # nosec B603
         cmd,
@@ -110,11 +167,11 @@ def _run(cmd: list[str], *, env: Mapping[str, str] | None = None) -> None:
         check=False,
     )
     output = (proc.stdout or "") + (proc.stderr or "")
-    if proc.returncode != 0:
-        if output.strip():
-            _print_clean_output(output)
-        raise SystemExit(proc.returncode)
     _print_clean_output(output)
+    if stage is not None:
+        _record_stage(stage, f"exit_{proc.returncode}")
+    if proc.returncode != 0:
+        raise SystemExit(proc.returncode)
 
 
 def main() -> int:
@@ -158,6 +215,7 @@ def main() -> int:
             "--skip-pytest",
             "--require-disaster-recovery-green",
             "--restore-drill",
+            "--fresh-restore-drill",
         ],
         env=gate_env,
     )
