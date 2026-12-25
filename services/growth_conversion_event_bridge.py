@@ -87,13 +87,14 @@ def _event_selection(conn: Any) -> tuple[str, tuple[str, ...], str, str]:
     if "funnel_start_command" in names:
         selection += (
             f" AND ({event_name} <> 'funnel_start_command' OR "
-            "(source IN ('telegram','vk','max') AND correlation_id LIKE 'growth-measurement:%'))"
+            "(source IN ('telegram','vk','max') AND correlation_id LIKE ?))"
         )
-    return selection, names, source_column, correlation_column
+    parameters = (*names, "growth-measurement:%") if "funnel_start_command" in names else names
+    return selection, parameters, source_column, correlation_column
 
 
 def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
-    selection, names, source_column, correlation_column = _event_selection(conn)
+    selection, parameters, source_column, correlation_column = _event_selection(conn)
     rows = conn.execute(
         f"""
         SELECT id, user_id, name, event, created_at, ts, meta, {source_column}, {correlation_column}
@@ -102,7 +103,7 @@ def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
         ORDER BY id ASC
         LIMIT ?
         """.strip(),
-        (*names, int(batch_size)),
+        (*parameters, int(batch_size)),
     ).fetchall()
     return [_rowdict(row) for row in rows]
 

@@ -32,6 +32,7 @@ def test_provider(monkeypatch, tmp_path, verified_ad_policy):
     from contextlib import contextmanager
 
     from services.migrations.growth_apply_execution_v1 import apply as migrate_execution
+    from services.migrations.growth_budget_reservations_v1 import apply as migrate_budget
     from services.migrations.growth_apply_gateway_v3 import apply as migrate_requests
     from services.migrations.growth_apply_review_confirmations_v4 import apply as migrate_review
 
@@ -52,6 +53,8 @@ def test_provider(monkeypatch, tmp_path, verified_ad_policy):
         migrate_requests(conn)
         migrate_review(conn)
         migrate_execution(conn)
+        conn.execute("CREATE TABLE engine_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER)")
+        migrate_budget(conn)
     monkeypatch.setattr(gateway, "db", isolated_db)
     monkeypatch.setattr(review, "db", isolated_db)
 
@@ -4723,3 +4726,95 @@ async def test_moderation_history_ui_reports_read_failure_without_internal_detai
     assert answer.await_count == 1
     text = editor.await_args.args[1]
     assert ("Повторной отправки не было" in text or "повторно" in text) and "private diagnostics" not in text
+
+
+def test_budget_reserved_before_dispatch_unknown_retained_and_reconciled(test_provider, monkeypatch):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = direct.requests.post
+
+    def lose_ack_after_update(*args, **kwargs):
+        if kwargs["json"].get("method") == "update":
+            with gateway.db() as conn:
+                reserve = conn.execute(
+                    "SELECT b.scope,b.day_required_minor,b.month_required_minor,e.status "
+                    "FROM growth_budget_reservations b JOIN growth_apply_executions e ON b.request_id=e.request_id "
+                    "WHERE b.request_id=?", (row["id"],)).fetchone()
+                assert reserve is not None and reserve["scope"] == "global"
+                assert reserve["day_required_minor"] == 73200 and reserve["month_required_minor"] >= 73200
+                assert reserve["status"] == "claimed"
+            original(*args, **kwargs)
+            raise requests.Timeout
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", lose_ack_after_update)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    with gateway.db() as conn:
+        receipt = conn.execute("SELECT b.request_id,e.status FROM growth_budget_reservations b JOIN growth_apply_executions e "
+                               "ON e.request_id=b.request_id WHERE b.request_id=?", (row["id"],)).fetchone()
+        assert tuple(receipt) == (row["id"], "unknown")
+    assert calls.count("update") == 1
+    result = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert result["weekly_budget_minor"] == 60000 and result["observed_only"] is True
+    assert calls.count("update") == 1
+    with gateway.db() as conn:
+        assert conn.execute("SELECT status FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()[0] == "verified"
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("failure", ["reserve_denied", "limits_changed_after_reserve"])
+def test_budget_reservation_failure_before_write_never_dispatches(test_provider, monkeypatch, failure):
+    from services.growth_budget_reservations import BudgetAdmissionBlocked
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = gateway.reserve_execution
+    def reserve(**kwargs):
+        if failure == "reserve_denied":
+            raise BudgetAdmissionBlocked("synthetic blocked")
+        original(**kwargs)
+        monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1")
+    monkeypatch.setattr(gateway, "reserve_execution", reserve)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "blocked" and "update" not in calls
+    assert state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] == 500_000_000
+    with gateway.db() as conn:
+        recorded = conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0]
+        assert recorded == int(failure == "limits_changed_after_reserve")
+
+
+def test_budget_accepted_but_malformed_readback_retains_money_reserve(test_provider, monkeypatch):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = direct.requests.post
+    original_binding = direct.YandexCampaigns._placement_binding
+    def malformed_readback(cls, current):
+        if "update" in calls:
+            raise direct.CampaignBlocked("synthetic strategy incomplete")
+        return original_binding(current)
+    monkeypatch.setattr(direct.YandexCampaigns, "_placement_binding", classmethod(malformed_readback))
+    # Provider acknowledged the update, but strategy reconciliation cannot
+    # prove it. Do not mistake the readback parse rejection for a rejected write.
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    assert calls.count("update") == 1
+    with gateway.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0] == 1
+    monkeypatch.setattr(direct.YandexCampaigns, "_placement_binding", classmethod(original_binding.__func__))
+    monkeypatch.setattr(direct.requests, "post", original)
+    assert gateway.reconcile_campaign_change(request_id=row["id"], actor=1)["observed_only"] is True
+    assert calls.count("update") == 1

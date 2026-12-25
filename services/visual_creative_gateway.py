@@ -332,11 +332,11 @@ def paid_visual_block_reason(*, target_country: str = "") -> str | None:
     blocked = commercial_explicit_write_block()
     if blocked:
         return blocked
-    if any(os.getenv(key, "").strip() for key in ("GROWTH_MONTHLY_BUDGET_MINOR", "GROWTH_DAILY_BUDGET_MINOR")):
-        # External generation/render does not yet expose verified per-request
-        # cost/reservation. A configured global budget therefore blocks it
-        # instead of silently consuming an unreserved amount.
-        return "visual_global_budget_reservation_unavailable"
+    from services.growth_budget_reservations import visual_budget_block_reason
+
+    budget_block = visual_budget_block_reason()
+    if budget_block:
+        return budget_block
     from services.growth_ad_compliance import paid_visual_compliance
 
     compliance = paid_visual_compliance(target_country=target_country)

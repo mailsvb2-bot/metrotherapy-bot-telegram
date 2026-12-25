@@ -332,8 +332,8 @@ def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None =
     """Anonymous consented choices are distinct receipts, never user counts."""
     where = [f"name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})",
              "name IN ('ad_click_redirect','messenger_choice','funnel_start_command')",
-             "correlation_id LIKE 'growth-measurement:%'"]
-    params: list[Any] = []
+             "correlation_id LIKE ?"]
+    params: list[Any] = ["growth-measurement:%"]
     if start_utc:
         where.append("created_at>=?")
         params.append(start_utc)
@@ -386,8 +386,8 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
     where = ["c.name='growth_direct_consent'", "s.name='funnel_start_command'",
              "c.user_id=s.user_id", "s.id>c.id", "s.source=c.source",
              "c.source IN ('telegram','vk','max')",
-             "c.correlation_id LIKE 'growth-measurement:%'", "s.user_id>0"]
-    params: list[Any] = []
+             "c.correlation_id LIKE ?", "s.user_id>0"]
+    params: list[Any] = ["growth-measurement:%"]
     if start_utc:
         where.append("c.created_at>=?")
         params.append(start_utc)

@@ -40,7 +40,7 @@ def _base_rows(conn: Any, user_id: int | None = None) -> list[dict[str, Any]] | 
                    p.provider_status,p.processing_status,p.created_at,p.granted_at_utc,p.side_effects_done_at_utc,p.problem,
                    CASE WHEN p.telegram_charge_id='yookassa:' || p.provider_charge_id
                                 AND UPPER(p.currency)='RUB' THEN 'yookassa'
-                             WHEN UPPER(p.currency)='XTR' AND p.telegram_charge_id NOT LIKE 'yookassa:%'
+                             WHEN UPPER(p.currency)='XTR' AND p.telegram_charge_id NOT LIKE ?
                                 THEN 'telegram_stars' ELSE '' END AS provider,
                    CASE WHEN p.telegram_charge_id='yookassa:' || p.provider_charge_id
                         THEN p.provider_charge_id ELSE p.telegram_charge_id END AS purchase_id
@@ -67,7 +67,7 @@ def _base_rows(conn: Any, user_id: int | None = None) -> list[dict[str, Any]] | 
                     AND COALESCE(r.provider_refunded_at,'')<>'')) AS stars_refund_unresolved
         FROM facts f ORDER BY f.id ASC
     """
-    return [dict(row) for row in conn.execute(query, (int(user_id is not None), SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, int(user_id is not None), user_id or 0)).fetchall()]
+    return [dict(row) for row in conn.execute(query, ("yookassa:%", int(user_id is not None), SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, int(user_id is not None), user_id or 0)).fetchall()]
 
 
 def _classified(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

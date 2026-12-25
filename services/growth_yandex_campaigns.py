@@ -910,13 +910,15 @@ class YandexCampaigns:
         # An action receipt is insufficient; verify the exact desired state.
         try:
             after = self.read(campaign_id)
+            if after.get("State") != desired or (
+                action != "campaign_pause" and (self._budget_minor(after) != desired_minor
+                                                 or self._placement_binding(after) != binding)
+            ):
+                raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         except CampaignBlocked as exc:
+            # Once the provider accepted the write, malformed strategy or
+            # placement in readback is uncertainty, not a proven rejection.
             raise CampaignUnconfirmed("Повторное чтение кампании не подтвердилось.") from exc
-        if after.get("State") != desired or (
-            action != "campaign_pause" and (self._budget_minor(after) != desired_minor
-                                             or self._placement_binding(after) != binding)
-        ):
-            raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor, **binding} if action != "campaign_pause" else {})}
 

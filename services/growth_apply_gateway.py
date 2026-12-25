@@ -11,6 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from services.db import db, tx
+from services.growth_budget_reservations import (
+    BudgetAdmissionBlocked, SpendEnvelope, account_digest, evidence_digest, global_budget_required, reserve_execution,
+    unverified_provider_sources,
+)
 from services.growth_apply_gateway_core import (
     ApplyPolicy,
     GATEWAY_MODE,
@@ -1612,24 +1616,23 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
 def _global_spend_settings() -> tuple[str, ...]:
     return tuple(os.getenv(name, "").strip() for name in (
         "GROWTH_MONTHLY_BUDGET_MINOR", "GROWTH_DAILY_BUDGET_MINOR",
-        "GROWTH_VK_ADS_ENABLED", "GROWTH_VK_ADS_ACCESS_TOKEN", "GROWTH_VK_ADS_ACCOUNT_ID",
+        "GROWTH_VK_ADS_ENABLED", "GROWTH_VK_ADS_WRITES_ENABLED", "GROWTH_VK_ADS_ACCESS_TOKEN", "GROWTH_VK_ADS_ACCOUNT_ID",
         "VISUAL_CREATIVE_ENABLED", "VISUAL_GATEWAY_URL", "VISUAL_GATEWAY_TOKEN",
+        "GROWTH_TELEGRAM_ADS_ENABLED", "GROWTH_TELEGRAM_ADS_WRITES_ENABLED",
     ))
 
 
 def _global_spend_limits() -> tuple[int, int] | None:
     from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
 
-    monthly, daily, vk_enabled, vk_token, vk_account, visual_enabled, visual_url, visual_token = _global_spend_settings()
+    monthly, daily, *_ = _global_spend_settings()
     if not monthly and not daily:
-        # Legacy single-Direct monitor remains mandatory. Do not silently
-        # elevate it to a cross-provider limit.
+        if global_budget_required():
+            raise CampaignBlocked("Нужны общий месячный и дневной лимиты. Повышение расходов заблокировано.")
+        # Synthetic legacy test only, not a cross-provider claim.
         return None
     caps = (bounded_int(monthly), bounded_int(daily))
-    explicitly_disabled = {"0", "false", "no", "off"}
-    if ((vk_enabled and vk_enabled.lower() not in explicitly_disabled) or vk_token or vk_account
-            or (visual_enabled and visual_enabled.lower() not in explicitly_disabled)
-            or visual_url or visual_token):
+    if unverified_provider_sources():
         raise CampaignBlocked("Обязательства других рекламных или визуальных провайдеров не подтверждены. Повышение расходов заблокировано.")
     return caps
 
@@ -1661,50 +1664,66 @@ def _require_no_other_budget_execution(*, request_id: int, account: str) -> None
 
 def _check_monthly_spend_before_write(
     action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str, *, request_id: int, campaign_id: int,
-) -> None:
-    """Mandatory admission for increased exposure; not a provider-side hard limit."""
+) -> SpendEnvelope | None:
+    """Read current whole-account exposure; later atomically reserve before the write."""
     from zoneinfo import ZoneInfo
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, monthly_spend_envelope
 
     threshold = _required_monthly_threshold(action, payload, raw_threshold)
     if threshold is None:
-        return
+        return None
     global_caps = _global_spend_limits()
     budget = bounded_int(payload.get("weekly_budget_minor"))
     # All operations already hold their existing durable campaign claim.
     # Check before reading the provider: two different campaigns may not
     # both spend the same headroom while their results are still uncertain.
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
-    checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
+    observed_at = _utc_now()
+    checked_day = observed_at.astimezone(ZoneInfo("Europe/Moscow")).date()
     # Read through today, rather than only the finished days shown in the reporting screen.
     try:
         recorded, expected, other_limits = adapter.monthly_spend_admission(campaign_id, checked_day.replace(day=1), checked_day)
     except (CampaignBlocked, CampaignUnconfirmed) as exc:
         raise CampaignBlocked("Месячный расход или лимиты кампаний Директа не подтверждены. Повышение расходов заблокировано.") from exc
-    if not expected or set(recorded) != set(expected):
+    if (not expected or set(recorded) != set(expected)
+            or any(type(value) is not int or value < 0 for value in recorded.values())):
         raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
     envelope = monthly_spend_envelope(today=checked_day, spent_minor=sum(recorded.values()),
                                      net_weekly_minor=budget, other_net_weekly_minor=other_limits)
     if envelope.required_minor > threshold:
         raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
+    day_recorded: dict[int, int] | None = None
     if global_caps is not None:
         global_monthly, global_daily = global_caps
         if envelope.required_minor > global_monthly:
             raise CampaignBlocked("Общий месячный резерв расходов исчерпан.")
         try:
-            day_recorded, day_expected = adapter.monthly_spend(checked_day, checked_day, account_scope=True)
+            day_result, day_expected = adapter.monthly_spend(checked_day, checked_day, account_scope=True)
         except (CampaignBlocked, CampaignUnconfirmed) as exc:
             raise CampaignBlocked("Дневной расход не подтверждён.") from exc
-        if day_expected != expected or set(day_recorded) != set(expected):
+        if not isinstance(day_result, dict) or day_expected != expected or set(day_result) != set(expected):
             raise CampaignBlocked("Не подтверждён полный дневной расход.")
         # No provider-side daily hard cap is assumed: the entire gross weekly
         # envelope could be consumed today. Unknown data can never become zero.
-        if (any(type(value) is not int or value < 0 for value in day_recorded.values())
-                or sum(day_recorded.values()) + envelope.gross_weekly_minor > global_daily):
+        if (any(type(value) is not int or value < 0 for value in day_result.values())
+                or sum(day_result.values()) + envelope.gross_weekly_minor > global_daily):
             raise CampaignBlocked("Общего дневного резерва не хватает.")
+        day_recorded = day_result
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
     if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
         raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
+    return SpendEnvelope(
+        provider="yandex_direct", account_digest=account_digest(adapter.account),
+        scope="global" if global_caps is not None else "direct_only",
+        observed_day=checked_day.isoformat(), observed_at=observed_at,
+        month_spent_minor=sum(recorded.values()), day_spent_minor=sum(day_recorded.values()) if day_recorded is not None else None,
+        month_required_minor=envelope.required_minor,
+        day_required_minor=sum(day_recorded.values()) + envelope.gross_weekly_minor if day_recorded is not None else None,
+        weekly_gross_minor=envelope.gross_weekly_minor,
+        month_cap_minor=min(threshold, global_caps[0]) if global_caps is not None else threshold,
+        day_cap_minor=global_caps[1] if global_caps is not None else None,
+        provider_evidence_digest=evidence_digest(recorded, day_recorded, other_limits, requested_weekly_minor=budget),
+    )
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
@@ -1795,7 +1814,7 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
                 authorize()
                 month_threshold = os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
                 global_snapshot = _global_spend_settings()
-                _check_monthly_spend_before_write(
+                envelope = _check_monthly_spend_before_write(
                     request["action_type"], payload, adapter, month_threshold, request_id=request_id, campaign_id=campaign_id,
                 )
                 if request["action_type"] == "campaign_resume":
@@ -1819,6 +1838,17 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
                 if (_global_spend_settings() != global_snapshot
                         or os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold):
                     raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")
+                if envelope is not None:
+                    try:
+                        reserve_execution(request_id=request_id, target_key=target_key, envelope=envelope, now=_utc_now(), connection_factory=db)
+                    except BudgetAdmissionBlocked as exc:
+                        raise CampaignBlocked(str(exc)) from exc
+                    # A reservation is not approval; recheck unchanged configuration
+                    # and the exact authorization immediately before dispatch.
+                    authorize()
+                    if (_global_spend_settings() != global_snapshot
+                            or os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold):
+                        raise CampaignBlocked("Лимиты изменились во время резервирования. Действие не выполнено.")
 
             evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize_provider_write)
         status = "blocked" if evidence.get("video_upload_status") == "ERROR" else "verified"

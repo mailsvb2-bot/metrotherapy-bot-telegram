@@ -188,6 +188,7 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows = _period_buttons(active, target="report")
     rows.extend(_growth_nav(active)[:3])
     rows.append([InlineKeyboardButton(text="🔄 Коммерческий цикл", callback_data="admin:growth:autopilot:cycle")])
+    rows.append([InlineKeyboardButton(text="💳 Денежный резерв", callback_data="admin:growth:autopilot:spend")])
     rows.append([InlineKeyboardButton(text="📣 Подготовить рекламную кампанию", callback_data="admin:growth:autopilot:campaigns")])
     from handlers.admin_growth_placement_preview import menu_button
 
@@ -908,6 +909,22 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data.startswith(("admin:growth:autopilot:metrika:", "admin:growth:autopilot:inv:",
                         "admin:growth:autopilot:insights:")) or data == "admin:growth:autopilot:vkads":
         return await _show_commercial_provider_read(cb, ctx, data, period)
+
+    if data == "admin:growth:autopilot:spend":
+        if not _private_callback(cb):
+            await safe_answer_callback(cb, "Коммерческие данные доступны только в личном чате.", show_alert=True)
+            return True
+        from services.growth_autopilot import _require_provider_report
+        from services.growth_budget_reservations import budget_snapshot, format_budget_snapshot
+
+        try:
+            await asyncio.to_thread(_require_provider_report, ctx.uid)
+            text = await asyncio.to_thread(lambda: format_budget_snapshot(budget_snapshot()))
+        except PermissionError:
+            await safe_answer_callback(cb, "Нет доступа к денежному резерву.", show_alert=True)
+            return True
+        await safe_edit_report(cb, text, reply_markup=_kb(period))
+        return True
 
     if data == "admin:growth:autopilot:cycle":
         if not _private_callback(cb):
