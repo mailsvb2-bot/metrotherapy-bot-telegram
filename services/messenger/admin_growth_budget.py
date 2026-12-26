@@ -65,8 +65,14 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     autopilot_period = funding_autopilot_period(text)
     direct_review = funding_direct_review_parameters(text)
     hub_period = funding_conversion_hub_period(text)
-    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or text in {"/adfunding", "/adfunding balance", "/adfunding forecast",
-                      "/adconnect", "/adconnect direct", "/adconnect metrika"} or funding_intent)
+    ad_probe = None
+    if text.startswith("/adconnect"):
+        from services.growth_provider_readiness import connection_probe
+
+        ad_probe = connection_probe(text)
+    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period)
+                      or text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
+                      or ad_probe is not None or funding_intent)
     if not (budget_command or shared_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
@@ -96,12 +102,12 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                 from services.growth_autopilot import build_owner_autopilot_report
                 result = build_owner_autopilot_report(actor, autopilot_period)
             elif text.startswith("/adfunding"):
-                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast")))
+                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"), probe_vk=text=="/adfunding vk"))
             else:
-                probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
-                         "/adconnect metrika": "yandex_metrika"}[text]
-                result = format_provider_readiness(build_provider_readiness_snapshot(actor, probe))
-                result += "\n\n/adconnect direct · /adconnect metrika · /adfunding"
+                if ad_probe is None:
+                    return None
+                result = format_provider_readiness(build_provider_readiness_snapshot(actor, ad_probe))
+                result += "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report · /adfunding"
         except PermissionError:
             result = "Нет права на это действие."
         except (FundingRequestBlocked, ValueError, OSError):

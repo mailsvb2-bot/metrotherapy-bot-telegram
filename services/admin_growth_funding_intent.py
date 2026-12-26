@@ -20,7 +20,7 @@ _ROUTES = {"telegram", "vk", "max"}
 _HELP = ("Формат: /adfunding request direct 500,00 RUB или /adfunding request vk 50000 RUB minor. "
          "Для валют без подтверждённого формата используйте целое число в минимальных единицах с minor. "
          "Оплата только на официальной площадке; бюджет не меняется.")
-_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm"}
+_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm", "attention"}
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -144,6 +144,12 @@ def execute_intent(actor_id: int, route: str, text: str, source_id: str = "", *,
                 return "Откройте /adfunding budget-notify; нужен актуальный кабинет и версия."
             return format_preference(change_preference(actor_id, enabled=parts[2] == "on", expected_version=int(parts[3]),
                 account_tag=parts[4], platform=route, private_recipient=private_recipient, source_id=source_id))
+        if op == "attention":
+            from services.admin_growth_funding_ui import format_funding_attention
+            if len(parts) == 2 or (len(parts) == 3 and _UUID.fullmatch(parts[2])):
+                return format_funding_attention(funding.read_funding_attention(actor_id=actor_id,
+                    cursor=parts[2] if len(parts) == 3 else None))
+            return "Откройте /adfunding attention или используйте следующую страницу из ответа."
         if op == "notify":
             from services.admin_growth_funding_ui import format_notification_preference
             from services.growth_funding_notification_preference import change_notification_preference, read_notification_preference

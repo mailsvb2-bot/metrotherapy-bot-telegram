@@ -90,13 +90,13 @@ async def ad_funding_cmd(message: Message) -> None:
             result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id), private_recipient=recipient)
         else:
             result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
-    elif autopilot_period or text in {"/adfunding", "/adfunding balance", "/adfunding forecast"}:
+    elif autopilot_period or text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}:
         try:
             if autopilot_period:
                 from services.growth_autopilot import build_owner_autopilot_report
                 result = await asyncio.to_thread(build_owner_autopilot_report, uid, autopilot_period)
             else:
-                snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
+                snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"),probe_vk=text=="/adfunding vk")
                 result = format_funding_view(snapshot)
         except PermissionError:
             result = "Нет права на это действие."
@@ -107,6 +107,26 @@ async def ad_funding_cmd(message: Message) -> None:
     from core.telegram_text import telegram_report_pages
     for page in telegram_report_pages(result):
         await message.answer(page)
+
+
+@router.message(Command("adconnect"))
+async def ad_connect_cmd(message: Message) -> None:
+    from services.growth_provider_readiness import connection_probe, build_provider_readiness_snapshot, format_provider_readiness
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private" or not await asyncio.to_thread(is_platform_admin, uid):
+        return
+    probe = connection_probe(message.text or "")
+    if probe is None:
+        return
+    try:
+        snapshot = await asyncio.to_thread(build_provider_readiness_snapshot, uid, probe)
+        result = format_provider_readiness(snapshot)
+    except PermissionError:
+        result = "Нет права на это действие."
+    except (ValueError, OSError):
+        result = "Данные недоступны, никаких изменений."
+    await message.answer(result + "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report")
 
 
 @router.message(Command("ad_request"))

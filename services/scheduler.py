@@ -385,9 +385,15 @@ async def _run_growth_commercial_cycle_tick() -> None:
             monitor = await asyncio.to_thread(run_scheduled_funding_warning)
             log.info("Growth funding monitor=%s", monitor)
         finally:
-            from services.growth_budget_notifications import run_scheduled_budget_warning
-            budget_monitor = await asyncio.to_thread(run_scheduled_budget_warning)
-            log.info("Growth weekly budget warning monitor=%s", budget_monitor)
+            try:
+                from services.growth_budget_notifications import run_scheduled_budget_warning
+                budget_monitor = await asyncio.to_thread(run_scheduled_budget_warning)
+                log.info("Growth weekly budget warning monitor=%s", budget_monitor)
+            finally:
+                from services.growth_funding_requests import sweep_expired_funding_requests
+                expiry = await asyncio.to_thread(sweep_expired_funding_requests)
+                log.info("Growth funding request expiry: %s expired; %s require reconciliation",
+                         expiry["expired"], expiry["reconciliation_required"])
 
 
 async def _run_event_retention_tick() -> None:

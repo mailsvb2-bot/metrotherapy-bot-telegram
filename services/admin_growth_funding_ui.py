@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import Any
 
 from services.growth_funding_account import official_cabinet_url, read_funding_account
-from services.growth_funding_requests import _actor, _now, _utc, list_funding_requests
+from services.growth_funding_requests import _actor, _now, _utc, list_funding_requests, read_funding_attention
 
 _PROVIDERS = (
     ("yandex_direct", "Яндекс Директ", "GROWTH_YANDEX_CLIENT_LOGIN"),
@@ -15,13 +15,13 @@ _PROVIDERS = (
 )
 
 
-def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_forecast: bool = False) -> dict[str, Any]:
+def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_forecast: bool = False, probe_vk: bool = False) -> dict[str, Any]:
     _actor(actor_id)
     from services.growth_yandex_balance import probe_direct_balance, read_direct_balance_snapshot
     from services.growth_funding_account import read_funding_account_identity
 
     forecast = None
-    if probe_direct and probe_forecast:
+    if sum((probe_direct, probe_forecast, probe_vk)) > 1:
         raise ValueError("ambiguous_funding_probe")
     try:
         if probe_forecast:
@@ -34,6 +34,19 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
         if probe_direct or probe_forecast:
             raise
         direct_balance = {"state": "NOT_OBSERVED", "amount_minor": None, "currency": None, "observed_at": None}
+    vk_balance = None
+    if probe_vk:
+        from services.growth_provider_readiness import _owner
+        from services.growth_vk_campaigns import probe_vk_readonly
+
+        def authorize_vk() -> None:
+            _actor(actor_id)
+            _owner(actor_id)
+
+        vk = probe_vk_readonly(authorize_vk)
+        if vk.get("account_identity_verified"):
+            vk_balance = vk.get("balance")
+        authorize_vk()
     rows = []
     for provider, title, env_name in _PROVIDERS:
         account = os.getenv(env_name, "").strip()
@@ -57,17 +70,18 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
         rows.append({"title": title, "configured": capability is not None, "provider": provider,
                      "identity": {key: identity.get(key) for key in ("state", "account_currency", "observed_at")},
                      "verified": verified,
-                     "balance": direct_balance if provider == "yandex_direct" else None,
+                     "balance": direct_balance if provider == "yandex_direct" else vk_balance,
                      "currencies": capability.supported_currencies if verified else (),
                      "official_cabinet_url": official_cabinet_url(provider)})
     history = list_funding_requests(actor_id=actor_id, limit=10)
+    attention = read_funding_attention(actor_id=actor_id, limit=1)
     from services.growth_funding_warnings import read_warning_policy, funding_monitor_snapshot
     policy = read_warning_policy(actor_id)
     monitor = funding_monitor_snapshot(actor_id)
     from services.growth_funding_notification_preference import read_notification_preference
     notification = read_notification_preference(actor_id)
     _actor(actor_id)
-    return {"providers": rows, "history": history, "autotopup_enabled": False, "depletion": forecast,
+    return {"providers": rows, "history": history, "attention": attention, "autotopup_enabled": False, "depletion": forecast,
             "warning_policy": policy, "notification_preference": notification, "monitor": monitor}
 
 
@@ -195,6 +209,19 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_funding_attention(snapshot: dict[str, Any]) -> str:
+    lines = [f"Незавершённые запросы пополнения: {snapshot['count']} (зачисление пока не подтверждено).",
+             "Не оплачивайте повторно до проверки в официальном кабинете. Баланс сам по себе не доказывает зачисление."]
+    for row in snapshot["items"]:
+        lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
+        lines.append(f"/adfunding status {row['request_id']}")
+    if not snapshot["items"]:
+        lines.append("На этой странице незавершённых запросов нет.")
+    if snapshot["next_cursor"] is not None:
+        lines.append(f"Следующая страница: /adfunding attention {snapshot['next_cursor']}")
+    return "\n".join(lines)
+
+
 def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) -> str:
     lines = ["💳 Баланс и пополнение рекламы", "",
              "Деньги перечисляются непосредственно рекламной площадке. Бюджет расходов не меняется."]
@@ -204,8 +231,11 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
             minor = observed["amount_minor"]
             whole, fraction = divmod(abs(minor), 100)
             amount = ("-" if minor < 0 else "") + f"{whole}.{fraction:02d} {observed['currency']}"
-            label = "Проверенный баланс" if observed["state"] == "OBSERVED" else "Последний подтверждённый снимок"
+            label = ("Проверенный номинальный баланс" if row["provider"] == "vk_ads" else "Проверенный баланс") if observed["state"] == "OBSERVED" else "Последний подтверждённый снимок"
             lines += ["", f"{row['title']}: {label}: {amount}.", f"Получено: {observed['observed_at']}."]
+            if row["provider"] == "vk_ads" and type(observed.get("held_minor")) is int:
+                from services.growth_autopilot_core import money_rub_from_minor
+                lines.append("Удержано: " + money_rub_from_minor(observed["held_minor"]) + ". Не подтверждение суммы для расходования или пополнения.")
         else:
             lines += ["", f"{row['title']}: баланс неизвестен; валюта и способы оплаты не подтверждены."]
             if observed and observed.get("state") == "ACCOUNT_ID_CHANGED":
@@ -245,8 +275,11 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
 
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
-              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
+              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding vk — номинальный баланс VK; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
               "История запросов:"]
+    attention = snapshot.get("attention")
+    if attention and attention["count"]:
+        lines.insert(-1, f"Незавершённых запросов: {attention['count']}. Все, включая старые: /adfunding attention.")
     if not snapshot["history"]:
         lines.append("Нет записей.")
     for row in snapshot["history"]:

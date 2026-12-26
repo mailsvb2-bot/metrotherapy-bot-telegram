@@ -409,3 +409,22 @@ async def test_growth_funding_monitor_not_blocked_by_aggregate_cycle_failure(mon
     with pytest.raises(OSError, match="synthetic analytics unavailable"):
         await scheduler._run_growth_commercial_cycle_tick()
     assert called == ["monitor"]
+
+
+@pytest.mark.asyncio
+async def test_growth_funding_local_expiry_runs_even_when_analytics_and_warning_fail(monkeypatch):
+    from services import growth_autopilot, growth_budget_notifications, growth_funding_requests, growth_funding_warnings
+    called=[]
+    def fail():
+        called.append("cycle")
+        raise OSError("synthetic cycle unavailable")
+    def budget_fail():
+        called.append("budget")
+        raise OSError("synthetic warning unavailable")
+    monkeypatch.setattr(growth_autopilot,"run_growth_cycle",fail)
+    monkeypatch.setattr(growth_funding_warnings,"run_scheduled_funding_warning",lambda: called.append("low_balance") or "DISABLED")
+    monkeypatch.setattr(growth_budget_notifications,"run_scheduled_budget_warning",budget_fail)
+    monkeypatch.setattr(growth_funding_requests,"sweep_expired_funding_requests",lambda: called.append("expiry") or {"expired":0,"reconciliation_required":0})
+    with pytest.raises(OSError,match="synthetic warning unavailable"):
+        await scheduler._run_growth_commercial_cycle_tick()
+    assert called == ["cycle","low_balance","budget","expiry"]

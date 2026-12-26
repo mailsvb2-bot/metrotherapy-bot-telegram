@@ -310,7 +310,7 @@ def unverified_provider_sources() -> tuple[str, ...]:
 
     result = []
     if configured(("GROWTH_VK_ADS_ENABLED", "GROWTH_VK_ADS_WRITES_ENABLED"),
-                  ("GROWTH_VK_ADS_ACCESS_TOKEN", "GROWTH_VK_ADS_ACCOUNT_ID")):
+                  ("GROWTH_VK_ADS_ACCESS_TOKEN", "GROWTH_VK_ADS_ACCOUNT_ID", "GROWTH_VK_ADS_OAUTH_TOKEN_FILE")):
         result.append("vk_ads")
     if configured(("VISUAL_CREATIVE_ENABLED",), ("VISUAL_GATEWAY_URL", "VISUAL_GATEWAY_TOKEN")):
         result.append("visual_gateway")

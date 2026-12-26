@@ -918,7 +918,7 @@ async def _show_provider_readiness(cb: CallbackQuery, ctx: AdminCtx, data: str) 
         return True
     from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
 
-    probe = {"setup": "", "direct": "yandex_direct", "metrika": "yandex_metrika"}.get(data.rsplit(":", 1)[-1])
+    probe = {"setup": "", "direct": "yandex_direct", "metrika": "yandex_metrika", "vk": "vk_ads", "vkreport": "vk_report"}.get(data.rsplit(":", 1)[-1])
     if probe is None:
         return False
     try:
@@ -931,13 +931,15 @@ async def _show_provider_readiness(cb: CallbackQuery, ctx: AdminCtx, data: str) 
         return True
     rows = [[InlineKeyboardButton(text="Проверить Директ", callback_data="admin:growth:autopilot:connect:direct")],
             [InlineKeyboardButton(text="Проверить Метрику", callback_data="admin:growth:autopilot:connect:metrika")],
+            [InlineKeyboardButton(text="Проверить VK Рекламу", callback_data="admin:growth:autopilot:connect:vk")],
+            [InlineKeyboardButton(text="Статистика VK за 7 дней", callback_data="admin:growth:autopilot:connect:vkreport")],
             [InlineKeyboardButton(text="Обновить настройки", callback_data="admin:growth:autopilot:connect:setup")],
             [InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data="admin:growth:autopilot:report:today")]]
     await safe_edit_report(cb, format_provider_readiness(result), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     return True
 
 
-async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool = False, probe_forecast: bool = False) -> bool:
+async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool = False, probe_forecast: bool = False, probe_vk: bool = False) -> bool:
     if not _private_callback(cb):
         await safe_answer_callback(cb, "Только личный чат.", show_alert=True)
         return True
@@ -945,7 +947,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
     from services.growth_funding_requests import FundingRequestBlocked
 
     try:
-        snapshot = await asyncio.to_thread(read_funding_view, ctx.uid, probe_direct=probe_direct, probe_forecast=probe_forecast)
+        snapshot = await asyncio.to_thread(read_funding_view, ctx.uid, probe_direct=probe_direct, probe_forecast=probe_forecast, probe_vk=probe_vk)
     except PermissionError:
         await safe_answer_callback(cb, "Нет доступа.", show_alert=True)
         return True
@@ -955,6 +957,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
     rows = [[InlineKeyboardButton(text="Открыть " + row["title"], url=row["official_cabinet_url"])]
             for row in snapshot["providers"] if row["official_cabinet_url"]]
     rows.append([InlineKeyboardButton(text="Проверить баланс Директа", callback_data="admin:growth:autopilot:funding:direct")])
+    rows.append([InlineKeyboardButton(text="Проверить баланс VK", callback_data="admin:growth:autopilot:funding:vk")])
     rows.append([InlineKeyboardButton(text="Прогноз расхода Директа", callback_data="admin:growth:autopilot:funding:forecast")])
     rows.append([InlineKeyboardButton(text="Коммерческий отчёт и ограничения", callback_data="admin:growth:autopilot:funding:advisory")])
     rows.append([InlineKeyboardButton(text="Обновить историю", callback_data="admin:growth:autopilot:funding")])
@@ -1000,8 +1003,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             [InlineKeyboardButton(text="К балансу и пополнению", callback_data="admin:growth:autopilot:funding")]]))
         return True
 
-    if data in {"admin:growth:autopilot:funding", "admin:growth:autopilot:funding:direct", "admin:growth:autopilot:funding:forecast"}:
-        return await _show_funding(cb, ctx, probe_direct=data.endswith(":direct"), probe_forecast=data.endswith(":forecast"))
+    if data in {"admin:growth:autopilot:funding", "admin:growth:autopilot:funding:direct", "admin:growth:autopilot:funding:forecast", "admin:growth:autopilot:funding:vk"}:
+        return await _show_funding(cb, ctx, probe_direct=data.endswith(":direct"), probe_forecast=data.endswith(":forecast"), probe_vk=data.endswith(":vk"))
 
     if data.startswith("admin:growth:autopilot:connect:"):
         return await _show_provider_readiness(cb, ctx, data)

@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
+import re
 import secrets
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -95,6 +96,13 @@ def _invalid_constant(_: str) -> Any:
 def _minor(value: Any) -> int:
     if type(value) is int:
         value = Decimal(value)
+    elif isinstance(value, str):
+        # Live4 currently serializes Amount as a fixed decimal string on
+        # verified RUB accounts. Do not accept whitespace, exponent notation,
+        # excessive digits, non-canonical leading zeroes or sub-minor units.
+        if not re.fullmatch(r"-?(?:0|[1-9][0-9]{0,18})(?:\.[0-9]{1,2})?", value):
+            raise ValueError("invalid_currency_amount")
+        value = Decimal(value)
     if not isinstance(value, Decimal) or not value.is_finite():
         raise ValueError("invalid_currency_amount")
     sign, digits, exponent = value.as_tuple()
@@ -123,7 +131,8 @@ def _parse(raw: bytes, login: str) -> tuple[int, int, str]:
         raise ValueError("unconfirmed_response")
     result = data["data"]
     rows = result.get("Accounts")
-    if (any(result.get(k) for k in ("Errors", "ActionsResult", "error", "error_code", "LimitedBy"))
+    if (any(result.get(k) for k in ("Errors", "error", "error_code", "LimitedBy"))
+            or ("ActionsResult" in result and result["ActionsResult"] != [])
             or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)):
         raise ValueError("unconfirmed_account")
     row = rows[0]

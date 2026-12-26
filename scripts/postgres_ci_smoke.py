@@ -1749,7 +1749,7 @@ def _exercise_metrika_goal_claim_and_reconciliation() -> None:
 
 
 def _exercise_advertising_funding_requests() -> None:
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from services import growth_funding_requests as funding
     from services.growth_funding_account import AdvertisingFundingCapabilities
     from services.growth_budget_reservations import current_budget_policy
@@ -1787,7 +1787,50 @@ def _exercise_advertising_funding_requests() -> None:
             verified=funding.verify_funding_request(actor_id=101,request_id=request)
         assert verified["status"]=="credited" and funding.read_funding_request(actor_id=101,request_id=request)==verified
         assert current_budget_policy()==policy
+        # Real transactional expiry without admin navigation or financial I/O.
+        pending = funding.prepare_funding_request(**args, idempotency_key="expiry-"+account)
+        other = account + "-handoff"
+        with patch.object(funding,"read_funding_account",return_value=replace(cap,account_id=other)):
+            handoff = funding.prepare_funding_request(**{**args,"account_id":other},idempotency_key="handoff-"+account)
+            funding.confirm_funding_request(actor_id=101,request_id=handoff["request_id"],confirmation_token=handoff["confirmation_token"])
+        with patch.object(funding,"_now",return_value=now+timedelta(hours=25)), \
+             patch.object(funding,"read_funding_account",side_effect=AssertionError("no provider read during sweep")), \
+             patch.object(funding,"read_provider_funding_evidence",side_effect=AssertionError("no payment read during sweep")), \
+             patch.object(funding,"_actor",side_effect=AssertionError("no interactive actor during sweep")):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                swept=list(pool.map(lambda _: funding.sweep_expired_funding_requests(limit=1),range(2)))
+            assert sum(r["expired"] for r in swept)==1 and sum(r["reconciliation_required"] for r in swept)==1
+            assert funding.sweep_expired_funding_requests()=={"expired":0,"reconciliation_required":0}
+            with db() as conn:
+                for item, status, version in ((pending,"expired",2),(handoff,"reconciliation_required",3)):
+                    row=conn.execute("SELECT status,version,credited_at,evidence_digest FROM growth_funding_requests WHERE request_id=?",(item["request_id"],)).fetchone()
+                    assert dict(row)=={"status":status,"version":version,"credited_at":None,"evidence_digest":None}
+                    assert conn.execute("SELECT count(*) AS n FROM growth_funding_request_history WHERE request_id=?",(item["request_id"],)).fetchone()["n"]==version
+        assert current_budget_policy()==policy
+    # A separate, owner-scoped keyset list must not hide an older unresolved handoff.
+    later = now + timedelta(hours=25)
+    third_account = account + "-attention"
+    with patch.object(funding,"_now",return_value=later), \
+         patch.object(funding,"read_funding_account",return_value=replace(cap,account_id=third_account,verified_at=later)), \
+         patch("services.admin.is_platform_admin",return_value=True), patch("services.growth_apply_gateway.require_campaign_operator"):
+        third=funding.prepare_funding_request(**{**args,"account_id":third_account},idempotency_key="attention-"+account)
+        funding.confirm_funding_request(actor_id=101,request_id=third["request_id"],confirmation_token=third["confirmation_token"])
+        with patch.object(funding,"read_funding_account",side_effect=AssertionError("attention must be local")):
+            oldest=funding.read_funding_attention(actor_id=101,limit=1)
+            assert oldest["count"]==2 and oldest["items"][0]["request_id"]==handoff["request_id"]
+            assert oldest["items"][0]["status"]=="reconciliation_required" and oldest["items"][0]["manual_provider_url"] is None
+            page=funding.read_funding_attention(actor_id=101,cursor=oldest["next_cursor"],limit=1)
+            assert page["items"][0]["request_id"]==third["request_id"] and page["next_cursor"] is None
+            assert funding.read_funding_attention(actor_id=102)["count"]==0
+            try:
+                funding.read_funding_attention(actor_id=102,cursor=oldest["next_cursor"])
+            except funding.FundingRequestBlocked:
+                pass
+            else:
+                raise AssertionError("foreign attention cursor exposed request")
+    print("POSTGRES_CI_ADVERTISING_FUNDING_ATTENTION_OK")
     print("POSTGRES_CI_ADVERTISING_FUNDING_REQUESTS_OK")
+    print("POSTGRES_CI_ADVERTISING_FUNDING_EXPIRY_OK")
 
 
 
