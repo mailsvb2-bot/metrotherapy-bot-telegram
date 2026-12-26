@@ -195,8 +195,8 @@ def claim_stream_head(
     """Lease one due row while preserving order inside a user/platform stream."""
 
     normalized = str(platform or "").strip().lower()
-    from services.messenger.funding_warning_delivery import enabled
-    if normalized not in _ALLOWED_PLATFORMS or (normalized == "telegram" and _telegram_sender is None and not enabled()):
+    from services.messenger.funding_warning_delivery import transport_enabled
+    if normalized not in _ALLOWED_PLATFORMS or (normalized == "telegram" and _telegram_sender is None and not transport_enabled()):
         raise ValueError(f"unsupported delivery platform: {normalized!r}")
 
     now = utc_now().replace(microsecond=0)
@@ -507,9 +507,9 @@ def start_delivery_worker(bot: Any = None) -> asyncio.Task:
     global _pool_task, _pool_stop, _telegram_sender
     if _pool_task is not None and not _pool_task.done():
         return _pool_task
-    from services.messenger.funding_warning_delivery import enabled
+    from services.messenger.funding_warning_delivery import transport_enabled
     from runtime.messenger_senders import TelegramBotSender
-    _telegram_sender = TelegramBotSender(bot) if bot is not None and enabled() else None
+    _telegram_sender = TelegramBotSender(bot) if bot is not None and transport_enabled() else None
     _pool_stop = asyncio.Event()
     _pool_task = tm().create(
         _pool_main(_pool_stop),

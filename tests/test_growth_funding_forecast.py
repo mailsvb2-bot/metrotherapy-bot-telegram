@@ -1037,3 +1037,408 @@ def test_scheduled_funding_monitor_storage_failure_and_malformed_status(direct_f
         conn.execute("UPDATE engine_state SET value=? WHERE key=?", ("{invalid", warnings._MONITOR_KEY))
     assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "UNAVAILABLE"
     assert not direct_fixture.calls
+
+
+@pytest.mark.asyncio
+async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fixture, monkeypatch):
+    from aiogram.types import Chat, Message, User
+    from handlers.admin import ad_funding_cmd
+    from services import growth_autopilot
+    from services.messenger import admin_growth_budget
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+    from services import growth_funding_requests
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    balance.probe_direct_balance(ACTOR)
+    calls=list(direct_fixture.calls)
+    with db() as conn:
+        request_id = conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,
+                payload_json,policy_json,status,mode,dispatch_allowed,requested_by,requested_at)
+                VALUES('native-owner-backlog','campaign_pause','yandex_direct','private campaign','{}','{}','approved',
+                'approval_only',0,?,'2026-12-01T10:00:00+00:00') RETURNING id""", (ACTOR,)).fetchone()[0]
+        conn.execute("""INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at)
+                VALUES(?,?, 'private-target','unknown','{}','2026-12-01T10:00:00+00:00')""", (request_id,ACTOR))
+    result=growth_autopilot.build_owner_autopilot_report(ACTOR)
+    marker = f"Требует внимания #{request_id}"
+    assert marker in result and "неопределено 1" in result and "private campaign" not in result and "private-target" not in result
+    assert "Последнее подтверждённое наблюдение: 550.00 RUB" in result
+    assert "Не текущие средства" in result and "Рекламный лимит не является балансом" in result
+    assert "генерации" in result and "private@example.invalid" not in result and "fixture-oauth-secret" not in result
+    mount = AsyncMock()
+    monkeypatch.setattr("handlers.admin.is_platform_admin", lambda uid: uid == ACTOR)
+    monkeypatch.setattr(Message, "answer", mount)
+    message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=ACTOR,type="private"),
+                    from_user=User(id=ACTOR,is_bot=False,first_name="fixture"),text="/adfunding autopilot")
+    await ad_funding_cmd(message)
+    assert mount.await_count
+    tg="\n".join(call.args[0] for call in mount.await_args_list)
+    assert "550.00 RUB" in tg and "Рекламный лимит не является балансом" in tg and marker in tg
+    for platform, external in (("vk", ACTOR+3), ("max", ACTOR+4)):
+        bridge=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+        register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+bridge)
+        text="/adfunding autopilot"
+        payload=({"object":{"message":{"from_id":external,"peer_id":external,"text":text}}} if platform=="vk"
+            else {"message":{"sender":{"user_id":external},"recipient":{"chat_type":"dialog"},"body":{"text":text}}})
+        actor,pages=admin_growth_budget.handle_native_budget_command(platform=platform,payload=payload,
+            extracted={"external_user_id":str(external)},text=text)
+        assert actor==ACTOR and all(page.meta["commercial_surface"]=="advertising_funding" for page in pages)
+        native_text = "\n".join(page.text for page in pages)
+        assert "550.00 RUB" in native_text and marker in native_text and "private campaign" not in native_text
+    assert direct_fixture.calls==calls
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_funding_requests").fetchone()[0]==0
+        assert conn.execute("SELECT COUNT(*) FROM messenger_delivery_outbox").fetchone()[0]==0
+    import os
+    from pathlib import Path
+    path=Path(os.environ["GROWTH_YANDEX_OAUTH_TOKEN_FILE"])
+    token=json.loads(path.read_text())
+    token["access_token"]="changed-secret"
+    path.write_text(json.dumps(token))
+    assert "550.00 RUB" not in growth_autopilot.build_owner_autopilot_report(ACTOR)
+    monkeypatch.setattr("services.admin.is_platform_admin",lambda uid:False)
+    with pytest.raises(PermissionError):
+        growth_autopilot.build_owner_autopilot_report(ACTOR)
+    assert direct_fixture.calls==calls
+
+
+@pytest.mark.asyncio
+async def test_owner_autopilot_private_funding_button_uses_same_actual_projection(direct_fixture, monkeypatch):
+    from handlers.admin_reports import growth_autopilot as handler
+    from services.messenger.entrypoints import register_user_entry
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    balance.probe_direct_balance(ACTOR)
+    calls=list(direct_fixture.calls)
+    edit,answer=AsyncMock(),AsyncMock()
+    monkeypatch.setattr(handler,"safe_edit_report",edit)
+    monkeypatch.setattr(handler,"safe_answer_callback",answer)
+    cb=SimpleNamespace(data="admin:growth:autopilot:funding:advisory",from_user=SimpleNamespace(id=ACTOR),
+                       message=SimpleNamespace(chat=SimpleNamespace(type="private")))
+    ctx=SimpleNamespace(uid=ACTOR)
+    assert await handler.run(cb,None,ctx,None)
+    assert "550.00 RUB" in edit.await_args.args[1] and "Рекламный лимит не является балансом" in edit.await_args.args[1]
+    cb.message.chat.type="group"
+    assert await handler.run(cb,None,ctx,None)
+    assert edit.await_count==1 and answer.await_count==1
+    assert direct_fixture.calls==calls
+
+
+def _budget_monitor_fixture(state, monkeypatch):
+    """Real adapter parser: all provider HTTP is replaced with synthetic rows."""
+    from services import growth_budget_notifications as notices
+    from services.messenger.entrypoints import register_user_entry
+    monkeypatch.setenv("GROWTH_BUDGET_WARNING_DELIVERY_ENABLED", "1")
+    monkeypatch.setenv("GROWTH_BUDGET_WARNING_MONITOR_ENABLED", "1")
+    monkeypatch.delenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED", raising=False)
+    monkeypatch.delenv("GROWTH_FUNDING_MONITOR_ENABLED", raising=False)
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    balance.probe_direct_balance(ACTOR)
+    state.inventory[0]["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] = 3_000_000_000
+    state.week_costs = ["3000.00", "1000.00"]
+    previous = balance.requests.post
+    def post(url, *, json, **kwargs):
+        if url.endswith("/reports") and json["params"]["FieldNames"] == ["CampaignId","Impressions","Clicks","Cost"]:
+            assert json["params"]["IncludeVAT"] == "YES"
+            day = state.clock.astimezone(balance.ZoneInfo("Europe/Moscow")).date()
+            criteria = json["params"]["SelectionCriteria"]
+            assert criteria["DateFrom"] == (day-timedelta(days=day.weekday())).isoformat()
+            assert criteria["DateTo"] == day.isoformat()
+            state.calls.append("weekly")
+            if state.mutation is not None:
+                state.mutation()
+            body = "CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t"+state.week_costs[0]
+            if state.omission is None:
+                body += "\n766\t1\t1\t"+state.week_costs[1]
+            return SimpleNamespace(status_code=state.report_code, content=body.encode())
+        return previous(url, json=json, **kwargs)
+    monkeypatch.setattr(balance.requests,"post",post)
+    state.calls.clear()
+    return notices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "vk", "max"])
+async def test_budget_warning_native_consent_real_monitor_and_sole_delivery(direct_fixture, monkeypatch, platform):
+    import asyncio
+    from aiogram.types import Chat, Message, User
+    from handlers.admin import ad_funding_cmd
+    from services.messenger import admin_growth_budget, delivery_pool, delivery_outbox, funding_warning_delivery
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+    from services.growth_funding_notification_preference import read_notification_preference
+    notices = _budget_monitor_fixture(direct_fixture, monkeypatch)
+    state = direct_fixture
+    external = ACTOR
+    if platform != "telegram":
+        external += 33
+        bridge=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+        register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+bridge)
+    tag = notices.read_preference(ACTOR)["account_tag"]
+    assert notices.run_scheduled_budget_warning() == "NOT_AUTHORIZED"
+    assert not state.calls
+    command = f"/adfunding budget-notify on 0 {tag}"
+    if platform == "telegram":
+        mount = AsyncMock()
+        monkeypatch.setattr("handlers.admin.is_platform_admin", lambda uid: uid == ACTOR)
+        monkeypatch.setattr(Message, "answer", mount)
+        message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=ACTOR,type="private"),
+                        from_user=User(id=ACTOR,is_bot=False,first_name="fixture"),text=command)
+        await ad_funding_cmd(message)
+        assert mount.await_count
+    else:
+        payload=({"object":{"message":{"id":4,"from_id":external,"peer_id":external,"text":command}}} if platform=="vk"
+            else {"message":{"sender":{"user_id":external},"recipient":{"chat_type":"dialog"},"body":{"text":command,"mid":"fixture.4"}}})
+        actor,pages=admin_growth_budget.handle_native_budget_command(platform=platform,payload=payload,
+            extracted={"external_user_id":str(external)},text=command)
+        assert actor==ACTOR and "активно" in "\n".join(page.text for page in pages)
+    assert notices.read_preference(ACTOR)["platform"] == platform
+    assert not read_notification_preference(ACTOR)["consent_saved"]  # distinct purpose
+    result = await asyncio.gather(*[asyncio.to_thread(notices.run_scheduled_budget_warning) for _ in range(2)])
+    assert sorted(result)==["ALREADY_CHECKED", "RECORDED"]
+    assert state.calls==["inventory","weekly","inventory"]  # no second balance or duplicate report
+    assert not delivery_outbox.claim_due_deliveries()
+    receipt = (42 if platform == "vk" else {"recipient":{"chat_type":"dialog","user_id":external},"body":{"mid":"synthetic-mid"}}
+               if platform == "max" else SimpleNamespace(message_id=42,chat=SimpleNamespace(type="private",id=external)))
+    sender = SimpleNamespace(send_text=AsyncMock(return_value=receipt))
+    for _ in range(2):
+        item = delivery_pool.claim_stream_head(platform=platform)
+        assert item.origin=="funding_warning" and item.event_key.startswith("budget-warning:")
+        sent = await asyncio.gather(funding_warning_delivery.deliver(item,sender),funding_warning_delivery.deliver(item,sender))
+        assert sorted(sent)==[False,True]
+    assert sender.send_text.await_count==2
+    messages=[call.args[1] for call in sender.send_text.await_args_list]
+    assert any("Фактические расходы достигли 80%" in text for text in messages)
+    assert any("Расходы с обязательствами достигли 90%" in text for text in messages)
+    assert all(call.args[0]==str(external) and "/adbudget" in call.args[1] for call in sender.send_text.await_args_list)
+    assert delivery_pool.claim_stream_head(platform=platform) is None
+    assert notices.run_scheduled_budget_warning()=="ALREADY_CHECKED"
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_warning_evidence WHERE dispatch_state='ACCEPTED'").fetchone()[0]==2
+        assert conn.execute("SELECT COUNT(*) FROM growth_funding_warning_evidence").fetchone()[0]==0
+        assert conn.execute("SELECT COUNT(*) FROM growth_funding_requests").fetchone()[0]==0
+
+
+@pytest.mark.parametrize("reason", ["disabled", "exclusive", "portfolio", "role", "oauth", "unknown_execution", "omitted", "midflight_revoke"])
+def test_budget_warning_never_claims_or_sends_unverified_portfolio(direct_fixture, monkeypatch, reason):
+    import os
+    from pathlib import Path
+    notices=_budget_monitor_fixture(direct_fixture,monkeypatch)
+    state=direct_fixture
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    notices.change_preference(ACTOR,enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    if reason=="disabled":
+        monkeypatch.delenv("GROWTH_BUDGET_WARNING_MONITOR_ENABLED")
+    elif reason=="exclusive":
+        monkeypatch.setattr(notices,"exclusive_candidate_enabled",lambda:True)
+    elif reason=="portfolio":
+        monkeypatch.setenv("GROWTH_VK_ADS_ACCOUNT_ID","unverified")
+    elif reason=="role":
+        monkeypatch.setattr("services.admin.is_platform_admin",lambda uid:False)
+    elif reason=="oauth":
+        token=Path(os.environ["GROWTH_YANDEX_OAUTH_TOKEN_FILE"])
+        content=json.loads(token.read_text());content["access_token"]="rotated";token.write_text(json.dumps(content))
+    elif reason=="unknown_execution":
+        with db() as conn:
+            request_id=conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,payload_json,policy_json,status,mode,dispatch_allowed,requested_by,requested_at)
+                VALUES('budget-warning-unknown','budget_change','yandex_direct','fixture','{}','{}','approved','approval_only',0,?,'2026-12-01T10:00:00+00:00') RETURNING id""",(ACTOR,)).fetchone()[0]
+            conn.execute("""INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at)
+                VALUES(?,?,'fixture','unknown','{}','2026-12-01T10:00:00+00:00')""",(request_id,ACTOR))
+    elif reason=="omitted":
+        state.omission=True
+    else:
+        state.mutation=lambda:notices.change_preference(ACTOR,enabled=False,expected_version=1,account_tag=tag,
+           platform="telegram",private_recipient=str(ACTOR),source_id="fixture.off")
+    status=notices.run_scheduled_budget_warning()
+    assert status in {"DISABLED","NOT_AUTHORIZED","UNVERIFIED"}
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_budget_warning_evidence").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0]==0
+        claimed=conn.execute("SELECT count(*) FROM engine_state WHERE key=?",(notices._MONITOR_KEY,)).fetchone()[0]
+        assert claimed==int(reason in {"omitted","midflight_revoke"})
+    if reason not in {"omitted","midflight_revoke"}:
+        assert not state.calls
+    else:
+        assert state.calls.count("weekly")==1
+        notices.run_scheduled_budget_warning()
+        assert state.calls.count("weekly")==1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["stale", "revoked", "oauth", "policy", "portfolio", "ambiguous"])
+async def test_budget_warning_revalidation_and_no_retry(direct_fixture,monkeypatch,reason):
+    import os
+    from pathlib import Path
+    from services import growth_budget_reservations as budget
+    from services.messenger import delivery_pool,delivery_outbox,funding_warning_delivery
+    notices=_budget_monitor_fixture(direct_fixture,monkeypatch)
+    state=direct_fixture
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    notices.change_preference(ACTOR,enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    assert notices.run_scheduled_budget_warning()=="RECORDED"
+    item=delivery_pool.claim_stream_head(platform="telegram")
+    sender=SimpleNamespace(send_text=AsyncMock(return_value=SimpleNamespace(message_id=7,chat=SimpleNamespace(type="private",id=ACTOR))))
+    if reason=="stale":
+        state.clock+=timedelta(seconds=121)
+    elif reason=="revoked":
+        notices.change_preference(ACTOR,enabled=False,expected_version=1,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.off")
+    elif reason=="oauth":
+        token=Path(os.environ["GROWTH_YANDEX_OAUTH_TOKEN_FILE"])
+        content=json.loads(token.read_text());content["access_token"]="rotated";token.write_text(json.dumps(content))
+    elif reason=="policy":
+        budget.change_budget_policy(expected_version=1,actor_id=ACTOR,weekly_limit_minor=600000)
+    elif reason=="portfolio":
+        monkeypatch.setenv("GROWTH_VK_ADS_ACCOUNT_ID","unverified")
+    else:
+        sender.send_text.side_effect=TimeoutError("synthetic ambiguity")
+    if reason=="ambiguous":
+        with pytest.raises(TimeoutError):
+            await funding_warning_delivery.deliver(item,sender)
+        delivery_outbox.reschedule_delivery(item,"never retry")
+    else:
+        assert not await funding_warning_delivery.deliver(item,sender)
+    assert sender.send_text.await_count==int(reason=="ambiguous")
+    with db() as conn:
+        evidence_id=item.event_key.split(":",1)[1]
+        assert conn.execute("SELECT dispatch_state FROM growth_budget_warning_evidence WHERE warning_id=?",(evidence_id,)).fetchone()[0]==("UNKNOWN" if reason=="ambiguous" else "BLOCKED")
+    assert not await funding_warning_delivery.deliver(item,sender) if reason!="ambiguous" else not funding_warning_delivery.finish(item,"UNKNOWN")
+
+
+def test_budget_warning_uses_current_evidence_then_highest_band_once_per_week_and_policy(direct_fixture, monkeypatch):
+    from services import growth_budget_reservations as budget
+    local = direct_fixture.clock.astimezone(balance.ZoneInfo("Europe/Moscow"))
+    direct_fixture.clock = (local-timedelta(days=local.weekday())).replace(hour=10,minute=0,second=0,microsecond=0).astimezone(timezone.utc)
+    notices=_budget_monitor_fixture(direct_fixture,monkeypatch)
+    state=direct_fixture
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    notices.change_preference(ACTOR,enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    adapter=balance._adapter()
+    budget.record_weekly_observation(account=adapter.account,observed_at=state.clock,confirmed_expenses_minor=400000,active_commitments_minor=65000,digest="a"*64,
+        credential_digest=budget.budget_credential_digest(adapter.account,adapter.token))
+    assert notices.run_scheduled_budget_warning()=="RECORDED"
+    assert not state.calls
+    # Advance to the next UTC claim hour, but remain in the same MSK week.
+    state.clock+=timedelta(hours=1)
+    assert budget.week_start(state.clock)==budget.week_start(state.clock-timedelta(hours=1))
+    state.week_costs=["2000.00","1000.00"]
+    assert notices.run_scheduled_budget_warning()=="NO_NEW_BAND" # lower bands never backfill
+    state.clock+=timedelta(hours=1)
+    state.week_costs=["4500.00","1000.00"]
+    assert notices.run_scheduled_budget_warning()=="RECORDED"
+    with db() as conn:
+        assert sorted((r[0],r[1]) for r in conn.execute("SELECT metric,band FROM growth_budget_warning_evidence").fetchall())==[("allocated",90),("allocated",100),("spent",80),("spent",100)]
+
+
+def test_budget_consent_cabinet_binding_other_owner_version_and_revocation(direct_fixture, monkeypatch):
+    from services import growth_budget_notifications as notices
+    from services.messenger.entrypoints import register_user_entry
+    assert not notices.read_preference(ACTOR)["available"]
+    assert "budget-notify on|off" not in notices.format_preference(notices.read_preference(ACTOR))
+    state=direct_fixture
+    notices=_budget_monitor_fixture(state,monkeypatch)
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    args=dict(enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    for overrides in ({"source_id":""},{"expected_version":-1},{"account_tag":"f"*24},{"expected_version":1}):
+        with pytest.raises(ValueError):
+            notices.change_preference(ACTOR,**{**args,**overrides})
+    with pytest.raises(PermissionError):
+        notices.change_preference(ACTOR,**{**args,"private_recipient":str(ACTOR+1)})
+    assert notices.change_preference(ACTOR,**{**args,"enabled":False})["version"]==0
+    assert notices.change_preference(ACTOR,**args)["version"]==1
+    assert notices.change_preference(ACTOR,**{**args,"expected_version":1})["version"]==1
+    other=ACTOR+1
+    register_user_entry(other,platform="telegram",external_user_id=str(other))
+    monkeypatch.setattr("services.admin.is_platform_admin",lambda uid:uid in {ACTOR,other})
+    monkeypatch.setattr("services.growth_autopilot._require_provider_report",lambda uid:uid in {ACTOR,other})
+    assert not notices.read_preference(other)["available"] and notices.read_preference(other)["account_tag"] is None
+    with pytest.raises(PermissionError):
+        notices.change_preference(other,**{**args,"expected_version":1,"private_recipient":str(other)})
+    assert notices.run_scheduled_budget_warning()=="RECORDED"
+    rendered=notices.format_preference(notices.read_preference(ACTOR))
+    assert "расходы с обязательствами ≥90%: ожидает" in rendered
+    off={**args,"enabled":False,"expected_version":1}
+    assert not notices.change_preference(ACTOR,**off)["opt_in"]
+    assert notices.change_preference(ACTOR,**{**off,"expected_version":2})["version"]==2
+    assert notices.run_scheduled_budget_warning()=="NOT_AUTHORIZED"
+
+
+@pytest.mark.parametrize("case", ["balance_conflict", "expired_report", "changed_before_record", "missing_policy", "db_unavailable", "record_blocked", "record_db_unavailable"])
+def test_budget_monitor_fail_closed_before_persistence_and_claim_no_retry(direct_fixture,monkeypatch,case):
+    import sqlite3
+    from services import growth_budget_reservations as budget
+    direct_fixture.clock=direct_fixture.clock.replace(minute=10,second=0,microsecond=0)
+    notices=_budget_monitor_fixture(direct_fixture,monkeypatch)
+    state=direct_fixture
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    notices.change_preference(ACTOR,enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    if case=="balance_conflict":
+        state.clock+=timedelta(minutes=16)
+        state.account_id+=1
+    elif case=="expired_report":
+        def expire():
+            state.clock+=timedelta(seconds=121)
+        state.mutation=expire
+    elif case=="changed_before_record":
+        real=budget.record_weekly_observation
+        def revoke(**kwargs):
+            notices.change_preference(ACTOR,enabled=False,expected_version=1,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.off")
+            return real(**kwargs)
+        monkeypatch.setattr(budget,"record_weekly_observation",revoke)
+    elif case=="missing_policy":
+        def missing(*_):
+            raise budget.BudgetAdmissionBlocked("synthetic missing policy")
+        monkeypatch.setattr(budget,"_policy_in_conn",missing)
+    elif case=="db_unavailable":
+        monkeypatch.setattr(notices,"db",Mock(side_effect=sqlite3.OperationalError("synthetic unavailable")))
+    elif case=="record_blocked":
+        monkeypatch.setattr(budget,"record_weekly_observation",Mock(side_effect=budget.BudgetAdmissionBlocked("synthetic contention")))
+    else:
+        monkeypatch.setattr(budget,"record_weekly_observation",Mock(side_effect=sqlite3.OperationalError("synthetic unavailable")))
+    status=notices.run_scheduled_budget_warning()
+    assert status in {"UNVERIFIED","NOT_AUTHORIZED","UNAVAILABLE"}
+    with db() as conn:
+        assert conn.execute("SELECT count(*) FROM growth_budget_warning_evidence").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM growth_budget_weekly_observation").fetchone()[0]==0
+        assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0]==0
+    calls=list(state.calls)
+    notices.run_scheduled_budget_warning()
+    assert state.calls==calls
+
+
+@pytest.mark.asyncio
+async def test_budget_warning_stale_new_observation_and_revocation_after_reservation(direct_fixture,monkeypatch):
+    from services import growth_budget_reservations as budget
+    from services.messenger import delivery_pool, funding_warning_delivery as delivery
+    notices=_budget_monitor_fixture(direct_fixture,monkeypatch)
+    state=direct_fixture
+    tag=notices.read_preference(ACTOR)["account_tag"]
+    notices.change_preference(ACTOR,enabled=True,expected_version=0,account_tag=tag,platform="telegram",private_recipient=str(ACTOR),source_id="fixture.on")
+    assert notices.run_scheduled_budget_warning()=="RECORDED"
+    item=delivery_pool.claim_stream_head(platform="telegram")
+    assert delivery._preflight(item)=="AUTHORIZED"
+    adapter=balance._adapter()
+    state.clock+=timedelta(seconds=1)
+    budget.record_weekly_observation(account=adapter.account,observed_at=state.clock,confirmed_expenses_minor=400000,active_commitments_minor=65000,digest="a"*64,
+        credential_digest=budget.budget_credential_digest(adapter.account,adapter.token))
+    with pytest.raises(delivery.WarningEgressBlocked):
+        delivery._check_egress(item)
+    assert delivery.finish(item,"BLOCKED")
+    next_item=delivery_pool.claim_stream_head(platform="telegram")
+    sender=SimpleNamespace(send_text=AsyncMock())
+    assert not await delivery.deliver(next_item,sender)
+    sender.send_text.assert_not_awaited()
+    assert delivery_pool.claim_stream_head(platform="telegram") is None
+    assert "отправка заблокирована" in notices.format_preference(notices.read_preference(ACTOR))
+
+
+def test_budget_observation_from_previous_moscow_day_is_not_alert_evidence(direct_fixture,monkeypatch):
+    from services import growth_budget_reservations as budget
+    state=direct_fixture
+    local=state.clock.astimezone(balance.ZoneInfo("Europe/Moscow"))
+    state.clock=(local-timedelta(days=local.weekday())+timedelta(days=2)).replace(hour=0,minute=0,second=30).astimezone(timezone.utc)
+    notices=_budget_monitor_fixture(state,monkeypatch)
+    adapter=balance._adapter()
+    budget.record_weekly_observation(account=adapter.account,observed_at=state.clock-timedelta(seconds=60),confirmed_expenses_minor=400000,
+        active_commitments_minor=60000,digest="a"*64,credential_digest=budget.budget_credential_digest(adapter.account,adapter.token))
+    with db() as conn:
+        assert notices._observation(conn,adapter,budget.current_budget_policy(),state.clock) is None
+    with pytest.raises(ValueError):
+        notices.warning_text("missing")

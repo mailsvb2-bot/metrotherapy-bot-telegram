@@ -749,6 +749,21 @@ class YandexCampaigns:
             raise CampaignUnconfirmed("Не подтверждены расходы всех кампаний за неделю.")
         return costs, limits
 
+    def weekly_budget_observation(self, since: date, until: date, *, authorize: Callable[[], None]) -> tuple[dict[int, int], dict[int, int]]:
+        """Owner-authorized account inventory and report, no write or target permission."""
+        authorize()
+        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
+        authorize()
+        limits = self._ongoing_weekly_limits_by_campaign(inventory)
+        costs = self._monthly_costs(frozenset(inventory), since, until)
+        authorize()
+        current = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
+        authorize()
+        if (current != inventory or not inventory or set(costs) != set(inventory)
+                or not set(limits) <= set(costs) or any(type(n) is not int or n < 0 for n in costs.values())):
+            raise CampaignUnconfirmed("Не подтверждены расходы всех кампаний за неделю.")
+        return costs, limits
+
     def monthly_spend_overview(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int], tuple[int, ...] | None]:
         """Owner view of spend plus recurring authorized limits; incomplete limits remain unknown."""
         inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)

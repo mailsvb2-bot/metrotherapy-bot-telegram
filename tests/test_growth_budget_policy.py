@@ -234,6 +234,11 @@ def test_weekly_observation_rejects_bad_inputs_stale_replay_and_unknown_availabl
                       {"campaign_exposures_minor":{"1":300000}}, {"campaign_exposures_minor":{1:-1}}):
         with pytest.raises(budget.BudgetAdmissionBlocked):
             budget.record_weekly_observation(**{**args,**overrides})
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "test-account")
+    monkeypatch.setenv("GROWTH_YANDEX_TOKEN", "weekly-fixture-token")
+    monkeypatch.setenv("GROWTH_YANDEX_TOKEN_SCOPE", "direct:api")
+    monkeypatch.delenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE", raising=False)
+    args["credential_digest"] = budget.budget_credential_digest("test-account", "weekly-fixture-token")
     budget.record_weekly_observation(**args)
     assert budget.read_budget_admin_snapshot()["available_minor"]==200000
     with pytest.raises(budget.BudgetAdmissionBlocked,match="более свежее"):
@@ -246,3 +251,61 @@ def test_weekly_observation_rejects_bad_inputs_stale_replay_and_unknown_availabl
         budget.reserve_execution(request_id=claim,target_key="yandex_direct:foreign:1",envelope=envelope,now=now)
     snap=budget.read_budget_admin_snapshot()
     assert snap["pending_without_reservation"]==1 and snap["available_minor"] is None
+
+
+def test_weekly_budget_projection_requires_current_sealed_credential_and_never_refreshes(monkeypatch):
+    from services.growth_autopilot_core import budget_admission_context, diagnose_growth_snapshot
+    from services.admin_growth_budget_ui import format_snapshot
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "test-account")
+    monkeypatch.setenv("GROWTH_YANDEX_TOKEN", "weekly-fixture-token")
+    monkeypatch.setenv("GROWTH_YANDEX_TOKEN_SCOPE", "direct:api")
+    monkeypatch.delenv("GROWTH_YANDEX_OAUTH_TOKEN_FILE", raising=False)
+    monkeypatch.setattr("requests.post", lambda *a, **k: pytest.fail("read-only projection made a network request"))
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    values = dict(account="test-account", observed_at=now, confirmed_expenses_minor=400000,
+                  active_commitments_minor=50000, digest="a"*64, proposed_commitments_minor=50000)
+    budget.record_weekly_observation(**values)
+    legacy = budget.read_budget_admin_snapshot()
+    assert legacy["observation_scope"] == "UNSEALED_HISTORICAL" and legacy["available_minor"] is None
+    assert legacy["confirmed_expenses_minor"] == 400000 and legacy["thresholds"]["spent_percent"] is None
+    binding = budget.budget_credential_digest("test-account", "weekly-fixture-token")
+    budget.record_weekly_observation(**values, credential_digest=binding)
+    current = budget.read_budget_admin_snapshot()
+    assert current["observation_scope"] == "CURRENT_BINDING" and current["available_minor"] == 50000
+    assert current["thresholds"] == {"spent_percent": 80, "allocated_percent": 90, "spent_band": 80, "allocated_band": 90}
+    rendered = format_snapshot(current)
+    assert "расходы 80%, расходы и обязательства 90%" in rendered and binding not in rendered
+    context = budget_admission_context(current)
+    assert any(row["kind"] == "advertising_budget_threshold" and not row["autopilot_can_apply_now"]
+               for row in diagnose_growth_snapshot({"budget_readiness": context}))
+    for key, value, expected in (("GROWTH_YANDEX_TOKEN", "different-token", "CREDENTIAL_CHANGED"),
+                                 ("GROWTH_YANDEX_CLIENT_LOGIN", "other-account", "ACCOUNT_CHANGED"),
+                                 ("GROWTH_YANDEX_TOKEN_SCOPE", "metrika:read", "CURRENT_CREDENTIAL_UNAVAILABLE")):
+        with monkeypatch.context() as m:
+            m.setenv(key, value)
+            view = budget.read_budget_admin_snapshot()
+            assert view["observation_scope"] == expected and view["available_minor"] is None
+            assert view["thresholds"]["spent_band"] is None
+            assert budget_admission_context(view)["state"] == "EVIDENCE_UNAVAILABLE"
+            assert "Пороги 80/90/100%: совокупные расходы или обязательства не подтверждены" in format_snapshot(view)
+    with monkeypatch.context() as m:
+        m.setenv("GROWTH_VK_ADS_ENABLED", "1")
+        view = budget.read_budget_admin_snapshot()
+        assert view["available_minor"] is None and view["thresholds"]["allocated_percent"] is None
+    with db() as conn:
+        assert conn.execute("SELECT credential_digest FROM growth_budget_weekly_observation WHERE id=1").fetchone()[0] == binding
+
+
+@pytest.mark.parametrize("spent,committed,spent_band,allocated_band", [
+    (399999,0,0,0), (400000,49999,80,80), (400000,50000,80,90),
+    (449999,50000,80,90), (450000,50000,90,100), (500000,0,100,100), (501000,0,100,100),
+])
+def test_exact_budget_utilization_thresholds_do_not_round_up(spent, committed, spent_band, allocated_band):
+    snapshot = {"available":True,"observation_scope":"CURRENT_BINDING","policy":{"weekly_limit_minor":500000},
+                "confirmed_expenses_minor":spent,"active_commitments_minor":committed}
+    result=budget.budget_thresholds(snapshot)
+    assert result["spent_band"]==spent_band and result["allocated_band"]==allocated_band
+    assert result["spent_percent"]==100*spent//500000 and result["allocated_percent"]==100*(spent+committed)//500000
+    for changes in ({"observation_scope":"STALE_HISTORICAL"},{"unverified_provider_sources":["vk_ads"]},
+                    {"confirmed_expenses_minor":None},{"active_commitments_minor":-1}):
+        assert all(value is None for value in budget.budget_thresholds({**snapshot,**changes}).values())

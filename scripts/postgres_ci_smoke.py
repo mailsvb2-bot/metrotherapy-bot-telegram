@@ -1163,6 +1163,7 @@ def _exercise_native_direct_measurement() -> None:
 
     campaign = "pg-native-" + uuid.uuid4().hex[:12]
     link = create_ad_link("organic", campaign=campaign, creative="native")
+    accounts = []
     for offset, channel in enumerate(("telegram", "vk", "max")):
         external = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000 + offset
         uid = int(register_user_entry(external, platform=channel, external_user_id=str(external)).user_id)
@@ -1174,12 +1175,69 @@ def _exercise_native_direct_measurement() -> None:
         if "включён" not in (handle_direct_measurement_entry(uid, platform=channel, payload=token) or ""):
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED native direct consent receipt")
         log_runtime_event(uid, event_type="sub_menu_open", source=channel, payload={})
+        accounts.append((uid, channel))
     result = run_event_conversion_bridge_once(batch_size=500)
     assert not result.error
     report = direct_entry_breakdown()
     assert report["complete"]
     assert all(report["platforms"][channel]["starts"] == 1 and report["platforms"][channel]["tariff_open"] == 1
                for channel in ("telegram", "vk", "max"))
+    # Real canonical Stars and YooKassa local settlement paths, with only
+    # the external provider response replaced by a synthetic fixture.
+    from datetime import datetime, timedelta, timezone
+    from services.payments import telegram_stars, verified_reconciliation
+
+    buyer, _ = accounts[0]
+    payload = telegram_stars.build_stars_payload(buyer_user_id=buyer, package_id="practice_start_7", unique_invoice=True)
+    order = telegram_stars.parse_stars_payload(payload)
+    telegram_stars.reserve_invoice_measurement(order)
+    payment = dict(user_id=buyer, payload=payload, total_amount=order.amount_xtr,
+                   currency="XTR", telegram_charge_id="pg-direct-"+uuid.uuid4().hex)
+    assert record_successful_stars_payment(**payment).completed
+    assert record_successful_stars_payment(**payment).duplicate
+    buyer, channel = accounts[1]
+    quote = CheckoutQuote("pg-direct-"+uuid.uuid4().hex, buyer, "practice_start_7", 12300, "RUB", channel, "")
+    assert reserve_checkout_quote(quote)
+    provider = {"id": "pg-direct-"+uuid.uuid4().hex, "status": "succeeded", "paid": True,
+                "amount": {"value": "123.00", "currency": "RUB"},
+                "metadata": {"quote_version": QUOTE_VERSION, "intent_id": quote.intent_id, "kind": "tokens",
+                             "user_id": str(buyer), "external_user_id": str(buyer),
+                             "package_id": quote.package_id, "source": channel}}
+    assert bind_checkout_payment(quote, provider)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=?", ((now-timedelta(seconds=10)).isoformat(), buyer))
+        conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                     ((now-timedelta(seconds=5)).isoformat(), quote.intent_id))
+    # Do not let a local smoke hit an actual payment provider.
+    with patch.object(verified_reconciliation, "verify_yookassa_webhook_with_provider", return_value=provider):
+        for _ in range(2):
+            paid = verified_reconciliation.record_verified_yookassa_webhook({"event": "payment.succeeded", "object": provider})
+            assert paid.ok and paid.side_effects_done and paid.processing_status == "side_effects_done"
+    run_event_conversion_bridge_once(batch_size=500)
+    report = direct_entry_breakdown()
+    assert report["complete"]
+    assert report["platforms"]["telegram"]["paid"] == report["platforms"]["vk"]["paid"] == 1
+    for uid, channel in accounts:
+        log_runtime_event(uid, event_type="funnel_start_command", source=channel, payload={"platform": channel})
+        log_runtime_event(uid, event_type="audio_listened", source=channel,
+                          payload={"sequence_key": "demo", "source": "manual_confirmed"})
+    assert not run_event_conversion_bridge_once(batch_size=500).error
+    report = direct_entry_breakdown()
+    assert report["complete"] and report["bridge_pending"] == 0
+    assert all(report["platforms"][channel]["demo_ack"] == 0 for _, channel in accounts)
+    # A stale projection cannot manufacture a purchase from a tariff event.
+    uid, channel = accounts[2]
+    with db() as conn:
+        conn.execute("UPDATE growth_conversion_outbox SET conversion_type='payment_success' "
+                     "WHERE conversion_type='tariff_open' AND user_id=?", (uid,))
+    report = direct_entry_breakdown()
+    assert not report["complete"] and report["evidence_conflicts"] == 1
+    assert report["platforms"][channel]["paid"] == 0
+    with db() as conn:
+        conn.execute("UPDATE growth_conversion_outbox SET conversion_type='tariff_open' "
+                     "WHERE conversion_type='payment_success' AND user_id=?", (uid,))
+    assert direct_entry_breakdown()["complete"]
     print("POSTGRES_CI_NATIVE_DIRECT_MEASUREMENT_OK")
 
 
@@ -1754,9 +1812,158 @@ def _exercise_nested_postgres_scope() -> None:
     print("POSTGRES_CI_NESTED_SCOPE_ISOLATION_OK")
 
 
+def _exercise_advertising_reconciliation_backlog() -> None:
+    from services import growth_apply_gateway as gateway
+    key = "synthetic-reconciliation-" + uuid.uuid4().hex
+    before = gateway.apply_gateway_snapshot()["execution_counts"]
+    with db() as conn:
+        params = (key, "campaign_pause", "yandex_direct", "1")
+        oldest = conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,
+                payload_json,policy_json,status,mode,dispatch_allowed,requested_by,requested_at)
+                VALUES(?,?,?,?,'{}','{}','approved','approval_only',0,101,'2026-12-01T10:00:00+00:00') RETURNING id""", params).fetchone()[0]
+        conn.execute("""INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at)
+                VALUES(?,102,?,'unknown','{}','2026-12-01T10:00:00+00:00')""", (oldest, key))
+        for number in range(101):
+            conn.execute("""INSERT INTO growth_apply_requests(request_key,action_type,target_platform,target_ref,
+                    payload_json,policy_json,status,mode,dispatch_allowed,requested_by,requested_at)
+                    VALUES(?, 'campaign_pause', 'yandex_direct', ?,'{}','{}','approved','approval_only',0,101,'2026-12-01T10:00:00+00:00')""",
+                         (f"{key}-{number}", str(number+2)))
+    current = gateway.apply_gateway_snapshot(limit=100)
+    assert oldest not in {row["id"] for row in current["latest"]}
+    assert current["execution_counts"]["unknown"] == before.get("unknown", 0) + 1
+    assert any(row["id"] == oldest and row["execution_status"] == "unknown" for row in current["reconciliation"])
+    with db() as conn:
+        conn.execute("UPDATE growth_apply_executions SET status='verified' WHERE request_id=? AND target_key=?", (oldest,key))
+    after = gateway.apply_gateway_snapshot(limit=100)
+    assert after["execution_counts"].get("unknown",0) == before.get("unknown",0)
+    assert oldest not in {row["id"] for row in after["reconciliation"]}
+    print("POSTGRES_CI_ADVERTISING_RECONCILIATION_BACKLOG_OK")
+
+
+def _exercise_weekly_budget_observation_identity() -> None:
+    from datetime import datetime, timezone
+    from services import growth_budget_reservations as budget
+    account = "ci-budget-identity-" + uuid.uuid4().hex
+    token = "synthetic-budget-token"
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    args = dict(account=account, observed_at=now, confirmed_expenses_minor=400000,
+                active_commitments_minor=50000, digest="a"*64, proposed_commitments_minor=50000)
+    env = {"GROWTH_YANDEX_CLIENT_LOGIN": account, "GROWTH_YANDEX_TOKEN": token,
+           "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api", "GROWTH_YANDEX_OAUTH_TOKEN_FILE": ""}
+    with patch.dict(os.environ, env), patch("requests.post", side_effect=AssertionError("projection must not use provider network")):
+        budget.record_weekly_observation(**args)
+        historic = budget.read_budget_admin_snapshot()
+        assert historic["observation_scope"] == "UNSEALED_HISTORICAL" and historic["available_minor"] is None
+        budget.record_weekly_observation(**args, credential_digest=budget.budget_credential_digest(account, token))
+        current = budget.read_budget_admin_snapshot()
+        assert current["observation_scope"] == "CURRENT_BINDING" and current["available_minor"] == 50000
+        assert current["thresholds"]["spent_band"] == 80 and current["thresholds"]["allocated_band"] == 90
+        with patch.dict(os.environ, {"GROWTH_YANDEX_TOKEN": "rotated-synthetic-token"}):
+            stale = budget.read_budget_admin_snapshot()
+            assert stale["observation_scope"] == "CREDENTIAL_CHANGED" and stale["available_minor"] is None
+            assert stale["thresholds"]["spent_band"] is None
+    with db() as conn:
+        conn.execute("DELETE FROM growth_budget_weekly_observation WHERE id=1 AND account_digest=?", (budget.account_digest(account),))
+    print("POSTGRES_CI_WEEKLY_BUDGET_CREDENTIAL_BINDING_OK")
+
+
+def _exercise_weekly_budget_warning_notifications() -> None:
+    """Fresh PG fixture, all three private routes and the existing one-shot pool."""
+    from datetime import datetime, timedelta, timezone
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from aiogram.types import Chat, Message, User
+    from handlers.admin import ad_funding_cmd
+    from services import growth_budget_notifications as notices, growth_budget_reservations as budget, growth_yandex_balance as balance
+    from services.growth_funding_notification_preference import read_notification_preference
+    from services.messenger import admin_growth_budget, delivery_pool, funding_warning_delivery
+    from services.messenger.entrypoints import register_user_entry
+
+    actor = 880021
+    account = "ci-budget-warning-" + uuid.uuid4().hex
+    local = datetime.now(timezone.utc).astimezone(balance.ZoneInfo("Europe/Moscow"))
+    clock = [(local-timedelta(days=local.weekday())).replace(hour=10,minute=0,second=0,microsecond=0).astimezone(timezone.utc)]
+    calls = []
+    spend = ["4000.00"]
+    def post(url, *, json, **kwargs):
+        assert not kwargs["allow_redirects"]
+        if url.endswith("/live/v4/json/"):
+            calls.append("identity")
+            assert json["param"] == {"Action":"Get","SelectionCriteria":{"Logins":[account]}}
+            raw = __import__("json").dumps({"data":{"Accounts":[{"AccountID":987,"Login":account,"Amount":450,"Currency":"RUB"}]}}).encode()
+            return SimpleNamespace(status_code=200,iter_content=lambda **_:[raw],close=lambda:None)
+        assert kwargs["headers"]["Client-Login"] == account
+        if url.endswith("/campaigns"):
+            calls.append("inventory")
+            assert json["method"] == "get" and json["params"]["Page"] == {"Limit":51}
+            return SimpleNamespace(status_code=200,json=lambda:{"result":{"Campaigns":[{"Id":765,"Currency":"RUB","State":"ARCHIVED","Status":"ACCEPTED","Type":"UNIFIED_CAMPAIGN","TimeZone":"Europe/Moscow"}]}})
+        assert url.endswith("/reports") and json["params"]["IncludeVAT"] == "YES"
+        calls.append("weekly")
+        return SimpleNamespace(status_code=200,content=("CampaignId\tImpressions\tClicks\tCost\n765\t1\t1\t"+spend[0]).encode())
+
+    with TemporaryDirectory(prefix="metro-budget-warning-ci-") as temp:
+        token=Path(temp)/"oauth.json"
+        token.write_text(json.dumps({"access_token":"synthetic-budget-warning-ci","token_type":"bearer","scope":"direct:api","expires_at":(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()}))
+        token.chmod(0o600)
+        env={"GROWTH_YANDEX_CLIENT_LOGIN":account,"GROWTH_YANDEX_OAUTH_TOKEN_FILE":str(token),"GROWTH_YANDEX_CAMPAIGN_IDS":"765",
+             "GROWTH_BUDGET_WARNING_DELIVERY_ENABLED":"1","GROWTH_BUDGET_WARNING_MONITOR_ENABLED":"1",
+             "GROWTH_FUNDING_WARNING_DELIVERY_ENABLED":"0","GROWTH_FUNDING_MONITOR_ENABLED":"0"}
+        with patch.dict(os.environ,env), patch("services.admin.is_platform_admin",side_effect=lambda uid:uid==actor),              patch("handlers.admin.is_platform_admin",side_effect=lambda uid:uid==actor),              patch("services.growth_autopilot._require_provider_report",side_effect=lambda uid:uid==actor),              patch("services.growth_apply_gateway.require_campaign_operator"),              patch("services.growth_apply_gateway.verified_managed_campaign_ids",return_value=frozenset()),              patch.object(balance,"_now",side_effect=lambda:clock[0]),patch.object(balance.requests,"post",side_effect=post):
+            register_user_entry(actor,platform="telegram",external_user_id=str(actor))
+            assert balance.probe_direct_balance(actor)["state"] == "OBSERVED"
+            assert notices.run_scheduled_budget_warning() == "NOT_AUTHORIZED"
+            for version, (platform, band, amount) in enumerate((("telegram",80,"4000.00"),("vk",90,"4500.00"),("max",100,"5000.00"))):
+                external=actor+version
+                if platform != "telegram":
+                    bridge=issue_bridge_token(actor,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(actor))
+                    register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+bridge)
+                spend[0]=amount
+                tag=notices.read_preference(actor)["account_tag"]
+                text=f"/adfunding budget-notify on {version} {tag}"
+                if platform=="telegram":
+                    answer=AsyncMock()
+                    message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=actor,type="private"),from_user=User(id=actor,is_bot=False,first_name="fixture"),text=text)
+                    with patch.object(Message,"answer",answer):
+                        asyncio.run(ad_funding_cmd(message))
+                    assert answer.await_count
+                else:
+                    payload=({"object":{"message":{"id":4,"from_id":external,"peer_id":external,"text":text}}} if platform=="vk"
+                             else {"message":{"sender":{"user_id":external},"recipient":{"chat_type":"dialog"},"body":{"text":text,"mid":"fixture.4"}}})
+                    resolved,pages=admin_growth_budget.handle_native_budget_command(platform=platform,payload=payload,
+                        extracted={"external_user_id":str(external)},text=text)
+                    assert resolved==actor and "активно" in "\n".join(page.text for page in pages)
+                assert notices.read_preference(actor)["platform"]==platform and not read_notification_preference(actor)["consent_saved"]
+                before=calls.count("weekly")
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    assert sorted(pool.map(lambda _:notices.run_scheduled_budget_warning(),(1,2)))==["ALREADY_CHECKED","RECORDED"]
+                assert calls.count("weekly")==before+1
+                receipt=(42 if platform=="vk" else {"recipient":{"chat_type":"dialog","user_id":external},"body":{"mid":"synthetic-mid"}}
+                         if platform=="max" else SimpleNamespace(message_id=42,chat=SimpleNamespace(type="private",id=external)))
+                sender=SimpleNamespace(send_text=AsyncMock(return_value=receipt))
+                for _ in range(2):
+                    item=delivery_pool.claim_stream_head(platform=platform)
+                    assert item is not None and item.event_key.startswith("budget-warning:") and item.attempts==1
+                    assert asyncio.run(funding_warning_delivery.deliver(item,sender))
+                    assert not asyncio.run(funding_warning_delivery.deliver(item,sender))
+                assert sender.send_text.await_count==2 and all(f"{band}%" in call.args[1] and call.args[0]==str(external) for call in sender.send_text.await_args_list)
+                assert delivery_pool.claim_stream_head(platform=platform) is None
+                clock[0]+=timedelta(hours=1)
+            with db() as conn:
+                assert conn.execute("SELECT count(*) FROM growth_budget_warning_evidence WHERE actor_id=? AND dispatch_state='ACCEPTED'",(actor,)).fetchone()[0]==6
+                assert conn.execute("SELECT count(*) FROM growth_funding_warning_evidence WHERE actor_id=?",(actor,)).fetchone()[0]==0
+    # The canonical smoke's following tests use another cabinet. Remove only
+    # this synthetic current observation, preserving the consent/evidence audit.
+    with db() as conn:
+        conn.execute("DELETE FROM growth_budget_weekly_observation WHERE id=1 AND account_digest=?",(budget.account_digest(account),))
+    print("POSTGRES_CI_BUDGET_WARNING_NATIVE_ONE_SHOT_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
+    _exercise_weekly_budget_observation_identity()
+    _exercise_weekly_budget_warning_notifications()
     _exercise_nested_postgres_scope()
     _exercise_exclusive_candidate_actor_scope()
     _exercise_wide_messenger_account()
@@ -1783,6 +1990,7 @@ def main() -> int:
     _exercise_direct_balance_observation()
     _exercise_admin_destination_link_concurrency()
     _exercise_metrika_goal_claim_and_reconciliation()
+    _exercise_advertising_reconciliation_backlog()
     _exercise_gift_payment_claim_and_refund_ltv()
     print("POSTGRES_CI_SMOKE_OK")
     return 0

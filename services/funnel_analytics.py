@@ -374,15 +374,16 @@ def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None =
 
 def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict[str, Any]:
     """Strict direct-bot cohort, not a count of website visits or ad clicks."""
-    from services.growth_conversion_event_bridge import _unique_entry_choice
+    from services.growth_conversion_event_bridge import _unique_entry_choice, measured_entry_progress
     from services.acquisition_attribution import registered_acquisition_dimensions
     from services.commercial_funnel_contract import GROUP_BY_DIMENSIONS
-    from services.growth_conversion_event_bridge_core import parse_event_meta
+    from services.growth_conversion_event_bridge_core import parse_event_meta, trusted_start_attribution
 
     counts = {platform: {"starts": 0, "demo_ack": 0, "tariff_open": 0, "paid": 0}
               for platform in ("telegram", "vk", "max")}
     groups: dict[tuple[str, ...], dict[str, Any]] = {}
     pending = 0
+    conflicts = 0
     where = ["c.name='growth_direct_consent'", "s.name='funnel_start_command'",
              "c.user_id=s.user_id", "s.id>c.id", "s.source=c.source",
              "c.source IN ('telegram','vk','max')",
@@ -396,7 +397,7 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
         params.append(end_utc)
     with db() as conn:
         rows = conn.execute(
-            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id FROM events c JOIN events s "
+            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id,s.created_at FROM events c JOIN events s "
             "ON s.correlation_id=c.correlation_id WHERE " + " AND ".join(where)
             + " ORDER BY c.id DESC LIMIT 2001", tuple(params),
         ).fetchall()
@@ -404,7 +405,10 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
             return {"complete": False, "platforms": counts, "reason": "bounded_evidence_limit"}
         for row in rows:
             entry = dict(row)
-            if parse_event_meta(entry["meta"]).get("entry_kind") != "direct_bot" or not _unique_entry_choice(conn, entry):
+            proof = trusted_start_attribution(entry["meta"], source=entry["source"], correlation_id=entry["correlation_id"])
+            if (proof.get("entry_kind") != "direct_bot" or not proof.get("measurement_receipt")
+                    or not _unique_entry_choice(conn, entry)):
+                conflicts += 1
                 continue
             if conn.execute(
                 "SELECT 1 FROM events WHERE user_id=? AND id>? AND "
@@ -419,33 +423,32 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
                                                    "verified_ad_spend_minor": None, "profit_minor": None})
             counts[platform]["starts"] += 1
             group["starts"] += 1
-            if conn.execute("SELECT 1 FROM events WHERE user_id=? AND id>=? AND growth_conversion_processed=0 AND name IN ('funnel_start_command','sub_menu_open','audio_listened','payment_started') LIMIT 1",
-                            (entry["user_id"], entry["id"])).fetchone():
-                pending += 1
-            converted = conn.execute(
-                "SELECT DISTINCT conversion_type FROM growth_conversion_outbox "
-                "WHERE measurement_receipt=? AND user_id=? AND mode='dry_run' AND status='planned' "
-                "AND dispatch_allowed=0 AND measurement_scope='first_party_link_v2'",
-                (entry["correlation_id"], entry["user_id"]),
-            ).fetchall()
-            kinds = {str(r[0]) for r in converted}
+            kinds, bridge_pending, valid_evidence = measured_entry_progress(conn, entry)
+            pending += int(bridge_pending)
+            conflicts += int(not valid_evidence)
             for kind in ("demo_ack", "tariff_open"):
                 counts[platform][kind] += int(kind in kinds)
                 group[kind] += int(kind in kinds)
             paid = int(bool(kinds & {"payment_success", "gift_paid"}))
             counts[platform]["paid"] += paid
             group["paid"] += paid
-    return {"complete": pending == 0, "platforms": counts, "bridge_pending": pending, "groups": [groups[key] for key in sorted(groups)]}
+    return {"complete": pending == 0 and conflicts == 0, "platforms": counts, "bridge_pending": pending,
+            "evidence_conflicts": conflicts, "groups": [groups[key] for key in sorted(groups)]}
 
 
 def format_direct_entry_breakdown(report: dict[str, Any]) -> str:
     lines = ["Прямой вход в боты (согласованный локальный учёт, без сайта):"]
     if not report.get("complete"):
         lines.append("Доказательства пока неполны; результаты не для оптимизации.")
+        if report.get("bridge_pending"):
+            lines.append(f"Ожидают обработки: {report['bridge_pending']}.")
+        if report.get("evidence_conflicts"):
+            lines.append(f"Не подтверждены локальные доказательства: {report['evidence_conflicts']}.")
     for platform, row in report.get("platforms", {}).items():
         lines.append(f"• {platform.upper()}: входы {row['starts']}, демо подтверждено {row['demo_ack']}, тариф {row['tariff_open']}, оплата {row['paid']}")
     for group in report.get("groups", [])[:5]:
         lines.append(f"• {group['ad_provider']} → {group['ad_placement']} → {group['destination_messenger']}, кампания {group['campaign_id']}, креатив {group['creative_id']}: входы {group['starts']}, оплаты {group['paid']}")
+    lines.append("Оплата — подтверждённая выдача, до возвратов; не чистая выручка.")
     lines.append("Показы, клики и прибыль рекламных площадок здесь не подтверждаются.")
     return "\n".join(lines)
 

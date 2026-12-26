@@ -213,7 +213,7 @@ def test_account_wide_provider_evidence_never_assumes_missing_spend_zero(monkeyp
         if reason == "day_unconfirmed":
             raise CampaignUnconfirmed("synthetic incomplete")
         return ({2: 100}, frozenset({1, 2})) if reason == "day_incomplete" else ({1: 100}, frozenset({1}))
-    adapter = SimpleNamespace(account="test",
+    adapter = SimpleNamespace(account="test", token="synthetic-budget-fixture-token",
                               monthly_spend_admission=lambda *args: ({1: -10 if reason == "negative_month" else 100}, frozenset({1}), ()),
                               weekly_budget_admission=lambda *args: ({1: 100}, {}), monthly_spend=daily)
     with pytest.raises(CampaignBlocked):

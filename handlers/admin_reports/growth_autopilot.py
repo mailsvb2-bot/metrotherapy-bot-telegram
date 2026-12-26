@@ -116,7 +116,7 @@ def _conversion_builder() -> Callable[[str], str]:
     return build_growth_conversion_runtime_report
 
 
-def _apply_gateway_builder() -> Callable[[], str]:
+def _apply_gateway_builder() -> Callable[..., str]:
     from services.growth_apply_gateway import build_apply_gateway_report
 
     return build_apply_gateway_report
@@ -255,7 +255,9 @@ def _apply_kb(
     """
 
     rows: list[list[InlineKeyboardButton]] = []
-    for item in list((snapshot or {}).get("latest") or [])[:8]:
+    data = snapshot or {}
+    selected = list({row["id"]: row for row in (list(data.get("reconciliation") or [])[:8] + list(data.get("latest") or [])[:8])}.values())
+    for item in selected:
         request_id = int(item.get("id") or 0)
         status = str(item.get("execution_status") or item.get("status") or "unknown")
         action_type = str(item.get("action_type") or "action")
@@ -402,22 +404,17 @@ def _degraded_apply_text(reason: BaseException) -> str:
 async def _show_apply_overview(cb: CallbackQuery, period: str) -> None:
     snapshot: dict[str, Any] = {}
     try:
-        text = await asyncio.to_thread(_apply_gateway_builder())
+        snapshot = await asyncio.to_thread(_apply_snapshot_builder())
+        text = await asyncio.to_thread(_apply_gateway_builder(), snapshot)
     except RuntimeError as exc:
+        snapshot = {}
         text = _degraded_apply_text(exc)
     except OSError as exc:
+        snapshot = {}
         text = _degraded_apply_text(exc)
     except sqlite3.Error as exc:
+        snapshot = {}
         text = _degraded_apply_text(exc)
-
-    try:
-        snapshot = await asyncio.to_thread(_apply_snapshot_builder())
-    except RuntimeError:
-        snapshot = {}
-    except OSError:
-        snapshot = {}
-    except sqlite3.Error:
-        snapshot = {}
 
     await safe_edit(cb, text, reply_markup=_apply_kb(period, snapshot))
 
@@ -958,6 +955,7 @@ async def _show_funding(cb: CallbackQuery, ctx: AdminCtx, *, probe_direct: bool 
             for row in snapshot["providers"] if row["official_cabinet_url"]]
     rows.append([InlineKeyboardButton(text="Проверить баланс Директа", callback_data="admin:growth:autopilot:funding:direct")])
     rows.append([InlineKeyboardButton(text="Прогноз расхода Директа", callback_data="admin:growth:autopilot:funding:forecast")])
+    rows.append([InlineKeyboardButton(text="Коммерческий отчёт и ограничения", callback_data="admin:growth:autopilot:funding:advisory")])
     rows.append([InlineKeyboardButton(text="Обновить историю", callback_data="admin:growth:autopilot:funding")])
     from handlers.admin_shared_growth_budget import menu_button as budget_button
     rows.append([budget_button()])
@@ -982,6 +980,24 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
 
     if data == admin_growth_placement_preview.PREFIX or data.startswith(admin_growth_placement_preview.PREFIX + ":"):
         return await admin_growth_placement_preview.run(cb, ctx)
+
+    if data == "admin:growth:autopilot:funding:advisory":
+        from services.growth_autopilot import build_owner_autopilot_report
+
+        if not _private_callback(cb) or cb.from_user.id != ctx.uid:
+            await safe_answer_callback(cb, "Только личный чат владельца.", show_alert=True)
+            return True
+        try:
+            text = await asyncio.to_thread(build_owner_autopilot_report, ctx.uid)
+        except PermissionError:
+            await safe_answer_callback(cb, "Нет доступа.", show_alert=True)
+            return True
+        except (sqlite3.Error, OSError, ValueError):
+            await safe_answer_callback(cb, "Данные недоступны.", show_alert=True)
+            return True
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="К балансу и пополнению", callback_data="admin:growth:autopilot:funding")]]))
+        return True
 
     if data in {"admin:growth:autopilot:funding", "admin:growth:autopilot:funding:direct", "admin:growth:autopilot:funding:forecast"}:
         return await _show_funding(cb, ctx, probe_direct=data.endswith(":direct"), probe_forecast=data.endswith(":forecast"))
@@ -1138,7 +1154,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
                 text="🏷 Проверка цен в рекламе", callback_data=f"{_TARIFF_REVIEW}:0",
             )])
-        for row in reversed(snapshot.get("latest", [])):
+        visible = list({row["id"]: row for row in (list(snapshot.get("reconciliation") or []) + list(snapshot.get("latest") or []))}.values())
+        for row in reversed(visible):
             right = campaign_action_permission(row["action_type"])
             if row["target_platform"] == "yandex_metrika" and right and (ctx.is_superadmin or right in (ctx.allowed_perms or set())):
                 if row.get("metrika_goal_reconciliation"):

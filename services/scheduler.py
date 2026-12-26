@@ -381,8 +381,13 @@ async def _run_growth_commercial_cycle_tick() -> None:
     finally:
         # Unrelated aggregate analytics failure must not block a consented
         # funding check. The same scheduler and durable hourly claim own it.
-        monitor = await asyncio.to_thread(run_scheduled_funding_warning)
-        log.info("Growth funding monitor=%s", monitor)
+        try:
+            monitor = await asyncio.to_thread(run_scheduled_funding_warning)
+            log.info("Growth funding monitor=%s", monitor)
+        finally:
+            from services.growth_budget_notifications import run_scheduled_budget_warning
+            budget_monitor = await asyncio.to_thread(run_scheduled_budget_warning)
+            log.info("Growth weekly budget warning monitor=%s", budget_monitor)
 
 
 async def _run_event_retention_tick() -> None:

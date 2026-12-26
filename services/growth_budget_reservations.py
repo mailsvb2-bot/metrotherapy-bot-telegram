@@ -14,7 +14,7 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from services.db import db, tx
@@ -123,9 +123,11 @@ def assert_current_policy(version: int, *, connection_factory: Any = None) -> No
 def record_weekly_observation(*, account: str, observed_at: datetime, confirmed_expenses_minor: int,
                               active_commitments_minor: int, digest: str, proposed_commitments_minor: int | None = None,
                               campaign_exposures_minor: dict[int, int] | None = None,
-                              connection_factory: Any = None) -> None:
+                              credential_digest: str | None = None, connection_factory: Any = None,
+                              authorize_locked: Callable[[Any], None] | None = None) -> None:
     if (observed_at.tzinfo is None or observed_at.utcoffset() != timedelta(0)
             or not _HEX64.fullmatch(digest) or not account or
+            (credential_digest is not None and (not isinstance(credential_digest, str) or not _HEX64.fullmatch(credential_digest))) or
             any(type(n) is not int or not 0 <= n < 2**63 for n in (confirmed_expenses_minor, active_commitments_minor))
             or (proposed_commitments_minor is not None and (type(proposed_commitments_minor) is not int or not 0 <= proposed_commitments_minor < 2**63))):
         raise BudgetAdmissionBlocked("Недельное наблюдение не подтверждено.")
@@ -139,17 +141,21 @@ def record_weekly_observation(*, account: str, observed_at: datetime, confirmed_
     with (connection_factory or db)() as conn, tx(conn):
         _lock(conn, observed_at)
         _policy_in_conn(conn)
+        if authorize_locked is not None:
+            authorize_locked(conn)
         prior = conn.execute("SELECT account_digest,observed_at FROM growth_budget_weekly_observation WHERE id=1").fetchone()
         identity = account_digest(account)
         if prior is not None and prior['account_digest'] != identity:
             raise BudgetAdmissionBlocked("Не подтверждены обязательства предыдущего рекламного кабинета.")
         if prior is not None and str(prior['observed_at']) > observed_at.isoformat():
             raise BudgetAdmissionBlocked("Доступно более свежее наблюдение бюджета.")
-        conn.execute("""INSERT INTO growth_budget_weekly_observation VALUES(1,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET observed_at=excluded.observed_at,week_start=excluded.week_start,
+        conn.execute("""INSERT INTO growth_budget_weekly_observation(id,account_digest,observed_at,week_start,
+            confirmed_expenses_minor,active_commitments_minor,evidence_digest,proposed_commitments_minor,credential_digest)
+            VALUES(1,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET observed_at=excluded.observed_at,week_start=excluded.week_start,
             confirmed_expenses_minor=excluded.confirmed_expenses_minor,active_commitments_minor=excluded.active_commitments_minor,
-            evidence_digest=excluded.evidence_digest,proposed_commitments_minor=excluded.proposed_commitments_minor""", (identity, observed_at.isoformat(), week_start(observed_at),
-            confirmed_expenses_minor, active_commitments_minor, digest, proposed_commitments_minor))
+            evidence_digest=excluded.evidence_digest,proposed_commitments_minor=excluded.proposed_commitments_minor,
+            credential_digest=excluded.credential_digest""", (identity, observed_at.isoformat(), week_start(observed_at),
+            confirmed_expenses_minor, active_commitments_minor, digest, proposed_commitments_minor, credential_digest))
         if table_exists(conn, "growth_budget_scope_observation"):
             conn.execute("DELETE FROM growth_budget_scope_observation WHERE id=1")
             if campaign_exposures_minor is not None:
@@ -230,6 +236,45 @@ def change_budget_limit(*, expected_version: int, actor_id: int, selector: str,
 
 def account_digest(account: str) -> str:
     return hashlib.sha256(account.encode("utf-8")).hexdigest()
+
+
+def budget_credential_digest(account: str, token: str) -> str:
+    """Domain-separated local evidence binding; never exposed in a report."""
+    return hashlib.sha256(("metrotherapy:direct-budget-credential:v1\0" + account + "\0" + token).encode()).hexdigest()
+
+
+def _current_budget_binding() -> tuple[str, str] | None:
+    from services.growth_yandex_oauth import OAuthBlocked, load_yandex_oauth
+
+    account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account):
+        return None
+    try:
+        credential = load_yandex_oauth(refresh_if_expiring=False)
+    except OAuthBlocked:
+        return None
+    if credential.pending_reason or not credential.read_allowed or "direct:api" not in credential.scopes:
+        return None
+    return account_digest(account), budget_credential_digest(account, credential.access_token)
+
+
+def _observation_scope(row: Any, binding: tuple[str, str] | None, now: datetime) -> str:
+    if binding is None:
+        return "CURRENT_CREDENTIAL_UNAVAILABLE"
+    if row["account_digest"] != binding[0]:
+        return "ACCOUNT_CHANGED"
+    stored = dict(row).get("credential_digest")
+    if not stored:
+        return "UNSEALED_HISTORICAL"
+    if stored != binding[1]:
+        return "CREDENTIAL_CHANGED"
+    try:
+        observed = datetime.fromisoformat(row["observed_at"])
+    except (TypeError, ValueError):
+        return "UNVERIFIED_TIME"
+    if observed.tzinfo is None or observed.utcoffset() != timedelta(0) or not timedelta(0) <= now - observed <= timedelta(seconds=120):
+        return "STALE_HISTORICAL"
+    return "CURRENT_BINDING"
 
 
 def evidence_digest(monthly: dict[int, int], daily: dict[int, int] | None,
@@ -506,12 +551,54 @@ def format_budget_snapshot(snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+
+_OBSERVATION_SCOPE_LABELS = {
+    "NO_OBSERVATION": "проверенная сверка за текущую неделю отсутствует",
+    "CURRENT_CREDENTIAL_UNAVAILABLE": "текущий кабинет или авторизация не подтверждены",
+    "ACCOUNT_CHANGED": "кабинет изменился, сведения относятся к предыдущему кабинету",
+    "UNSEALED_HISTORICAL": "историческая сверка не привязана к текущей авторизации",
+    "CREDENTIAL_CHANGED": "авторизация кабинета изменилась, требуется свежая сверка",
+    "UNVERIFIED_TIME": "время сверки не подтверждено",
+    "STALE_HISTORICAL": "историческая сверка устарела, требуется свежая",
+    "CURRENT_BINDING": "сверка привязана к текущему кабинету и авторизации",
+}
+
+
+def budget_observation_scope_label(scope: object) -> str:
+    return _OBSERVATION_SCOPE_LABELS.get(str(scope), "достоверность сверки не подтверждена")
+
+
+def budget_thresholds(snapshot: dict[str, Any]) -> dict[str, int | None]:
+    """80/90/100% are observation bands, never automated spend controls."""
+    result: dict[str, int | None] = {"spent_percent": None, "allocated_percent": None,
+                                    "spent_band": None, "allocated_band": None}
+    policy = snapshot.get("policy")
+    if (snapshot.get("available") is not True or snapshot.get("observation_scope") != "CURRENT_BINDING"
+            or snapshot.get("unverified_provider_sources") or not isinstance(policy, dict)):
+        return result
+    limit, spent, committed = policy.get("weekly_limit_minor"), snapshot.get("confirmed_expenses_minor"), snapshot.get("active_commitments_minor")
+    if type(limit) is not int or limit <= 0 or any(type(n) is not int or n < 0 for n in (spent, committed)):
+        return result
+    for label, amount in (("spent", spent), ("allocated", spent + committed)):
+        result[label+"_percent"] = 100 * amount // limit
+        result[label+"_band"] = next((band for band in (100, 90, 80) if amount * 100 >= band * limit), 0)
+    return result
+
+
+def format_budget_thresholds(thresholds: dict[str, Any]) -> str:
+    spent, allocated = thresholds.get("spent_percent"), thresholds.get("allocated_percent")
+    if type(spent) is not int or type(allocated) is not int:
+        return "Пороги 80/90/100%: совокупные расходы или обязательства не подтверждены."
+    return (f"По последней точной сверке: расходы {spent}%, расходы и обязательства {allocated}% от недельного лимита. "
+            "Пороги 80/90/100% — локальная диагностика, не автоматическая остановка.")
+
 def read_budget_admin_snapshot() -> dict[str, Any]:
     result = budget_snapshot()
     result.update(policy=None, confirmed_expenses_minor=None, active_commitments_minor=None,
                   pending_reservations_minor=None, available_minor=None, needs_reduction=None, history=[],
-                  observation_at=None, week_start=None, local_limits={}, local_limits_history=[])
+                  observation_at=None, week_start=None, observation_scope="NO_OBSERVATION", local_limits={}, local_limits_history=[])
     now = datetime.now(timezone.utc)
+    binding = _current_budget_binding()
     try:
         with db() as conn:
             policy = _policy_in_conn(conn)
@@ -538,6 +625,7 @@ def read_budget_admin_snapshot() -> dict[str, Any]:
                 result.update(confirmed_expenses_minor=int(row['confirmed_expenses_minor']),
                               active_commitments_minor=int(row['active_commitments_minor']),
                               observation_at=str(row['observed_at']), week_start=row['week_start'])
+                result["observation_scope"] = _observation_scope(row, binding, now)
                 exposure = result['confirmed_expenses_minor'] + result['active_commitments_minor']
                 result['needs_reduction'] = max(exposure, result['pending_reservations_minor'] or 0) > policy.weekly_limit_minor
                 # Last read is not proof of present external state. An unresolved
@@ -545,9 +633,13 @@ def read_budget_admin_snapshot() -> dict[str, Any]:
                 if (not unresolved and not result['unverified_provider_sources'] and not policy.emergency_stop
                         and not any(key != 'generation' for key in result['local_limits'])
                         and (not latest[0] or str(latest[0]) < str(row['observed_at']))
-                        and timedelta(0) <= now - datetime.fromisoformat(row['observed_at']) <= timedelta(seconds=120)):
+                        and result["observation_scope"] == "CURRENT_BINDING"):
                     result['available_minor'] = max(0, policy.weekly_limit_minor - exposure)
             result['available'] = True
+        if result["observation_scope"] == "CURRENT_BINDING" and binding != _current_budget_binding():
+            result["observation_scope"] = "CREDENTIAL_CHANGED"
+            result["available_minor"] = None
     except (BudgetAdmissionBlocked, sqlite3.Error, OSError):
         result['available'] = False
+    result["thresholds"] = budget_thresholds(result)
     return result
