@@ -61,13 +61,14 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
                      "currencies": capability.supported_currencies if verified else (),
                      "official_cabinet_url": official_cabinet_url(provider)})
     history = list_funding_requests(actor_id=actor_id, limit=10)
-    from services.growth_funding_warnings import read_warning_policy
+    from services.growth_funding_warnings import read_warning_policy, funding_monitor_snapshot
     policy = read_warning_policy(actor_id)
+    monitor = funding_monitor_snapshot(actor_id)
     from services.growth_funding_notification_preference import read_notification_preference
     notification = read_notification_preference(actor_id)
     _actor(actor_id)
     return {"providers": rows, "history": history, "autotopup_enabled": False, "depletion": forecast,
-            "warning_policy": policy, "notification_preference": notification}
+            "warning_policy": policy, "notification_preference": notification, "monitor": monitor}
 
 
 def _forecast_lines(depletion: dict[str, Any], *, dispatch_state: str | None = None) -> list[str]:
@@ -232,6 +233,16 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
         lines.extend(["", format_warning_policy(snapshot["warning_policy"])])
     if snapshot.get("notification_preference") is not None:
         lines.extend(["", format_notification_preference(snapshot["notification_preference"])])
+    if snapshot.get("monitor") is not None:
+        monitor = snapshot["monitor"]
+        labels = {"DISABLED": "выключена", "NOT_AUTHORIZED": "нет актуального согласия", "AWAITING_CHECK": "ожидает первой проверки",
+                  "STARTED": "начата, результат не подтверждён", "UNVERIFIED": "данные не подтверждены", "UNAVAILABLE": "сверка недоступна",
+                  "RECORDED": "зафиксировано предупреждение", "ALREADY_RECORDED": "предупреждение уже зафиксировано",
+                  "NOT_TRIGGERED": "условия предупреждения не наступили"}
+        lines.append("Фоновая сверка Директа (не чаще раза в час): " + labels.get(monitor["state"], "недоступна") + ".")
+        if monitor["hour_utc"]:
+            lines.append("Час последней попытки UTC: " + monitor["hour_utc"] + ". Это не текущий баланс.")
+
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
               "Доступно: /adfunding balance — проверка баланса Директа; /adfunding forecast — прогноз; /adbudget — лимиты.",

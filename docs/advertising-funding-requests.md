@@ -109,10 +109,28 @@ verified private owner identity (Telegram sender/chat or exact consumed VK/MAX
 bridge proof). A warning is a deduplicated local episode. Its notification
 readiness requires the same consent version, current owner and recipient,
 current sealed account observation, recommendation policy and fresh evidence.
-The independent notification transport remains unproven: the existing VK/MAX
-outbox is an inbound-reply owner and ambiguous provider responses must not be
-blindly retried as independent notifications. No unsolicited messages are
-queued or sent, no automatic top-up is enabled.
+The existing messenger delivery pool accepts a typed independent funding warning
+only when `GROWTH_FUNDING_WARNING_DELIVERY_ENABLED=1` and the owner has opted
+in. One durable attempt per episode; an uncertain provider response or
+abandoned claim is terminal UNKNOWN, never blindly retried. A verified provider
+message reference proves acceptance, not delivery/read. No live transport
+acceptance is claimed by synthetic tests. Automatic top-up remains disabled.
+
+The existing commercial scheduler may perform a read-only Direct funding
+check when both `GROWTH_FUNDING_MONITOR_ENABLED=1` and the delivery flag are
+explicitly enabled, the recommendation policy and private notification consent
+belong to the same current owner, and a sealed RUB cabinet identity still
+matches the current credential. Default for both flags is off; exclusive
+candidate mode hard-disables them. Before the first provider call a durable
+UTC-hour claim is committed in engine_state. Concurrent/restarted schedulers
+cannot make a second background check in the same hour. Authority is rechecked
+on every provider read and inside the warning transaction; no payment,
+campaign change, budget increase or automatic top-up is performed. A failed
+or interrupted read is not retried until the next UTC hour. The existing
+funding report shows the last attempt only for the same current binding;
+historical check status is never the current balance or evidence of receipt.
+Manual `/adfunding forecast` is unchanged and remains available to the
+authorized owner.
 
 The funding admin report is explicitly typed on native VK/MAX replies. The
 native dispatcher must not convert its credit-card emoji into a subscriber

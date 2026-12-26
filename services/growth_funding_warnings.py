@@ -1,12 +1,14 @@
 """Existing funding owner's local warning policy and deduplicated evidence.
 
-Only explicit owner forecast reads can record an episode. No delivery, job,
-checkout, automatic top-up, payment, budget mutation or provider call lives here.
+Explicit owner forecast reads or separately consent-bound scheduled reads may
+record an episode. Existing messenger delivery owns independent attempts. No
+checkout, automatic top-up, payment or budget mutation lives here.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -126,8 +128,9 @@ def change_warning_policy(actor_id: int, *, mode: str, threshold_minor: int | No
     return read_warning_policy(actor_id)
 
 
-def record_verified_forecast(actor_id: int, *, evidence: dict[str, Any], forecast: dict[str, Any]) -> str:
-    """Atomically evaluate one exact fresh provider observation; never send it."""
+def record_verified_forecast(actor_id: int, *, evidence: dict[str, Any], forecast: dict[str, Any],
+                             expected_monitor: str | None = None) -> str:
+    """Evaluate one exact fresh provider observation; enqueue only via typed outbox."""
     adapter = _current_adapter(actor_id)
     if not isinstance(evidence, dict) or not isinstance(forecast, dict):
         return "UNVERIFIED"
@@ -179,6 +182,8 @@ def record_verified_forecast(actor_id: int, *, evidence: dict[str, Any], forecas
             policy = _policy(conn, row)
             if policy is None or policy["mode"] != "recommend":
                 return "MANUAL"
+            if expected_monitor is not None and _monitor_binding(conn, adapter) != (actor_id, expected_monitor):
+                return "UNVERIFIED"
             # Check authority and freshness once more immediately before
             # mutating local warning evidence, even after lock contention.
             funding._actor(actor_id)
@@ -215,3 +220,120 @@ def record_verified_forecast(actor_id: int, *, evidence: dict[str, Any], forecas
             return "RECORDED"
     except (sqlite3.Error, OSError):
         return "UNAVAILABLE"
+
+
+
+_MONITOR_KEY = "growth_funding_monitor_v1"
+
+
+def monitor_enabled() -> bool:
+    from services.messenger.funding_warning_delivery import enabled
+    return os.getenv("GROWTH_FUNDING_MONITOR_ENABLED", "").strip() == "1" and enabled()
+
+
+def _monitor_binding(conn: Any, adapter: Any) -> tuple[int, str] | None:
+    """Exact consent and current sealed account identity; no provider call."""
+    from services import growth_funding_notification_preference as preference
+    if not monitor_enabled():
+        return None
+    row = _account(conn, adapter)
+    if row is None:
+        return None
+    policy, consent = _policy(conn, row), preference._consent(conn, row)
+    if policy is None or policy["mode"] != "recommend" or consent is None or not consent["enabled"]:
+        return None
+    actor = int(consent["actor_id"])
+    if int(policy["changed_by"]) != actor or preference._recipient_binding(conn, actor, consent["platform"]) != consent["recipient_digest"]:
+        return None
+    funding._actor(actor)
+    identity = balance.read_direct_account_identity(actor, adapter.account, conn=conn)
+    if identity["state"] not in {"RECENT_ACCOUNT_IDENTITY", "HISTORICAL_ACCOUNT_IDENTITY"} or identity["account_currency"] != "RUB":
+        return None
+    return actor, _digest([_key(row), identity["identity_digest"], actor, policy["version"],
+                           consent["version"], consent["recipient_digest"]])
+
+
+def _authorize_monitor(actor: int, binding: str) -> None:
+    adapter = _current_adapter(actor)
+    with db() as conn:
+        if _monitor_binding(conn, adapter) != (actor, binding):
+            raise PermissionError("funding_monitor_authorization_changed")
+
+
+def run_scheduled_funding_warning() -> str:
+    """One durable, consent-authorized read claim per UTC hour, no blind retry."""
+    if not monitor_enabled():
+        return "DISABLED"
+    try:
+        adapter = balance._adapter()
+        now = balance._now()
+        hour = int(now.timestamp()) // 3600 * 3600
+        with db() as conn, tx(conn):
+            balance._observation_lock(conn, now)
+            current = _monitor_binding(conn, adapter)
+            if current is None:
+                return "NOT_AUTHORIZED"
+            actor, binding = current
+            initial = json.dumps({"binding": binding, "state": "STARTED"})
+            claimed = conn.execute("""INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+                WHERE engine_state.updated_at < excluded.updated_at""", (_MONITOR_KEY, initial, hour))
+            if claimed.rowcount != 1:
+                return "ALREADY_CHECKED"
+    except (PermissionError, CampaignBlocked, ValueError):
+        return "NOT_AUTHORIZED"
+    except (sqlite3.Error, OSError):
+        return "UNAVAILABLE"
+    status = "UNVERIFIED"
+    try:
+        from services.growth_autopilot import build_provider_depletion_forecast
+        _authorize_monitor(actor, binding)
+        result = build_provider_depletion_forecast(staff_id=actor, expected_monitor=binding,
+                    extra_authorize=lambda: _authorize_monitor(actor, binding))
+        _authorize_monitor(actor, binding)
+        if result["forecast"]["state"] == "SCENARIO" and result["warning"] in {"RECORDED", "ALREADY_RECORDED", "NOT_TRIGGERED"}:
+            status = result["warning"]
+    except (PermissionError, CampaignBlocked, ValueError):
+        status = "UNVERIFIED"
+    except (sqlite3.Error, OSError):
+        status = "UNAVAILABLE"
+    try:
+        with db() as conn, tx(conn):
+            conn.execute("UPDATE engine_state SET value=? WHERE key=? AND updated_at=? AND value=?",
+                         (json.dumps({"binding": binding, "state": status}), _MONITOR_KEY, hour, initial))
+    except (sqlite3.Error, OSError):
+        return "UNAVAILABLE"
+    return status
+
+
+def funding_monitor_snapshot(actor: int) -> dict[str, Any]:
+    """Owner-visible local status only; never probes or starts a check."""
+    funding._actor(actor)
+    result: dict[str, Any] = {"enabled": monitor_enabled(), "state": "DISABLED", "hour_utc": None}
+    if not result["enabled"]:
+        return result
+    result["state"] = "NOT_AUTHORIZED"
+    try:
+        adapter = _current_adapter(actor)
+        with db() as conn:
+            current = _monitor_binding(conn, adapter)
+            if current is None or current[0] != actor:
+                return result
+            row = conn.execute("SELECT value,updated_at FROM engine_state WHERE key=?", (_MONITOR_KEY,)).fetchone()
+        result["state"] = "AWAITING_CHECK"
+        if row is not None:
+            data = json.loads(row["value"])
+            if (not isinstance(data, dict) or type(row["updated_at"]) is not int
+                    or not 0 <= row["updated_at"] <= int(balance._now().timestamp())):
+                result["state"] = "UNAVAILABLE"
+            elif data.get("binding") == current[1] and data.get("state") in {"STARTED", "UNVERIFIED", "UNAVAILABLE", "RECORDED", "ALREADY_RECORDED", "NOT_TRIGGERED"}:
+                result["state"] = data["state"]
+                result["hour_utc"] = datetime.fromtimestamp(row["updated_at"], balance.timezone.utc).isoformat()
+        _authorize_monitor(actor, current[1])
+        return result
+    except (PermissionError, CampaignBlocked):
+        return {"enabled": monitor_enabled(), "state": "NOT_AUTHORIZED", "hour_utc": None}
+    except (ValueError, TypeError):
+        return {"enabled": monitor_enabled(), "state": "UNAVAILABLE", "hour_utc": None}
+    except (sqlite3.Error, OSError):
+        return {"enabled": monitor_enabled(), "state": "UNAVAILABLE", "hour_utc": None}

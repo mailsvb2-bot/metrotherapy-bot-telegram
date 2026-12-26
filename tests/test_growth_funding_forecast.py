@@ -898,3 +898,142 @@ async def test_warning_lease_replaced_between_reservation_and_egress(direct_fixt
     sender.send_text.assert_not_awaited()
     with db() as conn:
         assert conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence").fetchone()[0] == "UNKNOWN"
+
+
+def _monitor_owner(direct_fixture, monkeypatch):
+    from services.growth_funding_notification_preference import read_notification_preference, change_notification_preference
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy
+    from services.messenger.entrypoints import register_user_entry
+    monkeypatch.setenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED", "1")
+    monkeypatch.setenv("GROWTH_FUNDING_MONITOR_ENABLED", "1")
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    balance.probe_direct_balance(ACTOR)
+    tag = read_warning_policy(ACTOR)["account_tag"]
+    change_notification_preference(ACTOR, enabled=True, expected_version=0, account_tag=tag,
+                                   platform="telegram", private_recipient=str(ACTOR), source_id="fixture.monitor")
+    change_warning_policy(ACTOR, mode="recommend", threshold_minor=60000, expected_version=0, account_tag=tag)
+    assert read_notification_preference(ACTOR)["recipient_verified"]
+    direct_fixture.clock += timedelta(seconds=1)
+    direct_fixture.calls.clear()
+    return tag
+
+
+@pytest.mark.asyncio
+async def test_scheduled_funding_warning_existing_scheduler_and_durable_hour_claim(direct_fixture, monkeypatch):
+    import asyncio
+    from services import growth_funding_warnings as warnings, scheduler
+    from services.messenger import delivery_pool
+    from services.growth_funding_notification_preference import read_notification_preference
+    _monitor_owner(direct_fixture, monkeypatch)
+    assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "AWAITING_CHECK"
+    # Actual current scheduler owner launches an isolated read-only cycle;
+    # neither provider calls nor notification transport are live here.
+    await scheduler._run_growth_commercial_cycle_tick()
+    assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "RECORDED"
+    first_calls = list(direct_fixture.calls)
+    assert first_calls.count("balance") == 1 and first_calls.count("report") == 1
+    assert (await asyncio.gather(*[asyncio.to_thread(warnings.run_scheduled_funding_warning) for _ in range(3)])) == ["ALREADY_CHECKED"] * 3
+    assert direct_fixture.calls == first_calls
+    assert read_notification_preference(ACTOR)["dispatch_state"] == "QUEUED"
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messenger_delivery_outbox WHERE origin='funding_warning'").fetchone()[0] == 1
+    item = delivery_pool.claim_stream_head(platform="telegram")
+    assert item.origin == "funding_warning" and item.attempts == 1
+    assert "Фоновая сверка Директа" in funding_ui.format_funding_view(funding_ui.read_funding_view(ACTOR))
+    assert "проверка" in funding_ui.format_funding_view(funding_ui.read_funding_view(ACTOR))
+
+
+@pytest.mark.parametrize("block", ["flag", "delivery_off", "consent", "policy", "credential", "role"])
+def test_scheduled_funding_monitor_no_external_calls_without_current_authority(direct_fixture, monkeypatch, block):
+    from services import growth_funding_warnings as warnings
+    from services.growth_funding_notification_preference import change_notification_preference
+    tag = _monitor_owner(direct_fixture, monkeypatch)
+    if block == "flag":
+        monkeypatch.delenv("GROWTH_FUNDING_MONITOR_ENABLED")
+    elif block == "delivery_off":
+        monkeypatch.delenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED")
+    elif block == "policy":
+        warnings.change_warning_policy(ACTOR, mode="manual", threshold_minor=None, expected_version=1, account_tag=tag)
+    elif block == "consent":
+        change_notification_preference(ACTOR, enabled=False, expected_version=1, account_tag=tag,
+                                     platform="telegram", private_recipient=str(ACTOR), source_id="fixture.monitor.off")
+    elif block == "credential":
+        import os
+        from pathlib import Path
+        path = Path(os.environ["GROWTH_YANDEX_OAUTH_TOKEN_FILE"])
+        data = json.loads(path.read_text())
+        data["access_token"] = "rotated-fixture"
+        path.write_text(json.dumps(data))
+    else:
+        monkeypatch.setattr("services.admin.is_platform_admin",lambda uid:False)
+    assert warnings.run_scheduled_funding_warning() in {"DISABLED", "NOT_AUTHORIZED"}
+    assert not direct_fixture.calls
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
+
+
+def test_scheduled_monitor_revoked_during_provider_read_and_no_retry(direct_fixture, monkeypatch):
+    from services import growth_funding_warnings as warnings
+    from services.growth_funding_notification_preference import change_notification_preference
+    tag = _monitor_owner(direct_fixture, monkeypatch)
+    def revoke():
+        change_notification_preference(ACTOR, enabled=False, expected_version=1, account_tag=tag,
+                                     platform="telegram", private_recipient=str(ACTOR), source_id="fixture.midflight")
+    direct_fixture.mutation = revoke
+    assert warnings.run_scheduled_funding_warning() == "UNVERIFIED"
+    assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "NOT_AUTHORIZED"
+    calls = list(direct_fixture.calls)
+    assert "report" in calls
+    assert warnings.run_scheduled_funding_warning() == "NOT_AUTHORIZED"
+    assert direct_fixture.calls == calls
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_funding_warning_evidence").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
+
+
+def test_scheduled_funding_monitor_concurrent_first_claim_and_next_hour(direct_fixture, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from services import growth_funding_warnings as warnings
+    from zoneinfo import ZoneInfo
+    state = direct_fixture
+    state.clock = state.clock.astimezone(ZoneInfo("Europe/Moscow")).replace(hour=12, minute=0, second=0).astimezone(timezone.utc)
+    _monitor_owner(state, monkeypatch)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda _: warnings.run_scheduled_funding_warning(), range(3)))
+    assert sorted(results) == ["ALREADY_CHECKED", "ALREADY_CHECKED", "RECORDED"]
+    assert state.calls.count("balance") == state.calls.count("report") == 1
+    # A new hour can update evidence but never creates a second warning episode.
+    state.clock += timedelta(hours=1)
+    assert warnings.run_scheduled_funding_warning() == "ALREADY_RECORDED"
+    assert state.calls.count("balance") == state.calls.count("report") == 2
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_funding_warning_evidence").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM messenger_delivery_outbox WHERE origin='funding_warning'").fetchone()[0] == 1
+
+
+def test_scheduled_funding_monitor_storage_failure_and_malformed_status(direct_fixture, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+    from services import growth_funding_warnings as warnings, growth_autopilot
+    _monitor_owner(direct_fixture, monkeypatch)
+    real_db = warnings.db
+    @contextmanager
+    def unavailable():
+        raise sqlite3.OperationalError("isolated failure")
+        yield
+    with monkeypatch.context() as m:
+        m.setattr(warnings, "db", unavailable)
+        assert warnings.run_scheduled_funding_warning() == "UNAVAILABLE"
+        assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "UNAVAILABLE"
+    with monkeypatch.context() as m:
+        m.setattr(growth_autopilot, "build_provider_depletion_forecast", Mock(side_effect=OSError("isolated failure")))
+        assert warnings.run_scheduled_funding_warning() == "UNAVAILABLE"
+        assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "UNAVAILABLE"
+        assert warnings.run_scheduled_funding_warning() == "ALREADY_CHECKED"
+    with real_db() as conn:
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?", ("[]", warnings._MONITOR_KEY))
+    assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "UNAVAILABLE"
+    with real_db() as conn:
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?", ("{invalid", warnings._MONITOR_KEY))
+    assert warnings.funding_monitor_snapshot(ACTOR)["state"] == "UNAVAILABLE"
+    assert not direct_fixture.calls

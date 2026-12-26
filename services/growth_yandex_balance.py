@@ -216,15 +216,19 @@ def _record(observation: DirectBalanceObservation, actor_id: int) -> dict[str, A
                     "observed_at": observed_at}, fresh=True)
 
 
-def _probe_with_adapter(staff_id: int, adapter: YandexCampaigns) -> dict[str, Any]:
-    try:
-        observed = _read_live4(adapter, lambda: _reauthorize(staff_id, adapter))
-    except (CampaignBlocked, CampaignUnconfirmed):
+def _probe_with_adapter(staff_id: int, adapter: YandexCampaigns, *, extra_authorize: Callable[[], None] | None = None) -> dict[str, Any]:
+    def authorize() -> None:
         _reauthorize(staff_id, adapter)
+        if extra_authorize is not None:
+            extra_authorize()
+    try:
+        observed = _read_live4(adapter, authorize)
+    except (CampaignBlocked, CampaignUnconfirmed):
+        authorize()
         return _unknown("PROVIDER_UNAVAILABLE")
-    _reauthorize(staff_id, adapter)
+    authorize()
     snapshot = _record(observed, staff_id)
-    _reauthorize(staff_id, adapter)
+    authorize()
     return snapshot
 
 
@@ -238,18 +242,22 @@ def probe_direct_balance(staff_id: int) -> dict[str, Any]:
     return _probe_with_adapter(staff_id, adapter)
 
 
-def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
+def probe_direct_funding_evidence(staff_id: int, *, extra_authorize: Callable[[], None] | None = None) -> dict[str, Any]:
     """Read fresh balance plus complete daily expense windows via the same adapter.
 
-    Never background-polled and never submits a funding request. Forecast
-    consumers may abstain while retaining independently verified balance facts.
+    Explicit owner read or separately enabled, consent-bound scheduled read.
+    Never submits a funding request. Missing evidence remains unknown.
     """
     _owner(staff_id)
     try:
         adapter = _adapter()
     except (CampaignBlocked, ValueError):
         return {"balance": _unknown("CONFIGURATION_INVALID"), "reason": "BALANCE_UNAVAILABLE"}
-    snapshot = _probe_with_adapter(staff_id, adapter)
+    def authorize() -> None:
+        _reauthorize(staff_id, adapter)
+        if extra_authorize is not None:
+            extra_authorize()
+    snapshot = _probe_with_adapter(staff_id, adapter, extra_authorize=extra_authorize)
     if snapshot["state"] != "OBSERVED" or snapshot["currency"] != "RUB":
         return {"balance": snapshot, "reason": "BALANCE_UNAVAILABLE"}
     observed_at = datetime.fromisoformat(snapshot["observed_at"])
@@ -258,11 +266,11 @@ def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
     since = until - timedelta(days=29)
     try:
         daily, weekly, campaigns = adapter.daily_account_spend(
-            since, until, authorize=lambda: _reauthorize(staff_id, adapter))
+            since, until, authorize=authorize)
     except (CampaignBlocked, CampaignUnconfirmed):
-        _reauthorize(staff_id, adapter)
+        authorize()
         return {"balance": snapshot, "reason": "SPEND_UNAVAILABLE"}
-    _reauthorize(staff_id, adapter)
+    authorize()
     checked = _now()
     if (not timedelta(0) <= checked - observed_at <= timedelta(seconds=120)
             or checked.astimezone(ZoneInfo("Europe/Moscow")).date() != today):
@@ -270,7 +278,7 @@ def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
     # Another observer may have changed the provider account identity or
     # balance concurrently. Confirm the exact original canonical observation.
     latest = read_direct_balance_snapshot(staff_id)
-    _reauthorize(staff_id, adapter)
+    authorize()
     if latest != {**snapshot, "state": "HISTORICAL_OBSERVATION"}:
         return {"balance": latest, "reason": "BALANCE_CHANGED"}
     checked = _now()
@@ -282,7 +290,7 @@ def probe_direct_funding_evidence(staff_id: int) -> dict[str, Any]:
     account_digest = _digest(adapter.account)
     with db() as conn:
         row = conn.execute("SELECT * FROM growth_direct_balance_observation WHERE account_digest=?", (account_digest,)).fetchone()
-    _reauthorize(staff_id, adapter)
+    authorize()
     checked = _now()
     if row is None or row["identity_conflict"] or row["credential_digest"] != _credential_binding(adapter) or _public(row) != latest:
         return {"balance": latest, "reason": "BALANCE_CHANGED"}

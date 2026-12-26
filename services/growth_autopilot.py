@@ -1079,12 +1079,13 @@ def build_growth_cycle_report() -> str:
     return "\n".join(lines)
 
 
-def build_provider_depletion_forecast(*, staff_id: int) -> dict[str, Any]:
-    """One explicit owner read; local warning evidence only, never outbound notification or funding."""
+def build_provider_depletion_forecast(*, staff_id: int, expected_monitor: str | None = None,
+                                      extra_authorize: Any = None) -> dict[str, Any]:
+    """Owner-scoped read and local warning evidence; no funding or ad writes."""
     from services.growth_yandex_balance import probe_direct_funding_evidence
     from services.growth_autopilot_core import direct_depletion_forecast
 
-    evidence = probe_direct_funding_evidence(staff_id)
+    evidence = probe_direct_funding_evidence(staff_id, extra_authorize=extra_authorize)
     forecast = {"state": evidence["reason"], "periods": [], "daily_rate_minor": None,
                 "depletion_hours": None, "recommended_topup_minor": None, "weekly_commitments_minor": None}
     if evidence["reason"] is None:
@@ -1092,7 +1093,7 @@ def build_provider_depletion_forecast(*, staff_id: int) -> dict[str, Any]:
             daily_spend_minor=evidence["daily_spend_minor"], weekly_commitments_minor=evidence["weekly_commitments_minor"],
             until=evidence["until"])
     from services.growth_funding_warnings import record_verified_forecast
-    warning = record_verified_forecast(staff_id, evidence=evidence, forecast=forecast) if forecast["state"] == "SCENARIO" else "UNVERIFIED"
+    warning = record_verified_forecast(staff_id, evidence=evidence, forecast=forecast, expected_monitor=expected_monitor) if forecast["state"] == "SCENARIO" else "UNVERIFIED"
     return {"provider": "yandex_direct", "balance": evidence["balance"], "forecast": forecast, "warning": warning,
             "as_of": evidence.get("as_of"), "campaigns_total": evidence.get("campaigns_total"),
             "financial_write_authorized": False, "estimated_only": True}
