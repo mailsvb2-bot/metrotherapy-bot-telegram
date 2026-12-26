@@ -26,7 +26,7 @@ _POSTGRES_CLAIM_SQL = """
 WITH due AS (
     SELECT id
     FROM messenger_delivery_outbox
-    WHERE (
+    WHERE origin='inbound_reply' AND (
         (status IN ('pending','retry') AND available_at<=?)
         OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)
     )
@@ -49,7 +49,7 @@ RETURNING messenger_delivery_outbox.id, messenger_delivery_outbox.platform,
 _SQLITE_SELECT_DUE_SQL = """
 SELECT id
 FROM messenger_delivery_outbox
-WHERE (
+WHERE origin='inbound_reply' AND (
     (status IN ('pending','retry') AND available_at<=?)
     OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)
 )
@@ -69,6 +69,7 @@ class ClaimedDelivery:
     replies_json: str
     attempts: int
     lock_token: str
+    origin: str = "inbound_reply"
 
 
 def _row_value(row: Any, key: str, index: int) -> Any:
@@ -243,7 +244,7 @@ def claim_due_deliveries(*, limit: int = 1, lock_ttl_sec: int = 900) -> list[Cla
             conn.execute(
                 "UPDATE messenger_delivery_outbox "
                 "SET status='sending',locked_at=?,lock_token=?,updated_at=? "
-                f"WHERE id IN ({placeholders}) AND "  # nosec B608 - placeholders are generated, never user input
+                f"WHERE id IN ({placeholders}) AND origin='inbound_reply' AND "  # nosec B608 - placeholders are generated, never user input
                 "((status IN ('pending','retry') AND available_at<=?) "
                 "OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?))",
                 [now_iso, token, now_iso, *ids, now_iso, stale_before],
@@ -258,30 +259,40 @@ def claim_due_deliveries(*, limit: int = 1, lock_ttl_sec: int = 900) -> list[Cla
 
 
 def mark_delivery_sent(item: ClaimedDelivery) -> None:
+    if item.origin != "inbound_reply":
+        raise ValueError("independent receipt required")
     now = utc_now_iso()
     with db() as conn:
         with tx(conn):
             conn.execute(
                 "UPDATE messenger_delivery_outbox "
                 "SET status='sent',sent_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error='' "
-                "WHERE id=? AND lock_token=?",
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (now, now, int(item.id), item.lock_token),
             )
 
 
 def release_delivery_lease(item: ClaimedDelivery, *, reason: str = "worker_shutdown") -> None:
+    if item.origin == "funding_warning":
+        from services.messenger.funding_warning_delivery import finish
+        finish(item, "UNKNOWN")
+        return
     now = utc_now_iso()
     with db() as conn:
         with tx(conn):
             conn.execute(
                 "UPDATE messenger_delivery_outbox "
                 "SET status='retry',available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
-                "WHERE id=? AND lock_token=?",
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (now, now, str(reason or "worker_shutdown")[:500], int(item.id), item.lock_token),
             )
 
 
 def reschedule_delivery(item: ClaimedDelivery, error: str) -> None:
+    if item.origin == "funding_warning":
+        from services.messenger.funding_warning_delivery import finish
+        finish(item, "UNKNOWN")
+        return
     attempts = int(item.attempts) + 1
     max_attempts = _positive_int("MESSENGER_OUTBOX_MAX_ATTEMPTS", 8, minimum=1, maximum=100)
     now = utc_now().replace(microsecond=0)
@@ -294,7 +305,7 @@ def reschedule_delivery(item: ClaimedDelivery, error: str) -> None:
             conn.execute(
                 "UPDATE messenger_delivery_outbox "
                 "SET status=?,attempts=?,available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
-                "WHERE id=? AND lock_token=?",
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (status, attempts, available_at, now.isoformat(), str(error or "")[:500], int(item.id), item.lock_token),
             )
     if terminal:
@@ -325,7 +336,7 @@ def checkpoint_reply_progress(item: ClaimedDelivery, next_reply_index: int) -> N
         with tx(conn):
             cursor = conn.execute(
                 "UPDATE messenger_delivery_outbox SET updated_at=? "
-                "WHERE id=? AND lock_token=? AND status='sending'",
+                "WHERE id=? AND lock_token=? AND status='sending' AND origin='inbound_reply'",
                 (now, int(item.id), item.lock_token),
             )
             if int(getattr(cursor, "rowcount", 0) or 0) != 1:
@@ -347,6 +358,8 @@ def checkpoint_reply_progress(item: ClaimedDelivery, next_reply_index: int) -> N
 
 
 async def _deliver_one(item: ClaimedDelivery) -> None:
+    if item.origin != "inbound_reply":
+        raise ValueError("independent delivery requires its typed pool path")
     replies = deserialize_replies(item.replies_json)
     start_index = await asyncio.to_thread(reply_progress_index, item.id)
     if start_index > len(replies):

@@ -1685,6 +1685,24 @@ def _exercise_direct_balance_observation() -> None:
             assert not readiness["delivery_supported"] and not readiness["delivery_queued"] and not readiness["delivered"]
             with db() as conn:
                 assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0]==outbox_count
+            # Enable only inside this isolated PG fixture; no real bot or network.
+            from services.messenger import delivery_pool, funding_warning_delivery
+            from types import SimpleNamespace
+            from unittest.mock import AsyncMock
+            with patch.dict(os.environ, {"GROWTH_FUNDING_WARNING_DELIVERY_ENABLED":"1"}):
+                updated=change_warning_policy(101, mode="recommend", threshold_minor=110000,
+                    expected_version=updated["version"], account_tag=updated["account_tag"])
+                assert record_verified_forecast(101,evidence=evidence,forecast=forecast)=="RECORDED"
+                assert read_notification_preference(101)["dispatch_state"]=="QUEUED"
+                item=delivery_pool.claim_stream_head(platform="telegram")
+                assert item is not None and item.origin=="funding_warning" and item.attempts==1
+                sender=SimpleNamespace(send_text=AsyncMock(return_value=SimpleNamespace(message_id=7,chat=SimpleNamespace(id=101,type="private"))))
+                assert asyncio.run(funding_warning_delivery.deliver(item,sender))
+                sender.send_text.assert_awaited_once()
+                assert read_notification_preference(101)["dispatch_state"]=="ACCEPTED"
+                assert delivery_pool.claim_stream_head(platform="telegram") is None
+                assert not read_notification_preference(101)["delivered"]
+                print("POSTGRES_CI_FUNDING_ONE_SHOT_ACCEPTANCE_OK")
             disabled=change_notification_preference(101, enabled=False, expected_version=consent["version"],
                 account_tag=consent["account_tag"], platform="telegram", private_recipient="101", source_id="pg-ci-revoke")
             assert not disabled["opt_in"] and not disabled["delivery_supported"] and disabled["episode_state"]=="CONSENT_OFF"

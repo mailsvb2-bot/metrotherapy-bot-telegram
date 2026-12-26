@@ -70,7 +70,7 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
             "warning_policy": policy, "notification_preference": notification}
 
 
-def _forecast_lines(depletion: dict[str, Any]) -> list[str]:
+def _forecast_lines(depletion: dict[str, Any], *, dispatch_state: str | None = None) -> list[str]:
     from services.growth_autopilot_core import money_rub_from_minor
 
     forecast = depletion["forecast"]
@@ -107,7 +107,8 @@ def _forecast_lines(depletion: dict[str, Any]) -> list[str]:
                      + reasons.get(forecast["state"], "недостаточно полных данных по всем дням") + ".")
     status = depletion.get("warning")
     if status == "RECORDED":
-        lines.append("Зафиксировано новое локальное предупреждение. Уведомление не отправлено.")
+        lines.append("Зафиксировано новое локальное предупреждение. Уведомление не отправлено." if dispatch_state in (None, "NOT_ENQUEUED") else
+                     "Зафиксировано новое предупреждение; статус отдельной доставки указан ниже.")
     elif status == "ALREADY_RECORDED":
         lines.append("Предупреждение этого периода уже зарегистрировано; повторная запись не создана.")
     elif status in {"UNVERIFIED", "UNAVAILABLE"}:
@@ -123,7 +124,7 @@ def format_warning_policy(policy: dict[str, Any]) -> str:
     threshold = policy["threshold_minor"]
     text = ["Режим пополнения: "+mode+". Автопополнение выключено.",
             "Минимум баланса: "+(money_rub_from_minor(threshold) if threshold is not None else "не установлен")+".",
-            "Предупреждения локальны; автоматическая отправка не настроена."]
+            "Предупреждения начинаются с локальной подтверждённой сверки; автопополнение не связано с доставкой."]
     if policy["available"]:
         text.append(f"Изменить: /adfunding policy manual|recommend СУММА_РУБ|off {policy['version']} {policy['account_tag']}")
         text.append("Рекомендательный режим: ниже/равно минимуму или прогноз исчерпания ≤24 ч. Только после свежей полной сверки.")
@@ -133,16 +134,18 @@ def format_warning_policy(policy: dict[str, Any]) -> str:
     if warning is not None:
         text.append("Открытый эпизод по последней подтверждённой сверке: "
                     + warning["as_of"] + "; рекомендация " + money_rub_from_minor(warning["recommended_minor"])
-                    + ". Это не текущий баланс, не счёт и не отправленное уведомление.")
-        if warning.get("notification_state") == "TRANSPORT_UNPROVEN":
+                    + ". Это не текущий баланс и не счёт; запись сама по себе не подтверждает доставку.")
+        if warning.get("notification_state") == "TRANSPORT_UNPROVEN" and warning.get("dispatch_state", "NOT_ENQUEUED") == "NOT_ENQUEUED":
             text.append("Для эпизода сохранено намерение уведомить; транспорт не подтверждён, в очередь доставки не добавлено.")
     return "\n".join(text)
 
 
 def format_notification_preference(preference: dict[str, Any]) -> str:
-    lines = ["Уведомления о рекламном балансе: доставка не настроена."]
+    enabled = preference.get("delivery_feature_enabled") is True
+    lines = ["Уведомления о рекламном балансе: " +
+             ("режим единственной попытки включён; доступность площадок не подтверждена." if enabled else "доставка не настроена.")]
     if preference["recipient_verified"]:
-        lines.append("Согласие сохранено для личного чата " + preference["platform"] + ". Отправка не включена.")
+        lines.append("Согласие сохранено для личного чата " + preference["platform"] + (". Только свежий эпизод и единственная попытка." if enabled else ". Отправка не включена."))
     elif preference.get("consent_saved"):
         lines.append("Ранее выбранный получатель больше не подтверждён; отправка блокируется.")
     elif preference["state"] == "OTHER_OWNER":
@@ -162,7 +165,8 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
         "UNAVAILABLE": "Проверка готовности недоступна.",
     }
     state = states.get(preference.get("episode_state"))
-    if state:
+    if state and not (enabled and preference.get("episode_state") == "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED"
+                      and preference.get("dispatch_state") not in (None, "NOT_ENQUEUED")):
         lines.append(state)
     blockers = {
         "NO_UNSOLICITED_OUTBOX": "Нет подтверждённой очереди независимых уведомлений Telegram.",
@@ -171,9 +175,20 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
         "ACCEPTANCE_RECONCILIATION_UNPROVEN": "Подтверждение принятия сообщения площадкой не проверено.",
     }
     lines.extend(blockers[key] for key in preference.get("transport_blockers", []) if key in blockers)
+    outcome = {
+        "QUEUED": ("Предупреждение ожидает единственной попытки отправки." if enabled else
+                   "Предупреждение было поставлено в очередь; режим выключен, отправка не разрешена."),
+        "ATTEMPTING": "Единственная попытка начата; приём площадкой ещё не подтверждён.",
+        "ACCEPTED": "Площадка приняла сообщение; прочтение не подтверждено.",
+        "UNKNOWN": "Результат отправки неизвестен; автоматический повтор запрещён.",
+        "BLOCKED": "Отправка остановлена до обращения к площадке.",
+    }.get(preference.get("dispatch_state"))
+    if outcome:
+        lines.append(outcome)
     if preference["available"]:
         lines.append(f"В личном чате: /adfunding notify on|off {preference['version']} {preference['account_tag']}")
-        lines.append("Это только выбор получателя будущих предупреждений, не запуск автоматической рассылки.")
+        lines.append("Это выбор получателя будущих предупреждений. Повтор после неоднозначного ответа запрещён." if enabled else
+                     "Это только выбор получателя будущих предупреждений, не запуск автоматической рассылки.")
     else:
         lines.append("Нужен подтверждённый кабинет и личный аккаунт владельца.")
     return "\n".join(lines)
@@ -212,7 +227,7 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
         if include_urls and row["official_cabinet_url"]:
             lines.append("Открыть официальный кабинет: " + row["official_cabinet_url"])
     if snapshot.get("depletion") is not None:
-        lines.extend(_forecast_lines(snapshot["depletion"]))
+        lines.extend(_forecast_lines(snapshot["depletion"], dispatch_state=(snapshot.get("notification_preference") or {}).get("dispatch_state")))
     if snapshot.get("warning_policy") is not None:
         lines.extend(["", format_warning_policy(snapshot["warning_policy"])])
     if snapshot.get("notification_preference") is not None:
