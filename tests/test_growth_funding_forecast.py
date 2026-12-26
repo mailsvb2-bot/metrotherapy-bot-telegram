@@ -688,3 +688,213 @@ def test_warning_dispatch_readiness_is_local_and_never_queues(direct_fixture, pl
         assert conn.execute("SELECT count(*) FROM messenger_delivery_outbox").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM growth_funding_warning_evidence").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM growth_funding_requests").fetchone()[0] == 0
+
+
+def _queue_warning(direct_fixture, monkeypatch, platform):
+    from services.growth_funding_notification_preference import read_notification_preference, change_notification_preference
+    from services.growth_funding_warnings import read_warning_policy, change_warning_policy
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+    monkeypatch.setenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED", "1")
+    state = direct_fixture
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
+    external = ACTOR
+    if platform != "telegram":
+        external = ACTOR + 100
+        bridge = issue_bridge_token(ACTOR, target_platform=platform, created_from_platform="telegram",
+                                    created_from_external_user_id=str(ACTOR))
+        register_user_entry(external, platform=platform, external_user_id=str(external), start_payload="bridge_"+bridge)
+    balance.probe_direct_balance(ACTOR)
+    pref = read_notification_preference(ACTOR)
+    tag = pref["account_tag"]
+    change_notification_preference(ACTOR, enabled=True, expected_version=0, account_tag=tag,
+                                   platform=platform, private_recipient=str(external), source_id="fixture.warn")
+    change_warning_policy(ACTOR, mode="recommend", threshold_minor=60000, expected_version=0, account_tag=tag)
+    state.clock += timedelta(seconds=1)
+    view = funding_ui.read_funding_view(ACTOR, probe_forecast=True)
+    assert view["depletion"]["warning"] == "RECORDED"
+    assert view["notification_preference"]["dispatch_state"] == "QUEUED"
+    rendered = funding_ui.format_funding_view(view)
+    assert "в очередь доставки не добавлено" not in rendered and "Уведомление не отправлено" not in rendered
+    assert "Предупреждение ожидает единственной попытки отправки" in rendered
+    return str(external), tag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "vk", "max"])
+async def test_independent_warning_one_shot_concurrent_and_receipt(direct_fixture, monkeypatch, platform):
+    import asyncio
+    from services.messenger import delivery_pool, delivery_outbox
+    from services.messenger.funding_warning_delivery import deliver, TEXT
+    from services.growth_funding_notification_preference import read_notification_preference
+    external, _ = _queue_warning(direct_fixture, monkeypatch, platform)
+    # Legacy bulk claim API cannot claim the typed warning.
+    assert not delivery_outbox.claim_due_deliveries()
+    claims = await asyncio.gather(*[asyncio.to_thread(delivery_pool.claim_stream_head, platform=platform) for _ in range(2)])
+    items = [item for item in claims if item is not None]
+    assert len(items) == 1
+    item = items[0]
+    assert item.origin == "funding_warning" and item.attempts == 1
+    receipt = (42 if platform == "vk" else {"recipient": {"chat_type": "dialog", "user_id": int(external)}, "body": {"mid": "synthetic_mid"}}
+               if platform == "max" else SimpleNamespace(message_id=42, chat=SimpleNamespace(type="private", id=int(external))))
+    sender = SimpleNamespace(send_text=AsyncMock(return_value=receipt))
+    results = await asyncio.gather(deliver(item, sender), deliver(item, sender))
+    assert sorted(results) == [False, True]
+    assert sender.send_text.await_count == 1
+    assert sender.send_text.await_args.args == (external, TEXT)
+    assert read_notification_preference(ACTOR)["dispatch_state"] == "ACCEPTED"
+    assert not read_notification_preference(ACTOR)["delivered"]
+    assert delivery_pool.claim_stream_head(platform=platform) is None
+    with db() as conn:
+        row = conn.execute("SELECT dispatch_state,dispatch_receipt_digest FROM growth_funding_warning_evidence").fetchone()
+        assert row["dispatch_state"] == "ACCEPTED" and len(row["dispatch_receipt_digest"]) == 64
+        assert conn.execute("SELECT COUNT(*) FROM messenger_webhook_events").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["revoked", "foreign_receipt", "crash", "exception", "disabled"])
+async def test_independent_warning_terminal_without_blind_retry(direct_fixture, monkeypatch, case):
+    from services.messenger import delivery_pool, delivery_outbox
+    from services.messenger.funding_warning_delivery import deliver
+    from services.growth_funding_notification_preference import change_notification_preference, read_notification_preference
+    external, tag = _queue_warning(direct_fixture, monkeypatch, "max")
+    item = delivery_pool.claim_stream_head(platform="max")
+    sender = SimpleNamespace(send_text=AsyncMock(return_value={"recipient": {"chat_type": "dialog", "user_id": int(external)+1}, "body": {"mid": "foreign"}}))
+    if case == "revoked":
+        change_notification_preference(ACTOR, enabled=False, expected_version=1, account_tag=tag,
+                                       platform="telegram", private_recipient=str(ACTOR), source_id="fixture.off")
+    elif case == "disabled":
+        monkeypatch.delenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED")
+        disabled_text = funding_ui.format_notification_preference(read_notification_preference(ACTOR))
+        assert "режим выключен, отправка не разрешена" in disabled_text
+        assert "ожидает единственной попытки отправки" not in disabled_text
+    elif case == "crash":
+        with db() as conn:
+            conn.execute("UPDATE messenger_delivery_outbox SET locked_at=? WHERE id=?", ("2000-01-01T00:00:00+00:00", item.id))
+        item = delivery_pool.claim_stream_head(platform="max")
+        assert item.attempts == 2
+    elif case == "exception":
+        sender.send_text.side_effect = TimeoutError("synthetic uncertain")
+    if case == "exception":
+        with pytest.raises(TimeoutError):
+            await deliver(item, sender)
+        delivery_outbox.reschedule_delivery(item, "must_not_retry")
+    else:
+        assert not await deliver(item, sender)
+    assert sender.send_text.await_count == int(case in {"foreign_receipt", "exception"})
+    assert not delivery_pool.claim_stream_head(platform="max")
+    with db() as conn:
+        assert conn.execute("SELECT status FROM messenger_delivery_outbox").fetchone()[0] == "dead"
+        expected = "BLOCKED" if case in {"revoked", "disabled"} else "UNKNOWN"
+        assert conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence").fetchone()[0] == expected
+        assert conn.execute("SELECT dispatch_receipt_digest FROM growth_funding_warning_evidence").fetchone()[0] is None
+    assert not read_notification_preference(ACTOR)["delivered"]
+
+
+@pytest.mark.asyncio
+async def test_warning_provider_transport_one_shot_context_propagates_to_thread(monkeypatch):
+    import asyncio
+    from services.messenger.provider_transport import single_attempt_scope, _with_retries
+    monkeypatch.setenv("MESSENGER_PROVIDER_RETRIES", "3")
+    op = Mock(side_effect=TimeoutError("ambiguous response"))
+    check = Mock()
+    with single_attempt_scope(before_egress=check):
+        with pytest.raises(TimeoutError):
+            await asyncio.to_thread(_with_retries, op)
+    assert op.call_count == check.call_count == 1
+    denied = Mock(side_effect=PermissionError("revoked"))
+    op.reset_mock()
+    with single_attempt_scope(before_egress=denied):
+        with pytest.raises(PermissionError):
+            await asyncio.to_thread(_with_retries, op)
+    assert denied.call_count == 1 and op.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_warning_attempt_transaction_failure_never_authorizes_provider(direct_fixture, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+    from services.messenger import delivery_pool, delivery_outbox, funding_warning_delivery as delivery
+    _queue_warning(direct_fixture, monkeypatch, "max")
+    item = delivery_pool.claim_stream_head(platform="max")
+    sender = SimpleNamespace(send_text=AsyncMock())
+    real_db = delivery.db
+
+    @contextmanager
+    def failed_transaction():
+        with real_db() as conn:
+            yield conn
+            raise sqlite3.OperationalError("synthetic commit failure")
+
+    monkeypatch.setattr(delivery, "db", failed_transaction)
+    with pytest.raises(sqlite3.OperationalError):
+        await delivery.deliver(item, sender)
+    sender.send_text.assert_not_awaited()
+    monkeypatch.setattr(delivery, "db", real_db)
+    delivery_outbox.reschedule_delivery(item, "ambiguous_transaction")
+    assert delivery_pool.claim_stream_head(platform="max") is None
+    with db() as conn:
+        assert conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence").fetchone()[0] == "UNKNOWN"
+
+
+@pytest.mark.asyncio
+async def test_warning_revoked_after_durable_reservation_never_egresses(direct_fixture, monkeypatch):
+    from services.messenger import delivery_pool, funding_warning_delivery as delivery
+    _queue_warning(direct_fixture, monkeypatch, "max")
+    item = delivery_pool.claim_stream_head(platform="max")
+    original = delivery._preflight
+
+    def disable_after_reservation(claim):
+        result = original(claim)
+        assert result == "AUTHORIZED"
+        monkeypatch.delenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED")
+        return result
+
+    monkeypatch.setattr(delivery, "_preflight", disable_after_reservation)
+    sender = SimpleNamespace(send_text=AsyncMock())
+    assert not await delivery.deliver(item, sender)
+    sender.send_text.assert_not_awaited()
+    assert delivery_pool.claim_stream_head(platform="max") is None
+    with db() as conn:
+        assert conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence").fetchone()[0] == "BLOCKED"
+
+
+def test_warning_replayed_reservation_and_invalid_terminal_receipt(direct_fixture, monkeypatch):
+    from services.messenger import delivery_pool, funding_warning_delivery as delivery
+    external, _ = _queue_warning(direct_fixture, monkeypatch, "telegram")
+    item = delivery_pool.claim_stream_head(platform="telegram")
+    event_id = delivery._event_id(item.event_key)
+    with db() as conn:
+        assert not delivery.enqueue_locked(conn, ACTOR, event_id)
+        assert not delivery.enqueue_locked(conn, ACTOR, "not-a-warning")
+    with pytest.raises(ValueError, match="invalid warning terminal state"):
+        delivery.finish(item, "ACCEPTED", "invalid")
+    with pytest.raises(ValueError, match="invalid warning terminal state"):
+        delivery.finish(item, "BLOCKED", "a" * 64)
+    assert delivery.receipt_digest("telegram", external, SimpleNamespace(message_id=7, chat=SimpleNamespace(type="group", id=int(external)))) is None
+    assert delivery.receipt_digest("telegram", external, SimpleNamespace(message_id=True, chat=SimpleNamespace(type="private", id=int(external)))) is None
+    assert delivery.receipt_digest("vk", external, True) is None
+    assert delivery.receipt_digest("unknown", external, 7) is None
+    assert delivery._preflight(item) == "AUTHORIZED"
+    assert delivery.finish(item, "UNKNOWN")
+    assert not delivery.finish(item, "UNKNOWN")
+    assert delivery._preflight(item) == "REPLAY"
+
+
+@pytest.mark.asyncio
+async def test_warning_lease_replaced_between_reservation_and_egress(direct_fixture, monkeypatch):
+    from services.messenger import delivery_pool, funding_warning_delivery as delivery
+    _queue_warning(direct_fixture, monkeypatch, "max")
+    item = delivery_pool.claim_stream_head(platform="max")
+    assert delivery._preflight(item) == "AUTHORIZED"
+    with db() as conn:
+        conn.execute("UPDATE messenger_delivery_outbox SET locked_at=? WHERE id=?", ("2000-01-01T00:00:00+00:00", item.id))
+    successor = delivery_pool.claim_stream_head(platform="max")
+    assert successor.attempts == 2
+    with pytest.raises(delivery.WarningEgressBlocked, match="funding_warning_identity_changed"):
+        delivery._check_egress(item)
+    sender = SimpleNamespace(send_text=AsyncMock())
+    assert not await delivery.deliver(successor, sender)
+    sender.send_text.assert_not_awaited()
+    with db() as conn:
+        assert conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence").fetchone()[0] == "UNKNOWN"

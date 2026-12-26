@@ -70,7 +70,7 @@ def _public(policy: Any, row: Any, active: Any) -> dict[str, Any]:
             "autotopup_enabled": False, "delivery_supported": False,
             "warning": {"reason": active["reason"], "as_of": active["as_of"],
                         "recommended_minor": active["recommended_minor"],
-                        "notification_state": active["notification_state"]} if active is not None else None}
+                        "notification_state": active["notification_state"], "dispatch_state": active["dispatch_state"]} if active is not None else None}
 
 
 def read_warning_policy(actor_id: int) -> dict[str, Any]:
@@ -204,11 +204,14 @@ def record_verified_forecast(actor_id: int, *, evidence: dict[str, Any], forecas
                 return "UNVERIFIED"
             from services.growth_funding_notification_preference import warning_notification_metadata
             notification_state, notification_version = warning_notification_metadata(conn, row, actor_id)
+            warning_id = str(uuid4())
             conn.execute("""INSERT INTO growth_funding_warning_evidence(warning_id,account_digest,provider_account_id,
                 policy_version,actor_id,observed_at,as_of,observation_digest,forecast_digest,reason,balance_minor,
                 daily_rate_minor,depletion_hours,recommended_minor,notification_state,notification_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (str(uuid4()), *_key(row), version, actor_id, snapshot["observed_at"], evidence["as_of"],
+                (warning_id, *_key(row), version, actor_id, snapshot["observed_at"], evidence["as_of"],
                  observation, digest, reason, amount, rate, hours, recommendation, notification_state, notification_version))
+            from services.messenger.funding_warning_delivery import enqueue_locked
+            enqueue_locked(conn, actor_id, warning_id)
             return "RECORDED"
     except (sqlite3.Error, OSError):
         return "UNAVAILABLE"

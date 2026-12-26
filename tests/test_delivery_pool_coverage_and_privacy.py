@@ -76,7 +76,7 @@ def test_bounds_metrics_mapping_and_delete_helpers(monkeypatch: pytest.MonkeyPat
         {
             "id": "1", "platform": "vk", "external_user_id": 2,
             "canonical_user_id": "3", "event_key": "e", "action": None,
-            "replies_json": None, "attempts": None, "lock_token": "",
+            "replies_json": None, "attempts": None, "lock_token": "", "origin": "inbound_reply",
         },
         "fallback",
     )
@@ -84,7 +84,7 @@ def test_bounds_metrics_mapping_and_delete_helpers(monkeypatch: pytest.MonkeyPat
         1, "", "[]", "fallback"
     )
     tuple_mapped = delivery_pool._claimed_from_row(
-        (2, "max", "4", 5, "event", "audio", "[]", 1, "token"), "fallback"
+        (2, "max", "4", 5, "event", "audio", "[]", 1, "token", "inbound_reply"), "fallback"
     )
     assert tuple_mapped.lock_token == "token"
 
@@ -114,7 +114,7 @@ def test_claim_stream_head_postgres_and_sqlite(monkeypatch: pytest.MonkeyPatch) 
             return Result(row=self.row)
 
     monkeypatch.setattr(delivery_pool, "CONFIG", SimpleNamespace(uses_postgres=True))
-    pg = PostgresConn((1, "vk", "2", 3, "e", "text", "[]", 0, "token"))
+    pg = PostgresConn((1, "vk", "2", 3, "e", "text", "[]", 0, "token", "inbound_reply"))
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(pg))
     result = delivery_pool.claim_stream_head(platform=" VK ", lock_ttl_sec=10)
     assert result is not None and result.platform == "vk"
@@ -134,7 +134,7 @@ def test_claim_stream_head_postgres_and_sqlite(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(SqliteConn({"id": 5}, 0)))
     assert delivery_pool.claim_stream_head(platform="vk") is None
     sqlite = SqliteConn(
-        (5,), 1, (5, "max", "8", 8, "event", "text", "[]", 2, "token")
+        (5,), 1, (5, "max", "8", 8, "event", "text", "[]", 2, "token", "inbound_reply")
     )
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(sqlite))
     result = delivery_pool.claim_stream_head(platform="max")

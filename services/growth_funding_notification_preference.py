@@ -130,14 +130,22 @@ def _status(conn: Any, account: Any, actor: int, adapter: Any = None) -> dict[st
     verified = bool(own and enabled and _recipient_binding(conn, actor, consent["platform"]) == consent["recipient_digest"])
     other = enabled and not own
     episode_state = _episode_readiness(conn, account, actor, consent, adapter)
+    dispatch_state = None
+    if own and account is not None:
+        policy = warnings._policy(conn, account)
+        episode = warnings._open(conn, account, int(policy["version"])) if policy is not None else None
+        if episode is not None and int(episode["actor_id"]) == actor:
+            dispatch_state = episode["dispatch_state"]
+    from services.messenger.funding_warning_delivery import enabled as delivery_enabled
     return {"available": account is not None and not other and table_exists(conn, "growth_funding_notification_preference"),
             "account_tag": warnings._tag(account) if account is not None and not other else None,
             "version": int(consent["version"]) if consent is not None and not other else 0,
             "opt_in": verified, "consent_saved": own and enabled, "recipient_verified": verified, "platform": consent["platform"] if verified else None,
             "state": "OTHER_OWNER" if other else "TRANSPORT_UNPROVEN" if verified else "RECIPIENT_UNVERIFIED" if own and enabled else "OFF",
             "episode_state": episode_state,
-            "transport_blockers": list(_TRANSPORT_BLOCKERS[consent["platform"]]) if verified else [],
-            "delivery_supported": False, "delivery_queued": False, "delivered": False}
+            "transport_blockers": list(_TRANSPORT_BLOCKERS[consent["platform"]]) if verified and not delivery_enabled() else [],
+            "delivery_feature_enabled": delivery_enabled(), "dispatch_state": dispatch_state,
+            "delivery_supported": False, "delivery_queued": dispatch_state == "QUEUED", "delivered": False}
 
 
 def read_notification_preference(actor_id: int) -> dict[str, Any]:
@@ -154,6 +162,7 @@ def read_notification_preference(actor_id: int) -> dict[str, Any]:
         return {"available": False, "account_tag": None, "version": 0, "opt_in": False,
                 "consent_saved": False, "recipient_verified": False, "platform": None, "state": "UNAVAILABLE",
                 "episode_state": "UNAVAILABLE", "transport_blockers": [],
+                "delivery_feature_enabled": False, "dispatch_state": None,
                 "delivery_supported": False, "delivery_queued": False, "delivered": False}
 
 

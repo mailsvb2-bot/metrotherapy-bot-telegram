@@ -40,6 +40,7 @@ from services.migrations.growth_funding_requests_v1 import apply as _apply_growt
 from services.migrations.growth_funding_planning_intent_v1 import apply as _apply_growth_funding_planning_intent_v1
 from services.migrations.growth_funding_warning_policy_v1 import apply as _apply_growth_funding_warning_policy_v1
 from services.migrations.growth_funding_notification_preference_v1 import apply as _apply_growth_funding_notification_preference_v1
+from services.migrations.messenger_funding_warning_delivery_v1 import apply as _apply_messenger_funding_warning_delivery_v1
 from services.migrations.growth_budget_limits_v3 import apply as _apply_growth_budget_limits_v3
 from services.migrations.growth_direct_balance_observation_v1 import apply as _apply_growth_direct_balance_observation_v1
 from services.migrations.growth_moderation_history_indexes_v1 import apply as _apply_growth_moderation_history_indexes_v1
@@ -125,4 +126,5 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_growth_funding_planning_intent_v1(conn)
     _apply_growth_funding_warning_policy_v1(conn)
     _apply_growth_funding_notification_preference_v1(conn)
+    _apply_messenger_funding_warning_delivery_v1(conn)
     _apply_price(conn)
