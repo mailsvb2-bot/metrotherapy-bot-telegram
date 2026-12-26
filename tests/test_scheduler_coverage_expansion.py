@@ -396,3 +396,16 @@ async def test_growth_commercial_cycle_tick_uses_existing_autopilot_owner(monkey
                         lambda: called.append("cycle") or {"hour_utc": "2026-12-25T10:00:00+00:00", "recommendation_kinds": []})
     await scheduler._run_growth_commercial_cycle_tick()
     assert called == ["cycle"]
+
+
+@pytest.mark.asyncio
+async def test_growth_funding_monitor_not_blocked_by_aggregate_cycle_failure(monkeypatch):
+    from services import growth_autopilot, growth_funding_warnings
+    called = []
+    def unavailable():
+        raise OSError("synthetic analytics unavailable")
+    monkeypatch.setattr(growth_autopilot, "run_growth_cycle", unavailable)
+    monkeypatch.setattr(growth_funding_warnings, "run_scheduled_funding_warning", lambda: called.append("monitor") or "DISABLED")
+    with pytest.raises(OSError, match="synthetic analytics unavailable"):
+        await scheduler._run_growth_commercial_cycle_tick()
+    assert called == ["monitor"]

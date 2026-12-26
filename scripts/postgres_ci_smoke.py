@@ -1703,6 +1703,27 @@ def _exercise_direct_balance_observation() -> None:
                 assert delivery_pool.claim_stream_head(platform="telegram") is None
                 assert not read_notification_preference(101)["delivered"]
                 print("POSTGRES_CI_FUNDING_ONE_SHOT_ACCEPTANCE_OK")
+            # Verify the durable hourly claim against PostgreSQL as well as
+            # SQLite. Provider input remains the sealed synthetic evidence above.
+            from services import growth_funding_warnings as warning_owner
+            with patch.dict(os.environ, {"GROWTH_FUNDING_WARNING_DELIVERY_ENABLED":"1", "GROWTH_FUNDING_MONITOR_ENABLED":"1"}):
+                updated=change_warning_policy(101, mode="recommend", threshold_minor=120000,
+                    expected_version=updated["version"], account_tag=updated["account_tag"])
+                def synthetic_forecast(*, staff_id, expected_monitor, extra_authorize):
+                    extra_authorize()
+                    return {"forecast":forecast, "warning":record_verified_forecast(staff_id,evidence=evidence,
+                        forecast=forecast,expected_monitor=expected_monitor)}
+                with patch("services.growth_autopilot.build_provider_depletion_forecast",side_effect=synthetic_forecast) as probe:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        statuses=list(pool.map(lambda _:warning_owner.run_scheduled_funding_warning(),(1,2)))
+                    assert sorted(statuses)==["ALREADY_CHECKED","RECORDED"] and probe.call_count==1
+                    assert warning_owner.run_scheduled_funding_warning()=="ALREADY_CHECKED"
+                assert warning_owner.funding_monitor_snapshot(101)["state"]=="RECORDED"
+                pending=delivery_pool.claim_stream_head(platform="telegram")
+                assert pending is not None and pending.origin=="funding_warning"
+                delivery_outbox.release_delivery_lease(pending)
+                assert delivery_pool.claim_stream_head(platform="telegram") is None
+                print("POSTGRES_CI_FUNDING_MONITOR_HOURLY_CLAIM_OK")
             disabled=change_notification_preference(101, enabled=False, expected_version=consent["version"],
                 account_tag=consent["account_tag"], platform="telegram", private_recipient="101", source_id="pg-ci-revoke")
             assert not disabled["opt_in"] and not disabled["delivery_supported"] and disabled["episode_state"]=="CONSENT_OFF"

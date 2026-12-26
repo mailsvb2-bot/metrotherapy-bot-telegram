@@ -372,10 +372,17 @@ async def _run_growth_conversion_bridge_tick() -> None:
 
 async def _run_growth_commercial_cycle_tick() -> None:
     from services.growth_autopilot import run_growth_cycle
+    from services.growth_funding_warnings import run_scheduled_funding_warning
 
-    result = await asyncio.to_thread(run_growth_cycle)
-    log.info("Growth commercial cycle %s: %s recommendations; external dispatch disabled",
-             result["hour_utc"], len(result["recommendation_kinds"]))
+    try:
+        result = await asyncio.to_thread(run_growth_cycle)
+        log.info("Growth commercial cycle %s: %s recommendations; advertising writes disabled",
+                 result["hour_utc"], len(result["recommendation_kinds"]))
+    finally:
+        # Unrelated aggregate analytics failure must not block a consented
+        # funding check. The same scheduler and durable hourly claim own it.
+        monitor = await asyncio.to_thread(run_scheduled_funding_warning)
+        log.info("Growth funding monitor=%s", monitor)
 
 
 async def _run_event_retention_tick() -> None:

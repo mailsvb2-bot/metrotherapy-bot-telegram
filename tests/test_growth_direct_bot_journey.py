@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import re
 from types import SimpleNamespace
@@ -53,9 +56,28 @@ def test_direct_registered_entry_without_site_consent_and_no_fictitious_click(ch
     prompt = growth.handle_direct_measurement_entry(uid, platform=channel, payload="acq_"+link["payload"])
     assert "Необязательно" in prompt
     token = _token(prompt)
-    assert len(token) <= 64 and link["payload"] not in token
+    # The opaque hexadecimal field can coincidentally end in "ad", and the
+    # expiry starts with "1". A substring match is not a disclosure of ad_1.
+    # Check the authenticated token structure and independent keyed mask.
+    assert len(token) <= 64
+    match = re.fullmatch(r"acq_d_([0-9a-f]{16})_([0-9]{1,10})_([0-9a-f]{12})_([A-Z2-7]{16})", token)
+    assert match is not None
+    masked, expiry, nonce, tag = match.groups()
+    namespace = f"metrotherapy/direct-consent/v1:{uid}:{channel}:"
+    key = settings.BOT_TOKEN.encode()
+    mask = int.from_bytes(hmac.new(key, (namespace + f"mask:{expiry}:{nonce}").encode(),
+                                  hashlib.sha256).digest()[:8], "big")
+    clear_id = int(link["payload"].removeprefix("ad_"))
+    assert mask != 0 and int(masked, 16) != clear_id
+    assert int(masked, 16) ^ mask == clear_id
+    expected_tag = base64.b32encode(hmac.new(key, (namespace + f"{masked}_{expiry}_{nonce}").encode(),
+                                            hashlib.sha256).digest()[:10]).decode()
+    assert hmac.compare_digest(tag, expected_tag)
     before = _evidence(uid)
-    assert len(before) == 1 and "native_route" not in before[0]["meta"]
+    assert len(before) == 1
+    assert "native_route" not in before[0]["meta"]
+    assert link["payload"] not in before[0]["meta"]
+    assert token not in str(before)
     foreign = _account(channel, 843772)
     assert "Не удалось" in growth.handle_direct_measurement_entry(foreign, platform=channel, payload=token)
     other = "telegram" if channel != "telegram" else "max"
@@ -79,6 +101,44 @@ def test_direct_registered_entry_without_site_consent_and_no_fictitious_click(ch
         assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0] == 0
     growth.withdraw_local_measurement(uid, platform=channel)
     assert direct_entry_breakdown()["platforms"][channel]["starts"] == 0
+
+
+
+def test_ciphertext_boundary_may_resemble_public_ad_id_without_disclosure(direct_settings, monkeypatch):
+    """Reproduce the exact kind of accidental substring that failed hosted CI."""
+    uid = _account("max", 843773)
+    link = create_ad_link("yandex_direct", campaign="collision_fixture", creative="one")
+    assert link["payload"] == "ad_1"
+    now = 1798257116
+    expiry = str(now + 1200)
+    key = settings.BOT_TOKEN.encode()
+    # Find a deterministic nonce whose encrypted ID ends in ad. For this
+    # fixture the bounded sequence contains such a value, with no crypto mock.
+    for index in range(65536):
+        nonce = f"{index:012x}"
+        signature = hmac.new(key, f"metrotherapy/direct-consent/v1:{uid}:max:mask:{expiry}:{nonce}".encode(),
+                             hashlib.sha256).digest()
+        masked = int.from_bytes(signature[:8], "big") ^ 1
+        if masked & 255 == 0xad:
+            break
+    else:
+        pytest.fail("fixture must exercise the ciphertext boundary collision")
+    with monkeypatch.context() as scoped:
+        scoped.setattr("secrets.token_hex", lambda size: nonce)
+        prompt = growth.handle_direct_measurement_entry(uid, platform="max", payload="acq_ad_1", now_epoch=now)
+    token = _token(prompt)
+    assert "_ad_1" not in token  # Not an additional cleartext token field.
+    assert "ad_1" in token  # Coincidental hex/expiry boundary, exactly as in CI.
+    assert token.split("_")[2] == f"{masked:016x}"
+    assert "ad_1" not in _evidence(uid)[0]["meta"]
+    assert token not in str(_evidence(uid))
+    # Tampering with the masked field still invalidates the signed capability.
+    tampered = token.replace(f"{masked:016x}", f"{masked ^ 1:016x}", 1)
+    assert "Не удалось" in growth.handle_direct_measurement_entry(uid, platform="max", payload=tampered,
+                                                                  now_epoch=now)
+    assert "включён" in growth.handle_direct_measurement_entry(uid, platform="max", payload=token, now_epoch=now)
+    assert json.loads(_evidence(uid)[-1]["meta"])["payload"] == "ad_1"
+    assert "Не удалось" in growth.handle_direct_measurement_entry(uid, platform="max", payload=token, now_epoch=now)
 
 
 def test_vkontakte_native_ref_is_separate_from_message_and_rejects_group(direct_settings):
