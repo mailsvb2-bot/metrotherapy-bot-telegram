@@ -72,6 +72,8 @@ def test_conversion_report_reads_only_local_aggregates(tmp_path, monkeypatch):
     text = growth_conversion_hub.build_conversion_hub_report("all")
     assert "Всего подготовлено локально: 1" in text
     assert "Payment success: 1" in text
+    assert "Подготовленные строки — диагностика, не покупки" in text
+    assert "Доказательства платежей недоступны; не считать нулём" in text
     assert "не отправляются в рекламные кабинеты" in text
     assert "dispatch_allowed=False" in text
     assert all(value not in text for value in ("123456789", "98765432", "private-provider-ref"))

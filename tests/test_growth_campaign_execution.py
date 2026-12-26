@@ -27,11 +27,12 @@ def _search_keyword_rows(phrase):
 
 
 @pytest.fixture
-def test_provider(monkeypatch, tmp_path):
+def test_provider(monkeypatch, tmp_path, verified_ad_policy):
     import sqlite3
     from contextlib import contextmanager
 
     from services.migrations.growth_apply_execution_v1 import apply as migrate_execution
+    from services.migrations.growth_budget_reservations_v1 import apply as migrate_budget
     from services.migrations.growth_apply_gateway_v3 import apply as migrate_requests
     from services.migrations.growth_apply_review_confirmations_v4 import apply as migrate_review
 
@@ -52,6 +53,8 @@ def test_provider(monkeypatch, tmp_path):
         migrate_requests(conn)
         migrate_review(conn)
         migrate_execution(conn)
+        conn.execute("CREATE TABLE engine_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER)")
+        migrate_budget(conn)
     monkeypatch.setattr(gateway, "db", isolated_db)
     monkeypatch.setattr(review, "db", isolated_db)
 
@@ -67,6 +70,8 @@ def test_provider(monkeypatch, tmp_path):
         "GROWTH_AD_EXECUTION_ENABLED": "true", "GROWTH_APPLY_ALLOW_PAUSE_RESUME": "true",
         "GROWTH_APPLY_KILL_SWITCH": "false", "GROWTH_YANDEX_CAMPAIGN_IDS": "765",
         "GROWTH_YANDEX_CLIENT_LOGIN": "test-agency", "GROWTH_YANDEX_TOKEN": "unused-fixture",
+        "GROWTH_YANDEX_TOKEN_EXPIRES_AT": "2099-01-01T00:00:00+00:00",
+        "GROWTH_YANDEX_TOKEN_SCOPE": "direct:api",
         "GROWTH_YANDEX_MAX_WEEKLY_MINOR": "100000", "GROWTH_APPLY_MAX_BUDGET_DELTA_MINOR": "20000",
         "GROWTH_YANDEX_MONTHLY_MONITOR_MINOR": "10000000",
         "GROWTH_APPLY_MAX_BUDGET_DELTA_PCT": "30",
@@ -395,8 +400,10 @@ def test_draft_does_not_publish_ads_or_bypass_campaign_allowlist(test_provider, 
     result = gateway.execute_campaign_change(request_id=create["id"], actor=1)
     assert result["status"] == "verified" and result["draft"] and result["campaign_id"] == 999
     assert calls == ["add", "get"]
+    assert gateway.verified_managed_campaign_ids("test-agency") == frozenset({999})
+    assert 999 in direct.YandexCampaigns.from_env().allowed_ids
     with pytest.raises(ValueError):
-        gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+        gateway.create_campaign_change(action="campaign_pause", campaign_id=998, actor=1)
 
 
 @pytest.mark.parametrize("drift", [
@@ -2529,13 +2536,13 @@ async def test_unknown_resume_only_unlocks_on_matching_read_and_never_resends(te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["catalog", "manual", "bad_id", "unready", "revoked", "stale_draft",
+@pytest.mark.parametrize("kind", ["catalog", "manual", "workspace", "bad_id", "unready", "revoked", "stale_draft",
                                   "catalog_changed", "duplicate_ids", "multiple_ads", "cancel", "group"])
 async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_provider, monkeypatch, kind):
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
-    from handlers import admin_campaign_video as form, admin_inline
+    from handlers import admin_campaign_video as form, admin_inline, admin_visual_creatives
 
     campaign, calls = test_provider
     campaign.update(State="OFF", Status="DRAFT", Name="Метро <видео>")
@@ -2569,6 +2576,11 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
     ctx = AdminCtx(uid=1, roles={"marketing"}, staff_kb=None, is_superadmin=False,
                    allowed_perms={"admin:growth:autopilot", gateway.campaign_action_permission("creative_attach")})
     monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda uid: ctx)
+    if kind == "workspace":
+        ctx.allowed_perms.add("admin:visual:creative")
+        for key in ("VISUAL_CREATIVE_ENABLED", "VISUAL_CREATIVE_STUDIO_ENABLED", "VISUAL_GATEWAY_URL", "VISUAL_GATEWAY_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setattr(admin_visual_creatives, "safe_edit_admin", edit)
     state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
     cb = SimpleNamespace(data="admin:growth:autopilot:campaigns", from_user=SimpleNamespace(id=1),
                          message=SimpleNamespace(chat=SimpleNamespace(type="supergroup" if kind == "group" else "private"),
@@ -2578,8 +2590,15 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
         return next(b.callback_data for row in mock.await_args.kwargs["reply_markup"].inline_keyboard
                     for b in row if b.text.startswith(label))
 
-    await admin_inline.admin_gate(cb, state)
-    cb.data = control(edit, "Прикрепить готовое видео")
+    if kind == "workspace":
+        cb.data = "admin:visual:creative"
+        await admin_inline.admin_gate(cb, state)
+        assert "Генерация отключена" in edit.await_args.args[2]
+        assert not calls
+        cb.data = control(edit, "🎞 Готовое видео Директа")
+    else:
+        await admin_inline.admin_gate(cb, state)
+        cb.data = control(edit, "Прикрепить готовое видео")
     await admin_inline.admin_gate(cb, state)
     if kind == "group":
         assert not calls and alert.await_count == 1
@@ -2621,7 +2640,7 @@ async def test_video_form_pins_one_draft_and_never_mutates_on_submission(test_pr
         monkeypatch.setenv("GROWTH_YANDEX_VIDEO_CATALOG_JSON", "[]")
     await admin_inline.admin_gate(cb, state)
     latest = gateway.apply_gateway_snapshot()["latest"]
-    if kind in {"manual", "catalog"}:
+    if kind in {"manual", "catalog", "workspace"}:
         row, = latest
         assert row["action_type"] == "creative_attach" and row["status"] == "pending_review"
         assert "Объявление не менялось" in edit.await_args.args[1]
@@ -2879,6 +2898,7 @@ async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypat
     result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
     assert result["status"] == "unknown"
     assert gateway._verified_draft_idea("test-agency", 999) is None
+    assert 999 not in direct.YandexCampaigns.from_env().allowed_ids
     if missing_id:
         assert "created_campaign_id" not in result
     else:
@@ -2931,8 +2951,10 @@ async def test_created_draft_recovery_never_repeats_add(test_provider, monkeypat
         assert gateway._verified_draft_idea("test-agency", 999) == selected
         assert "выключенный черновик кампании #999 найден" in edit.await_args.args[1]
         assert "Повторное действие не отправлялось" in edit.await_args.args[1]
+        assert gateway.verified_managed_campaign_ids("test-agency") == frozenset({999})
+        assert 999 in direct.YandexCampaigns.from_env().allowed_ids
         with pytest.raises(ValueError):
-            gateway.create_campaign_change(action="campaign_pause", campaign_id=999, actor=1)
+            gateway.create_campaign_change(action="campaign_pause", campaign_id=998, actor=1)
         assert calls == ["add", "get", "get"]
     else:
         assert latest["execution_status"] == "unknown"
@@ -3686,7 +3708,7 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
     from services.admin_ad_links import create_ad_link
     from services.db import db
     from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
-    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from growth_payment_fixture import fulfill_bound_quote
     from services.payments.yookassa_quotes import CheckoutQuote, reserve_checkout_quote, bind_checkout_payment
     from services.migrations.growth_measurement_ticket_v1 import apply
 
@@ -3714,19 +3736,17 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         if paid:
-            quote = CheckoutQuote(f"intent-{uid}", uid, "p10", 99000, "RUB", channel, "")
+            quote = CheckoutQuote(f"intent-{uid}", uid, "practice_start_7", 99000, "RUB", channel, "")
             assert reserve_checkout_quote(quote)
             payment_id = f"synthetic-{uid}"
             assert bind_checkout_payment(quote, {"id": payment_id, "amount":{"value":"990.00","currency":"RUB"},
                 "metadata":{"intent_id":quote.intent_id,"user_id":str(uid),"external_user_id":str(uid),
-                            "kind":"tokens","source":channel,"package_id":"p10","quote_version":"1"}})
+                            "kind":"tokens","source":channel,"package_id":"practice_start_7","quote_version":"1"}})
             with db() as conn:
                 # The bound invoice follows the consent by one second.
                 conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
                     ((datetime.fromisoformat(timestamp)+timedelta(seconds=1)).isoformat(), quote.intent_id))
-            assert record_payment_conversion_dry_run_safe(source_platform="yookassa",
-                source_event="payment.succeeded", external_event_id=payment_id, user_id=uid,
-                amount_minor=99000, currency="RUB").inserted
+            assert fulfill_bound_quote(quote, payment_id, completed_at=datetime.fromisoformat(timestamp)+timedelta(seconds=2)).inserted
 
     # 21:00 UTC is midnight in Moscow. A different registered link can
     # deliberately have identical marketing labels; it must not be joined.
@@ -4711,3 +4731,219 @@ async def test_moderation_history_ui_reports_read_failure_without_internal_detai
     assert answer.await_count == 1
     text = editor.await_args.args[1]
     assert ("Повторной отправки не было" in text or "повторно" in text) and "private diagnostics" not in text
+
+
+def test_budget_reserved_before_dispatch_unknown_retained_and_reconciled(test_provider, monkeypatch):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = direct.requests.post
+
+    def lose_ack_after_update(*args, **kwargs):
+        if kwargs["json"].get("method") == "update":
+            with gateway.db() as conn:
+                reserve = conn.execute(
+                    "SELECT b.scope,b.day_required_minor,b.month_required_minor,e.status "
+                    "FROM growth_budget_reservations b JOIN growth_apply_executions e ON b.request_id=e.request_id "
+                    "WHERE b.request_id=?", (row["id"],)).fetchone()
+                assert reserve is not None and reserve["scope"] == "global"
+                assert reserve["day_required_minor"] == 73200 and reserve["month_required_minor"] >= 73200
+                assert reserve["status"] == "claimed"
+            original(*args, **kwargs)
+            raise requests.Timeout
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(direct.requests, "post", lose_ack_after_update)
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    with gateway.db() as conn:
+        receipt = conn.execute("SELECT b.request_id,e.status FROM growth_budget_reservations b JOIN growth_apply_executions e "
+                               "ON e.request_id=b.request_id WHERE b.request_id=?", (row["id"],)).fetchone()
+        assert tuple(receipt) == (row["id"], "unknown")
+    assert calls.count("update") == 1
+    result = gateway.reconcile_campaign_change(request_id=row["id"], actor=1)
+    assert result["weekly_budget_minor"] == 60000 and result["observed_only"] is True
+    assert calls.count("update") == 1
+    with gateway.db() as conn:
+        assert conn.execute("SELECT status FROM growth_apply_executions WHERE request_id=?", (row["id"],)).fetchone()[0] == "verified"
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("failure", ["reserve_denied", "limits_changed_after_reserve"])
+def test_budget_reservation_failure_before_write_never_dispatches(test_provider, monkeypatch, failure):
+    from services.growth_budget_reservations import BudgetAdmissionBlocked
+
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = gateway.reserve_execution
+    def reserve(**kwargs):
+        if failure == "reserve_denied":
+            raise BudgetAdmissionBlocked("synthetic blocked")
+        original(**kwargs)
+        monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1")
+    monkeypatch.setattr(gateway, "reserve_execution", reserve)
+    result = gateway.execute_campaign_change(request_id=row["id"], actor=1)
+    assert result["status"] == "blocked" and "update" not in calls
+    assert state["UnifiedCampaign"]["BiddingStrategy"]["Search"]["HighestPosition"]["WeeklySpendLimit"] == 500_000_000
+    with gateway.db() as conn:
+        recorded = conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0]
+        assert recorded == int(failure == "limits_changed_after_reserve")
+
+
+def test_budget_accepted_but_malformed_readback_retains_money_reserve(test_provider, monkeypatch):
+    state, calls = test_provider
+    state["State"] = "SUSPENDED"
+    monkeypatch.setenv("GROWTH_MONTHLY_BUDGET_MINOR", "10000000")
+    monkeypatch.setenv("GROWTH_DAILY_BUDGET_MINOR", "1000000")
+    row = _approve(gateway.create_campaign_change(
+        action="budget_change", campaign_id=765, actor=1,
+        previous_weekly_minor=50000, weekly_budget_minor=60000))
+    original = direct.requests.post
+    original_binding = direct.YandexCampaigns._placement_binding
+    def malformed_readback(cls, current):
+        if "update" in calls:
+            raise direct.CampaignBlocked("synthetic strategy incomplete")
+        return original_binding(current)
+    monkeypatch.setattr(direct.YandexCampaigns, "_placement_binding", classmethod(malformed_readback))
+    # Provider acknowledged the update, but strategy reconciliation cannot
+    # prove it. Do not mistake the readback parse rejection for a rejected write.
+    assert gateway.execute_campaign_change(request_id=row["id"], actor=1)["status"] == "unknown"
+    assert calls.count("update") == 1
+    with gateway.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_budget_reservations WHERE request_id=?", (row["id"],)).fetchone()[0] == 1
+    monkeypatch.setattr(direct.YandexCampaigns, "_placement_binding", classmethod(original_binding.__func__))
+    monkeypatch.setattr(direct.requests, "post", original)
+    assert gateway.reconcile_campaign_change(request_id=row["id"], actor=1)["observed_only"] is True
+    assert calls.count("update") == 1
+
+
+def test_dynamic_weekly_budget_applies_before_direct_write(test_provider, monkeypatch):
+    from services import growth_budget_reservations as budget
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
+
+    state, calls = test_provider
+    state['State'] = 'SUSPENDED'
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+        migrate_identity(conn)
+        migrate_limits(conn)
+    monkeypatch.setattr(budget, 'db', gateway.db)
+    monkeypatch.delenv('GROWTH_MONTHLY_BUDGET_MINOR', raising=False)
+    monkeypatch.delenv('GROWTH_DAILY_BUDGET_MINOR', raising=False)
+    monkeypatch.delenv('GROWTH_YANDEX_MONTHLY_MONITOR_MINOR', raising=False)
+    assert gateway._required_monthly_threshold('budget_change', {'previous_weekly_minor': 50000, 'weekly_budget_minor': 60000}, '') == 3000000
+    row = _approve(gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                                    previous_weekly_minor=50000, weekly_budget_minor=60000))
+    budget.change_budget_policy(expected_version=1, actor_id=3, weekly_limit_minor=50000)
+    assert gateway.execute_campaign_change(request_id=row['id'], actor=1)['status'] == 'blocked'
+    assert 'update' not in calls
+    with pytest.raises(direct.CampaignBlocked, match='превышает разрешённый лимит'):
+        gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                       previous_weekly_minor=50000, weekly_budget_minor=60000)
+    assert 'update' not in calls
+    budget.change_budget_policy(expected_version=2, actor_id=3, weekly_limit_minor=500000)
+    row = _approve(gateway.create_campaign_change(action='budget_change', campaign_id=765, actor=1,
+                                                    previous_weekly_minor=50000, weekly_budget_minor=60000))
+    assert gateway.execute_campaign_change(request_id=row['id'], actor=1)['status'] == 'verified'
+    assert calls.count('update') == 1
+    with gateway.db() as conn:
+        receipt = conn.execute('SELECT policy_version,week_spent_minor,week_commitments_minor,week_required_minor FROM growth_budget_reservations WHERE request_id=?', (row['id'],)).fetchone()
+        assert tuple(receipt) == (3,0,73200,73200)
+
+
+@pytest.mark.parametrize("kind", ["ok", "missing", "duplicate", "foreign", "unknown", "limited"])
+def test_emergency_pause_inventory_requires_every_allowlisted_state(monkeypatch, kind):
+    adapter = direct.YandexCampaigns("fixture", "account", frozenset({101, 102}), 100000)
+    rows = [{"Id":101, "Name":"A", "State":"ON"}, {"Id":102, "Name":"B", "State":"SUSPENDED"}]
+    if kind == "missing":
+        rows.pop()
+    elif kind == "duplicate":
+        rows[1] = dict(rows[0])
+    elif kind == "foreign":
+        rows[1]["Id"] = 999
+    elif kind == "unknown":
+        rows[1]["State"] = "UNKNOWN"
+    calls = []
+    def read(_self, method, params, **kwargs):
+        calls.append((method, params))
+        return {"Campaigns": rows, **({"LimitedBy": 2} if kind == "limited" else {})}
+    monkeypatch.setattr(direct.YandexCampaigns, "_call", read)
+    if kind == "ok":
+        assert adapter.active_pause_candidates() == [{"account":"fixture", "campaign_id":101, "name":"A"}]
+    else:
+        with pytest.raises(direct.CampaignUnconfirmed):
+            adapter.active_pause_candidates()
+    assert calls == [("get", {"SelectionCriteria":{"Ids":[101,102]}, "FieldNames":["Id","Name","State"]})]
+
+
+def test_emergency_pause_plan_creates_actual_guarded_request_without_provider_write(test_provider, monkeypatch):
+    from config.settings import settings
+    from services import admin_growth_budget_ui as budget, growth_budget_reservations as owner
+    campaign, calls = test_provider
+    campaign["Name"] = "Разрешённая кампания"
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+        migrate_identity(conn)
+        migrate_limits(conn)
+    monkeypatch.setattr(owner, "db", gateway.db)
+    monkeypatch.setattr(settings, "BOT_TOKEN", "synthetic-budget-pause-confirmation")
+    # The fixture makes 3 the platform superadmin, 2 the independent reviewer.
+    _, stop = budget.make_preview(3, "telegram", action="stop")
+    budget.confirm(3, "telegram", stop)
+    _, token = budget.make_preview(3, "telegram", action="pauseall")
+    assert gateway.apply_gateway_snapshot()["latest"] == []
+    result = budget.confirm(3, "telegram", token)
+    [row] = gateway.apply_gateway_snapshot()["latest"]
+    assert row["status"] == "pending_review" and row["action_type"] == "campaign_pause"
+    assert result["pause_requests"] == [(765, row["id"], "pending_review")]
+    assert campaign["State"] == "ON" and all(method == "get" for method in calls)
+    assert budget.confirm(3, "telegram", token) == result
+    assert len(gateway.apply_gateway_snapshot()["latest"]) == 1
+    assert "suspend" not in calls
+
+
+@pytest.mark.parametrize("kind", ["day","provider","campaign","product"])
+def test_scoped_budget_owner_prevents_real_gateway_provider_write(test_provider, monkeypatch, kind):
+    from services import growth_budget_reservations as budget
+    from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
+    from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
+
+    state, calls = test_provider
+    state["State"]="SUSPENDED"
+    with gateway.db() as conn:
+        migrate_weekly(conn)
+        migrate_identity(conn)
+        migrate_limits(conn)
+    monkeypatch.setattr(budget,"db",gateway.db)
+    monkeypatch.delenv("GROWTH_MONTHLY_BUDGET_MINOR", raising=False)
+    monkeypatch.delenv("GROWTH_DAILY_BUDGET_MINOR", raising=False)
+    monkeypatch.delenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", raising=False)
+    account=direct.YandexCampaigns.from_env().account
+    key={"day":"day","provider":"provider:yandex_direct",
+         "campaign":"campaign:yandex_direct:"+budget.account_digest(account)+":765",
+         "product":"product:audio"}[kind]
+    row=_approve(gateway.create_campaign_change(action="budget_change",campaign_id=765,actor=1,
+                                                previous_weekly_minor=50000,weekly_budget_minor=60000))
+    budget.change_budget_limit(expected_version=1,actor_id=3,selector=key,limit_minor=73199)
+    assert gateway.execute_campaign_change(request_id=row["id"],actor=1)["status"]=="blocked"
+    assert "update" not in calls
+    budget.change_budget_limit(expected_version=2,actor_id=3,selector=key,limit_minor=None if kind=="product" else 73200)
+    row=_approve(gateway.create_campaign_change(action="budget_change",campaign_id=765,actor=1,
+                                                previous_weekly_minor=50000,weekly_budget_minor=60000))
+    assert gateway.execute_campaign_change(request_id=row["id"],actor=1)["status"]=="verified"
+    assert calls.count("update")==1
+    assert budget.current_budget_policy().weekly_limit_minor==500000

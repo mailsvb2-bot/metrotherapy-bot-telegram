@@ -2,11 +2,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from enum import StrEnum
 from dataclasses import dataclass
 from typing import Any
 
 GATEWAY_MODE = "approval_only"
 DISPATCH_ALLOWED = False
+
+
+class GrowthExecutionMode(StrEnum):
+    OBSERVE = "observe"
+    APPROVAL_REQUIRED = "approval_required"
+    AUTONOMOUS = "autonomous"
+
+
+def commercial_explicit_write_block() -> str | None:
+    """The new policy only narrows existing explicit approval/rollout gates.
+
+    Unset mode preserves the legacy gates. AUTONOMOUS never grants an
+    approval; the existing two-person admission is still mandatory.
+    """
+    raw = os.getenv("GROWTH_EXECUTION_MODE", "").strip().lower()
+    kill = os.getenv("GROWTH_GLOBAL_KILL_SWITCH", "").strip().lower()
+    if kill and kill not in ("0", "false", "no", "off"):
+        return "commercial_global_kill_switch"
+    if raw and raw not in {mode.value for mode in GrowthExecutionMode}:
+        return "commercial_execution_mode_invalid"
+    if raw == GrowthExecutionMode.OBSERVE:
+        return "commercial_observe_only"
+    return None
 
 _ALLOWED_ACTION_TYPES = frozenset({
     "budget_change",
@@ -18,6 +43,7 @@ _ALLOWED_ACTION_TYPES = frozenset({
     "creative_rotate",
     "creative_attach",
     "creative_upload_video",
+    "metrika_goal_create",
 })
 
 _ALLOWED_STATUSES = frozenset({
@@ -40,6 +66,8 @@ class ApplyPolicy:
     kill_switch_enabled: bool = True
     allow_campaign_create: bool = False
     allow_campaign_launch: bool = False
+    allow_metrika_goal_create: bool = False
+    allow_metrika_owner_approval: bool = False
 
 
 def _clean(value: Any, *, limit: int = 160) -> str:
@@ -120,6 +148,7 @@ def normalize_direct_targeting(value: Any) -> dict[str, Any]:
 
 def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
     source = dict(value or {})
+    fingerprint = source.pop("compliance_fingerprint", None)
     out: dict[str, Any] = {}
     for key, raw in source.items():
         clean_key = _clean(key, limit=64)
@@ -160,6 +189,8 @@ def normalize_payload(value: dict[str, Any] | None) -> dict[str, Any]:
                 out[clean_key] = cleaned
         if len(out) >= 32:
             break
+    if isinstance(fingerprint, str) and len(fingerprint) == 64:
+        out["compliance_fingerprint"] = fingerprint
     return out
 
 
@@ -188,6 +219,8 @@ def evaluate_apply_policy(
     requester_id: int,
     approver_id: int | None,
     policy: ApplyPolicy,
+    target_platform: str | None = None,
+    metrika_owner_verified: bool = False,
 ) -> dict[str, Any]:
     normalized_type = normalize_action_type(action_type)
     normalized_payload = normalize_payload(payload)
@@ -196,10 +229,31 @@ def evaluate_apply_policy(
     if policy.kill_switch_enabled:
         violations.append("global_kill_switch_enabled")
 
-    if policy.require_distinct_approver and approver_id is not None and int(approver_id) == int(requester_id):
-        violations.append("requester_cannot_self_approve")
+    same_reviewer = approver_id is not None and int(approver_id) == int(requester_id)
+    metrika_owner_approval = False
+    if normalized_type == "metrika_goal_create":
+        from services.growth_goal_mapping import OWNER_CONFIRMABLE_SITE_GOALS, SITE_GOALS
 
-    if normalized_type == "budget_change":
+        valid_goal = (set(normalized_payload) == {"intent", "counter_id", "goal_code", "risk"}
+                      and normalized_payload.get("intent") == "metrika_site_goal_v1"
+                      and type(normalized_payload.get("counter_id")) is int
+                      and 0 < normalized_payload["counter_id"] < 10**18
+                      and normalized_payload.get("goal_code") in SITE_GOALS
+                      and normalized_payload.get("risk") == "high"
+                      and target_platform in (None, "yandex_metrika"))
+        metrika_owner_approval = bool(same_reviewer and int(requester_id) > 0 and valid_goal
+                                       and target_platform == "yandex_metrika"
+                                       and normalized_payload.get("goal_code") in OWNER_CONFIRMABLE_SITE_GOALS
+                                       and metrika_owner_verified is True and policy.allow_metrika_owner_approval)
+        if not policy.allow_metrika_goal_create:
+            violations.append("metrika_goal_creation_disabled")
+        if same_reviewer and not metrika_owner_approval:
+            violations.append("requester_cannot_self_approve")
+        if not valid_goal:
+            violations.append("metrika_goal_intent_invalid")
+        if commercial_explicit_write_block():
+            violations.append("commercial_write_disabled")
+    elif normalized_type == "budget_change":
         delta_minor = abs(safe_int(normalized_payload.get("delta_minor")))
         delta_pct = abs(safe_float(normalized_payload.get("delta_pct")))
         if policy.max_abs_budget_delta_minor <= 0:
@@ -219,6 +273,19 @@ def evaluate_apply_policy(
     elif normalized_type in {"creative_rotate", "creative_attach", "creative_upload_video"} and not policy.allow_creative_rotate:
         violations.append("creative_rotate_disabled")
 
+    if normalized_type != "metrika_goal_create" and policy.require_distinct_approver and same_reviewer:
+        violations.insert(1 if policy.kill_switch_enabled else 0, "requester_cannot_self_approve")
+
+    compliance = None
+    if target_platform is not None and normalized_type != "metrika_goal_create":
+        from services.growth_ad_compliance import compliance_for_action
+
+        compliance = compliance_for_action(normalized_type, target_platform, normalized_payload)
+        if not compliance.allowed:
+            violations.append(compliance.reason)
+        elif compliance.policy_fingerprint != normalized_payload.get("compliance_fingerprint", ""):
+            violations.append("compliance_policy_changed_or_unbound")
+
     risk = _clean(normalized_payload.get("risk"), limit=16).lower() or "high"
     if risk not in _RISK_ORDER:
         risk = "high"
@@ -232,7 +299,9 @@ def evaluate_apply_policy(
         "policy_passed": not violations,
         "violations": violations,
         "risk": risk,
+        "compliance_reason": compliance.reason if compliance is not None else "not_a_provider_write",
         "payload": normalized_payload,
+        **({"metrika_owner_approval": True} if metrika_owner_approval else {}),
     }
 
 

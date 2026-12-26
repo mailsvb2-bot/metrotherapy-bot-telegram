@@ -281,3 +281,97 @@ History reads use indexes on verified execution targets and request/audit event 
 доступны только с действующим правом отчётов в личном чате; идентификаторы
 пользователей, согласий, платежей и данные о состоянии не выгружаются.
 Никакой отправки конверсий, изменения кампаний или расхода бюджета нет.
+
+### Расширенный отчёт и дополнительные границы расходов
+
+Единый шлюз заявок предоставляет read-only методы `read_provider_campaign_inventory`
+и `read_provider_campaign_insights` с действующим разрешением рекламных отчётов.
+Владелец получает полный ограниченный список кабинета; сотрудник только разрешённый
+список. Детали доступны только для разрешённых ID и RUB. Периоды: 1, 7 и 30
+завершённых дней МСК. Отдельно запрашиваются группы и объявления, статистика
+объявлений, условий показа (с типом — это не обязательно ключевая фраза) и
+площадок. Отсутствие строк итога означает неизвестный итог, не нулевой расход;
+нет доказательства показа только по состоянию ON. Не передаются идентификаторы
+пользователей или конверсий. Неполные списки (больше 50 кампаний либо 100 групп
+или объявлений), неверная валюта, неоднозначные поля, чужие ID и дубли
+измерений блокируют чтение. Отчёты запрашиваются отдельно и не являются
+атомарным снимком кабинета. Используются официальные контракты:
+[AdGroups.get](https://yandex.ru/dev/direct/doc/en/adgroups/get),
+[Ads.get](https://yandex.ru/dev/direct/doc/en/ads/get),
+[Reports](https://yandex.ru/dev/direct/doc/ru/reports),
+[поля](https://yandex.ru/dev/direct/doc/ru/fields-list) и
+[совместимость полей](https://yandex.ru/dev/direct/doc/ru/compatibility).
+
+Дополнительные `GROWTH_MONTHLY_BUDGET_MINOR` и `GROWTH_DAILY_BUDGET_MINOR`
+при наличии являются независимыми более строгими ограничениями поверх
+канонической недельной политики. Они должны быть положительными суммами в
+копейках. Если дополнительных пределов нет, недельная политика остаётся
+обязательной, а месячный контроль планового резерва учитывает до шести недель.
+Недельный резерв может быть израсходован за один день. Перед повышением
+обязательств проверяются подтверждённые расходы по всем кампаниям и непогашенные
+обязательства; неизвестные заявки и подключённые провайдеры без доказанного
+расхода блокируют повышение. Лимит не изменяет внешние стратегии или уже
+размещённую рекламу; это консервативная проверка допуска, не ежедневная
+автоостановка.
+
+VK Реклама: готовность явно заблокирована до проверки официальной спецификации;
+наличие токена и ID кабинета не разрешает даже чтение. Ни один неподтверждённый
+сетевой маршрут или механизм записи не используется.
+
+## Shared OAuth and weekly policy (current commercial addendum)
+
+The protected credential owner accepts `GROWTH_YANDEX_OAUTH_TOKEN_FILE` as an
+absolute, privately owned file; never copy credentials to repository, logs or
+CI artifacts. If renewal is configured, reference a private secret file with
+`GROWTH_YANDEX_OAUTH_CLIENT_SECRET_FILE` and configure the registered
+`GROWTH_YANDEX_OAUTH_CLIENT_ID`. Unknown absolute expiry is read-only. Do not
+infer expiry from file timestamps or automatically retry an ambiguous refresh.
+A known verified expiry and provider-relevant scopes are required before goal
+writes. `GROWTH_YANDEX_CLIENT_LOGIN` must match the verified own account.
+
+The additive migration initializes the canonical weekly gross policy to 500000
+RUB minor units, Moscow calendar, version 1. Direct uses the current policy's
+net-of-VAT maximum; a stricter independent legacy cap may narrow it. The optional
+monthly cap and six-week planning reserve do not authorize actual spend. Missing
+or partial expense rows, another provider's unknown liabilities, unresolved
+reservations or emergency mode prohibit new expense exposure. Changing the
+local limit does not modify or pause an external campaign.
+
+Admin advertising links support a selected configured Telegram/VK/MAX native
+destination or the first-party messenger-choice page. A concrete Direct
+campaign option requires confirmed own cabinet, current staff scope and an
+explicitly managed campaign ID. It creates a local immutable registration,
+not an externally updated advertisement. Native campaign variants are bound
+separately by campaign and destination and do not require a website or Metrika.
+The external website remains an optional separate integration. No direct
+landing is submitted just because the local link exists.
+
+Provider acceptance depends on the ad format, territorial/category rules and
+actual moderation; do not infer that a botanical/mental-wellbeing bot deep link
+is permitted by a generic messenger-link example. For review, see official
+[Direct button/links](https://yandex.ru/support/direct/ru/efficiency/button),
+[messenger placements](https://yandex.ru/support/direct/ru/messengers-ads/features)
+and [moderation rules](https://yandex.ru/support/direct/ru/moderation/adv-rules).
+Direct click attribution is separate from locally consented bot entry and a
+forwarded registered link is not proof of a paid advertising click.
+
+### Проверка подключений владельцем
+
+В Growth Autopilot → «Подключения рекламы» конфигурация проверяется без сетевых
+запросов. Отдельные кнопки Директа и Метрики инициируют только документированные
+чтения. При изменении роли, аккаунта либо токена промежуточный результат не
+выводится. Неизвестный список кампаний или целей не считается пустым.
+Токены и чужие идентификаторы не показываются.
+
+Для защищённого OAuth используйте фактический scope, выданный провайдером.
+При legacy токене точная метаинформация о scope подтверждается отдельно
+(`GROWTH_YANDEX_TOKEN_SCOPE`); неизвестный scope не даёт разрешения изменять
+кампании. Диагностика не обновляет OAuth автоматически и не отправляет
+платёжных, рекламных либо генеративных запросов.
+
+В API Direct v5 финансовые операции не реализованы; для общего счета
+документирован метод AccountManagement_Get Live 4. См.
+https://yandex.ru/dev/direct/doc/ru/concepts/methods.
+Сам факт чтения Clients/Campaigns не подтверждает наличие финансового API,
+валюты расчётов, счета либо платёжной ссылки. Такие возможности не
+объявляются доступными до отдельной подтверждённой интеграции.

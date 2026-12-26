@@ -26,10 +26,12 @@ Existing commands remain unchanged:
 
 Creative Studio adds:
 
-- `/creative_concepts <idea>` — creates three deterministic local directions without a paid provider call.
+- `/creative_concepts image|video <idea>` (the legacy no-kind form defaults to image) — creates three deterministic local directions, a current catalog price snapshot when referenced, copy, format, duration/color guidance and safety constraints without a paid provider call. The private staff panel also has image/video example-brief buttons and a back button. No media file is generated.
 - `/creative_pack image|video 1|2|3 <idea>` — generates only the selected direction and, once the source asset is ready, requests a deterministic platform render pack.
 
-All commands remain staff-only. The base commands require enabled Visual Creative and the existing `admin:visual:creative` permission for `admin`/`marketing` staff (superadmins retain their existing override). Studio commands require the same authorization **and** `VISUAL_CREATIVE_STUDIO_ENABLED=1`.
+All commands remain staff-only. The local private planning workspace requires the existing `admin:visual:creative` permission for `admin`/`marketing` staff (superadmins retain their existing override), but does not require gateway setup. The external base commands still require the enabled Visual Creative capability; paid generation/render-pack commands also require the same authorization and `VISUAL_CREATIVE_STUDIO_ENABLED=1`.
+
+The workspace links to the existing Direct draft and ready-video review workflows when the staff member has their separate required grants. Selecting an already prepared cabinet video creates only an approval request; it does not attach it or launch ads. The local private image intake checks an explicitly reply-bound original JPEG/PNG document (at most 6 MiB, declared and actual size must agree) using the existing native ad-image validator. It creates a short-lived owner/chat-bound digest receipt, deletes all temporary bytes, and offers a local confirmation in the chat. It does not register a gateway asset, create a Direct request, or accept a provider mutation. An arbitrary local MP4 is not parsed: the gateway-compatible ffprobe path is not a verified isolation sandbox for untrusted owner media. Ready videos in the cabinet keep their separate existing approval workflow. Gateway-generated assets retain their original scope/digest checks and approvals.
 
 Each request is scoped to `staff:<telegram-user-id>`. The legacy single-creative commands keep their chat/message-scoped idempotency. Studio paid generation/render idempotency is bound to a stable variant identity computed from the complete normalized effective creative specification: experiment/country, art direction, provider brief, formats, composition copy and brand colors. A changed CTA, format set or brand presentation therefore becomes a different realization rather than accidentally reusing stale paid work.
 

@@ -1,0 +1,138 @@
+"""Private native command adapter to the same budget admin service.
+
+No generic messenger user ID becomes a staff principal. A verified native
+account binding to the existing Telegram staff account is required.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from core.telegram_text import telegram_report_pages
+
+from services import admin_growth_budget_ui as budget
+from services.db import db
+from services.messenger.text_ui import MessengerReply
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _private_actor(platform: str, payload: dict[str, Any], extracted: dict[str, Any], text: str) -> str | None:
+    if platform == "vk":
+        obj = _dict(payload.get("object"))
+        msg = _dict(obj.get("message"))
+        sender = msg.get("from_id")
+        if sender is None or str(msg.get("peer_id")) != str(sender):
+            return None
+        raw = msg.get("text")
+    elif platform == "max":
+        msg = _dict(payload.get("message"))
+        sender = _dict(msg.get("sender")).get("user_id")
+        if sender is None or _dict(msg.get("recipient")).get("chat_type") != "dialog":
+            return None
+        raw = _dict(msg.get("body")).get("text") or msg.get("text")
+    else:
+        return None
+    if str(sender) != str(extracted.get("external_user_id")) or not isinstance(raw, str) or raw.strip() != text.strip():
+        return None
+    return str(sender)
+
+
+def _staff_actor(platform: str, external: str) -> int | None:
+    from services.admin import is_platform_admin
+
+    with db() as conn:
+        row = conn.execute(
+            """SELECT i.account_id FROM account_channel_identities i JOIN account_channel_identities t
+               ON t.account_id=i.account_id AND t.platform='telegram'
+               WHERE i.platform=? AND i.external_user_id=? AND COALESCE(i.verified_at,'')<>''
+               AND t.external_user_id=CAST(i.account_id AS TEXT) LIMIT 2""", (platform, external),
+        ).fetchall()
+    if len(row) != 1:
+        return None
+    actor = int(row[0][0])
+    return actor if is_platform_admin(actor) else None
+
+
+def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
+                                 text: str) -> tuple[int, list[MessengerReply]] | None:
+    """Only specific authenticated private commands; no profile linking writes."""
+    budget_command = text == "/adbudget" or text.startswith("/adbudget ")
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period
+
+    funding_intent = is_intent_command(text)
+    autopilot_period = funding_autopilot_period(text)
+    direct_review = funding_direct_review_parameters(text)
+    hub_period = funding_conversion_hub_period(text)
+    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or text in {"/adfunding", "/adfunding balance", "/adfunding forecast",
+                      "/adconnect", "/adconnect direct", "/adconnect metrika"} or funding_intent)
+    if not (budget_command or shared_command):
+        return None
+    external = _private_actor(platform, payload, extracted, text)
+    if external is None:
+        return None
+    actor = _staff_actor(platform, external)
+    if actor is None:
+        return None
+    if funding_intent:
+        if text.split(maxsplit=2)[1] in {"notify", "budget-notify"}:
+            result = execute_intent(actor, platform, text, native_source_id(platform, payload, external), private_recipient=external)
+        else:
+            result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
+        return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
+    if shared_command:
+        from services.growth_funding_requests import FundingRequestBlocked
+        from services.admin_growth_funding_ui import read_funding_view, format_funding_view
+        from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
+        try:
+            if hub_period:
+                from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
+                result = build_owner_conversion_hub_report(hub_period, staff_id=actor)
+            elif direct_review:
+                from services.growth_conversion_runtime_report import build_native_direct_review
+                result = build_native_direct_review(staff_id=actor, parameters=direct_review)
+            elif autopilot_period:
+                from services.growth_autopilot import build_owner_autopilot_report
+                result = build_owner_autopilot_report(actor, autopilot_period)
+            elif text.startswith("/adfunding"):
+                result = format_funding_view(read_funding_view(actor, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast")))
+            else:
+                probe = {"/adconnect": "", "/adconnect direct": "yandex_direct",
+                         "/adconnect metrika": "yandex_metrika"}[text]
+                result = format_provider_readiness(build_provider_readiness_snapshot(actor, probe))
+                result += "\n\n/adconnect direct · /adconnect metrika · /adfunding"
+        except PermissionError:
+            result = "Нет права на это действие."
+        except (FundingRequestBlocked, ValueError, OSError):
+            result = "Данные недоступны, никаких изменений."
+        if text.startswith("/adfunding"):
+            return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
+        return actor, [MessengerReply(text=result)]
+    args = text.split(maxsplit=2)
+    op = args[1] if len(args) > 1 else "menu"
+    value = args[2] if len(args) > 2 else ""
+    try:
+        if op in {"menu", "expenses", "allocations", "history"} and not value:
+            result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
+            result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+        elif op == "cap" and value:
+            selector, amount = budget.parse_limit(value)
+            preview, token = budget.make_preview(actor, platform, action="cap", amount=amount, selector=selector)
+            result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
+        elif op in {"set", "stop", "unblock", "pauseall"}:
+            if (op == "set") != bool(value):
+                raise budget.BudgetAdminError("Команда: /adbudget set 5000,50")
+            preview, token = budget.make_preview(actor, platform, action=op,
+                                                amount=budget.parse_amount(value) if op == "set" else None)
+            result = preview + "\n\nДля подтверждения отправьте точно:\n/adbudget confirm " + token
+        elif op == "confirm" and value:
+            result = budget.format_confirmation_result(budget.confirm(actor, platform, value))
+        else:
+            result = "Откройте /adbudget."
+    except PermissionError:
+        result = "Нет права на это действие."
+    except budget.BudgetAdminError as exc:
+        result = str(exc)
+    return actor, [MessengerReply(text=result)]

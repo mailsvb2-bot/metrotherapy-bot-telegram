@@ -12,6 +12,7 @@ class AdminPaymentReport:
     payment_problems: tuple[dict[str, Any], ...]
     consultation_requests: tuple[dict[str, Any], ...]
     synthetic_payment_problems: tuple[dict[str, Any], ...] = ()
+    commercial_economics: dict[str, Any] | None = None
 
     @property
     def payment_problem_count(self) -> int:
@@ -42,10 +43,16 @@ def build_admin_payment_report(*, limit: int = 20, user_id: int | None = None) -
         payment_problems = payment_problem_summary(limit=limit, user_id=user_id)
         synthetic_problems = []
     consultation_requests = consultation_requests_summary(limit=limit, user_id=user_id)
+    from services.db import db
+    from services.growth_unit_economics import read_commercial_economics_in_conn
+
+    with db() as conn:
+        commercial_economics = read_commercial_economics_in_conn(conn, user_id=user_id)
     return AdminPaymentReport(
         payment_problems=tuple(dict(item) for item in payment_problems),
         consultation_requests=tuple(dict(item) for item in consultation_requests),
         synthetic_payment_problems=tuple(dict(item) for item in synthetic_problems),
+        commercial_economics=commercial_economics,
     )
 
 
@@ -92,4 +99,7 @@ def render_admin_payment_report_text(report: AdminPaymentReport) -> str:
     else:
         lines.append("- no new requests")
 
+    from services.admin_commercial_economics_view import format_commercial_economics
+
+    lines.extend(["", *format_commercial_economics(report.commercial_economics, compact=True)])
     return "\n".join(lines).strip()

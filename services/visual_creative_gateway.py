@@ -326,6 +326,29 @@ def _job(
     )
 
 
+def paid_visual_block_reason(*, target_country: str = "") -> str | None:
+    from services.growth_apply_gateway_core import commercial_explicit_write_block
+
+    blocked = commercial_explicit_write_block()
+    if blocked:
+        return blocked
+    from services.growth_budget_reservations import visual_budget_block_reason
+
+    budget_block = visual_budget_block_reason()
+    if budget_block:
+        return budget_block
+    from services.growth_ad_compliance import paid_visual_compliance
+
+    compliance = paid_visual_compliance(target_country=target_country)
+    return None if compliance.allowed else compliance.reason
+
+
+def require_paid_visual_admission(*, target_country: str = "") -> None:
+    reason = paid_visual_block_reason(target_country=target_country)
+    if reason:
+        raise VisualCreativeGatewayError(reason)
+
+
 def submit_visual(
     brief: VisualCreativeBrief,
     *,
@@ -341,11 +364,12 @@ def submit_visual(
     idem = str(idempotency_key or "").strip()
     if not _SCOPE_ID_RE.fullmatch(scope) or not _IDEMPOTENCY_RE.fullmatch(idem):
         raise ValueError("valid visual scope and idempotency key are required")
+    require_paid_visual_admission(target_country=brief.country_code)
     bounded_wait = max(0, min(int(wait_seconds or 0), 60))
     payload = {
         "kind": kind,
         "prompt": prompt,
-        "country_code": str(brief.country_code or ""),
+        "country_code": str(brief.country_code or os.getenv("GROWTH_VISUAL_AD_TARGET_COUNTRY", "")).strip().upper(),
         "preferred_provider": str(brief.preferred_provider or ""),
         "aspect_ratio": str(brief.aspect_ratio or "1:1"),
         "duration_seconds": max(2, min(int(brief.duration_seconds or 5), 15)),

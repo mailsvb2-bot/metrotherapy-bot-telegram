@@ -56,6 +56,59 @@ async def users(message: Message):
     await message.answer(f"👤 Пользователей: {count}")
 
 
+@router.message(Command("adfunding"))
+async def ad_funding_cmd(message: Message) -> None:
+    """The same private funding intent owner as VK/MAX."""
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period
+    from services.admin_growth_funding_ui import read_funding_view, format_funding_view
+    from services.growth_funding_requests import FundingRequestBlocked
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private" or not await asyncio.to_thread(is_platform_admin, uid):
+        return
+    text = message.text or ""
+    autopilot_period = funding_autopilot_period(text)
+    direct_review = funding_direct_review_parameters(text)
+    hub_period = funding_conversion_hub_period(text)
+    if hub_period:
+        from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
+        try:
+            result = await asyncio.to_thread(build_owner_conversion_hub_report, hub_period, staff_id=uid)
+        except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif direct_review:
+        from services.growth_conversion_runtime_report import build_native_direct_review
+        try:
+            result = await asyncio.to_thread(build_native_direct_review, staff_id=uid, parameters=direct_review)
+        except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif is_intent_command(text):
+        # Only an authenticated private sender/chat equality may bind a
+        # notification recipient. Other funding requests retain their API.
+        if text.split(maxsplit=2)[1] in {"notify", "budget-notify"}:
+            recipient = str(uid) if message.chat.id == uid and message.message_id > 0 else ""
+            result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id), private_recipient=recipient)
+        else:
+            result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
+    elif autopilot_period or text in {"/adfunding", "/adfunding balance", "/adfunding forecast"}:
+        try:
+            if autopilot_period:
+                from services.growth_autopilot import build_owner_autopilot_report
+                result = await asyncio.to_thread(build_owner_autopilot_report, uid, autopilot_period)
+            else:
+                snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
+                result = format_funding_view(snapshot)
+        except PermissionError:
+            result = "Нет права на это действие."
+        except (FundingRequestBlocked, OSError, ValueError):
+            result = "Данные недоступны, никаких изменений."
+    else:
+        return
+    from core.telegram_text import telegram_report_pages
+    for page in telegram_report_pages(result):
+        await message.answer(page)
+
+
 @router.message(Command("ad_request"))
 async def ad_request_cmd(message: Message) -> None:
     """Create a review request through the existing guarded gateway."""

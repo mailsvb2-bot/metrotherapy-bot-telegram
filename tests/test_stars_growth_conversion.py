@@ -77,6 +77,9 @@ def test_fulfilled_stars_and_gifts_are_counted_once_and_keep_provider_units():
         "telegram_stars": {"payment_success": 1, "gift_paid": 1},
         "yookassa": {"payment_success": 1},
     }
+    money = snapshot["canonical_fulfilled"]["providers"]
+    assert money["telegram_stars"]["products"] == money["telegram_stars"]["gifts"] == 1
+    assert money["yookassa"]["products"] == money["yookassa"]["gifts"] == 0
     report = hub.build_conversion_hub_report("all")
     assert "Telegram Stars: 1 / 1" in report
     assert "YooKassa: 1 / 0" in report
@@ -205,7 +208,12 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
     assert row["target_provider"] == "none"
     fields = ("synthetic-xtr-first", *invoices, ticket, other_ticket, row["measurement_receipt"])
     assert all(value not in row["attribution_json"] and value not in row["payload_json"] for value in fields)
-    by_campaign = {r["campaign"]: r for r in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]}
+    assert json.loads(row["payload_json"])["purchase_kind"] == "first_purchase"
+    snapshot = build_growth_autopilot_snapshot("all")
+    xtr = snapshot["payments"]["commercial_economics"]["currencies"]["XTR"]
+    assert xtr["gross_captured_minor"] == amount and xtr["purchase_kinds"]["first_purchase"] == 1
+    assert xtr["profit_minor"] is None and xtr["cac_minor"] is None
+    by_campaign = {r["campaign"]: r for r in snapshot["verified_acquisition"]["items"]}
     assert by_campaign["stars-first"]["paid"] == 1
     assert (by_campaign["stars-first"]["paid_yookassa"], by_campaign["stars-first"]["paid_stars"]) == (0, 1)
     assert by_campaign["stars-second"]["paid"] == 0

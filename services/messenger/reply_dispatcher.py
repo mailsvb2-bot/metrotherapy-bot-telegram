@@ -64,7 +64,7 @@ def _looks_like_score_scale(text: str) -> bool:
 def _canonical_payment_text(platform: str, canonical_user_id: int, external_user_id: str, text: str) -> str:
     """Upgrade legacy pay texts without rebuilding stateful gift-recipient flows."""
     stripped = str(text or "").lstrip()
-    if stripped.startswith("💳"):
+    if stripped.partition("\n")[0].rstrip() in {"💳 Тарифы Метротерапии", "💳 Оплата доступа к Метротерапии", "💳 Тарифы"}:
         return package_payment_text(user_id=canonical_user_id, platform=platform, external_user_id=external_user_id)
     if stripped.startswith("🎁"):
         # Gift text is now stateful: command -> recipient prompt -> recipient-bound checkout links.
@@ -372,6 +372,27 @@ async def send_reply_bundle(
 
     for reply in replies:
         if reply.kind == "text":
+            if (reply.meta or {}).get("commercial_surface") == "advertising_funding":
+                # Explicit staff surface: never rebuild as a listener checkout or
+                # infer subscriber/audio keyboards from its text or cabinet URLs.
+                from services.growth_funding_account import official_cabinet_links_in_report
+                from services.growth_funding_requests import _actor
+                from services.messenger.admin_growth_budget import _staff_actor
+                from runtime.messenger_vk_ui import vk_funding_cabinet_keyboard_json
+
+                # The durable inbound reply may run after an identity or role
+                # changed. Recheck the same owner boundary before each page.
+                if await asyncio.to_thread(_staff_actor, platform, external_user_id) != canonical_user_id:
+                    raise PermissionError("administrative_funding_recipient_unverified")
+                await asyncio.to_thread(_actor, canonical_user_id)
+                links = official_cabinet_links_in_report(reply.text)
+                kwargs = ({"keyboard_json": vk_funding_cabinet_keyboard_json(links)} if platform == "vk"
+                          else {"attachments": [max_ui.funding_cabinet_attachment(links)] if links else []})
+                if reply.text.strip():
+                    receipt = await sender.send_text(external_user_id, reply.text, administrative_funding=True, **kwargs)
+                    if require_text_receipt and not _confirmed_text_receipt(platform, receipt):
+                        raise MessengerTransportError("administrative text receipt not confirmed", code="administrative_text_receipt_missing")
+                continue
             text = _canonical_payment_text(platform, canonical_user_id, external_user_id, reply.text)
             if not str(text or "").strip():
                 continue

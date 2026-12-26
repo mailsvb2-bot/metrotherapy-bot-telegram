@@ -5,7 +5,7 @@ import asyncio
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
-from handlers.admin_inline_common import AdminCtx, safe_edit
+from handlers.admin_inline_common import AdminCtx, safe_edit_report as safe_edit
 from keyboards.inline import kb_admin_money_card, kb_admin_money_payments
 from services.admin_money_clients import (
     format_money_period,

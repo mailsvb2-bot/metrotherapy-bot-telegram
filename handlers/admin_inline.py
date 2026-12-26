@@ -164,6 +164,13 @@ async def admin_campaign_video_input(msg: Message, state: FSMContext) -> None:
     await handle_text(msg, state)
 
 
+@router.message(AdminManageState.waiting_shared_growth_budget)
+async def admin_shared_budget_input(msg: Message, state: FSMContext) -> None:
+    from handlers.admin_shared_growth_budget import handle_text
+
+    await handle_text(msg, state)
+
+
 @router.message(AdminManageState.waiting_campaign_budget)
 async def admin_campaign_budget_input(msg: Message, state: FSMContext) -> None:
     from handlers.admin_campaign_controls import handle_budget_text

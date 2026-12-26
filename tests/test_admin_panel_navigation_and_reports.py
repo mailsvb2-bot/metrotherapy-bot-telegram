@@ -50,6 +50,10 @@ async def test_marketing_menu_uses_registered_sales_and_creative_owners(monkeypa
     state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=700, user_id=700))
     await admin_inline.admin_gate(_callback("admin:visual:creative"), state)
     assert "Генерация отключена" in edit.await_args.args[0]
+    markup = edit.await_args.kwargs["reply_markup"]
+    assert "admin:visual:creative:concepts:image" in _callbacks(markup)
+    assert "admin:visual:creative:concepts:video" in _callbacks(markup)
+    assert "admin:growth:autopilot:video:list:0" not in _callbacks(markup)
     edit.reset_mock()
     ctx = _ctx({"marketing"}, {"admin:sales"})
     await admin_inline.admin_gate(_callback("admin:visual:creative"), state)
@@ -134,3 +138,59 @@ def test_report_splitter_preserves_long_line_and_unicode():
     pages = telegram_report_pages(text)
     assert "".join(pages) == text
     assert all(0 < len(page.encode("utf-16-le")) // 2 <= 3900 for page in pages)
+
+def test_report_splitter_boundary_does_not_overflow_after_early_newline():
+    # A two-unit character after a one-unit early newline cannot fit in
+    # the partial next page unless the newline preference is suppressed.
+    text = "\n" + "x" * 3899 + "🙂"
+    pages = telegram_report_pages(text)
+    assert "".join(pages) == text
+    assert all(0 < len(page.encode("utf-16-le")) // 2 <= 3900 for page in pages)
+
+
+@pytest.mark.asyncio
+async def test_creative_workspace_button_reads_actual_current_price_and_returns(monkeypatch):
+    from services.admin_permissions import GROWTH_AD_CREATIVE_PERMISSION, required_permission_for_callback
+    from services.practice_package_prices import change_price, current_price
+
+    for key in ("VISUAL_CREATIVE_ENABLED", "VISUAL_CREATIVE_STUDIO_ENABLED", "VISUAL_GATEWAY_URL",
+                "VISUAL_GATEWAY_TOKEN", "VISUAL_DEPLOYMENT_COUNTRY"):
+        monkeypatch.delenv(key, raising=False)
+    edit = AsyncMock()
+    monkeypatch.setattr(Message, "edit_text", edit)
+    monkeypatch.setattr(admin_inline, "safe_answer_callback", AsyncMock())
+    permissions = {"admin:visual:creative", "admin:growth:autopilot", GROWTH_AD_CREATIVE_PERMISSION}
+    ctx = _ctx({"marketing"}, permissions)
+    monkeypatch.setattr(admin_inline, "_load_admin_ctx", lambda _uid: ctx)
+    monkeypatch.setattr(admin_visual_creatives, "_can_access_creative_workspace", lambda uid: uid == 700)
+    # Any gateway generation would violate the local workflow.
+    paid = AsyncMock(side_effect=AssertionError("paid gateway must not be called"))
+    monkeypatch.setattr(admin_visual_creatives, "submit_metrotherapy_studio_variant", paid)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=700, user_id=700))
+    await admin_inline.admin_gate(_callback("admin:visual:creative"), state)
+    assert "Генерация отключена" in edit.await_args.args[0]
+    assert "admin:growth:autopilot:video:list:0" in _callbacks(edit.await_args.kwargs["reply_markup"])
+    route = "admin:visual:creative:concepts:video"
+    assert required_permission_for_callback(route) == "admin:visual:creative"
+    await admin_inline.admin_gate(_callback(route), state)
+    text = edit.await_args.args[0]
+    assert f"{current_price('practice_start_7').rub} ₽" in text
+    assert "длительность 8 с" in text
+    assert "не оплачены" in text
+    assert "admin:visual:creative" in _callbacks(edit.await_args.kwargs["reply_markup"])
+    # The next local concept must read the actual changed catalog price; the
+    # already-presented text is a historical copy, not silently rewritten.
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    price = current_price("practice_start_7")
+    assert change_price("practice_start_7", expected=price, rub=price.rub + 137, xtr=price.xtr, changed_by=700)
+    await admin_inline.admin_gate(_callback(route), state)
+    assert f"{price.rub + 137} ₽" in edit.await_args.args[0]
+    assert f"{price.rub} ₽" in text
+    paid.assert_not_called()
+    edit.reset_mock()
+    await admin_inline.admin_gate(_callback("admin:visual:creative"), state)
+    assert "Подготовка без внешней генерации доступна" in edit.await_args.args[0]
+    ctx = _ctx({"marketing"}, {"admin:growth:autopilot"})
+    edit.reset_mock()
+    await admin_inline.admin_gate(_callback(route), state)
+    edit.assert_not_awaited()
