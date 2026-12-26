@@ -239,6 +239,7 @@ def _conversion_kb(active: str) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="📥 Локальная сверка CSV", callback_data=f"admin:growth:autopilot:conversioncsv:{active}")])
     rows.append([InlineKeyboardButton(text="🎯 Анализ креативов и мессенджеров", callback_data=f"admin:growth:autopilot:creativereview:{active}:0")])
     rows.append([InlineKeyboardButton(text="⏱ Равные окна 24 ч / 7 дней", callback_data=f"admin:growth:autopilot:creativewindow:{active}:0:24")])
+    rows.append([InlineKeyboardButton(text="📊 Прямые входы без сайта", callback_data=f"admin:growth:autopilot:directwindow:{active}:0:24")])
     rows.extend(_growth_nav(active)[0:1] + _growth_nav(active)[2:])
     rows.append(_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1212,14 +1213,15 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         await safe_edit_report(cb, text, reply_markup=_card_kb(period))
         return True
 
-    if data.startswith(("admin:growth:autopilot:creativereview:", "admin:growth:autopilot:creativewindow:")):
+    if data.startswith(("admin:growth:autopilot:creativereview:", "admin:growth:autopilot:creativewindow:", "admin:growth:autopilot:directwindow:")):
         from services.growth_conversion_runtime_report import build_local_creative_review
 
         if not _private_callback(cb) or cb.from_user.id != ctx.uid:
             await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
             return True
         parts = data.split(":")
-        fixed = parts[3] == "creativewindow"
+        direct = parts[3] == "directwindow"
+        fixed = direct or parts[3] == "creativewindow"
         if (len(parts) != (7 if fixed else 6) or parts[4] not in _PERIODS
                 or not parts[5].isascii() or not parts[5].isdigit() or len(parts[5]) > 4
                 or (fixed and parts[6] not in ("24", "168"))):
@@ -1227,7 +1229,9 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             return True
         page = int(parts[5])
         horizon = int(parts[6]) if fixed else None
-        kwargs = {"horizon_hours": horizon} if fixed else {}
+        kwargs: dict[str, Any] = {"horizon_hours": horizon} if fixed else {}
+        if direct:
+            kwargs["entry_kind"] = "direct"
         try:
             text, has_next = await asyncio.to_thread(build_local_creative_review, parts[4], staff_id=ctx.uid, page=page, **kwargs)
         except (ValueError, PermissionError) as exc:
@@ -1239,18 +1243,20 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         except RuntimeError:
             await safe_answer_callback(cb, "Анализ временно недоступен.", show_alert=True)
             return True
-        target = "creativewindow" if fixed else "creativereview"
+        target = "directwindow" if direct else "creativewindow" if fixed else "creativereview"
         suffix = f":{horizon}" if fixed else ""
         rows = _period_buttons(period, target=target)
         for row in rows:
             for button in row:
                 button.callback_data += ":0"+suffix
         rows.append([InlineKeyboardButton(text=("✅ " if horizon == hours else "")+label,
-                       callback_data=f"admin:growth:autopilot:creativewindow:{period}:0:{hours}")
+                       callback_data=f"admin:growth:autopilot:{'directwindow' if direct else 'creativewindow'}:{period}:0:{hours}")
                      for hours, label in ((24, "Первые 24 ч"), (168, "Первые 7 дней"))])
         if fixed:
-            rows.append([InlineKeyboardButton(text="Накопительный анализ", callback_data=f"admin:growth:autopilot:creativereview:{period}:0")])
-            rows.append([InlineKeyboardButton(text="📥 CSV равного окна", callback_data=f"admin:growth:autopilot:windowcsv:{period}:{horizon}")])
+            if not direct:
+                rows.append([InlineKeyboardButton(text="Накопительный анализ", callback_data=f"admin:growth:autopilot:creativereview:{period}:0")])
+            rows.append([InlineKeyboardButton(text="📥 CSV прямых входов" if direct else "📥 CSV равного окна",
+                          callback_data=f"admin:growth:autopilot:{'directcsv' if direct else 'windowcsv'}:{period}:{horizon}")])
         navigation = []
         if page:
             navigation.append(InlineKeyboardButton(text="← Назад", callback_data=f"admin:growth:autopilot:{target}:{period}:{page-1}{suffix}"))
@@ -1265,7 +1271,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
 
-    if data == f"admin:growth:autopilot:conversioncsv:{period}" or data.startswith("admin:growth:autopilot:windowcsv:"):
+    if data == f"admin:growth:autopilot:conversioncsv:{period}" or data.startswith(("admin:growth:autopilot:windowcsv:", "admin:growth:autopilot:directcsv:")):
         from services.growth_conversion_runtime_report import build_local_conversion_export
 
         message = cb.message
@@ -1273,7 +1279,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             await safe_answer_callback(cb, "Выгрузка доступна только в личном чате с ботом.", show_alert=True)
             return True
         horizon = None
-        if data.startswith("admin:growth:autopilot:windowcsv:"):
+        direct = data.startswith("admin:growth:autopilot:directcsv:")
+        if direct or data.startswith("admin:growth:autopilot:windowcsv:"):
             pieces = data.split(":")
             if len(pieces) != 6 or pieces[4] not in _PERIODS or pieces[5] not in ("24", "168"):
                 await safe_answer_callback(cb, "Некорректное окно выгрузки.", show_alert=True)
@@ -1281,6 +1288,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             horizon = int(pieces[5])
         try:
             kwargs = {"horizon_hours": horizon} if horizon is not None else {}
+            if direct:
+                kwargs["entry_kind"] = "direct"
             content = await asyncio.to_thread(build_local_conversion_export, period, staff_id=ctx.uid, **kwargs)
         except (ValueError, PermissionError) as exc:
             await safe_answer_callback(cb, str(exc), show_alert=True)
@@ -1293,7 +1302,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             return True
         try:
             await message.answer_document(
-                BufferedInputFile(content, filename=f"metro-local-conversions-{period}{'-'+str(horizon)+'h' if horizon else ''}.csv"),
+                BufferedInputFile(content, filename=f"metro-local-{'direct-starts' if direct else 'conversions'}-{period}{'-'+str(horizon)+'h' if horizon else ''}.csv"),
                 caption="Локальная сверка (UTC). Не загружайте в рекламный кабинет.",
             )
         except (TelegramAPIError, asyncio.TimeoutError):

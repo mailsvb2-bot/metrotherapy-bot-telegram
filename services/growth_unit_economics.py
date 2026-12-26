@@ -288,6 +288,53 @@ def _net_capture(row: dict[str, Any], now: datetime) -> int | None:
     return amount - refunded
 
 
+def read_fulfilled_counts_in_conn(conn: Any, *, start: str | None = None,
+                                  now: datetime | None = None) -> dict[str, Any]:
+    """Verified gross fulfilled purchases, independently of advertising previews.
+
+    Reuse the canonical capture/refund proof. Count each purchase once; a
+    refunded fulfilled purchase remains historical, with refunds separately
+    reported. Ambiguous facts are not silently converted to zero.
+    """
+    as_of = now or datetime.now(timezone.utc)
+    period_start = _timestamp(start) if start else None
+    rows = _base_rows(conn, cohort=True)
+    evidence = rows is not None and (not start or period_start is not None)
+    fields = ("products", "gifts", "with_confirmed_refund", "fully_refunded", "refund_review")
+    providers: dict[str, dict[str, Any]] = {
+        provider: {"currency": currency, **dict.fromkeys(fields, 0 if evidence else None)}
+        for provider, currency in (("yookassa", "RUB"), ("telegram_stars", "XTR"))
+    }
+    unverified = 0
+    if evidence:
+        for row in rows or []:
+            completed = _ledger_timestamp(row.get("side_effects_done_at_utc"))
+            if period_start is not None and completed is not None and completed < period_start:
+                continue
+            if (str(row.get("provider_status") or "").lower() in _EXCLUDED
+                    and any((row.get("granted_at_utc"), row.get("side_effects_done_at_utc"),
+                             row.get("gift_count"), row.get("payment_lot_count"), row.get("ltv_refunds")))):
+                unverified += 1
+        for row in _classified(rows or []):
+            completed = _ledger_timestamp(row.get("side_effects_done_at_utc"))
+            if period_start is not None and completed is not None and completed < period_start:
+                continue
+            if not _capture_is_verified(row, as_of):
+                if row["captured"] or row.get("granted_at_utc") or row.get("side_effects_done_at_utc"):
+                    unverified += 1
+                continue
+            bucket = providers[row["provider"]]
+            bucket["gifts" if row["gift"] else "products"] += 1
+            net = _net_capture(row, as_of)
+            if net is None:
+                bucket["refund_review"] += 1
+            else:
+                bucket["with_confirmed_refund"] += int(net < row["amount"])
+                bucket["fully_refunded"] += int(net == 0)
+    return {"evidence_available": evidence, "period_basis": "canonical_fulfillment_utc",
+            "providers": providers, "unverified_count": unverified if evidence else None}
+
+
 def _cohort_ltv(rows: list[dict[str, Any]], *, start: datetime | None,
                 now: datetime, totals: dict[str, Any]) -> None:
     # Cohort is anchored on the first *payer* purchase, across both currencies.

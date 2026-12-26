@@ -255,6 +255,36 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                      and not safe_int(payments.get("unverified_count"))
                      and not safe_int(payments.get("refund_review_count")))
 
+    # Direct consent proves an observed start, not a website choice or an ad
+    # impression/click. Keep its fixed-window denominator completely separate.
+    direct = dict((snapshot.get("direct_entry") or {}).get("maturity") or {})
+    if direct.get("complete") and direct.get("horizon_hours") == 24 and not access_count:
+        for cohort in list(direct.get("items") or [])[:5]:
+            starts = safe_int(cohort.get("mature_starts"))
+            listened = safe_int(cohort.get("mature_demo_ack"))
+            tariffs = safe_int(cohort.get("mature_tariff_open"))
+            conversions = safe_int(cohort.get("mature_paid"))
+            if starts < 20 or not all(0 <= count <= starts for count in (listened, tariffs, conversions)):
+                continue
+            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']} (ссылка #{cohort['registered_link_id']})"
+            evidence = [f"Подтверждённые прямые входы, первые 24 ч: {starts}",
+                        f"Ручные подтверждения демо: {listened}; тарифы: {tariffs}; оплаты: {conversions}",
+                        "Расход и CAC не подтверждены; сайта и кликов в знаменателе нет."]
+            if listened * 100 < starts * 35:
+                recs.append(recommendation(priority="yellow", kind="direct_demo_confirmation_review",
+                    title=f"Проверить прямой пользовательский путь: {label}", evidence=evidence,
+                    action="Проверить выбор времени, доставку и ручное подтверждение демо. Это наблюдение, не доказанная причина. Бюджет не менять.",
+                    confidence="medium"))
+            elif listened >= 10 and conversions < 3 and payment_truth and payments.get("evidence_available") is True:
+                recs.append(recommendation(priority="yellow", kind="direct_offer_review",
+                    title=f"Проверить предложение после прямого входа: {label}", evidence=evidence,
+                    action="Проверить предложение и оплату в мессенджере; причинный эффект не установлен. Бюджет не менять.",
+                    confidence="medium"))
+            elif conversions >= 3 and payment_truth and payments.get("evidence_available") is True:
+                recs.append(recommendation(priority="white", kind="direct_cost_review",
+                    title=f"Сверить расходы прямого входа: {label}", evidence=evidence,
+                    action="Проверить подтверждённый расход и источник конверсий, не считать когорту победителем или причиной роста. Бюджет не менять.",
+                    confidence="medium"))
     start_to_demo = pct(demo_sent, start_users)
     if start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
         recs.append(recommendation(
@@ -320,8 +350,8 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             conversions = safe_int(cohort.get("mature_paid"))
             if choices < 20 or not 0 <= conversions <= starts <= choices:
                 continue
-            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']}"
-            evidence = [f"Подтверждённая когорта старше 24 ч: {choices}",
+            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']} (ссылка #{cohort.get('registered_link_id', 'unknown')})"
+            evidence = [f"Подтверждённая когорта первых 24 ч: {choices}",
                         f"Входы: {starts}; оплаты: {conversions}"]
             if starts * 100 < choices * 35:
                 recs.append(recommendation(priority="yellow", kind="verified_entry_drop",

@@ -10,6 +10,7 @@ from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
     map_event_to_conversion,
     bounded_start_attribution,
+    canonical_evidence_time,
     parse_event_meta,
     supported_event_names,
 )
@@ -131,7 +132,12 @@ def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
     """A syntactically valid start marker alone is not proof of acquisition."""
     receipt = row["correlation_id"]
     entry = parse_event_meta(row["meta"])
-    if entry.get("entry_kind") == "direct_bot":
+    direct = entry.get("entry_kind") == "direct_bot"
+    # A receipt is globally one lane, never both a chooser and direct start.
+    if conn.execute("SELECT 1 FROM events WHERE correlation_id=? AND name=? LIMIT 1",
+                    (receipt, "messenger_choice" if direct else "growth_direct_consent")).fetchone():
+        return False
+    if direct:
         choices = conn.execute(
             "SELECT id,meta FROM events WHERE correlation_id=? AND name='growth_direct_consent' "
             "AND source=? AND user_id=? ORDER BY id LIMIT 2",
@@ -158,7 +164,8 @@ def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
                     ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id")))
 
 
-def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str], bool, bool]:
+def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime,
+                            require_start_projection: bool = True) -> tuple[dict[str, datetime | None], bool, bool]:
     """Read the exact receipt's event and payment projections, not label counts.
 
     Only bridge-supported events before the next start/withdrawal are in scope.
@@ -187,7 +194,7 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str],
         "ORDER BY id LIMIT 2001", (receipt, user_id),
     ).fetchall()
     if len(event_rows) > 2000 or len(projections) > 2000:
-        return set(), False, False
+        return {}, False, False
     expected = {}
     pending = False
     valid_evidence = True
@@ -204,9 +211,15 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str],
         if attribution.get("measurement_receipt") != receipt:
             continue
         processed = bool(row["growth_conversion_processed"])
-        expected[mapped["external_event_id"]] = (mapped, normalize_attribution(attribution), processed)
+        if mapped["conversion_type"] == "bot_start" and not require_start_projection and not processed:
+            # Chooser's exact canonical start receipt already proves arrival;
+            # only later outcomes await the bridge for its historical report.
+            continue
+        expected[mapped["external_event_id"]] = (mapped, normalize_attribution(attribution), processed,
+                                                 canonical_evidence_time(row["created_at"] or row["ts"]))
         pending |= not processed
-    kinds = set()
+    outcomes: dict[str, datetime | None] = {}
+    created = canonical_evidence_time(entry["created_at"])
     seen = set()
     for raw in projections:
         projection = dict(raw)
@@ -216,10 +229,12 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str],
             and not projection["dispatch_allowed"] and projection["target_provider"] == "none"
             and projection["measurement_scope"] == "first_party_link_v2"
         )
+        when = None
         if projection["conversion_type"] in {"payment_success", "gift_paid"}:
-            valid = valid and verified_payment_projection(conn, projection)
+            if valid:
+                valid, when = verified_payment_projection(conn, projection, as_of=as_of)
         elif external_id in expected:
-            mapped, attribution, processed = expected[external_id]
+            mapped, attribution, processed, when = expected[external_id]
             valid = valid and processed and all(projection[key] == mapped[key] for key in (
                 "conversion_type", "source_platform", "source_event", "user_id", "amount_minor", "currency",
             )) and parse_event_meta(projection["attribution_json"]) == attribution
@@ -228,11 +243,23 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str],
         else:
             valid = False
         if valid:
-            kinds.add(projection["conversion_type"])
+            kind = projection["conversion_type"]
+            if created is None or when is None or not created <= when <= as_of:
+                when = None
+            outcome_names = [kind]
+            if kind in {"payment_success", "gift_paid"}:
+                outcome_names.append("paid_yookassa" if projection["source_platform"] == "yookassa" else "paid_stars")
+            for name in outcome_names:
+                if name not in outcomes:
+                    outcomes[name] = when
+                else:
+                    prior = outcomes[name]
+                    # Do not mask a conflicting timestamp with another event.
+                    outcomes[name] = min(prior, when) if prior is not None and when is not None else None
         else:
             valid_evidence = False
-    return kinds, pending, (valid_evidence and f"events:{entry['id']}" in expected
-                            and seen == {key for key, value in expected.items() if value[2]})
+    return outcomes, pending, (valid_evidence and (not require_start_projection or f"events:{entry['id']}" in expected)
+                               and seen == {key for key, value in expected.items() if value[2]})
 
 
 def _save_state(

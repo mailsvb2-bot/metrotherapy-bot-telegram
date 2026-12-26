@@ -77,6 +77,9 @@ def test_fulfilled_stars_and_gifts_are_counted_once_and_keep_provider_units():
         "telegram_stars": {"payment_success": 1, "gift_paid": 1},
         "yookassa": {"payment_success": 1},
     }
+    money = snapshot["canonical_fulfilled"]["providers"]
+    assert money["telegram_stars"]["products"] == money["telegram_stars"]["gifts"] == 1
+    assert money["yookassa"]["products"] == money["yookassa"]["gifts"] == 0
     report = hub.build_conversion_hub_report("all")
     assert "Telegram Stars: 1 / 1" in report
     assert "YooKassa: 1 / 0" in report

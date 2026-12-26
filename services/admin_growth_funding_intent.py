@@ -25,6 +25,24 @@ _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
+def funding_conversion_hub_period(text: str) -> str | None:
+    match = re.fullmatch(r"/adfunding conversion-hub(?: (today|week|month|all))?", text)
+    return (match.group(1) or "week") if match else None
+
+
+def funding_direct_review_parameters(text: str) -> tuple[str, int, int] | None:
+    match = re.fullmatch(r"/adfunding direct-review (today|week|month|all) (24|168)(?: ([0-9]{1,4}))?", text)
+    if not match:
+        return None
+    page = int(match.group(3) or "0")
+    return (match.group(1), int(match.group(2)), page) if page < 2000 else None
+
+
+def funding_autopilot_period(text: str) -> str | None:
+    return {"/adfunding autopilot": "week", "/adfunding autopilot week": "week",
+            "/adfunding autopilot month": "month"}.get(text)
+
+
 def is_intent_command(text: str) -> bool:
     parts = text.split(maxsplit=2)
     return len(parts) >= 2 and parts[0] == "/adfunding" and parts[1] in _COMMANDS

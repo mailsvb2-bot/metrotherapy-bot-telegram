@@ -3708,7 +3708,7 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
     from services.admin_ad_links import create_ad_link
     from services.db import db
     from services.growth_click_tracking import issue_measurement_ticket, redeem_measurement_ticket
-    from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+    from growth_payment_fixture import fulfill_bound_quote
     from services.payments.yookassa_quotes import CheckoutQuote, reserve_checkout_quote, bind_checkout_payment
     from services.migrations.growth_measurement_ticket_v1 import apply
 
@@ -3736,19 +3736,17 @@ async def test_direct_review_joins_current_registered_link_to_exact_consent_coho
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         assert redeem_measurement_ticket(uid, platform=channel, token=ticket)
         if paid:
-            quote = CheckoutQuote(f"intent-{uid}", uid, "p10", 99000, "RUB", channel, "")
+            quote = CheckoutQuote(f"intent-{uid}", uid, "practice_start_7", 99000, "RUB", channel, "")
             assert reserve_checkout_quote(quote)
             payment_id = f"synthetic-{uid}"
             assert bind_checkout_payment(quote, {"id": payment_id, "amount":{"value":"990.00","currency":"RUB"},
                 "metadata":{"intent_id":quote.intent_id,"user_id":str(uid),"external_user_id":str(uid),
-                            "kind":"tokens","source":channel,"package_id":"p10","quote_version":"1"}})
+                            "kind":"tokens","source":channel,"package_id":"practice_start_7","quote_version":"1"}})
             with db() as conn:
                 # The bound invoice follows the consent by one second.
                 conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
                     ((datetime.fromisoformat(timestamp)+timedelta(seconds=1)).isoformat(), quote.intent_id))
-            assert record_payment_conversion_dry_run_safe(source_platform="yookassa",
-                source_event="payment.succeeded", external_event_id=payment_id, user_id=uid,
-                amount_minor=99000, currency="RUB").inserted
+            assert fulfill_bound_quote(quote, payment_id, completed_at=datetime.fromisoformat(timestamp)+timedelta(seconds=2)).inserted
 
     # 21:00 UTC is midnight in Moscow. A different registered link can
     # deliberately have identical marketing labels; it must not be joined.

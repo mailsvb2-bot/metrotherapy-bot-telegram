@@ -245,7 +245,7 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
 
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
-              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding forecast — прогноз; /adfunding autopilot — коммерческий отчёт и ограничения; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
+              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
               "История запросов:"]
     if not snapshot["history"]:
         lines.append("Нет записей.")

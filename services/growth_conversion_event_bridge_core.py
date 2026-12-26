@@ -57,6 +57,15 @@ def trusted_start_attribution(meta: Any, *, source: Any, correlation_id: Any) ->
     return result
 
 
+def canonical_evidence_time(value: Any) -> datetime | None:
+    """Fixed-window outcomes require an actual, explicitly UTC timestamp."""
+    try:
+        result = datetime.fromisoformat(str(value or ""))
+    except (TypeError, ValueError):
+        return None
+    return result if result.utcoffset() == timedelta(0) else None
+
+
 def bounded_start_attribution(
     meta: Any, *, source: Any, correlation_id: Any, created_at: Any,
     platform: str, observed_at: Any, require_consent: bool = False,
