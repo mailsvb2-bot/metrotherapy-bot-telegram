@@ -420,6 +420,70 @@ def _stars_invoice_attribution(conn: Any, *, user_id: int, invoice_reference: st
     )
 
 
+def verified_payment_projection(conn: Any, projection: dict[str, Any]) -> bool:
+    """Read back a measured purchase from the existing fulfilled-payment owner.
+
+    The opaque Stars charge reference is matched locally; raw charge/invoice
+    material never leaves this read. Historical fulfilled gross outcomes remain
+    distinct from net revenue/refunds, which belong to unit economics.
+    """
+    import hashlib
+
+    from services.growth_unit_economics import _base_rows, _classified
+
+    platform = projection["source_platform"]
+    user_id = int(projection["user_id"])
+    external_id = projection["external_event_id"]
+    gift = projection["conversion_type"] == "gift_paid"
+    if (projection["source_event"] not in {"payment.succeeded", "succeeded"}
+            or platform not in {"yookassa", "telegram_stars"}):
+        return False
+    rows = _base_rows(conn, user_id)
+    if rows is None:
+        return False
+    candidates = [
+        row for row in _classified(rows)
+        if row["provider"] == platform and isinstance(row["purchase_id"], str) and (
+            row["purchase_id"] if platform == "yookassa" else
+            "xtr:" + hashlib.sha256(row["purchase_id"].encode("utf-8")).hexdigest()
+        ) == external_id
+    ]
+    if len(candidates) != 1:
+        return False
+    fact = candidates[0]
+    if (not fact["captured"] or not fact["fulfilled"]
+            or fact["amount"] != projection["amount_minor"]
+            or fact["currency"] != projection["currency"]
+            or bool(fact["gift"]) != gift or bool(fact["own_package"]) == gift):
+        return False
+    if platform == "yookassa":
+        quote = conn.execute(
+            "SELECT amount_minor,currency,gift_token_digest FROM yookassa_checkout_quotes "
+            "WHERE provider_payment_id=? AND user_id=?", (external_id, user_id),
+        ).fetchone()
+        if (not quote or quote[0] != fact["amount"] or quote[1] != fact["currency"]
+                or bool(quote[2]) != gift):
+            return False
+        proof = _quote_attribution(conn, payment_id=external_id, user_id=user_id) or {}
+    else:
+        from services.payments.telegram_stars import parse_stars_payload
+
+        payment = conn.execute("SELECT payload FROM payments WHERE id=? AND user_id=?",
+                               (fact["id"], user_id)).fetchone()
+        if not payment:
+            return False
+        try:
+            order = parse_stars_payload(payment[0])
+        except ValueError:
+            return False
+        if (order.buyer_user_id != user_id or order.amount_xtr != fact["amount"]
+                or order.is_gift != gift):
+            return False
+        proof = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=order.invoice_reference)
+    return (proof.get("measurement_receipt") == projection["measurement_receipt"]
+            and normalize_attribution(proof) == parse_event_meta(projection["attribution_json"]))
+
+
 def record_payment_conversion_dry_run_safe(
     *,
     source_platform: str,

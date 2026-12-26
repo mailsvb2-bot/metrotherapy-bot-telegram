@@ -324,7 +324,7 @@ def test_growth_cycle_persists_bounded_aggregate_checkpoint_and_restarts(tmp_pat
                 "recommendations": [{"kind": "payment_access_guard", "evidence": ["user private details"]}]}
     monkeypatch.setattr(growth_autopilot, "build_growth_autopilot_snapshot", collect)
     monkeypatch.setattr(growth_apply_gateway, "apply_gateway_snapshot", lambda **kw: {
-        "ok": True, "counts": {"approved": 1}, "latest": [{"execution_status": "unknown", "target_ref": "private campaign"}]})
+        "ok": True, "counts": {"approved": 1}, "execution_counts": {"unknown": 1}, "latest": [{"execution_status": "unknown", "target_ref": "private campaign"}]})
     now = datetime(2026, 12, 25, 10, 15, tzinfo=timezone.utc)
     a = growth_autopilot.run_growth_cycle(now_utc=now)
     assert a["mode"] == "observe" and a["dispatch_allowed"] is False

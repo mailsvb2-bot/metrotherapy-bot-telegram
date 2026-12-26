@@ -13,7 +13,7 @@ from typing import Any
 from services.db import db, tx
 from services.growth_budget_reservations import (
     BudgetAdmissionBlocked, SpendEnvelope, account_digest, evidence_digest, global_budget_required, reserve_execution,
-    unverified_provider_sources, current_budget_policy, assert_current_policy, record_weekly_observation, week_start,
+    unverified_provider_sources, current_budget_policy, assert_current_policy, record_weekly_observation, week_start, budget_credential_digest,
 )
 from services.growth_apply_gateway_core import (
     ApplyPolicy,
@@ -443,14 +443,33 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             "SELECT status, COUNT(*) AS n FROM growth_apply_requests GROUP BY status"
         ).fetchall()
         latest = [_rowdict(row) for row in rows]
-        if latest and table_exists(conn, "growth_apply_executions"):
-            marks = ",".join("?" for _ in latest)
-            attempts = conn.execute(
-                f"SELECT request_id, status, evidence_json, claimed_at FROM growth_apply_executions WHERE request_id IN ({marks})",
-                tuple(row["id"] for row in latest),
-            ).fetchall()
-            by_id = {row["request_id"]: _rowdict(row) for row in attempts}
-            for row in latest:
+        execution_counts = None
+        reconciliation = []
+        if table_exists(conn, "growth_apply_executions"):
+            # A bounded recent list is navigation, never global execution evidence.
+            totals = conn.execute("SELECT status, COUNT(*) AS n FROM growth_apply_executions GROUP BY status").fetchall()
+            execution_counts = {str(row["status"]): int(row["n"]) for row in totals}
+            # Old unresolved requests remain discoverable even after new requests
+            # displace them. Unknown outcomes precede in-flight claims.
+            reconciliation = [_rowdict(row) for row in conn.execute(
+                """SELECT r.id,r.action_type,r.target_platform,r.target_ref,r.status,r.mode,
+                          r.dispatch_allowed,r.requested_by,r.requested_at,r.decided_by,
+                          r.decided_at,r.decision_reason,r.expires_at
+                   FROM growth_apply_requests r JOIN growth_apply_executions e ON r.id=e.request_id
+                   WHERE e.status IN ('unknown','claimed')
+                   ORDER BY CASE WHEN e.status='unknown' THEN 0 ELSE 1 END,r.id LIMIT 20"""
+            ).fetchall()]
+            all_rows = latest + reconciliation
+            by_id = {}
+            ids = sorted({row["id"] for row in all_rows})
+            if ids:
+                marks = ",".join("?" for _ in ids)
+                attempts = conn.execute(
+                    f"SELECT request_id, status, evidence_json, claimed_at FROM growth_apply_executions WHERE request_id IN ({marks})",
+                    tuple(ids),
+                ).fetchall()
+                by_id = {row["request_id"]: _rowdict(row) for row in attempts}
+            for row in all_rows:
                 attempt = by_id.get(row["id"], {})
                 row["execution_status"] = attempt.get("status")
                 if row["action_type"] == "metrika_goal_create" and attempt:
@@ -480,12 +499,15 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             for row in counts
         },
         "latest": latest,
+        "execution_counts": execution_counts,
+        "reconciliation": reconciliation,
     }
 
 
-def build_apply_gateway_report() -> str:
+def build_apply_gateway_report(snapshot: dict[str, Any] | None = None) -> str:
     try:
-        snapshot = apply_gateway_snapshot()
+        if snapshot is None:
+            snapshot = apply_gateway_snapshot()
     except GrowthApplyGatewayUnavailable as exc:
         return "\n".join([
             "🛡 Guarded Apply Gateway",
@@ -508,6 +530,15 @@ def build_apply_gateway_report() -> str:
         "",
         "Approved — только согласование. Исполнение запускается отдельно и проверяется по ответу кабинета.",
     ]
+    executions = snapshot.get("execution_counts")
+    if executions is None:
+        lines.append("История исполнения недоступна; отсутствие подтверждённых операций не доказано.")
+    else:
+        lines.append(f"Все попытки: подтверждено {executions.get('verified', 0)}, заблокировано {executions.get('blocked', 0)}, "
+                     f"неопределено {executions.get('unknown', 0)}, в исполнении {executions.get('claimed', 0)}.")
+        lines.append("Подтверждённое состояние кабинета не доказывает коммерческий эффект.")
+    for item in snapshot.get("reconciliation", [])[:8]:
+        lines.append(f"Требует внимания #{item['id']} / {item['action_type']} / {item.get('execution_status') or 'не подтверждено'}")
     for item in snapshot["latest"][:8]:
         lines.append(
             f"#{item.get('id')} {item.get('action_type')} / {item.get('target_platform')} / {item.get('status')}"
@@ -1849,7 +1880,8 @@ def _check_monthly_spend_before_write(
                                       active_commitments_minor=current_commitments, digest=weekly_digest,
                                       proposed_commitments_minor=week_commitments,
                                       campaign_exposures_minor={cid: amount + max(0, proposed.get(cid, 0) - amount)
-                                                                for cid, amount in week_recorded.items()}, connection_factory=db)
+                                                                for cid, amount in week_recorded.items()},
+                                      credential_digest=budget_credential_digest(adapter.account, adapter.token), connection_factory=db)
         except BudgetAdmissionBlocked as exc:
             raise CampaignBlocked(str(exc)) from exc
         if week_required > policy.weekly_limit_minor:

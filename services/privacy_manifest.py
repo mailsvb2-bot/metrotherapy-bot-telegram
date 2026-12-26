@@ -285,6 +285,8 @@ _POLICIES = (
         "administrative advertising funding lifecycle audit",
     ),
     _policy("growth_funding_notification_preference", ("actor_id",), "retain", "administrative notification consent audit; recipient evidence digest only"),
+    _policy("growth_budget_notification_preference", ("actor_id",), "retain", "administrative budget notification consent audit; recipient evidence digest only"),
+    _policy("growth_budget_warning_evidence", ("actor_id",), "retain", "administrative weekly budget warning evidence; no personal message content"),
     _policy("growth_funding_warning_policy", ("changed_by",), "retain", "administrative warning policy audit"),
     _policy("growth_funding_warning_evidence", ("actor_id",), "retain", "administrative warning evidence, not delivery audit"),
     _policy(

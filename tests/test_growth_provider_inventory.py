@@ -110,7 +110,7 @@ def test_global_budget_admission_daily_monthly_and_unknown_sources(monkeypatch):
     monkeypatch.setattr(gateway, "_require_no_other_budget_execution", lambda **kw: None)
     # August 2026 spans six Moscow calendar weeks; never depend on the date CI runs.
     monkeypatch.setattr(gateway, "_utc_now", lambda: datetime(2026, 8, 1, 12, tzinfo=timezone.utc))
-    adapter = SimpleNamespace(account="test",
+    adapter = SimpleNamespace(account="test", token="synthetic-budget-fixture-token",
                               monthly_spend_admission=lambda *a: ({17: 100}, frozenset({17}), ()),
                               weekly_budget_admission=lambda *a: ({17: 100}, {}),
                               monthly_spend=lambda *a, **k: ({17: 100}, frozenset({17})))

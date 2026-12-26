@@ -216,3 +216,32 @@ def test_growth_report_displays_verified_money_and_unknown_costs_without_mixing_
     assert "RUB: получено 1250 ₽; возвраты 250 ₽; остаток до комиссий 1000 ₽" in text
     assert "XTR: получено 50 XTR; возвраты не подтверждено; остаток до комиссий не подтверждено" in text
     assert "прибыль, CAC и LTV: не подтверждены" in text
+
+
+def test_budget_readiness_distinguishes_unknown_exhaustion_and_cash():
+    from services.growth_autopilot_core import budget_admission_context, format_budget_admission_context
+    budget = {"available": True, "policy": {"version":1,"currency":"RUB","weekly_limit_minor":500000,"emergency_stop":False},
+              "confirmed_expenses_minor":100000,"active_commitments_minor":300000,"pending_reservations_minor":0,
+              "observation_at":"2026-12-25T05:10:00+00:00","observation_scope":"CURRENT_BINDING","available_minor":100000,"needs_reduction":False,
+              "active_reservations":0,"pending_without_reservation":0,"local_limits":{"generation":10000}}
+    valid=budget_admission_context(budget)
+    assert valid["state"]=="LOCAL_HEADROOM" and valid["available_minor"]==100000 and valid["generation_limit_minor"]==10000
+    assert valid["autopilot_can_apply_now"] is False
+    assert "Рекламный лимит не является балансом" in "\n".join(format_budget_admission_context(valid))
+    for changes,state in (
+        ({"policy":None},"POLICY_UNAVAILABLE"),
+        ({"policy":{**budget["policy"],"emergency_stop":True}},"EMERGENCY_STOP"),
+        ({"needs_reduction":True},"REDUCTION_NEEDED"),
+        ({"pending_without_reservation":1},"RECONCILIATION_REQUIRED"),
+        ({"confirmed_expenses_minor":None},"EVIDENCE_UNAVAILABLE"),
+        ({"observation_scope":"CREDENTIAL_CHANGED"},"EVIDENCE_UNAVAILABLE"),
+        ({"available_minor":1},"EVIDENCE_UNAVAILABLE"),
+        ({"unverified_provider_sources":["vk_ads"]},"EVIDENCE_UNAVAILABLE"),
+        ({"confirmed_expenses_minor":200000,"available_minor":0},"EXHAUSTED"),
+    ):
+        result=budget_admission_context({**budget,**changes})
+        assert result["state"]==state and result["autopilot_can_apply_now"] is False
+        if state!="EXHAUSTED":
+            assert result["available_minor"] is None
+        recs=diagnose_growth_snapshot({"budget_readiness":result})
+        assert any(row["kind"]=="advertising_budget_guard" and row["autopilot_can_apply_now"] is False for row in recs)

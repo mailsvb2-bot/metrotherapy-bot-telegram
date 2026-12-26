@@ -19,15 +19,35 @@ ORIGIN = "funding_warning"
 TEXT = ("Есть подтверждённое локальное предупреждение по рекламному балансу. "
         "Откройте /adfunding forecast для свежей сверки. Это не счёт и не пополнение.")
 _EVENT = re.compile(r"funding-warning:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+_BUDGET_EVENT = re.compile(r"budget-warning:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
 
 def enabled() -> bool:
     return not exclusive_candidate_enabled() and os.getenv("GROWTH_FUNDING_WARNING_DELIVERY_ENABLED", "").strip() == "1"
 
 
+def transport_enabled() -> bool:
+    from services.growth_budget_notifications import delivery_enabled
+    return enabled() or delivery_enabled()
+
+
 def _event_id(key: str) -> str | None:
-    match = _EVENT.fullmatch(key)
+    match = _EVENT.fullmatch(key) or _BUDGET_EVENT.fullmatch(key)
     return match.group(1) if match else None
+
+
+def _table(key: str) -> str:
+    return "growth_budget_warning_evidence" if _BUDGET_EVENT.fullmatch(key) else "growth_funding_warning_evidence"
+
+
+def _event_recipient(conn: Any, actor: int, key: str) -> tuple[str, str] | None:
+    warning_id = _event_id(key)
+    if warning_id is None:
+        return None
+    if _BUDGET_EVENT.fullmatch(key):
+        from services.growth_budget_notifications import warning_recipient
+        return warning_recipient(conn, actor, warning_id)
+    return _recipient(conn, actor, warning_id)
 
 
 def _recipient(conn: Any, actor: int, warning_id: str) -> tuple[str, str] | None:
@@ -61,22 +81,32 @@ def _recipient(conn: Any, actor: int, warning_id: str) -> tuple[str, str] | None
 
 def enqueue_locked(conn: Any, actor: int, warning_id: str) -> bool:
     """Called only inside the warning owner's creation transaction/lock."""
-    if not enabled() or _event_id("funding-warning:"+warning_id) is None:
+    return _enqueue_locked(conn, actor, "funding-warning:"+warning_id)
+
+
+def enqueue_budget_locked(conn: Any, actor: int, warning_id: str) -> bool:
+    return _enqueue_locked(conn, actor, "budget-warning:"+warning_id)
+
+
+def _enqueue_locked(conn: Any, actor: int, event_key: str) -> bool:
+    warning_id = _event_id(event_key)
+    if warning_id is None:
         return False
-    recipient = _recipient(conn, actor, warning_id)
-    if recipient is None:
+    current = _event_recipient(conn, actor, event_key)
+    if current is None:
         return False
-    platform, external = recipient
+    platform, external = current
     now = utc_now_iso()
+    table = _table(event_key)
     # Permanent episode marker survives outbox retention; replay cannot enqueue.
-    reserved = conn.execute("""UPDATE growth_funding_warning_evidence SET dispatch_state='QUEUED'
-        WHERE warning_id=? AND actor_id=? AND dispatch_state='NOT_ENQUEUED'""", (warning_id, actor))
+    reserved = conn.execute(f"""UPDATE {table} SET dispatch_state='QUEUED'
+        WHERE warning_id=? AND actor_id=? AND dispatch_state='NOT_ENQUEUED'""", (warning_id, actor))  # nosec B608 - fixed owner tables
     if reserved.rowcount != 1:
         return False
     conn.execute("""INSERT INTO messenger_delivery_outbox(platform,external_user_id,canonical_user_id,event_key,action,
         replies_json,origin,status,attempts,available_at,created_at,updated_at)
         VALUES(?,?,?,?,?,'[]','funding_warning','pending',0,?,?,?)""",
-        (platform, external, actor, "funding-warning:"+warning_id, ORIGIN, now, now, now))
+        (platform, external, actor, event_key, ORIGIN, now, now, now))
     return True
 
 
@@ -97,14 +127,15 @@ def _preflight(item: Any) -> str:
                     or owned["external_user_id"] != item.external_user_id or owned["canonical_user_id"] != item.canonical_user_id
                     or owned["event_key"] != item.event_key):
                 return "REPLAY"
-            episode = conn.execute("SELECT dispatch_state FROM growth_funding_warning_evidence WHERE warning_id=?",
+            table = _table(item.event_key)
+            episode = conn.execute(f"SELECT dispatch_state FROM {table} WHERE warning_id=?",  # nosec B608 - fixed owner tables
                                    (warning_id,)).fetchone()
             if episode is None or episode["dispatch_state"] != "QUEUED":
                 return "REPLAY"
-            if not enabled() or _recipient(conn, item.canonical_user_id, warning_id) != (item.platform, item.external_user_id):
+            if _event_recipient(conn, item.canonical_user_id, item.event_key) != (item.platform, item.external_user_id):
                 return "BLOCKED"
-            reserved = conn.execute("""UPDATE growth_funding_warning_evidence SET dispatch_state='ATTEMPTING'
-                WHERE warning_id=? AND dispatch_state='QUEUED' AND actor_id=?""", (warning_id, item.canonical_user_id))
+            reserved = conn.execute(f"""UPDATE {table} SET dispatch_state='ATTEMPTING'
+                WHERE warning_id=? AND dispatch_state='QUEUED' AND actor_id=?""", (warning_id, item.canonical_user_id))  # nosec B608 - fixed owner tables
             if reserved.rowcount != 1:
                 return "REPLAY"
             # The canonical db() context owns the commit and propagates a
@@ -122,18 +153,19 @@ def _check_egress(item: Any) -> None:
     from services import growth_yandex_balance as balance
 
     try:
-        if not enabled():
+        if not transport_enabled():
             raise WarningEgressBlocked("funding_warning_disabled")
         with db() as conn, tx(conn):
             balance._observation_lock(conn, balance._now())
             warning_id = _event_id(item.event_key)
-            row = conn.execute("""SELECT dispatch_state FROM growth_funding_warning_evidence
-                WHERE warning_id=? AND actor_id=?""", (warning_id, item.canonical_user_id)).fetchone()
+            table = _table(item.event_key)
+            row = conn.execute(f"""SELECT dispatch_state FROM {table}
+                WHERE warning_id=? AND actor_id=?""", (warning_id, item.canonical_user_id)).fetchone()  # nosec B608 - fixed owner tables
             lease = conn.execute("""SELECT 1 FROM messenger_delivery_outbox WHERE id=? AND lock_token=? AND status='sending'
                 AND origin='funding_warning' AND event_key=? AND attempts=1 AND platform=? AND external_user_id=? AND canonical_user_id=?""",
                 (item.id, item.lock_token, item.event_key, item.platform, item.external_user_id, item.canonical_user_id)).fetchone()
             if (row is None or row["dispatch_state"] != "ATTEMPTING" or lease is None or
-                    _recipient(conn, item.canonical_user_id, warning_id) != (item.platform, item.external_user_id)):
+                    _event_recipient(conn, item.canonical_user_id, item.event_key) != (item.platform, item.external_user_id)):
                 raise WarningEgressBlocked("funding_warning_identity_changed")
             conn.commit()
         require_candidate_lease()
@@ -161,8 +193,10 @@ def finish(item: Any, state: str, receipt_digest: str | None = None) -> bool:
              item.id, item.lock_token, item.event_key, item.platform, item.external_user_id, item.canonical_user_id))
         if updated.rowcount != 1:
             return False
-        changed = conn.execute("""UPDATE growth_funding_warning_evidence
-            SET dispatch_state=?,dispatch_receipt_digest=?
+        table = _table(item.event_key)
+        changed = conn.execute(
+            f"UPDATE {table} "  # nosec B608
+            """SET dispatch_state=?,dispatch_receipt_digest=?
             WHERE warning_id=? AND actor_id=? AND
                 ((?='ACCEPTED' AND dispatch_state='ATTEMPTING') OR (?!='ACCEPTED' AND dispatch_state IN ('QUEUED','ATTEMPTING')))""",
             (state, receipt_digest, warning_id, item.canonical_user_id, state, state))
@@ -206,15 +240,22 @@ async def deliver(item: Any, sender: Any) -> bool:
     if sender is None or admission != "AUTHORIZED":
         await asyncio.to_thread(finish, item, "BLOCKED")
         return False
-    kwargs = {"administrative_funding": True} if item.platform != "telegram" else {}
+    kwargs: dict[str, Any] = {"administrative_funding": True} if item.platform != "telegram" else {}
     if item.platform == "max":
         kwargs["attachments"] = []
     try:
         # Check once immediately before calling the sender, and once again
         # inside VK/MAX's transport worker just before its network operation.
+        text = TEXT
+        if _BUDGET_EVENT.fullmatch(item.event_key):
+            from services.growth_budget_notifications import warning_text
+            warning_id = _event_id(item.event_key)
+            if warning_id is None:
+                raise WarningEgressBlocked("budget_warning_unverified")
+            text = await asyncio.to_thread(warning_text, warning_id)
         await asyncio.to_thread(_check_egress, item)
         with single_attempt_scope(before_egress=lambda: _check_egress(item)), provider_delivery_scope(item.event_key):
-            result = await sender.send_text(item.external_user_id, TEXT, **kwargs)
+            result = await sender.send_text(item.external_user_id, text, **kwargs)
     except WarningEgressBlocked:
         await asyncio.to_thread(finish, item, "BLOCKED")
         return False

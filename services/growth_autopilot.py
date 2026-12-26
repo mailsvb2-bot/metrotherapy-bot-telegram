@@ -506,12 +506,57 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "segments": segments,
         "funnel2": funnel2,
     }
+    from services.growth_budget_reservations import read_budget_admin_snapshot
+    from services.growth_autopilot_core import budget_admission_context
+    snapshot["budget_readiness"] = budget_admission_context(read_budget_admin_snapshot())
     snapshot["recommendations"] = diagnose_growth_snapshot(snapshot)
     return snapshot
 
 
 def build_growth_autopilot_report(period: str = "today") -> str:
+    return _render_autopilot_snapshot(build_growth_autopilot_snapshot(period))
+
+
+def build_owner_autopilot_report(staff_id: int, period: str = "week") -> str:
+    """Private owner projection only; never probes or authorizes spending."""
+    from services.growth_funding_requests import _actor
+    from services import growth_yandex_balance as balance, growth_funding_warnings as warnings
+    from services.growth_yandex_campaigns import CampaignBlocked
+    _actor(staff_id)
     snapshot = build_growth_autopilot_snapshot(period)
+    funding = {"state": "NOT_OBSERVED"}
+    try:
+        adapter = balance._adapter()
+        identity = balance.read_direct_account_identity(staff_id, adapter.account)
+        if identity["state"] in {"RECENT_ACCOUNT_IDENTITY", "HISTORICAL_ACCOUNT_IDENTITY"}:
+            observed = balance.read_direct_balance_snapshot(staff_id)
+            if balance.read_direct_account_identity(staff_id, adapter.account) == identity:
+                balance._reauthorize(staff_id, adapter)
+                funding = observed
+                if funding.get("state") == "HISTORICAL_OBSERVATION":
+                    warning = warnings.read_warning_policy(staff_id).get("warning")
+                    if warning is not None:
+                        funding = {**funding, "warning": {"as_of": warning["as_of"]}}
+                balance._reauthorize(staff_id, adapter)
+    except (CampaignBlocked, ValueError, PermissionError):
+        funding = {"state": "NOT_OBSERVED"}
+    except (sqlite3.Error, OSError):
+        funding = {"state": "NOT_OBSERVED"}
+    from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, build_apply_gateway_report
+    try:
+        execution_report = build_apply_gateway_report()
+    except GrowthApplyGatewayUnavailable:
+        execution_report = "История рекламных операций недоступна."
+    except sqlite3.Error:
+        execution_report = "История рекламных операций недоступна."
+    except OSError:
+        execution_report = "История рекламных операций недоступна."
+    _actor(staff_id)
+    snapshot["owner_funding"] = funding
+    return _render_autopilot_snapshot(snapshot) + "\n\n" + execution_report
+
+
+def _render_autopilot_snapshot(snapshot: dict[str, Any]) -> str:
     base = format_growth_autopilot_report(snapshot)
     creative_lines = format_creative_diagnostics(dict(snapshot.get("creative_diagnostics") or {}))
     from services.funnel_analytics import format_direct_entry_breakdown
@@ -988,11 +1033,18 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
         for row in gateway.get("latest") or []:
             status = str(row.get("execution_status") or "not_attempted")
             attempts[status] = attempts.get(status, 0) + 1
-        gateway_available = gateway.get("ok") is True
+        execution_counts = gateway.get("execution_counts")
+        valid_counts = isinstance(execution_counts, dict) and all(
+            key in {"verified", "blocked", "unknown", "claimed"} and type(value) is int and value >= 0
+            for key, value in execution_counts.items())
+        if not valid_counts:
+            execution_counts = None
+        backlog_open = any(row.get("execution_status") in {"unknown", "claimed"} for row in gateway.get("reconciliation", ()))
+        gateway_available = gateway.get("ok") is True and execution_counts is not None
     except (GrowthApplyGatewayUnavailable, ValueError):
-        gateway_available, states, attempts = False, {}, {}
+        gateway_available, states, attempts, execution_counts, backlog_open = False, {}, {}, None, False
     except (sqlite3.Error, OSError):
-        gateway_available, states, attempts = False, {}, {}
+        gateway_available, states, attempts, execution_counts, backlog_open = False, {}, {}, None, False
     payments = snapshot["payments"]
     acquisition = snapshot["verified_acquisition"]
     quality = snapshot["data_quality"]
@@ -1005,7 +1057,7 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
         reasons.append("payment_access_review_required")
     if not gateway_available:
         reasons.append("gateway_unavailable")
-    if attempts.get("unknown") or attempts.get("claimed"):
+    if backlog_open or (execution_counts or {}).get("unknown") or (execution_counts or {}).get("claimed") or attempts.get("unknown") or attempts.get("claimed"):
         reasons.append("previous_action_requires_reconciliation")
     # Manual link labels cannot establish cost or a matched cohort. Only
     # the existing payment evidence projection can mark these facts complete.
@@ -1016,10 +1068,13 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
             or any(type(rub.get(key)) is not int or rub[key] < 0 for key in required_costs)
             or type(rub.get("profit_minor")) is not int):
         reasons.append("matched_cost_and_profit_evidence_required")
+    budget_state = (snapshot.get("budget_readiness") or {}).get("state", "POLICY_UNAVAILABLE")
+    if budget_state != "LOCAL_HEADROOM":
+        reasons.append("advertising_budget_readback_required")
     data_complete = not any(reason in reasons for reason in (
         "acquisition_evidence_incomplete", "payment_evidence_incomplete",
         "payment_access_review_required", "gateway_unavailable", "previous_action_requires_reconciliation",
-        "matched_cost_and_profit_evidence_required"))
+        "matched_cost_and_profit_evidence_required", "advertising_budget_readback_required"))
     result = {
         "hour_utc": datetime.fromtimestamp(hour, timezone.utc).isoformat(),
         "period": "week", "mode": "observe", "dispatch_allowed": False,
@@ -1029,7 +1084,7 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
         "verified_choices": safe_int(acquisition.get("choices")) if acquisition.get("complete") is True else None,
         "verified_starts": safe_int(acquisition.get("starts")) if acquisition.get("complete") is True else None,
         "verified_paid": safe_int(acquisition.get("paid")) if acquisition.get("complete") is True else None,
-        "gateway_review_counts": states, "latest_execution_counts": attempts,
+        "gateway_review_counts": states, "latest_execution_counts": attempts, "all_execution_counts": execution_counts,
         "previous_cycle_hour_utc": existing[1].get("hour_utc") if existing else None,
     }
     encoded = json.dumps(result, sort_keys=True, ensure_ascii=False)
@@ -1064,6 +1119,7 @@ def build_growth_cycle_report() -> str:
         "gateway_unavailable": "не удалось прочитать Guarded Apply",
         "previous_action_requires_reconciliation": "предыдущая операция требует сверки",
         "matched_cost_and_profit_evidence_required": "нужны сопоставленные расходы, себестоимость и подтверждённые покупки",
+        "advertising_budget_readback_required": "локальный доступный рекламный лимит не подтверждён; сверить бюджет/резервы",
     }
     def shown(value: Any) -> str:
         return str(value) if type(value) is int else "не подтверждено"
@@ -1073,6 +1129,7 @@ def build_growth_cycle_report() -> str:
                   f"Рекомендаций: {len(cycle.get('recommendation_kinds') or [])}",
                   f"Согласования: {cycle.get('gateway_review_counts') or {}}",
                   f"Недавние попытки исполнения (до 100): {cycle.get('latest_execution_counts') or {}}",
+                  "Все попытки исполнения: " + (str(cycle["all_execution_counts"]) if isinstance(cycle.get("all_execution_counts"), dict) else "не подтверждено"),
                   "Блокеры автономного действия:"))
     lines.extend("• " + labels.get(code, "неизвестный блокер") for code in cycle.get("blockers", ()))
     lines.append("Согласование, попытка и подтверждённый результат — разные стадии. Эффект рекламы ещё не доказан.")

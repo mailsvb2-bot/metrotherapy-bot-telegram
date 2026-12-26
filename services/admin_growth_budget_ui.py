@@ -108,7 +108,7 @@ def _policy(snapshot: dict[str, Any]) -> dict[str, Any]:
 def _exposure(snapshot: dict[str, Any]) -> str:
     keys = ("confirmed_expenses_minor", "active_commitments_minor", "pending_reservations_minor",
             "available_minor", "active_reservations", "pending_without_reservation", "needs_reduction",
-            "unverified_provider_sources", "observation_at", "week_start")
+            "unverified_provider_sources", "observation_at", "week_start", "observation_scope")
     return hashlib.sha256(json.dumps({key: snapshot.get(key) for key in keys},
                                      sort_keys=True, default=str).encode()).hexdigest()[:16]
 
@@ -144,6 +144,10 @@ def format_snapshot(snapshot: dict[str, Any], *, view: str = "menu") -> str:
              f"Расчётный резерв на шесть недель: {_rub(policy['weekly_limit_minor'] * 6)} (не бюджет для запуска).",
              f"Аварийная блокировка новых расходов: {'включена' if policy.get('emergency_stop') is True else 'выключена'}",
              *_financial_lines(snapshot)]
+    from services.growth_budget_reservations import budget_observation_scope_label, format_budget_thresholds
+    lines.append("Статус сведений: " + budget_observation_scope_label(snapshot.get("observation_scope")) + ".")
+    lines.append(format_budget_thresholds(snapshot.get("thresholds") or {}))
+    lines.append("Уведомления о порогах: /adfunding budget-notify (отдельное добровольное согласие).")
     if snapshot.get("needs_reduction") is True:
         lines.extend(["⚠️ Лимит ниже подтверждённых обязательств. Новые расходы заблокированы.",
                       "План сокращения: открыть список кампаний, сверить активные обязательства, подать заявки на остановку/снижение; "

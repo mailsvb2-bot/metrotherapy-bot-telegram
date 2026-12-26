@@ -4831,11 +4831,13 @@ def test_dynamic_weekly_budget_applies_before_direct_write(test_provider, monkey
     from services import growth_budget_reservations as budget
     from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
     from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
 
     state, calls = test_provider
     state['State'] = 'SUSPENDED'
     with gateway.db() as conn:
         migrate_weekly(conn)
+        migrate_identity(conn)
         migrate_limits(conn)
     monkeypatch.setattr(budget, 'db', gateway.db)
     monkeypatch.delenv('GROWTH_MONTHLY_BUDGET_MINOR', raising=False)
@@ -4893,8 +4895,10 @@ def test_emergency_pause_plan_creates_actual_guarded_request_without_provider_wr
     campaign["Name"] = "Разрешённая кампания"
     from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
     from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
     with gateway.db() as conn:
         migrate_weekly(conn)
+        migrate_identity(conn)
         migrate_limits(conn)
     monkeypatch.setattr(owner, "db", gateway.db)
     monkeypatch.setattr(settings, "BOT_TOKEN", "synthetic-budget-pause-confirmation")
@@ -4918,11 +4922,13 @@ def test_scoped_budget_owner_prevents_real_gateway_provider_write(test_provider,
     from services import growth_budget_reservations as budget
     from services.migrations.growth_budget_weekly_v2 import apply as migrate_weekly
     from services.migrations.growth_budget_limits_v3 import apply as migrate_limits
+    from services.migrations.growth_budget_observation_identity_v1 import apply as migrate_identity
 
     state, calls = test_provider
     state["State"]="SUSPENDED"
     with gateway.db() as conn:
         migrate_weekly(conn)
+        migrate_identity(conn)
         migrate_limits(conn)
     monkeypatch.setattr(budget,"db",gateway.db)
     monkeypatch.delenv("GROWTH_MONTHLY_BUDGET_MINOR", raising=False)

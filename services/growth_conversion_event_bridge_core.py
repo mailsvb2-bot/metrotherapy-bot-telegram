@@ -117,7 +117,11 @@ def map_event_to_conversion(
     elif name == "sub_menu_open":
         platform = source if source in {"telegram", "vk", "max"} else "unknown" if source else "telegram"
     else:
-        platform = "telegram"  # historical Telegram-only demo acknowledgement
+        # Legacy demo_ack originated exclusively in Telegram. A native event
+        # carrying an explicit other-channel source cannot claim TG progress.
+        if source not in {"", "telegram"}:
+            return None
+        platform = "telegram"
 
     return {
         "conversion_type": conversion_type,

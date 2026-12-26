@@ -158,6 +158,83 @@ def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
                     ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id")))
 
 
+def measured_entry_progress(conn: Any, entry: dict[str, Any]) -> tuple[set[str], bool, bool]:
+    """Read the exact receipt's event and payment projections, not label counts.
+
+    Only bridge-supported events before the next start/withdrawal are in scope.
+    A later ordinary start is not a permanently pending bridge event. Missing
+    or conflicting projections are incomplete, even if a marker was set.
+    """
+    from services.growth_conversion_hub import verified_payment_projection
+    from services.growth_conversion_hub_core import normalize_attribution
+
+    receipt = entry["correlation_id"]
+    user_id = entry["user_id"]
+    names = supported_event_names()
+    placeholders = ",".join("?" for _ in names)
+    event_rows = conn.execute(
+        f"""SELECT id,user_id,name,event,created_at,ts,meta,source,correlation_id,growth_conversion_processed
+            FROM events WHERE user_id=? AND id>=?
+            AND COALESCE(NULLIF(name,''),event,'') IN ({placeholders})
+            AND (id=? OR id<COALESCE((SELECT MIN(n.id) FROM events n
+              WHERE n.user_id=? AND n.id>? AND COALESCE(NULLIF(n.name,''),n.event,'')
+              IN ('funnel_start_command','growth_measurement_withdrawn')),9223372036854775807))
+            ORDER BY id LIMIT 2001""",  # nosec B608 - fixed supported names via placeholders
+        (user_id, entry["id"], *names, entry["id"], user_id, entry["id"]),
+    ).fetchall()
+    projections = conn.execute(
+        "SELECT * FROM growth_conversion_outbox WHERE measurement_receipt=? AND user_id=? "
+        "ORDER BY id LIMIT 2001", (receipt, user_id),
+    ).fetchall()
+    if len(event_rows) > 2000 or len(projections) > 2000:
+        return set(), False, False
+    expected = {}
+    pending = False
+    valid_evidence = True
+    for raw in event_rows:
+        row = dict(raw)
+        mapped = map_event_to_conversion(row)
+        if mapped is None:
+            continue
+        attribution = bounded_start_attribution(
+            entry["meta"], source=entry["source"], correlation_id=receipt,
+            created_at=entry["created_at"], platform=mapped["source_platform"],
+            observed_at=row["created_at"] or row["ts"], require_consent=True,
+        )
+        if attribution.get("measurement_receipt") != receipt:
+            continue
+        processed = bool(row["growth_conversion_processed"])
+        expected[mapped["external_event_id"]] = (mapped, normalize_attribution(attribution), processed)
+        pending |= not processed
+    kinds = set()
+    seen = set()
+    for raw in projections:
+        projection = dict(raw)
+        external_id = projection["external_event_id"]
+        valid = (
+            projection["mode"] == "dry_run" and projection["status"] == "planned"
+            and not projection["dispatch_allowed"] and projection["target_provider"] == "none"
+            and projection["measurement_scope"] == "first_party_link_v2"
+        )
+        if projection["conversion_type"] in {"payment_success", "gift_paid"}:
+            valid = valid and verified_payment_projection(conn, projection)
+        elif external_id in expected:
+            mapped, attribution, processed = expected[external_id]
+            valid = valid and processed and all(projection[key] == mapped[key] for key in (
+                "conversion_type", "source_platform", "source_event", "user_id", "amount_minor", "currency",
+            )) and parse_event_meta(projection["attribution_json"]) == attribution
+            if valid:
+                seen.add(external_id)
+        else:
+            valid = False
+        if valid:
+            kinds.add(projection["conversion_type"])
+        else:
+            valid_evidence = False
+    return kinds, pending, (valid_evidence and f"events:{entry['id']}" in expected
+                            and seen == {key for key, value in expected.items() if value[2]})
+
+
 def _save_state(
     conn: Any,
     *,

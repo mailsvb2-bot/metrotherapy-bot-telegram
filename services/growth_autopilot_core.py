@@ -118,6 +118,80 @@ def _paid_users_from_snapshot(*, funnel: dict[str, Any], payments: dict[str, Any
     return safe_int(payments.get("payments"))
 
 
+
+def budget_admission_context(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Project the existing canonical budget owner, without treating it as cash."""
+    def nonnegative(value: Any) -> int | None:
+        return value if type(value) is int and 0 <= value < 2**63 else None
+    policy = snapshot.get("policy")
+    valid = (snapshot.get("available") is True and isinstance(policy, dict)
+             and policy.get("currency") == "RUB" and type(policy.get("version")) is int
+             and type(policy.get("emergency_stop")) is bool and nonnegative(policy.get("weekly_limit_minor")) is not None
+             and policy["weekly_limit_minor"] > 0)
+    result = {"state": "POLICY_UNAVAILABLE", "weekly_limit_minor": None,
+              "confirmed_expenses_minor": None, "active_commitments_minor": None,
+              "pending_reservations_minor": None, "available_minor": None, "generation_limit_minor": None,
+              "observation_at": None, "observation_scope": None, "thresholds": {}, "autopilot_can_apply_now": False}
+    if not valid:
+        return result
+    for key in ("confirmed_expenses_minor", "active_commitments_minor", "pending_reservations_minor"):
+        result[key] = nonnegative(snapshot.get(key))
+    result["weekly_limit_minor"] = policy["weekly_limit_minor"]
+    limits = snapshot.get("local_limits")
+    result["generation_limit_minor"] = nonnegative(limits.get("generation")) if isinstance(limits, dict) else None
+    result["observation_at"] = snapshot.get("observation_at")
+    result["observation_scope"] = snapshot.get("observation_scope")
+    result["thresholds"] = snapshot.get("thresholds") or {}
+    outstanding, unreserved = nonnegative(snapshot.get("active_reservations")), nonnegative(snapshot.get("pending_without_reservation"))
+    available = nonnegative(snapshot.get("available_minor"))
+    if policy["emergency_stop"]:
+        result["state"] = "EMERGENCY_STOP"
+    elif snapshot.get("needs_reduction") is True:
+        result["state"] = "REDUCTION_NEEDED"
+    elif outstanding is None or unreserved is None or outstanding or unreserved:
+        result["state"] = "RECONCILIATION_REQUIRED"
+    elif (available is None or result["observation_scope"] != "CURRENT_BINDING" or snapshot.get("unverified_provider_sources") or snapshot.get("needs_reduction") is not False
+            or result["confirmed_expenses_minor"] is None or result["active_commitments_minor"] is None
+            or result["pending_reservations_minor"] != 0 or not isinstance(result["observation_at"], str)
+            or available != max(0, result["weekly_limit_minor"]-result["confirmed_expenses_minor"]-result["active_commitments_minor"])):
+        result["state"] = "EVIDENCE_UNAVAILABLE"
+    else:
+        result["available_minor"] = available
+        result["state"] = "EXHAUSTED" if available == 0 else "LOCAL_HEADROOM"
+    return result
+
+
+_BUDGET_ACTIONS = {
+    "POLICY_UNAVAILABLE": ("Нет подтверждённой бюджетной политики", "Проверить настройки общего бюджета. Новые расходные действия не рекомендованы."),
+    "EMERGENCY_STOP": ("Новые рекламные расходы заблокированы", "Не запускать и не возобновлять кампании. Проверить фактическое состояние площадок."),
+    "REDUCTION_NEEDED": ("Последняя сверка/резерв превышает локальный лимит", "Проверить обязательства и запросить снижение или остановку через Guarded Apply."),
+    "RECONCILIATION_REQUIRED": ("Есть неподтверждённые операции или резерв неизвестен", "Сверить предыдущую операцию с площадкой. Не повторять её и не масштабировать."),
+    "EVIDENCE_UNAVAILABLE": ("Доступный рекламный лимит не подтверждён", "Сверить расходы и обязательства всех подключённых площадок, не считать неизвестные расходы нулём."),
+    "EXHAUSTED": ("Локальный лимит исчерпан", "Не создавать новых расходных обязательств. Пополнение кабинета не увеличивает бюджет."),
+}
+
+
+def format_budget_admission_context(context: dict[str, Any]) -> list[str]:
+    def money(value: Any) -> str:
+        return money_rub_from_minor(value) if type(value) is int else "не подтверждено"
+    state = context.get("state")
+    title = ("Локальное свободное ограничение, не разрешение на расходы" if state == "LOCAL_HEADROOM"
+             else _BUDGET_ACTIONS.get(state, _BUDGET_ACTIONS["POLICY_UNAVAILABLE"])[0])
+    from services.growth_budget_reservations import budget_observation_scope_label, format_budget_thresholds
+    return ["💳 Ограничения рекламного бюджета", title + ".",
+            "— недельный лимит с НДС: " + money(context.get("weekly_limit_minor")),
+            "— расходы по последней сверке: " + money(context.get("confirmed_expenses_minor")),
+            "— действующие обязательства по сверке: " + money(context.get("active_commitments_minor")),
+            "— неподтверждённый общий резерв (не дополнительный расход): " + money(context.get("pending_reservations_minor")),
+            "— доступно для новых обязательств в локальном расчёте: " + money(context.get("available_minor")),
+            "— раздельный лимит генерации: " + money(context.get("generation_limit_minor")),
+            "— сверка: " + str(context.get("observation_at") or "не подтверждена"),
+            "Статус сведений: " + budget_observation_scope_label(context.get("observation_scope")) + ".",
+            format_budget_thresholds(context.get("thresholds") or {}),
+            "Рекламный лимит не является балансом, платёжной операцией или разрешением на генерацию."]
+
+
+
 def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     funnel = dict(snapshot.get("funnel") or {})
     payments = dict(snapshot.get("payments") or {})
@@ -139,6 +213,23 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             confidence="high",
             risk="high",
         ))
+
+    budget = snapshot.get("budget_readiness")
+    if isinstance(budget, dict) and budget.get("state") in _BUDGET_ACTIONS:
+        state = budget["state"]
+        title, action = _BUDGET_ACTIONS[state]
+        recs.append(recommendation(priority="red", kind="advertising_budget_guard", title=title,
+            evidence=["Бюджетное состояние: " + state, "Новый расход не разрешён"],
+            action=action, confidence="high", risk="high"))
+
+    if isinstance(budget, dict) and budget.get("state") == "LOCAL_HEADROOM":
+        levels = budget.get("thresholds") or {}
+        spent_band, allocated_band = levels.get("spent_band"), levels.get("allocated_band")
+        if (type(spent_band) is int and type(allocated_band) is int and max(spent_band, allocated_band) >= 80
+                and type(levels.get("spent_percent")) is int and type(levels.get("allocated_percent")) is int):
+            recs.append(recommendation(priority="yellow", kind="advertising_budget_threshold",
+                title="Приближается недельный рекламный лимит", evidence=[f"Расходы: {levels['spent_percent']}%; с обязательствами: {levels['allocated_percent']}%"],
+                action="Сверить расходы и обязательства; не увеличивать лимит автоматически.", confidence="high", risk="medium"))
 
     if safe_int(ad_links.get("links")) == 0 or safe_int(ad_links.get("without_spend")) > 0:
         recs.append(recommendation(
@@ -440,6 +531,23 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         f"— расход из ссылок (низкая достоверность): {money_rub_from_minor(safe_int(ad_links.get('spend_minor_low_confidence')))}",
         "",
     ]
+
+    if isinstance(snapshot.get("budget_readiness"), dict):
+        lines.extend(format_budget_admission_context(snapshot["budget_readiness"]))
+        lines.append("")
+    funding = snapshot.get("owner_funding")
+    if isinstance(funding, dict):
+        lines.append("Рекламный баланс Директа (отдельно от лимита):")
+        if funding.get("state") == "HISTORICAL_OBSERVATION":
+            amount = funding["amount_minor"]
+            whole, fraction = divmod(abs(amount), 100)
+            lines.append(f"Последнее подтверждённое наблюдение: {'-' if amount < 0 else ''}{whole}.{fraction:02d} {funding['currency']} ({funding['observed_at']}). Не текущие средства.")
+        else:
+            lines.append("Актуальная связь с кабинетом или баланс не подтверждены.")
+        if funding.get("warning"):
+            lines.append("Последний открытый сценарный эпизод: " + funding["warning"]["as_of"] + ". Сумма не является счётом; /adfunding forecast для свежей сверки.")
+        lines.append("Автопополнение не разрешено.")
+        lines.append("")
 
     from services.admin_commercial_economics_view import format_commercial_economics
 

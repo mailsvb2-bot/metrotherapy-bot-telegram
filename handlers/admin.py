@@ -70,15 +70,19 @@ async def ad_funding_cmd(message: Message) -> None:
     if is_intent_command(text):
         # Only an authenticated private sender/chat equality may bind a
         # notification recipient. Other funding requests retain their API.
-        if text.split(maxsplit=2)[1] == "notify":
+        if text.split(maxsplit=2)[1] in {"notify", "budget-notify"}:
             recipient = str(uid) if message.chat.id == uid and message.message_id > 0 else ""
             result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id), private_recipient=recipient)
         else:
             result = await asyncio.to_thread(execute_intent, uid, "telegram", text, str(message.message_id))
-    elif text in {"/adfunding", "/adfunding balance", "/adfunding forecast"}:
+    elif text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding autopilot"}:
         try:
-            snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
-            result = format_funding_view(snapshot)
+            if text == "/adfunding autopilot":
+                from services.growth_autopilot import build_owner_autopilot_report
+                result = await asyncio.to_thread(build_owner_autopilot_report, uid)
+            else:
+                snapshot = await asyncio.to_thread(read_funding_view, uid, probe_direct=text.endswith(" balance"), probe_forecast=text.endswith(" forecast"))
+                result = format_funding_view(snapshot)
         except PermissionError:
             result = "Нет права на это действие."
         except (FundingRequestBlocked, OSError, ValueError):
