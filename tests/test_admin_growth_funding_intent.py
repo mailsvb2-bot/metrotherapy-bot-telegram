@@ -210,3 +210,41 @@ async def test_funding_pages_preserve_exact_text_and_commands_on_three_channels(
         actor, replies = _native(platform, sender, "/adfunding")
         assert actor == ACTOR and [r.text for r in replies] == pages
         assert all(r.meta["commercial_surface"] == "advertising_funding" for r in replies)
+
+
+@pytest.mark.parametrize("platform",["vk","max"])
+def test_private_native_funding_attention_only_returns_exact_owner_handoffs(owner,monkeypatch,platform):
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    sender=ACTOR+1000
+    token=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+    register_user_entry(sender,platform=platform,external_user_id=str(sender),start_payload="bridge_"+token)
+    _,responses=_native(platform,sender,"/adfunding request direct 500 RUB")
+    confirm=next(line.split("Подтвердите переход: ")[1] for line in responses[0].text.splitlines() if line.startswith("Подтвердите переход: "))
+    _native(platform,sender,confirm)
+    request=funding.list_funding_requests(actor_id=ACTOR)[0]
+    monkeypatch.setattr(funding,"read_funding_account",lambda *_: pytest.fail("attention made provider call"))
+    assert _native(platform,sender,"/adfunding attention",group=True) is None
+    actor,replies=_native(platform,sender,"/adfunding attention")
+    rendered="\n".join(reply.text for reply in replies)
+    assert actor==ACTOR and request["request_id"] in rendered and "Незавершённые запросы пополнения: 1" in rendered
+    assert "https://" not in rendered
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,False)
+    _,denied=_native(platform,sender,"/adfunding attention")
+    assert denied[0].text=="Нет права на это действие."
+
+
+@pytest.mark.asyncio
+async def test_real_telegram_funding_attention_returns_local_handoff_without_provider_call(owner,monkeypatch):
+    answer=AsyncMock(); monkeypatch.setattr(Message,"answer",answer)
+    def msg(text,mid=17,private=True):
+        return Message(message_id=mid,date=datetime.now(timezone.utc),chat=Chat(id=ACTOR,type="private" if private else "group"),from_user=User(id=ACTOR,is_bot=False,first_name="staff"),text=text)
+    await ad_funding_cmd(msg("/adfunding request direct 500 RUB"))
+    confirm=next(line.split("Подтвердите переход: ")[1] for line in answer.await_args.args[0].splitlines() if line.startswith("Подтвердите переход: "))
+    await ad_funding_cmd(msg(confirm,18))
+    request=funding.list_funding_requests(actor_id=ACTOR)[0]
+    monkeypatch.setattr(funding,"read_funding_account",lambda *_: pytest.fail("attention made provider call"))
+    await ad_funding_cmd(msg("/adfunding attention",19))
+    assert request["request_id"] in answer.await_args.args[0] and "https://" not in answer.await_args.args[0]
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,False)
+    await ad_funding_cmd(msg("/adfunding attention",20))
+    assert answer.await_args.args[0]=="Нет права на это действие."

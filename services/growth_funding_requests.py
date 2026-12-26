@@ -183,6 +183,37 @@ def _expiry(conn: Any, row: dict[str, Any], now: datetime) -> dict[str, Any]:
     return row
 
 
+def sweep_expired_funding_requests(*, limit: int = 100) -> dict[str, int]:
+    """Advance only due local requests, even if the owner never reopens the bot.
+
+    This is not a provider payment check. A handed-off request whose validity
+    elapsed remains unresolved; it is never declared cancelled or credited.
+    Reuse the same transactional lock, version and history as every owner read.
+    """
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("invalid funding expiry batch size")
+    eligible = tuple(sorted(_UNRESOLVED - {"reconciliation_required"}))
+    placeholders = ",".join("?" for _ in eligible)
+    totals = {"expired": 0, "reconciliation_required": 0}
+    with db() as conn, tx(conn):
+        now = _now()
+        _lock(conn, now)
+        # Refresh after acquisition so a waiting concurrent owner or scheduler
+        # does not use a time from before it owned the transactional lock.
+        now = _now()
+        stamp = now.isoformat()
+        rows = conn.execute(f"""SELECT * FROM growth_funding_requests
+            WHERE (status IN ('created','validated') AND (expires_at<=? OR confirmation_expires_at<=?))
+               OR (status IN ({placeholders}) AND expires_at<=?)
+            ORDER BY expires_at,request_id LIMIT ?""", (stamp, stamp, *eligible, stamp, limit)).fetchall()
+        for raw in rows:
+            row = dict(raw)
+            result = _expiry(conn, row, now)
+            if result["status"] != row["status"]:
+                totals[result["status"]] += 1
+    return totals
+
+
 def prepare_funding_request(*, actor_id: int, provider: str, account_id: str, amount_minor: int,
                             currency: str, idempotency_key: str) -> dict[str, Any]:
     _actor(actor_id)
@@ -385,6 +416,37 @@ def list_funding_requests(*, actor_id: int, limit: int = 20) -> list[dict[str, A
         rows = conn.execute("SELECT * FROM growth_funding_requests WHERE requested_by=? "
                             "ORDER BY created_at DESC,request_id DESC LIMIT ?", (actor_id, limit)).fetchall()
         return [_public(_expiry(conn, dict(row), now)) for row in rows]
+
+
+def read_funding_attention(*, actor_id: int, cursor: str | None = None, limit: int = 5) -> dict[str, Any]:
+    """Owner-scoped outstanding handoffs, independent of recent history.
+
+    Keyset paging remains stable even if a prior page's request was resolved.
+    Never disclose another actor's cursor or an official payment handoff URL.
+    """
+    _actor(actor_id)
+    if type(limit) is not int or not 1 <= limit <= 20 or (cursor is not None and
+            (not isinstance(cursor, str) or not _ID.fullmatch(cursor))):
+        raise FundingRequestBlocked("Некорректная страница сверки.")
+    statuses = tuple(sorted(_UNRESOLVED))
+    placeholders = ",".join("?" for _ in statuses)
+    with db() as conn, tx(conn):
+        _lock(conn, _now())
+        now = _now()
+        after = _snapshot(conn, cursor, actor_id) if cursor is not None else None
+        scope = (actor_id, *statuses)
+        total = conn.execute(f"""SELECT COUNT(*) AS n FROM growth_funding_requests
+            WHERE requested_by=? AND status IN ({placeholders})""", scope).fetchone()["n"]  # nosec B608 - fixed status set
+        rows = conn.execute(f"""SELECT * FROM growth_funding_requests
+            WHERE requested_by=? AND status IN ({placeholders})
+              AND (?=0 OR created_at>? OR (created_at=? AND request_id>?))
+            ORDER BY created_at,request_id LIMIT ?""",  # nosec B608 - fixed status set
+            (*scope, int(after is not None), after["created_at"] if after else "",
+             after["created_at"] if after else "", after["request_id"] if after else "", limit+1)).fetchall()
+        items = [_public(_expiry(conn, dict(row), now)) for row in rows[:limit]]
+        _actor(actor_id)
+        return {"count": int(total), "items": items,
+                "next_cursor": items[-1]["request_id"] if len(rows) > limit else None}
 
 
 def read_funding_request_history(*, actor_id: int, request_id: str) -> list[dict[str, Any]]:

@@ -265,3 +265,76 @@ def test_funding_history_ui_uses_actor_owned_record_and_not_raw_transaction(monk
     assert "yandex_direct · 50000 минимальных единиц RUB · validated" in view
     assert args["account_id"] not in view and item["confirmation_token"] not in view
     assert "Открыть официальный кабинет" not in view and not own["autotopup_enabled"]
+
+
+def test_scheduled_expiry_is_bounded_durable_and_never_infers_payment(monkeypatch):
+    args, clock, caps = _setup(monkeypatch)
+    first = funding.prepare_funding_request(**args)
+    second_args = {**args, "actor_id": 2, "idempotency_key": "second", "account_id": "synthetic-second"}
+    caps[0] = replace(caps[0], account_id=second_args["account_id"])
+    second = funding.prepare_funding_request(**second_args)
+    funding.confirm_funding_request(actor_id=2, request_id=second["request_id"], confirmation_token=second["confirmation_token"])
+    plan_args = {**args, "actor_id": 1, "idempotency_key": "local-plan", "account_id": "synthetic-plan"}
+    monkeypatch.setattr(funding, "_planning_binding", lambda *a, **k: ("a"*64,"b"*64))
+    plan = funding.prepare_funding_plan(**plan_args)
+    # No provider capabilities, consent or transaction lookup may be invoked
+    # by the local expiry sweep, even if roles were revoked while offline.
+    monkeypatch.setattr(funding, "read_funding_account", lambda *_: pytest.fail("provider read during expiry"))
+    monkeypatch.setattr(funding, "read_provider_funding_evidence", lambda *_: pytest.fail("payment read during expiry"))
+    monkeypatch.setattr(funding, "_actor", lambda *_: pytest.fail("owner lookup during local state transition"))
+    clock[0] += timedelta(minutes=16)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: funding.sweep_expired_funding_requests(limit=1), range(2)))
+    assert sum(r["expired"] for r in results) == 2
+    assert sum(r["reconciliation_required"] for r in results) == 0
+    assert funding.sweep_expired_funding_requests() == {"expired": 0, "reconciliation_required": 0}
+    with db() as conn:
+        for local in (first, plan):
+            history = conn.execute("SELECT status FROM growth_funding_request_history WHERE request_id=? ORDER BY version", (local["request_id"],)).fetchall()
+            assert len(history) == 2 and history[-1]["status"] == "expired"
+        assert conn.execute("SELECT status FROM growth_funding_requests WHERE request_id=?",(second["request_id"],)).fetchone()["status"] == "manual_provider_payment_required"
+    clock[0] += timedelta(hours=25)
+    # Reconciliation required is durable, not evidence that a transfer failed.
+    assert funding.sweep_expired_funding_requests() == {"expired": 0, "reconciliation_required": 1}
+    assert funding.sweep_expired_funding_requests() == {"expired": 0, "reconciliation_required": 0}
+    with db() as conn:
+        row=conn.execute("SELECT status,credited_at,external_transaction_digest,evidence_digest,version FROM growth_funding_requests WHERE request_id=?",(second["request_id"],)).fetchone()
+        assert dict(row) == {"status":"reconciliation_required","credited_at":None,"external_transaction_digest":None,"evidence_digest":None,"version":3}
+        history=conn.execute("SELECT status,reason FROM growth_funding_request_history WHERE request_id=? ORDER BY version",(second["request_id"],)).fetchall()
+        assert [r["status"] for r in history] == ["validated","manual_provider_payment_required","reconciliation_required"]
+        assert history[-1]["reason"] == "handoff_expired_payment_unknown"
+
+
+def test_funding_attention_keyset_keeps_old_unresolved_and_foreign_cursor_hidden(monkeypatch):
+    from services import admin_growth_funding_ui as ui
+    args, clock, caps = _setup(monkeypatch)
+    handoffs=[]
+    def make(index, actor=1, cancel=False):
+        clock[0] += timedelta(seconds=1)
+        account=f"synthetic-attention-{index}-{uuid4().hex}"
+        caps[0]=replace(caps[0],account_id=account,verified_at=clock[0])
+        req=funding.prepare_funding_request(**{**args,"actor_id":actor,"account_id":account,"idempotency_key":f"attention-{index}"})
+        if cancel:
+            return funding.cancel_funding_request(actor_id=actor,request_id=req["request_id"])
+        return funding.confirm_funding_request(actor_id=actor,request_id=req["request_id"],confirmation_token=req["confirmation_token"])
+    handoffs=[make(i) for i in range(7)]
+    foreign=make(8,actor=2)
+    for i in range(10,22): make(i,cancel=True)
+    assert all(row["status"]=="cancelled" for row in funding.list_funding_requests(actor_id=1,limit=10))
+    clock[0] += timedelta(hours=25)
+    monkeypatch.setattr(funding,"read_funding_account",lambda *_: pytest.fail("attention attempted provider read"))
+    monkeypatch.setattr(funding,"read_provider_funding_evidence",lambda *_: pytest.fail("attention attempted payment read"))
+    first=funding.read_funding_attention(actor_id=1,limit=3)
+    assert first["count"]==7 and [r["request_id"] for r in first["items"]]==[r["request_id"] for r in handoffs[:3]]
+    assert all(r["status"]=="reconciliation_required" and r["manual_provider_url"] is None for r in first["items"])
+    middle=funding.read_funding_attention(actor_id=1,cursor=first["next_cursor"],limit=3)
+    last=funding.read_funding_attention(actor_id=1,cursor=middle["next_cursor"],limit=3)
+    assert [r["request_id"] for r in middle["items"]+last["items"]]==[r["request_id"] for r in handoffs[3:]]
+    assert last["next_cursor"] is None
+    rendered=ui.format_funding_attention(first)
+    assert "/adfunding attention "+first["next_cursor"] in rendered
+    assert "https://" not in rendered and foreign["request_id"] not in rendered
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.read_funding_attention(actor_id=1,cursor=foreign["request_id"])
+    assert funding.read_funding_attention(actor_id=2)["count"]==1
+    with pytest.raises(PermissionError): funding.read_funding_attention(actor_id=3)

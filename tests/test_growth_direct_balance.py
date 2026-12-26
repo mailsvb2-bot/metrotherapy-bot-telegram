@@ -68,7 +68,14 @@ def test_direct_exact_observation_and_historical_read(configured, monkeypatch):
     (b'{"data":{"Accounts":[{"AccountID":true,"Login":"fixture-account","Amount":1,"Currency":"RUB"}]}}',200),
     (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":1.001,"Currency":"RUB"}]}}',200),
     (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":1.0,"Currency":"XYZ"}]}}',200),
-    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1.0","Currency":"RUB"}]}}',200),
+    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1.001","Currency":"RUB"}]}}',200),
+    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":" 1.00","Currency":"RUB"}]}}',200),
+    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1e2","Currency":"RUB"}]}}',200),
+    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"01.00","Currency":"RUB"}]}}',200),
+    (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"9999999999999999999.99","Currency":"RUB"}]}}',200),
+    (b'{"data":{"ActionsResult":null,"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1.00","Currency":"RUB"}]}}',200),
+    (b'{"data":{"ActionsResult":{},"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1.00","Currency":"RUB"}]}}',200),
+    (b'{"data":{"ActionsResult":[{"Errors":[]}],"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"1.00","Currency":"RUB"}]}}',200),
     (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":NaN,"Currency":"RUB"}]}}',200),
     (b'{"data":{"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":0,"Amount":1,"Currency":"RUB"}]}}',200),
     (b'{"data":{"ActionsResult":[{"Errors":[{"Code":1}]}],"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":1,"Currency":"RUB"}]}}',200),
@@ -83,6 +90,16 @@ def test_direct_unconfirmed_never_persists_balance(configured, body, status):
     assert balance.read_direct_balance_snapshot(1)["state"]=="NOT_OBSERVED"
     with db() as conn:
         assert conn.execute("SELECT count(*) FROM growth_direct_balance_observation").fetchone()[0]==0
+
+
+def test_live4_wire_decimal_string_and_empty_actions_result(configured):
+    _,post=configured
+    post.return_value=_response(b'{"data":{"ActionsResult":[],"Accounts":[{"AccountID":42,"Login":"fixture-account","Amount":"901.70","Currency":"RUB","AmountAvailableForTransfer":"0.00"}]}}')
+    actual=balance.probe_direct_balance(1)
+    assert actual["state"]=="OBSERVED" and actual["amount_minor"]==90170 and actual["currency"]=="RUB"
+    assert actual["financial_write_authorized"] is False and actual["credited_request_proven"] is False
+    assert balance.read_direct_balance_snapshot(1)["amount_minor"]==90170
+    post.assert_called_once()
 
 
 def test_role_and_credential_drift_during_response(configured, monkeypatch):

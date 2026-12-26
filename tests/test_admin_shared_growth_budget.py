@@ -556,7 +556,7 @@ def test_native_connect_explicit_probes_and_read_failure_never_allow_spend(platf
     monkeypatch.setattr(readiness,"_require_provider_report",lambda uid:uid==ACTOR)
     original=readiness.build_provider_readiness_snapshot
     monkeypatch.setattr(readiness,"build_provider_readiness_snapshot",lambda uid,probe:(probes.append(probe) or original(uid,"")))
-    for command,probe in (("/adconnect",""),("/adconnect direct","yandex_direct"),("/adconnect metrika","yandex_metrika")):
+    for command,probe in (("/adconnect",""),("/adconnect direct","yandex_direct"),("/adconnect metrika","yandex_metrika"),("/adconnect vk","vk_ads"),("/adconnect vk report","vk_report")):
         actor,msg=_native(platform,external,command)
         assert actor==ACTOR and probes[-1]==probe
         assert "Проверка только чтения" in msg[0].text

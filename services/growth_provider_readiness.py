@@ -5,11 +5,16 @@ import os
 from typing import Any
 
 from services.growth_autopilot import _require_provider_report
-from services.growth_vk_campaigns import configuration_status
+from services.growth_vk_campaigns import configuration_status, probe_vk_readonly
 from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, YandexCampaigns
 from services.growth_yandex_metrika import MetrikaBlocked, MetrikaUnavailable, YandexMetrika, metrika_configuration
 from services.growth_yandex_oauth import OAuthBlocked, _refresh_client, load_yandex_oauth
 from services.visual_creative_capability import visual_creative_configuration_snapshot
+
+
+def connection_probe(text: str) -> str | None:
+    return {"/adconnect": "", "/adconnect direct": "yandex_direct", "/adconnect metrika": "yandex_metrika",
+            "/adconnect vk": "vk_ads", "/adconnect vk report": "vk_report"}.get(text)
 
 
 def _owner(staff_id: int) -> None:
@@ -36,7 +41,7 @@ def _oauth_config() -> dict[str, Any]:
 
 def build_provider_readiness_snapshot(staff_id: int, probe: str = "") -> dict[str, Any]:
     _owner(staff_id)
-    if probe not in {"", "yandex_direct", "yandex_metrika"}:
+    if probe not in {"", "yandex_direct", "yandex_metrika", "vk_ads", "vk_report"}:
         raise ValueError("unknown_probe")
     oauth = _oauth_config()
     account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
@@ -103,10 +108,12 @@ def build_provider_readiness_snapshot(staff_id: int, probe: str = "") -> dict[st
     _owner(staff_id)
     if account != os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip() or metrika != metrika_configuration():
         raise PermissionError("Конфигурация изменилась.")
-    vk = configuration_status()
+    vk = probe_vk_readonly(lambda: _owner(staff_id), include_report=probe == "vk_report") if probe in {"vk_ads", "vk_report"} else configuration_status()
+    _owner(staff_id)
     visual = visual_creative_configuration_snapshot()
     return {"oauth": oauth, "direct": direct, "metrika": counter,
-            "vk": {key: vk[key] for key in ("enabled", "state", "credentials_configured", "contract_verified")},
+            "vk": {key: vk[key] for key in ("enabled", "state", "credentials_configured", "contract_verified",
+                                                 "account_identity_verified", "inventory_verified", "campaigns", "balance", "statistics")},
             "visual": {key: visual[key] for key in (
                 "visual_creative_enabled", "visual_creative_studio_enabled", "visual_creative_gateway_configured",
                 "visual_creative_gateway_secure_transport", "visual_creative_gateway_token_configured",
@@ -122,13 +129,31 @@ def format_provider_readiness(snapshot: dict[str, Any]) -> str:
                      f"{d['campaigns_total']}, под управлением: {d['managed_total']}")
     goals = ("не подтверждены" if m["goals"] is None else
              f"{m['goals']['verified']} подтверждены, {m['goals']['missing']} отсутствуют, {m['goals']['conflict']} конфликтов")
+    balance = v.get("balance")
+    balance_text = "Баланс VK: не подтверждён."
+    if balance is not None:
+        from services.growth_autopilot_core import money_rub_from_minor
+        balance_text = (f"Номинальный баланс VK: {money_rub_from_minor(balance['amount_minor'])}; "
+                        f"удержано: {money_rub_from_minor(balance['held_minor'])}. Не разрешение на расходы.")
+    stats = v.get("statistics")
+    stats_text = ""
+    if stats is not None:
+        if stats["state"] == "PROVIDER_REPORTED_TOTALS":
+            from services.growth_autopilot_core import money_rub_from_minor
+            stats_text = (f"VK за {stats['since']} — {stats['until']}: показы {stats['impressions']}, клики {stats['clicks']}, "
+                          f"списания по базовому отчёту {money_rub_from_minor(stats['reported_spend_minor'])}. НДС, комиссии и полный расход не подтверждены.\n")
+        else:
+            stats_text = f"VK за {stats['since']} — {stats['until']}: нет полного подтверждённого отчёта, расход не принят за ноль.\n"
     return (
         "🔌 Подключения рекламного контура\n\n"
         f"OAuth Яндекс: {o['state']}; срок известен: {yes(o['expiry_verified'])}; "
         f"обновление настроено: {yes(o['refresh_verified'])}; право Direct API: {yes(o['direct_scope_known'])}.\n"
         f"Директ: {d['state']}; кабинет настроен: {yes(d['account_configured'])}; кампании: {direct_counts}.\n"
         f"Метрика: {m['state']}; владелец подтверждён: {yes(m['owner_permission_verified'])}; цели: {goals}.\n"
-        f"VK Реклама: {v['state']}; контракт подтверждён: {yes(v['contract_verified'])}.\n"
+        f"VK Реклама: {v['state']}; кабинет подтверждён: {yes(v['account_identity_verified'])}; "
+        f"кампаний: {v['campaigns'] if v['inventory_verified'] else 'не подтверждены'}; "
+        f"полный контракт управления: {yes(v['contract_verified'])}.\n"
+        f"{balance_text}\n{stats_text}"
         f"Creative Studio: {yes(visual['visual_creative_studio_enabled'])}; шлюз настроен: "
         f"{yes(visual['visual_creative_gateway_configured'])}; HTTPS: "
         f"{yes(visual['visual_creative_gateway_secure_transport'])}; бюджетная блокировка: "
