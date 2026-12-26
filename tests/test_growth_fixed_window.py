@@ -16,6 +16,7 @@ from services.db import db
 from services.events import log_runtime_event
 from services.growth_autopilot import _verified_acquisition_snapshot
 from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
 from services.growth_conversion_runtime_report import build_local_conversion_export, build_local_creative_review
 from services.payments.yookassa_quotes import CheckoutQuote, bind_checkout_payment, reserve_checkout_quote
 from services.roles import grant_role, revoke_role
@@ -57,22 +58,21 @@ def test_real_fixed_horizon_comparison_and_aggregate_export_exclude_late_outcome
     growth.record_measured_start_safe(OWNER+5, platform="vk", payload="acq_none")
     assert not run_event_conversion_bridge_once(batch_size=500).error
     # Fulfilled payment recorded now, not at immutable quote issuance.
-    quote = CheckoutQuote("window-intent", OWNER+1, "practice_start_7", 12300, "RUB", "vk", "")
+    quote = CheckoutQuote("window-intent", OWNER+1, "p10", 12300, "RUB", "vk", "")
     assert reserve_checkout_quote(quote)
     payment = "synthetic-fixed-payment"
     assert bind_checkout_payment(quote, {"id":payment, "amount":{"value":"123.00","currency":"RUB"},
         "metadata":{"intent_id":quote.intent_id, "user_id":str(OWNER+1), "external_user_id":str(OWNER+1),
-                    "kind":"tokens", "source":"vk", "package_id":"practice_start_7", "quote_version":"1"}})
+                    "kind":"tokens", "source":"vk", "package_id":"p10", "quote_version":"1"}})
     with db() as conn:
         conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
                      ((old+timedelta(hours=2)).isoformat(), quote.intent_id))
-    from growth_payment_fixture import fulfill_bound_quote
-    assert fulfill_bound_quote(quote, payment, completed_at=old+timedelta(hours=26)).inserted
-    # Canonical completion is after 24h but before 168h; a stale early
-    # projection timestamp must not falsely count it in the short window.
+    assert record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
+        external_event_id=payment, user_id=OWNER+1, amount_minor=12300, currency="RUB").inserted
+    # Synthetic fulfillment occurred after 24h but before 168h.
     with db() as conn:
         conn.execute("UPDATE growth_conversion_outbox SET created_at=? WHERE external_event_id=?",
-                     ((old+timedelta(hours=2)).isoformat(), payment))
+                     ((old+timedelta(hours=26)).isoformat(), payment))
     first = _csv("all", 24)
     assert set(first) == {"early", "late", "young"}
     assert first["early"]["choices"] == first["early"]["starts"] == first["early"]["tariff_open"] == "1"

@@ -370,26 +370,6 @@ async def _run_growth_conversion_bridge_tick() -> None:
         log.warning("Growth conversion bridge degraded: %s", result.error)
 
 
-async def _run_growth_commercial_cycle_tick() -> None:
-    from services.growth_autopilot import run_growth_cycle
-    from services.growth_funding_warnings import run_scheduled_funding_warning
-
-    try:
-        result = await asyncio.to_thread(run_growth_cycle)
-        log.info("Growth commercial cycle %s: %s recommendations; advertising writes disabled",
-                 result["hour_utc"], len(result["recommendation_kinds"]))
-    finally:
-        # Unrelated aggregate analytics failure must not block a consented
-        # funding check. The same scheduler and durable hourly claim own it.
-        try:
-            monitor = await asyncio.to_thread(run_scheduled_funding_warning)
-            log.info("Growth funding monitor=%s", monitor)
-        finally:
-            from services.growth_budget_notifications import run_scheduled_budget_warning
-            budget_monitor = await asyncio.to_thread(run_scheduled_budget_warning)
-            log.info("Growth weekly budget warning monitor=%s", budget_monitor)
-
-
 async def _run_event_retention_tick() -> None:
     from services.event_retention import prune_technical_events
     from services.growth_click_tracking import prune_measurement_tickets
@@ -455,9 +435,6 @@ async def _background_loop(bot: "Bot") -> None:
         minimum=10.0,
         maximum=86_400.0,
     )
-    growth_cycle_interval = env_float(
-        "GROWTH_COMMERCIAL_CYCLE_INTERVAL_SEC", 3600.0, minimum=60.0, maximum=86_400.0,
-    )
     payment_retry_interval = env_float(
         "PAYMENT_RETRY_INTERVAL_SEC",
         30.0,
@@ -494,7 +471,6 @@ async def _background_loop(bot: "Bot") -> None:
     last_ux_guard = 0.0
     last_reward = 0.0
     last_growth_conversion_bridge = 0.0
-    last_growth_cycle = -growth_cycle_interval
     last_payment_reconciliation_retry = 0.0
     last_event_retention = 0.0
 
@@ -541,10 +517,6 @@ async def _background_loop(bot: "Bot") -> None:
                 "GrowthConversionBridge.tick",
                 _run_growth_conversion_bridge_tick,
             )
-
-        if now_m - last_growth_cycle >= growth_cycle_interval:
-            last_growth_cycle = now_m
-            _start_owner_tick("GrowthCommercialCycle.tick", _run_growth_commercial_cycle_tick)
 
         if now_m - last_payment_reconciliation_retry >= payment_retry_interval:
             last_payment_reconciliation_retry = now_m

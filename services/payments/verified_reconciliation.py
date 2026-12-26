@@ -81,7 +81,7 @@ def _enqueue_growth_conversion(**kwargs: Any) -> None:
 
 
 def _record_verified_conversion_dry_run(payload: dict[str, Any], result: ReconciliationResult) -> None:
-    if not result.ok or not result.side_effects_done or result.processing_status != "side_effects_done":
+    if not result.ok or not result.side_effects_done:
         return
     obj = _object(payload)
     status = str(obj.get("status") or result.status or "").strip().lower()
@@ -110,9 +110,6 @@ def _record_verified_conversion_dry_run(payload: dict[str, Any], result: Reconci
         )
         if meta.get(key) not in (None, "")
     }
-    from services.growth_unit_economics import payment_kind_safe
-
-    kind = payment_kind_safe(user_id=_metadata_user_id(meta), provider="yookassa", payment_id=payment_id)
     _enqueue_growth_conversion(
         source_platform="yookassa",
         source_event=event or status or "payment.succeeded",
@@ -127,7 +124,6 @@ def _record_verified_conversion_dry_run(payload: dict[str, Any], result: Reconci
             "package_id": str(meta.get("package_id") or ""),
             "provider_status": status,
             "gift_token_present": bool(gift_token),
-            "purchase_kind": kind,
         },
     )
 

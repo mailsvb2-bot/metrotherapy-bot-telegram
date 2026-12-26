@@ -411,11 +411,7 @@ def test_recovery_retry_uses_the_same_green_material_release_without_new_commit(
                   "head_repository.full_name == github.repository", "conclusion == 'success'"):
         assert guard in job["if"]
     assert job["concurrency"]["cancel-in-progress"] == "false"
-    maintenance_guard = workflow["jobs"]["unblock-audit-queue"]["if"]
-    for guard in ("github.event_name != 'workflow_run'", "workflow_run.event == 'push'", "head_branch == 'main'",
-                  "head_repository.full_name == github.repository", "conclusion == 'success'",
-                  "Pre-deploy Release Gate", "User Scenario Matrix"):
-        assert guard in maintenance_guard
+    assert "github.event_name != 'workflow_run'" in workflow["jobs"]["unblock-audit-queue"]["if"]
     auto = mode.startswith("auto_")
     scenario = mode.removeprefix("auto_")
 

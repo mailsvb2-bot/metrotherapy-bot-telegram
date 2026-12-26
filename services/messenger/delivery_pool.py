@@ -16,8 +16,7 @@ from services.messenger import delivery_outbox
 from runtime.messenger_transport_errors import safe_transport_error_text
 
 log = logging.getLogger(__name__)
-_ALLOWED_PLATFORMS = ("vk", "max", "telegram")
-_telegram_sender: Any = None
+_ALLOWED_PLATFORMS = ("vk", "max")
 
 _pool_task: asyncio.Task | None = None
 _pool_stop: asyncio.Event | None = None
@@ -27,8 +26,6 @@ _worker_tasks: list[asyncio.Task] = []
 _metrics_lock = threading.Lock()
 _metrics: dict[str, int | str] = {
     "delivered": 0,
-    "funding_warning_accepted": 0,
-    "funding_warning_terminal": 0,
     "retried": 0,
     "dead": 0,
     "leases_released": 0,
@@ -43,8 +40,7 @@ _POSTGRES_STREAM_HEAD_SQL = """
 WITH due AS (
     SELECT candidate.id
     FROM messenger_delivery_outbox AS candidate
-    WHERE candidate.platform=?
-      AND (candidate.platform!='telegram' OR candidate.origin='funding_warning')
+    WHERE candidate.platform=? /*candidate_inbound*/
       AND (
         (candidate.status IN ('pending','retry') AND candidate.available_at<=?)
         OR (candidate.status='sending' AND candidate.locked_at IS NOT NULL AND candidate.locked_at<=?)
@@ -55,15 +51,14 @@ WITH due AS (
         WHERE older.platform=candidate.platform
           AND older.canonical_user_id=candidate.canonical_user_id
           AND older.id<candidate.id
-          AND older.status IN ('pending','retry','sending')
+          AND older.status IN ('pending','retry','sending') /*older_inbound*/
       )
     ORDER BY candidate.id ASC
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 )
 UPDATE messenger_delivery_outbox
-SET status='sending', locked_at=?, lock_token=?, updated_at=?,
-    attempts=CASE WHEN messenger_delivery_outbox.origin='funding_warning' THEN messenger_delivery_outbox.attempts+1 ELSE messenger_delivery_outbox.attempts END
+SET status='sending', locked_at=?, lock_token=?, updated_at=?
 FROM due
 WHERE messenger_delivery_outbox.id=due.id
 RETURNING messenger_delivery_outbox.id, messenger_delivery_outbox.platform,
@@ -71,14 +66,13 @@ RETURNING messenger_delivery_outbox.id, messenger_delivery_outbox.platform,
           messenger_delivery_outbox.canonical_user_id,
           messenger_delivery_outbox.event_key, messenger_delivery_outbox.action,
           messenger_delivery_outbox.replies_json, messenger_delivery_outbox.attempts,
-          messenger_delivery_outbox.lock_token, messenger_delivery_outbox.origin
+          messenger_delivery_outbox.lock_token
 """.strip()
 
 _SQLITE_STREAM_HEAD_SQL = """
 SELECT candidate.id
 FROM messenger_delivery_outbox AS candidate
-WHERE candidate.platform=?
-  AND (candidate.platform!='telegram' OR candidate.origin='funding_warning')
+WHERE candidate.platform=? /*candidate_inbound*/
   AND (
     (candidate.status IN ('pending','retry') AND candidate.available_at<=?)
     OR (candidate.status='sending' AND candidate.locked_at IS NOT NULL AND candidate.locked_at<=?)
@@ -89,7 +83,7 @@ WHERE candidate.platform=?
     WHERE older.platform=candidate.platform
       AND older.canonical_user_id=candidate.canonical_user_id
       AND older.id<candidate.id
-      AND older.status IN ('pending','retry','sending')
+      AND older.status IN ('pending','retry','sending') /*older_inbound*/
   )
 ORDER BY candidate.id ASC
 LIMIT 1
@@ -119,13 +113,10 @@ def _bounded_int(
 
 
 def configured_worker_counts() -> dict[str, int]:
-    counts = {
+    return {
         "vk": _bounded_int("MESSENGER_OUTBOX_VK_WORKERS", 2, minimum=1, maximum=32),
         "max": _bounded_int("MESSENGER_OUTBOX_MAX_WORKERS", 2, minimum=1, maximum=32),
     }
-    if _telegram_sender is not None:
-        counts["telegram"] = 1
-    return counts
 
 
 def _metric_add(name: str, amount: int = 1) -> None:
@@ -183,7 +174,6 @@ def _claimed_from_row(row: Any, token: str) -> delivery_outbox.ClaimedDelivery:
         replies_json=str(value("replies_json", 6) or "[]"),
         attempts=int(value("attempts", 7) or 0),
         lock_token=str(value("lock_token", 8) or token),
-        origin=str(value("origin", 9)),
     )
 
 
@@ -195,8 +185,7 @@ def claim_stream_head(
     """Lease one due row while preserving order inside a user/platform stream."""
 
     normalized = str(platform or "").strip().lower()
-    from services.messenger.funding_warning_delivery import transport_enabled
-    if normalized not in _ALLOWED_PLATFORMS or (normalized == "telegram" and _telegram_sender is None and not transport_enabled()):
+    if normalized not in _ALLOWED_PLATFORMS:
         raise ValueError(f"unsupported delivery platform: {normalized!r}")
 
     now = utc_now().replace(microsecond=0)
@@ -209,40 +198,39 @@ def claim_stream_head(
         with tx(conn):
             if CONFIG.uses_postgres:
                 row = conn.execute(
-                    _POSTGRES_STREAM_HEAD_SQL,
+                    delivery_outbox.inbound_origin_sql(conn, _POSTGRES_STREAM_HEAD_SQL),
                     (normalized, now_iso, stale_before, now_iso, token, now_iso),
                 ).fetchone()
                 return _claimed_from_row(row, token) if row is not None else None
 
             selected = conn.execute(
-                _SQLITE_STREAM_HEAD_SQL,
+                delivery_outbox.inbound_origin_sql(conn, _SQLITE_STREAM_HEAD_SQL),
                 (normalized, now_iso, stale_before),
             ).fetchone()
             if selected is None:
                 return None
             selected_id = int(selected["id"] if hasattr(selected, "keys") else selected[0])
             cursor = conn.execute(
-                """
+                delivery_outbox.inbound_origin_sql(conn, """
                 UPDATE messenger_delivery_outbox
-                SET status='sending', locked_at=?, lock_token=?, updated_at=?,
-                    attempts=CASE WHEN origin='funding_warning' THEN attempts+1 ELSE attempts END
-                WHERE id=? AND platform=?
+                SET status='sending', locked_at=?, lock_token=?, updated_at=?
+                WHERE id=? AND platform=? /*inbound*/
                   AND (
                     (status IN ('pending','retry') AND available_at<=?)
                     OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)
                   )
-                """.strip(),
+                """.strip()),
                 (now_iso, token, now_iso, selected_id, normalized, now_iso, stale_before),
             )
             if int(getattr(cursor, "rowcount", 0) or 0) != 1:
                 return None
             row = conn.execute(
-                """
+                delivery_outbox.inbound_origin_sql(conn, """
                 SELECT id,platform,external_user_id,canonical_user_id,event_key,
-                       action,replies_json,attempts,lock_token,origin
+                       action,replies_json,attempts,lock_token
                 FROM messenger_delivery_outbox
-                WHERE id=? AND lock_token=?
-                """.strip(),
+                WHERE id=? AND lock_token=? /*inbound*/
+                """.strip()),
                 (selected_id, token),
             ).fetchone()
             return _claimed_from_row(row, token) if row is not None else None
@@ -307,22 +295,22 @@ def cleanup_delivery_history(
     with db() as conn:
         with tx(conn):
             sent_rows = conn.execute(
-                """
+                delivery_outbox.inbound_origin_sql(conn, """
                 SELECT id FROM messenger_delivery_outbox
-                WHERE status='sent' AND COALESCE(sent_at,updated_at,created_at)<?
+                WHERE status='sent' AND COALESCE(sent_at,updated_at,created_at)<? /*inbound*/
                 ORDER BY id ASC LIMIT ?
-                """.strip(),
+                """.strip()),
                 (sent_before, limit),
             ).fetchall()
             sent_ids = [int(row["id"] if hasattr(row, "keys") else row[0]) for row in sent_rows]
             sent_deleted = _delete_ids(conn, "messenger_delivery_outbox", sent_ids)
 
             dead_rows = conn.execute(
-                """
+                delivery_outbox.inbound_origin_sql(conn, """
                 SELECT id FROM messenger_delivery_outbox
-                WHERE status='dead' AND updated_at<?
+                WHERE status='dead' AND updated_at<? /*inbound*/
                 ORDER BY id ASC LIMIT ?
-                """.strip(),
+                """.strip()),
                 (dead_before, limit),
             ).fetchall()
             dead_ids = [int(row["id"] if hasattr(row, "keys") else row[0]) for row in dead_rows]
@@ -360,25 +348,13 @@ def cleanup_delivery_history(
 
 async def _process_item(item: delivery_outbox.ClaimedDelivery) -> None:
     try:
-        if item.origin == "funding_warning":
-            from services.messenger.funding_warning_delivery import deliver
-            from runtime.messenger_senders import VkBotSender, MaxBotSender
-            sender = (VkBotSender() if item.platform == "vk" else MaxBotSender() if item.platform == "max" else _telegram_sender)
-            accepted = await deliver(item, sender)
-            _metric_add("funding_warning_accepted" if accepted else "funding_warning_terminal", 1)
-        else:
-            await delivery_outbox._deliver_one(item)  # noqa: SLF001 - pool owns the durable delivery execution
-            _metric_add("delivered", 1)
+        await delivery_outbox._deliver_one(item)  # noqa: SLF001 - pool owns the durable delivery execution
+        _metric_add("delivered", 1)
     except asyncio.CancelledError:
         await asyncio.to_thread(delivery_outbox.release_delivery_lease, item)
-        _metric_add("funding_warning_terminal" if item.origin == "funding_warning" else "leases_released", 1)
+        _metric_add("leases_released", 1)
         raise
     except Exception as exc:  # validator: allow-wide-except
-        if item.origin == "funding_warning":
-            # Never log provider bodies or retry an ambiguous one-shot request.
-            await asyncio.to_thread(delivery_outbox.reschedule_delivery, item, "funding_warning_unknown")
-            _metric_add("funding_warning_terminal", 1)
-            return
         safe_error = safe_transport_error_text(exc)
         log.error(
             "%s durable delivery failed event_key=%s attempt=%s error=%s",
@@ -433,7 +409,7 @@ async def _platform_worker(
                 continue
             if stop_event.is_set():
                 await asyncio.to_thread(delivery_outbox.release_delivery_lease, item)
-                _metric_add("funding_warning_terminal" if item.origin == "funding_warning" else "leases_released", 1)
+                _metric_add("leases_released", 1)
                 return
             await _process_item(item)
         except asyncio.CancelledError:
@@ -469,11 +445,11 @@ async def _pool_main(stop_event: asyncio.Event) -> None:
     counts = configured_worker_counts()
     _pool_loop = asyncio.get_running_loop()
     _platform_wake_queues = {
-        platform: asyncio.Queue(maxsize=count) for platform, count in counts.items()
+        platform: asyncio.Queue(maxsize=counts[platform]) for platform in _ALLOWED_PLATFORMS
     }
     tasks: list[asyncio.Task] = []
-    for platform, count in counts.items():
-        for worker_no in range(1, count + 1):
+    for platform in _ALLOWED_PLATFORMS:
+        for worker_no in range(1, counts[platform] + 1):
             tasks.append(
                 tm().create(
                     _platform_worker(
@@ -503,13 +479,10 @@ async def _pool_main(stop_event: asyncio.Event) -> None:
         _pool_loop = None
 
 
-def start_delivery_worker(bot: Any = None) -> asyncio.Task:
-    global _pool_task, _pool_stop, _telegram_sender
+def start_delivery_worker() -> asyncio.Task:
+    global _pool_task, _pool_stop
     if _pool_task is not None and not _pool_task.done():
         return _pool_task
-    from services.messenger.funding_warning_delivery import transport_enabled
-    from runtime.messenger_senders import TelegramBotSender
-    _telegram_sender = TelegramBotSender(bot) if bot is not None and transport_enabled() else None
     _pool_stop = asyncio.Event()
     _pool_task = tm().create(
         _pool_main(_pool_stop),
@@ -519,7 +492,7 @@ def start_delivery_worker(bot: Any = None) -> asyncio.Task:
 
 
 async def stop_delivery_worker() -> None:
-    global _pool_task, _pool_stop, _worker_tasks, _telegram_sender
+    global _pool_task, _pool_stop, _worker_tasks
     task = _pool_task
     if task is None:
         return
@@ -533,7 +506,6 @@ async def stop_delivery_worker() -> None:
     _pool_task = None
     _pool_stop = None
     _worker_tasks = []
-    _telegram_sender = None
 
 
 def worker_snapshot() -> dict[str, int | bool | str]:
@@ -558,7 +530,5 @@ def worker_snapshot() -> dict[str, int | bool | str]:
         "max_workers_configured": counts["max"],
         "vk_workers_active": active_by_platform["vk"],
         "max_workers_active": active_by_platform["max"],
-        "telegram_workers_configured": counts.get("telegram", 0),
-        "telegram_workers_active": active_by_platform["telegram"],
         **metrics,
     }

@@ -39,12 +39,6 @@ _REWARD_HARDENING_FILES = (
     "services/reward_tokens.py",
 )
 
-_AD_WARNING_HARDENING_FILES = (
-    "services/growth_budget_notifications.py",
-    "services/messenger/funding_warning_delivery.py",
-    "services/migrations/growth_budget_notifications_v1.py",
-)
-
 TYPE_CONTRACT_FILES = (
     "check_db.py",
     "dashboard/sla_dashboard.py",
@@ -98,7 +92,6 @@ TYPE_CONTRACT_FILES = (
     "services/sales_desk_repository.py",
     "services/sales_desk_sync.py",
     *_REWARD_HARDENING_FILES,
-    *_AD_WARNING_HARDENING_FILES,
     *_RUNTIME_HARDENING_FILES,
 )
 
@@ -148,7 +141,6 @@ SECURITY_SCAN_PATHS = (
     "services/sales_desk_repository.py",
     "services/sales_desk_sync.py",
     *_REWARD_HARDENING_FILES,
-    *_AD_WARNING_HARDENING_FILES,
     *_RUNTIME_HARDENING_FILES,
 )
 

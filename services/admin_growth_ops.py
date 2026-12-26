@@ -186,9 +186,6 @@ def read_payment_evidence_in_conn(conn: Any, *, start: str | None, limit: int = 
     summary["status_source"] = "provider_status"
     summary["currency"] = "RUB"
     summary["evidence_available"] = True
-    from services.growth_unit_economics import read_commercial_economics_in_conn
-
-    summary["commercial_economics"] = read_commercial_economics_in_conn(conn, start=start)
     alerts = [{**{k: row[k] for k in ("user_id", "amount", "created_at", "provider_status", "processing_status", "username", "first_name")},
                "id": row["alert_id"], "currency": row["alert_currency"]} for row in rows if row["alert_id"] is not None]
     return summary, alerts

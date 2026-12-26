@@ -5,8 +5,6 @@ from io import BytesIO
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("verified_ad_policy")
-
 import services.visual_creative_render_gateway as render_gateway
 from services import visual_creative_gateway as gateway
 from services.visual_creative_gateway import VisualCreativeGatewayError, VisualCreativeJob

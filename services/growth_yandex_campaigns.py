@@ -7,7 +7,7 @@ import io
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal
 from hashlib import sha256
@@ -15,11 +15,8 @@ from typing import Any, Callable
 
 import requests
 
-from services.growth_yandex_oauth import OAuthBlocked, OAuthCredential, load_yandex_oauth
-
 # Official Direct Campaigns API; personal credentials and URLs never come from a request.
 _ENDPOINT = "https://api.direct.yandex.com/json/v501/campaigns"
-_CLIENTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/clients"
 _IMAGES_ENDPOINT = "https://api.direct.yandex.com/json/v501/adimages"
 _REPORTS_ENDPOINT = "https://api.direct.yandex.com/json/v501/reports"
 _FIELDS = ["Id", "Name", "Type", "Currency", "State", "Status", "StatusPayment"]
@@ -41,10 +38,6 @@ DIRECT_VIDEO_SEARCH_NOTE = "Поиск Директа не показывает 
 
 class CampaignBlocked(ValueError):
     """No mutation was attempted, or a provider returned an explicit item rejection."""
-
-
-class CampaignAuthorizationDenied(CampaignBlocked):
-    """Provider explicitly rejected OAuth; an HTTP 200 envelope is not readiness."""
 
 
 class CampaignUnconfirmed(RuntimeError):
@@ -246,114 +239,38 @@ class YandexCampaigns:
     token: str = field(repr=False)
     allowed_ids: frozenset[int]
     max_weekly_minor: int
-    credential: OAuthCredential | None = field(default=None, repr=False)
 
     @classmethod
-    def from_env(cls, *, refresh_if_expiring: bool = True) -> YandexCampaigns:
+    def from_env(cls) -> YandexCampaigns:
         account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
+        token = os.getenv("GROWTH_YANDEX_TOKEN", "").strip()
         raw_ids = os.getenv("GROWTH_YANDEX_CAMPAIGN_IDS", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account):
-            raise CampaignBlocked("Кабинет Директа не настроен.")
-        try:
-            credential = load_yandex_oauth(refresh_if_expiring=refresh_if_expiring)
-        except OAuthBlocked:
-            raise CampaignBlocked("OAuth Директа не настроен или недоступен.") from None
-        if not credential.read_allowed:
-            raise CampaignBlocked("Срок OAuth Директа истёк или требуется проверка авторизации.")
-        from services.growth_apply_gateway import verified_managed_campaign_ids
-
-        configured_ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(",")) if raw_ids else frozenset()
-        ids = configured_ids | verified_managed_campaign_ids(account)
-        from services.growth_budget_reservations import BudgetAdmissionBlocked, current_budget_policy
-
-        raw_cap = os.getenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "").strip()
-        independent_cap = bounded_int(raw_cap) if raw_cap and raw_cap != "0" else None
-        try:
-            policy = current_budget_policy()
-        except BudgetAdmissionBlocked:
-            # Read-only inventory and reductions remain possible. The durable
-            # admission gate must verify the policy before increasing spend.
-            max_weekly = independent_cap or 0
-        else:
-            # The canonical policy includes VAT; Direct's weekly budget does not.
-            max_weekly = policy.weekly_limit_minor * 100 // 122
-            if independent_cap is not None:
-                max_weekly = min(max_weekly, independent_cap)
-        return cls(account, credential.access_token, ids, max_weekly, credential)
-
-    def _oauth_access(self, *, write: bool = False) -> str:
-        # A manually constructed adapter is never a way to bypass write lifecycle.
-        if self.credential is None:
-            if write:
-                raise CampaignBlocked("Срок действия OAuth для изменений не подтверждён.")
-            return self.token
-        try:
-            current = load_yandex_oauth(refresh_if_expiring=False)
-        except OAuthBlocked:
-            raise CampaignBlocked("OAuth Директа недоступен.") from None
-        if current.access_token != self.token or not current.read_allowed:
-            raise CampaignBlocked("OAuth Директа изменился или недействителен; откройте операцию заново.")
-        if write and (not current.write_lifecycle_ready or "direct:api" not in current.scopes):
-            raise CampaignBlocked("OAuth Директа доступен только для чтения; срок действия или обновление не подтверждены.")
-        return self.token
-
-    def connection_readiness(self) -> dict[str, Any]:
-        """Actual account identity read; never claims provider financial write authorization."""
-        local = self.credential.safe_status() if self.credential is not None else {
-            "configured": True, "state": "READ_ONLY", "access_mode": "READ_ONLY",
-            "provider_verified": False, "read_allowed": True, "write_lifecycle_ready": False,
-        }
-        try:
-            result = self._call("get", {"FieldNames": ["Login", "ClientId"]}, endpoint=_CLIENTS_ENDPOINT,
-                                include_client_login=False)
-            rows = result.get("Clients")
-            if (not isinstance(rows, list) or len(rows) != 1 or result.get("LimitedBy") is not None
-                    or not isinstance(rows[0], dict) or rows[0].get("Login") != self.account
-                    or type(rows[0].get("ClientId")) is not int or rows[0]["ClientId"] <= 0):
-                return {**local, "state": "ACCOUNT_UNVERIFIED", "access_mode": "READ_ONLY",
-                        "provider_verified": False, "write_lifecycle_ready": False}
-        except CampaignAuthorizationDenied:
-            return {**local, "state": "REAUTHORIZATION_REQUIRED", "access_mode": "READ_ONLY",
-                    "provider_verified": False, "write_lifecycle_ready": False}
-        except (CampaignBlocked, CampaignUnconfirmed):
-            return {**local, "state": "PROVIDER_UNAVAILABLE", "access_mode": "READ_ONLY",
-                    "provider_verified": False, "write_lifecycle_ready": False}
-        scope_ready = bool(self.credential and "direct:api" in self.credential.scopes
-                           and self.credential.write_lifecycle_ready)
-        return {**local, "provider_verified": True, "write_authorized": False,
-                "access_mode": "WRITE_READY" if scope_ready else "READ_ONLY",
-                "write_lifecycle_ready": scope_ready, "managed_campaigns_count": len(self.allowed_ids)}
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account) or not token or not raw_ids:
+            raise CampaignBlocked("Кабинет Директа и список управляемых кампаний не настроены.")
+        ids = frozenset(bounded_int(part.strip()) for part in raw_ids.split(","))
+        raw_cap = os.getenv("GROWTH_YANDEX_MAX_WEEKLY_MINOR", "0").strip()
+        max_daily = bounded_int(raw_cap) if raw_cap != "0" else 0
+        return cls(account, token, ids, max_daily)
 
     def require_target(self, campaign_id: int) -> None:
         if campaign_id not in self.allowed_ids:
             raise CampaignBlocked("Кампания не входит в список разрешённых.")
 
-    def _call(self, method: str, params: dict[str, Any], *, endpoint: str = _ENDPOINT,
-              include_client_login: bool = True) -> dict[str, Any]:
-        token = self._oauth_access(write=method != "get")
-        headers = {"Authorization": f"Bearer {token}", "Accept-Language": "ru"}
-        if include_client_login:
-            headers["Client-Login"] = self.account
+    def _call(self, method: str, params: dict[str, Any], *, endpoint: str = _ENDPOINT) -> dict[str, Any]:
         try:
             response = requests.post(
-                endpoint, json={"method": method, "params": params}, headers=headers,
+                endpoint, json={"method": method, "params": params},
+                headers={"Authorization": f"Bearer {self.token}", "Client-Login": self.account, "Accept-Language": "ru"},
                 timeout=(3, 10), allow_redirects=False,
             )
-        except requests.RequestException:
-            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from None
-        if response.status_code == 401:
-            raise CampaignAuthorizationDenied("Директ отклонил OAuth.")
-        if response.status_code != 200:
-            raise CampaignUnconfirmed("Ответ Директа не подтверждён.")
-        try:
+            if response.status_code != 200:
+                raise CampaignUnconfirmed("Ответ Директа не подтверждён.")
             result = response.json()
-        except ValueError:
-            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from None
+        except (requests.RequestException, ValueError) as exc:
+            raise CampaignUnconfirmed("Ответ Директа не подтверждён.") from exc
         if not isinstance(result, dict):
             raise CampaignUnconfirmed("Директ вернул неизвестный формат.")
         if isinstance(result.get("error"), dict):
-            if result["error"].get("error_code") == 53:
-                raise CampaignAuthorizationDenied("Директ отклонил OAuth.")
             raise CampaignBlocked("Директ отклонил запрос.")
         data = result.get("result")
         if not isinstance(data, dict):
@@ -384,32 +301,6 @@ class YandexCampaigns:
         return [(campaign_id, names[campaign_id]) for campaign_id in ids if campaign_id in names], (
             offset + page_size < len(self.allowed_ids)
         )
-
-    def active_pause_candidates(self) -> list[dict[str, Any]]:
-        """Strict complete read of allowlisted campaigns; never infer absent as OFF."""
-        ids = sorted(self.allowed_ids)
-        if not ids or len(ids) > 24:
-            raise CampaignBlocked("Нет ограниченного списка разрешённых кампаний. Используйте отдельные заявки на остановку.")
-        active = []
-        for offset in range(0, len(ids), 8):
-            selected = ids[offset:offset + 8]
-            result = self._call("get", {"SelectionCriteria": {"Ids": selected}, "FieldNames": ["Id", "Name", "State"]})
-            rows = result.get("Campaigns")
-            if not isinstance(rows, list) or result.get("LimitedBy") is not None:
-                raise CampaignUnconfirmed("Неполный список состояний кампаний Директа.")
-            observed: set[int] = set()
-            for row in rows:
-                if (not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] not in selected
-                        or row["Id"] in observed or not isinstance(row.get("Name"), str)
-                        or row.get("State") not in {"ON", "OFF", "SUSPENDED", "ENDED", "ARCHIVED", "CONVERTED"}):
-                    raise CampaignUnconfirmed("Не подтверждены точные состояния разрешённых кампаний.")
-                observed.add(row["Id"])
-                if row["State"] == "ON":
-                    active.append({"account": self.account, "campaign_id": row["Id"],
-                                   "name": " ".join(row["Name"].split())[:120]})
-            if observed != set(selected):
-                raise CampaignUnconfirmed("Не все разрешённые кампании подтверждены Директом.")
-        return sorted(active, key=lambda row: row["campaign_id"])
 
     def target_regions(self, query: str) -> list[tuple[int, str]]:
         def key(value: str) -> str:
@@ -545,8 +436,6 @@ class YandexCampaigns:
         if minor > min(self.max_weekly_minor, 10**12):
             raise CampaignBlocked("Бюджет превышает разрешённый лимит.")
         binding: dict[str, Any] = {}
-        if placement == "max":
-            require_max_placement_contract()
         if placement == "network":
             if not direct_network_drafts_enabled():
                 raise CampaignBlocked("Черновики для РСЯ отключены.")
@@ -661,14 +550,10 @@ class YandexCampaigns:
                 "state": str(campaign.get("State") or ""), "moderation": str(campaign.get("Status") or "")}
 
     def _monthly_campaign_inventory(
-        self, *, account_scope: bool, with_limits: bool = False, with_identity: bool = False,
+        self, *, account_scope: bool, with_limits: bool = False,
     ) -> dict[int, dict[str, Any]]:
-        if len(self.allowed_ids) > 50:
-            raise CampaignBlocked("Для сводного отчёта настройте не более 50 разрешённых кампаний.")
-        if not self.allowed_ids and not account_scope:
-            if with_identity and not with_limits:
-                return {}
-            raise CampaignBlocked("Для сводного отчёта выберите разрешённые кампании.")
+        if not 1 <= len(self.allowed_ids) <= 50:
+            raise CampaignBlocked("Для сводного отчёта настройте от 1 до 50 разрешённых кампаний.")
         # Direct omits CONVERTED campaigns unless their state or IDs are
         # requested explicitly. The write guard's spend scope is wider than
         # its campaign allowlist; it does not gain write access to more IDs.
@@ -679,15 +564,12 @@ class YandexCampaigns:
         params: dict[str, Any] = {"SelectionCriteria": selection, "FieldNames": ["Id", "Currency"]}
         if account_scope:
             params["Page"] = {"Limit": 51}
-        if with_identity:
-            params["FieldNames"] += ["Name", "State", "Status", "StatusPayment", "Type"]
         if with_limits:
-            params["FieldNames"] = list(dict.fromkeys([*params["FieldNames"], "State", "Status", "Type", "TimeZone"]))
+            params["FieldNames"] += ["State", "Status", "Type", "TimeZone"]
             params["UnifiedCampaignFieldNames"] = ["BiddingStrategy", "PackageBiddingStrategy", "WeeklyBudgetRollover"]
         result = self._call("get", params)
         rows = result.get("Campaigns")
-        if (not isinstance(rows, list) or len(rows) > 50 or result.get("LimitedBy") is not None
-                or (not rows and (self.allowed_ids or not with_identity or with_limits))):
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 50 or result.get("LimitedBy") is not None:
             raise CampaignUnconfirmed("Не удалось подтвердить полный список кампаний.")
         verified: dict[int, dict[str, Any]] = {}
         for row in rows:
@@ -711,8 +593,8 @@ class YandexCampaigns:
         ids = frozenset(self._monthly_campaign_inventory(account_scope=account_scope))
         return self._monthly_costs(ids, since, until), ids
 
-    def _ongoing_weekly_limits_by_campaign(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> dict[int, int]:
-        limits: dict[int, int] = {}
+    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> tuple[int, ...]:
+        limits: list[int] = []
         for cid, row in inventory.items():
             state, status = row.get("State"), row.get("Status")
             if state not in ("ARCHIVED", "CONVERTED", "ENDED", "OFF", "ON", "SUSPENDED"):
@@ -732,37 +614,8 @@ class YandexCampaigns:
             limit = self._budget_minor(row) if row.get("Type") == "UNIFIED_CAMPAIGN" else 0
             if limit <= 0:
                 raise CampaignUnconfirmed("Недельный лимит другой кампании не подтверждён.")
-            limits[cid] = limit
-        return limits
-
-    def _ongoing_weekly_limits(self, inventory: dict[int, dict[str, Any]], *, exclude: int | None = None) -> tuple[int, ...]:
-        return tuple(self._ongoing_weekly_limits_by_campaign(inventory, exclude=exclude).values())
-
-    def weekly_budget_admission(self, campaign_id: int, since: date, until: date) -> tuple[dict[int, int], dict[int, int]]:
-        self.require_target(campaign_id)
-        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
-        if campaign_id not in inventory or inventory[campaign_id].get("TimeZone") != "Europe/Moscow":
-            raise CampaignUnconfirmed("Недельный часовой пояс не подтверждён.")
-        limits = self._ongoing_weekly_limits_by_campaign(inventory)
-        costs = self._monthly_costs(frozenset(inventory), since, until)
-        if set(costs) != set(inventory) or any(type(n) is not int or n < 0 for n in costs.values()):
-            raise CampaignUnconfirmed("Не подтверждены расходы всех кампаний за неделю.")
-        return costs, limits
-
-    def weekly_budget_observation(self, since: date, until: date, *, authorize: Callable[[], None]) -> tuple[dict[int, int], dict[int, int]]:
-        """Owner-authorized account inventory and report, no write or target permission."""
-        authorize()
-        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
-        authorize()
-        limits = self._ongoing_weekly_limits_by_campaign(inventory)
-        costs = self._monthly_costs(frozenset(inventory), since, until)
-        authorize()
-        current = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
-        authorize()
-        if (current != inventory or not inventory or set(costs) != set(inventory)
-                or not set(limits) <= set(costs) or any(type(n) is not int or n < 0 for n in costs.values())):
-            raise CampaignUnconfirmed("Не подтверждены расходы всех кампаний за неделю.")
-        return costs, limits
+            limits.append(limit)
+        return tuple(limits)
 
     def monthly_spend_overview(self, since: date, until: date) -> tuple[dict[int, int], frozenset[int], tuple[int, ...] | None]:
         """Owner view of spend plus recurring authorized limits; incomplete limits remain unknown."""
@@ -774,49 +627,6 @@ class YandexCampaigns:
             weekly = None
         return self._monthly_costs(ids, since, until), ids, weekly
 
-    def daily_account_spend(
-        self, since: date, until: date, *, authorize: Callable[[], None],
-    ) -> tuple[dict[date, int | None], int | None, int]:
-        """Whole-account daily evidence; a missing campaign/day is not zero.
-
-        Direct Reports supports Date, CampaignId, Cost (official example:
-        https://yandex.ru/dev/direct/doc/ru/example). Compare inventory before
-        and after; no new API or write authority is introduced.
-        """
-        authorize()
-        inventory = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
-        authorize()
-        ids = frozenset(inventory)
-        if not ids:
-            raise CampaignUnconfirmed("Не подтверждён полный список кампаний.")
-        if type(since) is not date or type(until) is not date or not 0 <= (until - since).days <= 31:
-            raise CampaignBlocked("Некорректный диапазон отчёта.")
-        days: dict[date, dict[int, int]] = {since + timedelta(days=index): {} for index in range((until - since).days + 1)}
-        for campaign, values, metrics in self._report_rows(tuple(sorted(ids)), since, until, dimensions=("Date",)):
-            try:
-                day = date.fromisoformat(values[0])
-            except (ValueError, IndexError):
-                raise CampaignUnconfirmed("Не подтверждена дата расхода.") from None
-            if (day not in days or day.isoformat() != values[0] or campaign not in ids
-                    or campaign in days[day] or type(metrics["spend_minor"]) is not int
-                    or not 0 <= metrics["spend_minor"] < 2**63):
-                raise CampaignUnconfirmed("Не подтверждена разбивка расходов по дням.")
-            days[day][campaign] = metrics["spend_minor"]
-        authorize()
-        current = self._monthly_campaign_inventory(account_scope=True, with_limits=True)
-        authorize()
-        if current != inventory:
-            raise CampaignUnconfirmed("Состав или состояние кампаний изменились во время сверки.")
-        result = {day: sum(rows.values()) if set(rows) == ids and sum(rows.values()) < 2**63 else None
-                  for day, rows in days.items()}
-        try:
-            limits = self._ongoing_weekly_limits(inventory)
-        except CampaignUnconfirmed:
-            gross_weekly = None
-        else:
-            gross_weekly = sum((limit * 122 + 99) // 100 for limit in limits)
-        return result, gross_weekly if gross_weekly is None or gross_weekly < 2**63 else None, len(ids)
-
     def monthly_spend_admission(
         self, campaign_id: int, since: date, until: date,
     ) -> tuple[dict[int, int], frozenset[int], tuple[int, ...]]:
@@ -826,21 +636,14 @@ class YandexCampaigns:
         ids = frozenset(inventory)
         return self._monthly_costs(ids, since, until), ids, other_limits
 
-    def _report_rows(
-        self, ids: tuple[int, ...], since: date, until: date, *, dimensions: tuple[str, ...] = (),
-        report_type: str = "CAMPAIGN_PERFORMANCE_REPORT",
-    ) -> list[tuple[int, tuple[str, ...], dict[str, int]]]:
-        """Shared strict transport/parser for totals and documented segmented Reports."""
-        if type(since) is not date or type(until) is not date or not 0 <= (until - since).days <= 31:
+    def _report_totals(
+        self, ids: tuple[int, ...], since: date, until: date,
+    ) -> dict[int, dict[str, int]]:
+        if not 0 <= (until - since).days <= 31:
             raise CampaignBlocked("Отчёт поддерживает период до 32 дней.")
-        if not ids or len(ids) != len(set(ids)) or any(type(cid) is not int or cid <= 0 for cid in ids):
-            raise CampaignBlocked("Не подтверждены кампании для отчёта.")
-        fields = ["CampaignId", *dimensions, "Impressions", "Clicks", "Cost"]
+        fields = ["CampaignId", "Impressions", "Clicks", "Cost"]
         valid_ids = {str(campaign_id): campaign_id for campaign_id in ids}
         report_key = next(iter(valid_ids)) if len(ids) == 1 else sha256(",".join(valid_ids).encode()).hexdigest()[:20]
-        if dimensions:
-            report_key += "-" + sha256(",".join(dimensions).encode()).hexdigest()[:12]
-        token = self._oauth_access()
         try:
             response = requests.post(
                 _REPORTS_ENDPOINT,
@@ -849,18 +652,18 @@ class YandexCampaigns:
                                           "Filter": [{"Field": "CampaignId", "Operator": "IN",
                                                       "Values": list(valid_ids)}]},
                     "FieldNames": fields, "ReportName": f"metro-{report_key}-{since}-{until}",
-                    "ReportType": report_type, "DateRangeType": "CUSTOM_DATE",
+                    "ReportType": "CAMPAIGN_PERFORMANCE_REPORT", "DateRangeType": "CUSTOM_DATE",
                     "Format": "TSV", "IncludeVAT": "YES", "IncludeSubscriptionDiscount": "YES",
                 }},
                 headers={
-                    "Authorization": f"Bearer {token}", "Client-Login": self.account,
+                    "Authorization": f"Bearer {self.token}", "Client-Login": self.account,
                     "processingMode": "online", "returnMoneyInMicros": "false",
                     "skipReportHeader": "true", "skipReportSummary": "true",
                 },
                 timeout=(3, 10), allow_redirects=False,
             )
-        except requests.RequestException:
-            raise CampaignUnconfirmed("Отчёт Директа недоступен.") from None
+        except requests.RequestException as exc:
+            raise CampaignUnconfirmed("Отчёт Директа недоступен.") from exc
         if response.status_code in {201, 202}:
             raise CampaignUnconfirmed("Директ ещё готовит отчёт. Запросите позже.")
         if response.status_code != 200 or len(response.content) > 65536:
@@ -869,141 +672,25 @@ class YandexCampaigns:
             rows = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")), delimiter="\t")
             if rows.fieldnames != fields:
                 raise ValueError("unexpected report header")
-            parsed = []
-            seen = set()
+            aggregates: dict[int, dict[str, int]] = {}
             for row in rows:
                 if None in row or any(value is None for value in row.values()) or row["CampaignId"] not in valid_ids:
                     raise ValueError("unexpected campaign")
                 campaign_id = valid_ids[row["CampaignId"]]
-                key = (campaign_id, *(row[field] for field in dimensions))
-                if (dimensions or len(ids) > 1) and key in seen:
-                    raise ValueError("duplicate report row")
-                seen.add(key)
+                if len(ids) > 1 and campaign_id in aggregates:
+                    raise ValueError("duplicate campaign total")
+                totals = aggregates.setdefault(campaign_id, {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0})
                 if not all(re.fullmatch(r"[0-9]{1,18}", row[k]) for k in ("Impressions", "Clicks")):
                     raise ValueError("invalid counters")
                 if not re.fullmatch(r"[0-9]{1,15}(?:[.][0-9]{1,2})?", row["Cost"]):
                     raise ValueError("invalid cost")
-                parsed.append((campaign_id, tuple(row[field] for field in dimensions), {
-                    "impressions": int(row["Impressions"]), "clicks": int(row["Clicks"]),
-                    "spend_minor": int(Decimal(row["Cost"]) * 100),
-                }))
-            return parsed
+                totals["row_count"] += 1
+                totals["impressions"] += int(row["Impressions"])
+                totals["clicks"] += int(row["Clicks"])
+                totals["spend_minor"] += int(Decimal(row["Cost"]) * 100)
+            return aggregates
         except (ValueError, csv.Error) as exc:
             raise CampaignUnconfirmed("Данные отчёта Директа не подтверждены.") from exc
-
-    def _report_totals(
-        self, ids: tuple[int, ...], since: date, until: date,
-    ) -> dict[int, dict[str, int]]:
-        aggregates: dict[int, dict[str, int]] = {}
-        for campaign_id, _, metrics in self._report_rows(ids, since, until):
-            totals = aggregates.setdefault(campaign_id, {"impressions": 0, "clicks": 0, "spend_minor": 0, "row_count": 0})
-            totals["row_count"] += 1
-            for key, value in metrics.items():
-                totals[key] += value
-        return aggregates
-
-    @staticmethod
-    def _provider_text(value: Any, *, limit: int = 120) -> str:
-        if not isinstance(value, str) or not value.strip() or len(value) > 1000:
-            raise CampaignUnconfirmed("Поле рекламного объекта не подтверждено.")
-        return " ".join(value.split())[:limit]
-
-    def list_campaign_inventory(self, *, account_scope: bool = False) -> list[dict[str, Any]]:
-        """Read exact bounded inventory; account-wide scope does not confer write access."""
-        inventory = self._monthly_campaign_inventory(account_scope=account_scope, with_identity=True)
-        return [{
-            "campaign_id": cid, "name": self._provider_text(row.get("Name")),
-            "state": self._provider_text(row.get("State")), "moderation": self._provider_text(row.get("Status")),
-            "payment_status": self._provider_text(row.get("StatusPayment")),
-            "currency": row["Currency"], "type": self._provider_text(row.get("Type")),
-            "manageable": cid in self.allowed_ids,
-        } for cid, row in sorted(inventory.items())]
-
-    def _campaign_children(self, campaign_id: int, *, ads: bool) -> list[dict[str, Any]]:
-        self.require_target(campaign_id)
-        fields = ["Id", "CampaignId", "Type", "Status"]
-        fields += ["AdGroupId", "State"] if ads else ["Name"]
-        collection = "Ads" if ads else "AdGroups"
-        result = self._call("get", {"SelectionCriteria": {"CampaignIds": [campaign_id]},
-                                   "FieldNames": fields, "Page": {"Limit": 101}},
-                            endpoint=_ADS_ENDPOINT if ads else _GROUPS_ENDPOINT)
-        rows = result.get(collection)
-        if not isinstance(rows, list) or len(rows) > 100 or result.get("LimitedBy") is not None:
-            raise CampaignUnconfirmed("Не подтверждён полный список объявлений или групп (до 100).")
-        verified = {}
-        for row in rows:
-            if (not isinstance(row, dict) or type(row.get("Id")) is not int or row["Id"] <= 0
-                    or row["Id"] in verified or type(row.get("CampaignId")) is not int
-                    or row["CampaignId"] != campaign_id):
-                raise CampaignUnconfirmed("Ответ не соответствует выбранной кампании.")
-            item = {"ad_id" if ads else "ad_group_id": row["Id"], "campaign_id": campaign_id,
-                    "type": self._provider_text(row.get("Type")), "moderation": self._provider_text(row.get("Status"))}
-            if ads:
-                if type(row.get("AdGroupId")) is not int or row["AdGroupId"] <= 0:
-                    raise CampaignUnconfirmed("Группа объявления не подтверждена.")
-                item.update(ad_group_id=row["AdGroupId"], state=self._provider_text(row.get("State")))
-            else:
-                item["name"] = self._provider_text(row.get("Name"))
-            verified[row["Id"]] = item
-        return list(verified.values())
-
-    def list_ad_groups(self, campaign_id: int) -> list[dict[str, Any]]:
-        return self._campaign_children(campaign_id, ads=False)
-
-    def list_ads(self, campaign_id: int) -> list[dict[str, Any]]:
-        return self._campaign_children(campaign_id, ads=True)
-
-    @staticmethod
-    def _dimension_id(value: str) -> int | None:
-        # Direct documents a dash for unavailable or historical criterion IDs.
-        if value in ("", "-"):
-            return None
-        if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
-            raise CampaignUnconfirmed("Некорректный ID в отчёте Директа.")
-        return int(value)
-
-    @staticmethod
-    def _performance_ratios(metrics: dict[str, int]) -> dict[str, float | None]:
-        return {
-            "ctr_pct": round(metrics["clicks"] * 100 / metrics["impressions"], 2) if metrics["impressions"] else None,
-            "cpc_minor": round(metrics["spend_minor"] / metrics["clicks"], 2) if metrics["clicks"] else None,
-        }
-
-    def _segmented_performance(self, campaign_id: int, since: date, until: date, *,
-                               dimensions: tuple[str, ...], report_type: str) -> list[dict[str, Any]]:
-        self.require_target(campaign_id)
-        if self.read(campaign_id).get("Currency") != "RUB":
-            raise CampaignBlocked("Отчёт поддерживает только рубли.")
-        report = []
-        seen = set()
-        for cid, values, metrics in self._report_rows((campaign_id,), since, until,
-                                                     dimensions=dimensions, report_type=report_type):
-            keys = {"AdGroupId": "ad_group_id", "AdId": "ad_id", "CriteriaId": "criterion_id",
-                    "CriteriaType": "criterion_type", "AdNetworkType": "network_type", "Placement": "placement"}
-            row = {keys[name]: self._dimension_id(value) if name.endswith("Id") else
-                   (None if value in ("", "-") else self._provider_text(value))
-                   for name, value in zip(dimensions, values, strict=True)}
-            if row.get("network_type") not in (None, "SEARCH", "AD_NETWORK"):
-                raise CampaignUnconfirmed("Площадка показа не подтверждена.")
-            key = tuple(row.values())
-            if key in seen:
-                raise CampaignUnconfirmed("Повтор измерения в отчёте Директа.")
-            seen.add(key)
-            report.append({"campaign_id": cid, **row, **metrics, **self._performance_ratios(metrics)})
-        return report
-
-    def get_ad_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
-        return self._segmented_performance(campaign_id, since, until, dimensions=("AdGroupId", "AdId"),
-                                           report_type="AD_PERFORMANCE_REPORT")
-
-    def get_keyword_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
-        # Includes all criterion types distinctly; never mislabel autotargeting as manual keywords.
-        return self._segmented_performance(campaign_id, since, until, dimensions=("AdGroupId", "CriteriaId", "CriteriaType"),
-                                           report_type="CRITERIA_PERFORMANCE_REPORT")
-
-    def get_placement_performance(self, campaign_id: int, since: date, until: date) -> list[dict[str, Any]]:
-        return self._segmented_performance(campaign_id, since, until, dimensions=("AdNetworkType", "Placement"),
-                                           report_type="CUSTOM_REPORT")
 
     def campaign_control_candidate(self, campaign_id: int, action: str) -> dict[str, Any]:
         current = self.read(campaign_id)
@@ -1097,15 +784,13 @@ class YandexCampaigns:
         # An action receipt is insufficient; verify the exact desired state.
         try:
             after = self.read(campaign_id)
-            if after.get("State") != desired or (
-                action != "campaign_pause" and (self._budget_minor(after) != desired_minor
-                                                 or self._placement_binding(after) != binding)
-            ):
-                raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         except CampaignBlocked as exc:
-            # Once the provider accepted the write, malformed strategy or
-            # placement in readback is uncertainty, not a proven rejection.
             raise CampaignUnconfirmed("Повторное чтение кампании не подтвердилось.") from exc
+        if after.get("State") != desired or (
+            action != "campaign_pause" and (self._budget_minor(after) != desired_minor
+                                             or self._placement_binding(after) != binding)
+        ):
+            raise CampaignUnconfirmed("Изменение принято, но итоговое состояние не подтверждено.")
         return {"campaign_id": campaign_id, "state": desired, "changed": True,
                 **({"weekly_budget_minor": desired_minor, **binding} if action != "campaign_pause" else {})}
 
@@ -1887,33 +1572,3 @@ class YandexCampaigns:
             or not 0 < desired <= min(self.max_weekly_minor, 10**12)
         ):
             raise CampaignBlocked("Кампания, бюджет или статус изменились. Нужно новое согласование.")
-
-
-MAX_PLACEMENT_EVIDENCE_URLS = (
-    "https://yandex.ru/support/direct/ru/efficiency/messengers-ads",
-    "https://yandex.ru/dev/direct/doc/en/campaigns/add-unified-campaign",
-    "https://yandex.ru/dev/direct/doc/en/adgroups/get",
-)
-
-
-def max_placement_status() -> dict[str, object]:
-    """Public MAX formats are not a documented v501 placement selector.
-
-    Campaigns.add UnifiedCampaign specifies Search and Network (Network/Maps);
-    AdGroups.get and Ads.get do not expose a documented MAX-only scope here.
-    Consequently no ordinary network strategy can authorize MAX-only delivery.
-    """
-    return {
-        "provider": "yandex_direct",
-        "placement": "max",
-        "cabinet_supported": True,
-        "contract_verified": False,
-        "read_supported": False,
-        "write_supported": False,
-        "reason": "max_cabinet_only_api_unverified",
-        "evidence_urls": MAX_PLACEMENT_EVIDENCE_URLS,
-    }
-
-
-def require_max_placement_contract() -> None:
-    raise CampaignBlocked(str(max_placement_status()["reason"]))

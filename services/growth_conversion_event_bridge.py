@@ -10,8 +10,6 @@ from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
     map_event_to_conversion,
     bounded_start_attribution,
-    canonical_evidence_time,
-    parse_event_meta,
     supported_event_names,
 )
 from services.growth_conversion_hub import enqueue_conversion_dry_run_tx
@@ -75,38 +73,24 @@ def _last_event_id(conn: Any) -> int:
         return 0
 
 
-def _event_selection(conn: Any) -> tuple[str, tuple[str, ...], str, str]:
+def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
     names = supported_event_names()
+    placeholders = ",".join("?" for _ in names)
     columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     source_column = "source" if "source" in columns else "NULL AS source"
-    correlation_column = "correlation_id" if "correlation_id" in columns else "NULL AS correlation_id"
-    event_name = "COALESCE(NULLIF(name, ''), event, '')"
-    if not {"source", "correlation_id"} <= columns:
-        names = tuple(n for n in names if n != "funnel_start_command")
-    placeholders = ",".join("?" for _ in names)
-    selection = f"growth_conversion_processed=0 AND {event_name} IN ({placeholders})"
-    if "funnel_start_command" in names:
-        selection += (
-            f" AND ({event_name} <> 'funnel_start_command' OR "
-            "(source IN ('telegram','vk','max') AND correlation_id LIKE ?))"
-        )
-    parameters = (*names, "growth-measurement:%") if "funnel_start_command" in names else names
-    return selection, parameters, source_column, correlation_column
-
-
-def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
-    selection, parameters, source_column, correlation_column = _event_selection(conn)
     rows = conn.execute(
         f"""
-        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}, {correlation_column}
+        SELECT id, user_id, name, event, created_at, ts, meta, {source_column}
         FROM events
-        WHERE {selection}
+        WHERE growth_conversion_processed=0
+          AND COALESCE(NULLIF(name, ''), event, '') IN ({placeholders})
         ORDER BY id ASC
         LIMIT ?
         """.strip(),
-        (*parameters, int(batch_size)),
+        tuple([*names, int(batch_size)]),
     ).fetchall()
     return [_rowdict(row) for row in rows]
+
 
 def _latest_start_attribution(
     conn: Any, *, user_id: int, event_id: int, platform: str, occurred_at: Any,
@@ -126,140 +110,6 @@ def _latest_start_attribution(
         row.get("meta"), source=row.get("source"), correlation_id=row.get("correlation_id"),
         created_at=row.get("created_at"), platform=platform, observed_at=occurred_at,
     )
-
-
-def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
-    """A syntactically valid start marker alone is not proof of acquisition."""
-    receipt = row["correlation_id"]
-    entry = parse_event_meta(row["meta"])
-    direct = entry.get("entry_kind") == "direct_bot"
-    # A receipt is globally one lane, never both a chooser and direct start.
-    if conn.execute("SELECT 1 FROM events WHERE correlation_id=? AND name=? LIMIT 1",
-                    (receipt, "messenger_choice" if direct else "growth_direct_consent")).fetchone():
-        return False
-    if direct:
-        choices = conn.execute(
-            "SELECT id,meta FROM events WHERE correlation_id=? AND name='growth_direct_consent' "
-            "AND source=? AND user_id=? ORDER BY id LIMIT 2",
-            (receipt, row["source"], row["user_id"]),
-        ).fetchall()
-    else:
-        choices = conn.execute(
-            "SELECT id,meta FROM events WHERE correlation_id=? AND name='messenger_choice' "
-            "AND source='growth_redirect' AND user_id=0 ORDER BY id LIMIT 2", (receipt,),
-        ).fetchall()
-    starts = conn.execute(
-        "SELECT id FROM events WHERE correlation_id=? AND name='funnel_start_command' "
-        "AND source IN ('telegram','vk','max') AND user_id>0 ORDER BY id LIMIT 2", (receipt,),
-    ).fetchall()
-    if (len(choices) != 1 or len(starts) != 1 or int(starts[0][0]) != int(row["id"])
-            or int(choices[0][0]) >= int(row["id"])):
-        return False
-    choice = parse_event_meta(choices[0][1])
-    return (choice.get("messenger") == row["source"] == entry.get("platform")
-            and entry.get("entry_kind") == choice.get("entry_kind")
-            and all(entry.get(key) and entry[key] == choice.get(key)
-                    for key in ("source", "campaign", "creative", "payload", "measurement_scope"))
-            and all(entry.get(key) == choice.get(key) for key in
-                    ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id")))
-
-
-def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime,
-                            require_start_projection: bool = True) -> tuple[dict[str, datetime | None], bool, bool]:
-    """Read the exact receipt's event and payment projections, not label counts.
-
-    Only bridge-supported events before the next start/withdrawal are in scope.
-    A later ordinary start is not a permanently pending bridge event. Missing
-    or conflicting projections are incomplete, even if a marker was set.
-    """
-    from services.growth_conversion_hub import verified_payment_projection
-    from services.growth_conversion_hub_core import normalize_attribution
-
-    receipt = entry["correlation_id"]
-    user_id = entry["user_id"]
-    names = supported_event_names()
-    placeholders = ",".join("?" for _ in names)
-    event_rows = conn.execute(
-        f"""SELECT id,user_id,name,event,created_at,ts,meta,source,correlation_id,growth_conversion_processed
-            FROM events WHERE user_id=? AND id>=?
-            AND COALESCE(NULLIF(name,''),event,'') IN ({placeholders})
-            AND (id=? OR id<COALESCE((SELECT MIN(n.id) FROM events n
-              WHERE n.user_id=? AND n.id>? AND COALESCE(NULLIF(n.name,''),n.event,'')
-              IN ('funnel_start_command','growth_measurement_withdrawn')),9223372036854775807))
-            ORDER BY id LIMIT 2001""",  # nosec B608 - fixed supported names via placeholders
-        (user_id, entry["id"], *names, entry["id"], user_id, entry["id"]),
-    ).fetchall()
-    projections = conn.execute(
-        "SELECT * FROM growth_conversion_outbox WHERE measurement_receipt=? AND user_id=? "
-        "ORDER BY id LIMIT 2001", (receipt, user_id),
-    ).fetchall()
-    if len(event_rows) > 2000 or len(projections) > 2000:
-        return {}, False, False
-    expected = {}
-    pending = False
-    valid_evidence = True
-    for raw in event_rows:
-        row = dict(raw)
-        mapped = map_event_to_conversion(row)
-        if mapped is None:
-            continue
-        attribution = bounded_start_attribution(
-            entry["meta"], source=entry["source"], correlation_id=receipt,
-            created_at=entry["created_at"], platform=mapped["source_platform"],
-            observed_at=row["created_at"] or row["ts"], require_consent=True,
-        )
-        if attribution.get("measurement_receipt") != receipt:
-            continue
-        processed = bool(row["growth_conversion_processed"])
-        if mapped["conversion_type"] == "bot_start" and not require_start_projection and not processed:
-            # Chooser's exact canonical start receipt already proves arrival;
-            # only later outcomes await the bridge for its historical report.
-            continue
-        expected[mapped["external_event_id"]] = (mapped, normalize_attribution(attribution), processed,
-                                                 canonical_evidence_time(row["created_at"] or row["ts"]))
-        pending |= not processed
-    outcomes: dict[str, datetime | None] = {}
-    created = canonical_evidence_time(entry["created_at"])
-    seen = set()
-    for raw in projections:
-        projection = dict(raw)
-        external_id = projection["external_event_id"]
-        valid = (
-            projection["mode"] == "dry_run" and projection["status"] == "planned"
-            and not projection["dispatch_allowed"] and projection["target_provider"] == "none"
-            and projection["measurement_scope"] == "first_party_link_v2"
-        )
-        when = None
-        if projection["conversion_type"] in {"payment_success", "gift_paid"}:
-            if valid:
-                valid, when = verified_payment_projection(conn, projection, as_of=as_of)
-        elif external_id in expected:
-            mapped, attribution, processed, when = expected[external_id]
-            valid = valid and processed and all(projection[key] == mapped[key] for key in (
-                "conversion_type", "source_platform", "source_event", "user_id", "amount_minor", "currency",
-            )) and parse_event_meta(projection["attribution_json"]) == attribution
-            if valid:
-                seen.add(external_id)
-        else:
-            valid = False
-        if valid:
-            kind = projection["conversion_type"]
-            if created is None or when is None or not created <= when <= as_of:
-                when = None
-            outcome_names = [kind]
-            if kind in {"payment_success", "gift_paid"}:
-                outcome_names.append("paid_yookassa" if projection["source_platform"] == "yookassa" else "paid_stars")
-            for name in outcome_names:
-                if name not in outcomes:
-                    outcomes[name] = when
-                else:
-                    prior = outcomes[name]
-                    # Do not mask a conflicting timestamp with another event.
-                    outcomes[name] = min(prior, when) if prior is not None and when is not None else None
-        else:
-            valid_evidence = False
-    return outcomes, pending, (valid_evidence and (not require_start_projection or f"events:{entry['id']}" in expected)
-                               and seen == {key for key, value in expected.items() if value[2]})
 
 
 def _save_state(
@@ -304,6 +154,11 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
         ensure_bridge_schema(conn)
         with tx(conn):
             cursor = _last_event_id(conn)
+            # After the next release expands the schema, this compatibility
+            # runtime must not claim events using the older attribution model.
+            # Leave their durable markers pending for the newer owner.
+            if table_exists(conn, "growth_funding_requests"):
+                return EventBridgeResult(last_event_id=cursor, error="bridge_projection_deferred")
             rows = _event_rows(conn, batch_size=size)
             if not rows:
                 return EventBridgeResult(last_event_id=cursor)
@@ -333,12 +188,6 @@ def run_event_conversion_bridge_once(*, batch_size: int = 100) -> EventBridgeRes
                     platform=mapped["source_platform"],
                     occurred_at=row.get("created_at") or row.get("ts"),
                 )
-                if mapped["conversion_type"] == "bot_start" and (
-                    not mapped["attribution"].get("measurement_receipt") or not _unique_entry_choice(conn, row)
-                ):
-                    # Malformed or ambiguous historical evidence cannot be
-                    # confirmed, and must not permanently poison later events.
-                    continue
                 result = enqueue_conversion_dry_run_tx(conn, **mapped, event_bridge_owner=True)
                 if result.error or not result.row_id:
                     raise GrowthBridgeUnavailable("conversion_projection_not_confirmed")
@@ -395,12 +244,14 @@ def event_conversion_bridge_snapshot() -> dict[str, Any]:
             ensure_bridge_schema(conn)
             # Worker and reports use the same event markers. The largest ID
             # is diagnostic only; a lower ID can commit while this job runs.
-            selection, names, _, _ = _event_selection(conn)
+            names = supported_event_names()
+            placeholders = ",".join("?" for _ in names)
             row = conn.execute(
                 """
                 SELECT st.bridge_name, st.last_event_id, st.last_batch_size, st.last_inserted,
                        st.last_duplicates, st.last_error, st.updated_at,
-                       EXISTS(SELECT 1 FROM events WHERE """ + selection + """) AS pending_events
+                       EXISTS(SELECT 1 FROM events e WHERE e.growth_conversion_processed=0
+                           AND COALESCE(NULLIF(e.name,''),e.event,'') IN (""" + placeholders + """)) AS pending_events
                 FROM (SELECT 1 AS anchor) anchor
                 LEFT JOIN growth_conversion_bridge_state st ON st.bridge_name=?
                 """.strip(),

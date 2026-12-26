@@ -533,10 +533,7 @@ def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
     # The canonical outbox retains user_id for privacy deletion; it needs
     # only a deterministic opaque purchase reference, not the charge token
     # or the invoice payload (which may contain a private gift link).
-    from services.growth_unit_economics import payment_kind_safe
-
     reference = hashlib.sha256(charge_id.encode("utf-8")).hexdigest()
-    kind = payment_kind_safe(user_id=order.buyer_user_id, provider=STARS_PROVIDER, payment_id=charge_id)
     record_payment_conversion_dry_run_safe(
         source_platform=STARS_PROVIDER,
         source_event="payment.succeeded",
@@ -550,7 +547,6 @@ def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
             "package_id": order.package_id,
             "provider_status": "succeeded",
             "gift_token_present": order.is_gift,
-            "purchase_kind": kind,
         },
     )
 

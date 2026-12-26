@@ -47,7 +47,7 @@ def test_owner_readback_waits_for_real_engagement_bridge(platform):
     result = run_event_conversion_bridge_once(batch_size=1)
     assert result.processed == 1
     assert not _verified_acquisition_snapshot("all")["complete"]
-    assert run_event_conversion_bridge_once(batch_size=500).processed == 2
+    assert run_event_conversion_bridge_once(batch_size=500).processed == 1
     summary = _verified_acquisition_snapshot("all")
     assert summary["complete"] and summary["bridge_pending_choices"] == 0
     cohort = summary["items"][0]
@@ -80,7 +80,7 @@ def test_scoped_report_waits_only_for_receipt_current_at_event():
     log_runtime_event(OWNER+1, event_type="sub_menu_open", source="telegram", payload={})
     assert _verified_acquisition_snapshot("all", link=first)["complete"]
     assert _verified_acquisition_snapshot("all", link=second)["bridge_pending_choices"] == 1
-    assert run_event_conversion_bridge_once(batch_size=500).inserted == 3
+    assert run_event_conversion_bridge_once(batch_size=500).inserted == 1
     assert _verified_acquisition_snapshot("all", link=first)["items"][0]["mature_tariff_open"] == 0
     assert _verified_acquisition_snapshot("all", link=second)["items"][0]["mature_tariff_open"] == 1
 
@@ -134,7 +134,7 @@ async def test_real_private_owner_callback_pending_and_readback(monkeypatch):
     statement = _provider_link_report(cabinet, 765, now-timedelta(days=3), now)
     assert "Ещё не обработаны" in statement[0]
 
-    assert run_event_conversion_bridge_once(batch_size=500).inserted == 2
+    assert run_event_conversion_bridge_once(batch_size=500).inserted == 1
     cb.data = csv_button
     assert await ui.run(cb, None, ctx, None)
     assert b"ui_pending" in msg.answer_document.await_args.args[0].data
@@ -167,54 +167,3 @@ def test_event_visible_below_high_water_is_pending_then_recovered():
         marker = conn.execute("SELECT growth_conversion_processed FROM events WHERE id=999").fetchone()[0]
         count = conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE external_event_id='events:999'").fetchone()[0]
     assert marker == count == 1
-
-
-@pytest.mark.parametrize("channel", ["telegram", "vk", "max"])
-def test_bot_start_and_checkout_project_once_and_remain_blocked(channel):
-    from services.checkout_telemetry import record_payment_started
-    from services.growth_conversion_hub import conversion_hub_snapshot
-
-    uid = OWNER + 99
-    _mature_entry(channel, uid, "confirmed_start_checkout")
-    record_payment_started(uid, provider="yookassa", source=channel, package_id="demo-package",
-                           amount=700, currency="RUB", transport="provider_redirect")
-    # An unconfirmed event cannot invent a checkout conversion.
-    log_runtime_event(uid, event_type="payment_started", source=channel, payload={})
-    assert run_event_conversion_bridge_once(batch_size=500).inserted == 2
-    assert run_event_conversion_bridge_once(batch_size=500).processed == 0
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT conversion_type,source_platform,amount_minor,measurement_scope,dispatch_allowed FROM growth_conversion_outbox "
-            "WHERE user_id=? ORDER BY id", (uid,),
-        ).fetchall()
-        assert [tuple(row) for row in rows] == [
-            ("bot_start", channel, 0, "first_party_link_v2", 0),
-            ("payment_started", channel, 0, "first_party_link_v2", 0),
-        ]
-        # Restart/replay from durable event marker loss still uses stable keys.
-        conn.execute("UPDATE events SET growth_conversion_processed=0 WHERE user_id=?", (uid,))
-    replay = run_event_conversion_bridge_once(batch_size=500)
-    assert (replay.inserted, replay.duplicates) == (0, 2)
-    result = conversion_hub_snapshot("all")
-    assert result["counts"]["bot_start"] == result["counts"]["payment_started"] == 1
-    assert not result["counts"].get("payment_success")
-    for provider in result["external_delivery"].values():
-        assert provider["status"] == "blocked" and provider["blocked_local_previews"] == 2
-        assert provider["eligible"] == provider["submitted"] == provider["confirmed"] == 0
-
-
-def test_forged_or_bad_timestamp_start_does_not_poison_later_valid_events():
-    from services.growth_conversion_hub import conversion_hub_snapshot
-
-    uid = OWNER + 98
-    link = _mature_entry("telegram", uid, "bad_timestamp")
-    with db() as conn:
-        conn.execute("UPDATE events SET created_at='not-a-date' WHERE user_id=? AND name='funnel_start_command'", (uid,))
-    log_runtime_event(uid, event_type="funnel_start_command", source="telegram",
-                      correlation_id="growth-measurement:"+"f"*64,
-                      payload={**link, "measurement_scope": "first_party_link_v2"})
-    _mature_entry("telegram", uid+1, "valid_after_bad")
-    result = run_event_conversion_bridge_once(batch_size=500)
-    assert (result.processed, result.inserted, result.error) == (3, 1, "")
-    assert conversion_hub_snapshot("all")["counts"]["bot_start"] == 1
-    assert not event_conversion_bridge_snapshot()["pending_events"]

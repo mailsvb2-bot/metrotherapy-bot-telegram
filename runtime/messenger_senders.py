@@ -103,17 +103,17 @@ class VkBotSender(_VkBotSender):
         if random_id is None:
             random_id = self._allocate_random_id()
 
-        administrative_funding = bool(kwargs.get("administrative_funding"))
-        message_text = str(text or "") if administrative_funding else _clean_vk_outgoing_text(str(text or ""))
+        message_text = _clean_vk_outgoing_text(str(text or ""))
         params = {"user_id": str(external_user_id), "random_id": int(random_id), "message": message_text}
 
         if kwargs.get("keyboard_json"):
-            keyboard = str(kwargs["keyboard_json"])
-            if administrative_funding:
-                params["keyboard"] = _strip_one_time_from_vk_inline_keyboard(_callback_keyboard_json(keyboard))
-            else:
-                params["keyboard"] = _vk_provider_keyboard_json(keyboard, external_user_id=str(external_user_id), text=message_text)
-                params["message"] = _strip_raw_vk_payment_links(message_text)
+            params["keyboard"] = _vk_provider_keyboard_json(
+                str(kwargs["keyboard_json"]),
+                external_user_id=str(external_user_id),
+                text=message_text,
+            )
+            message_text = _strip_raw_vk_payment_links(message_text)
+            params["message"] = message_text
 
         if kwargs.get("attachment"):
             params["attachment"] = kwargs["attachment"]

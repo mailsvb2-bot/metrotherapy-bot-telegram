@@ -9,7 +9,7 @@ def test_start_attribution_meta_parses_query_payload():
         "utm_source=telegram_ads&utm_campaign=may_launch&utm_creative=video_1&ad_spend=340rub"
     )
 
-    assert "payload" not in meta
+    assert meta["payload"].startswith("utm_source=telegram_ads")
     assert meta["utm_source"] == "telegram_ads"
     assert meta["source"] == "telegram_ads"
     assert meta["utm_campaign"] == "may_launch"
@@ -57,7 +57,6 @@ def test_start_attribution_meta_ignores_unknown_keys():
     assert meta["source"] == "telegram_ads"
     assert "password" not in meta
     assert "token" not in meta
-    assert "secret" not in str(meta) and "hidden" not in str(meta)
 
 
 def test_start_attribution_meta_maps_public_site_payload():

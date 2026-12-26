@@ -15,5 +15,4 @@ class AdminManageState(StatesGroup):
     waiting_campaign_draft = State()
     waiting_campaign_prepare = State()
     waiting_campaign_budget = State()
-    waiting_shared_growth_budget = State()
     waiting_campaign_video = State()

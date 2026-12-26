@@ -202,37 +202,6 @@ def build_metrotherapy_studio_variants(
     return tuple(variants)
 
 
-def build_campaign_creative_brief(
-    variants: tuple[MetrotherapyStudioVariant, ...], *,
-    provider: str = "unassigned", objective: str = "first_purchase_rate",
-) -> dict[str, object]:
-    """A local campaign planning receipt using the existing Studio identities.
-
-    It does not create an experiment assignment, purchase a generation or
-    authorize publication. A real campaign/creative association is needed
-    before its outcomes may be compared.
-    """
-    from services.metrotherapy_creative_experiments import EXPERIMENT_OBJECTIVES
-
-    if provider not in {"unassigned", "yandex_direct", "vk_ads"} or objective not in EXPERIMENT_OBJECTIVES:
-        raise ValueError("invalid_campaign_creative_brief_scope")
-    if len(variants) != 3 or len({v.experiment_id for v in variants}) != 1 or len({v.variant_id for v in variants}) != 3:
-        raise ValueError("invalid_campaign_creative_variants")
-    if any(v.safety_score < 70 or v.safety_issues for v in variants):
-        raise ValueError("unsafe_metrotherapy_creative_variant")
-    return {
-        "experiment_id": variants[0].experiment_id,
-        "provider": provider, "objective": objective,
-        "hypothesis": "Сравнить варианты подачи одного предложения на сопоставимых согласованных переходах.",
-        "control_variant_id": variants[0].variant_id,
-        "variant_ids": tuple(v.variant_id for v in variants),
-        "formats": variants[0].formats, "asset_types": tuple(sorted({v.kind for v in variants})),
-        "minimum_observation_hours": 24, "minimum_receipts_per_variant": 20,
-        "generation_budget_minor": 0, "generation_authorized": False,
-        "assignment_confirmed": False, "publication_authorized": False,
-    }
-
-
 def submit_metrotherapy_studio_variant(
     variant: MetrotherapyStudioVariant,
     *,
@@ -388,7 +357,6 @@ __all__ = [
     "MetrotherapyBrandDNA",
     "MetrotherapyStudioVariant",
     "build_metrotherapy_studio_variants",
-    "build_campaign_creative_brief",
     "poll_metrotherapy_studio_variant",
     "submit_metrotherapy_studio_variant",
 ]

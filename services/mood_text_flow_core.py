@@ -149,13 +149,12 @@ def _record_demo_delivery_once(user_id: int, *, kind: str, session_id: int) -> N
                 (int(user_id), str(kind), message_id, sent_at, None),
             )
             inserted = int(getattr(cursor, "rowcount", 0) or 0) == 1
-            if inserted:
-                log_event(
-                    int(user_id),
-                    "demo_sent",
-                    {"kind": str(kind), "message_id": message_id, "duration": None},
-                    conn=conn,
-                )
+    if inserted:
+        log_event(
+            int(user_id),
+            "demo_sent",
+            {"kind": str(kind), "message_id": message_id, "duration": None},
+        )
 
 
 @dataclass(frozen=True)
