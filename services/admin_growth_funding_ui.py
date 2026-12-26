@@ -34,19 +34,13 @@ def read_funding_view(actor_id: int, *, probe_direct: bool = False, probe_foreca
         if probe_direct or probe_forecast:
             raise
         direct_balance = {"state": "NOT_OBSERVED", "amount_minor": None, "currency": None, "observed_at": None}
-    vk_balance = None
-    if probe_vk:
-        from services.growth_provider_readiness import _owner
-        from services.growth_vk_campaigns import probe_vk_readonly
-
-        def authorize_vk() -> None:
-            _actor(actor_id)
-            _owner(actor_id)
-
-        vk = probe_vk_readonly(authorize_vk)
-        if vk.get("account_identity_verified"):
-            vk_balance = vk.get("balance")
-        authorize_vk()
+    from services.growth_vk_balance import probe_vk_funding_balance, read_vk_balance_snapshot
+    try:
+        vk_balance = probe_vk_funding_balance(actor_id) if probe_vk else read_vk_balance_snapshot(actor_id)
+    except PermissionError:
+        if probe_vk:
+            raise
+        vk_balance = None
     rows = []
     for provider, title, env_name in _PROVIDERS:
         account = os.getenv(env_name, "").strip()
@@ -246,8 +240,9 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
             lines.append(f"Валюта кабинета по подтверждённому снимку: {identity['account_currency']} ({identity['observed_at']}).")
             if not row.get("verified"):
                 lines.append("Допустимые валюты и минимальная/максимальная сумма пополнения поставщиком не подтверждены.")
-            if identity["state"] == "RECENT_ACCOUNT_IDENTITY" and row["provider"] == "yandex_direct" and not row.get("verified"):
-                lines.append(f"Только локальный план: /adfunding plan direct СУММА {identity['account_currency']} minor.")
+            if identity["state"] == "RECENT_ACCOUNT_IDENTITY" and not row.get("verified"):
+                alias = "direct" if row["provider"] == "yandex_direct" else "vk"
+                lines.append(f"Только локальный план: /adfunding plan {alias} СУММА {identity['account_currency']} minor.")
                 if identity["account_currency"] == "RUB":
                     lines.append("Для RUB можно указать сумму в рублях без minor. Переход в общий кабинет, не счёт и не платёжная ссылка.")
         if row.get("verified") and row.get("currencies"):

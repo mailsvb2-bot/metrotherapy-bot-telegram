@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import requests
 from services.growth_yandex_campaigns import CampaignBlocked
 from services.growth_yandex_oauth import OAuthBlocked
-from services.growth_vk_oauth import load_vk_oauth, read_vk_json
+from services.growth_vk_oauth import VKCredential, load_vk_oauth, read_vk_json
 
 
 # These are public documentation locations, never wire endpoints. A mirror,
@@ -154,7 +154,8 @@ def _report_summary(body: dict[str, Any], *, ids: frozenset[int], account_id: in
             "impressions": impressions, "clicks": clicks, "currency": "RUB"}
 
 
-def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = False) -> dict[str, Any]:
+def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = False,
+                      observe_balance: Callable[[str, int, dict[str, Any], VKCredential], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Explicit owner-only read: identity followed by complete bounded inventory.
 
     Official docs: /en/doc/api/resource/User, /en/doc/api/resource/AdPlans.
@@ -195,7 +196,13 @@ def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = F
         user = read("/api/v3/user.json", {"fields": "id,currency,account"})
         if type(user.get("id")) is not int or user["id"] != int(account):
             return {**status, "state": "ACCOUNT_UNVERIFIED"}
-        status = {**status, "account_identity_verified": True, "balance": _nominal_balance(user)}
+        balance = _nominal_balance(user)
+        if balance is not None and observe_balance is not None:
+            balance = observe_balance(account, user["account"]["id"], balance, credential)
+            current_scope()
+            if load_vk_oauth() != credential:
+                raise PermissionError("Конфигурация изменилась.")
+        status = {**status, "account_identity_verified": True, "balance": balance}
         inventory = read("/api/v2/ad_plans.json", {"limit": 100, "offset": 0})
         count, rows = inventory.get("count"), inventory.get("items")
         if (type(count) is not int or not 0 <= count <= 100 or type(inventory.get("offset")) is not int
