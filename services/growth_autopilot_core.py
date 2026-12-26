@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import date, timedelta
 import json
 import re
 from typing import Any
@@ -117,6 +118,80 @@ def _paid_users_from_snapshot(*, funnel: dict[str, Any], payments: dict[str, Any
     return safe_int(payments.get("payments"))
 
 
+
+def budget_admission_context(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Project the existing canonical budget owner, without treating it as cash."""
+    def nonnegative(value: Any) -> int | None:
+        return value if type(value) is int and 0 <= value < 2**63 else None
+    policy = snapshot.get("policy")
+    valid = (snapshot.get("available") is True and isinstance(policy, dict)
+             and policy.get("currency") == "RUB" and type(policy.get("version")) is int
+             and type(policy.get("emergency_stop")) is bool and nonnegative(policy.get("weekly_limit_minor")) is not None
+             and policy["weekly_limit_minor"] > 0)
+    result = {"state": "POLICY_UNAVAILABLE", "weekly_limit_minor": None,
+              "confirmed_expenses_minor": None, "active_commitments_minor": None,
+              "pending_reservations_minor": None, "available_minor": None, "generation_limit_minor": None,
+              "observation_at": None, "observation_scope": None, "thresholds": {}, "autopilot_can_apply_now": False}
+    if not valid:
+        return result
+    for key in ("confirmed_expenses_minor", "active_commitments_minor", "pending_reservations_minor"):
+        result[key] = nonnegative(snapshot.get(key))
+    result["weekly_limit_minor"] = policy["weekly_limit_minor"]
+    limits = snapshot.get("local_limits")
+    result["generation_limit_minor"] = nonnegative(limits.get("generation")) if isinstance(limits, dict) else None
+    result["observation_at"] = snapshot.get("observation_at")
+    result["observation_scope"] = snapshot.get("observation_scope")
+    result["thresholds"] = snapshot.get("thresholds") or {}
+    outstanding, unreserved = nonnegative(snapshot.get("active_reservations")), nonnegative(snapshot.get("pending_without_reservation"))
+    available = nonnegative(snapshot.get("available_minor"))
+    if policy["emergency_stop"]:
+        result["state"] = "EMERGENCY_STOP"
+    elif snapshot.get("needs_reduction") is True:
+        result["state"] = "REDUCTION_NEEDED"
+    elif outstanding is None or unreserved is None or outstanding or unreserved:
+        result["state"] = "RECONCILIATION_REQUIRED"
+    elif (available is None or result["observation_scope"] != "CURRENT_BINDING" or snapshot.get("unverified_provider_sources") or snapshot.get("needs_reduction") is not False
+            or result["confirmed_expenses_minor"] is None or result["active_commitments_minor"] is None
+            or result["pending_reservations_minor"] != 0 or not isinstance(result["observation_at"], str)
+            or available != max(0, result["weekly_limit_minor"]-result["confirmed_expenses_minor"]-result["active_commitments_minor"])):
+        result["state"] = "EVIDENCE_UNAVAILABLE"
+    else:
+        result["available_minor"] = available
+        result["state"] = "EXHAUSTED" if available == 0 else "LOCAL_HEADROOM"
+    return result
+
+
+_BUDGET_ACTIONS = {
+    "POLICY_UNAVAILABLE": ("Нет подтверждённой бюджетной политики", "Проверить настройки общего бюджета. Новые расходные действия не рекомендованы."),
+    "EMERGENCY_STOP": ("Новые рекламные расходы заблокированы", "Не запускать и не возобновлять кампании. Проверить фактическое состояние площадок."),
+    "REDUCTION_NEEDED": ("Последняя сверка/резерв превышает локальный лимит", "Проверить обязательства и запросить снижение или остановку через Guarded Apply."),
+    "RECONCILIATION_REQUIRED": ("Есть неподтверждённые операции или резерв неизвестен", "Сверить предыдущую операцию с площадкой. Не повторять её и не масштабировать."),
+    "EVIDENCE_UNAVAILABLE": ("Доступный рекламный лимит не подтверждён", "Сверить расходы и обязательства всех подключённых площадок, не считать неизвестные расходы нулём."),
+    "EXHAUSTED": ("Локальный лимит исчерпан", "Не создавать новых расходных обязательств. Пополнение кабинета не увеличивает бюджет."),
+}
+
+
+def format_budget_admission_context(context: dict[str, Any]) -> list[str]:
+    def money(value: Any) -> str:
+        return money_rub_from_minor(value) if type(value) is int else "не подтверждено"
+    state = context.get("state")
+    title = ("Локальное свободное ограничение, не разрешение на расходы" if state == "LOCAL_HEADROOM"
+             else _BUDGET_ACTIONS.get(state, _BUDGET_ACTIONS["POLICY_UNAVAILABLE"])[0])
+    from services.growth_budget_reservations import budget_observation_scope_label, format_budget_thresholds
+    return ["💳 Ограничения рекламного бюджета", title + ".",
+            "— недельный лимит с НДС: " + money(context.get("weekly_limit_minor")),
+            "— расходы по последней сверке: " + money(context.get("confirmed_expenses_minor")),
+            "— действующие обязательства по сверке: " + money(context.get("active_commitments_minor")),
+            "— неподтверждённый общий резерв (не дополнительный расход): " + money(context.get("pending_reservations_minor")),
+            "— доступно для новых обязательств в локальном расчёте: " + money(context.get("available_minor")),
+            "— раздельный лимит генерации: " + money(context.get("generation_limit_minor")),
+            "— сверка: " + str(context.get("observation_at") or "не подтверждена"),
+            "Статус сведений: " + budget_observation_scope_label(context.get("observation_scope")) + ".",
+            format_budget_thresholds(context.get("thresholds") or {}),
+            "Рекламный лимит не является балансом, платёжной операцией или разрешением на генерацию."]
+
+
+
 def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     funnel = dict(snapshot.get("funnel") or {})
     payments = dict(snapshot.get("payments") or {})
@@ -138,6 +213,23 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             confidence="high",
             risk="high",
         ))
+
+    budget = snapshot.get("budget_readiness")
+    if isinstance(budget, dict) and budget.get("state") in _BUDGET_ACTIONS:
+        state = budget["state"]
+        title, action = _BUDGET_ACTIONS[state]
+        recs.append(recommendation(priority="red", kind="advertising_budget_guard", title=title,
+            evidence=["Бюджетное состояние: " + state, "Новый расход не разрешён"],
+            action=action, confidence="high", risk="high"))
+
+    if isinstance(budget, dict) and budget.get("state") == "LOCAL_HEADROOM":
+        levels = budget.get("thresholds") or {}
+        spent_band, allocated_band = levels.get("spent_band"), levels.get("allocated_band")
+        if (type(spent_band) is int and type(allocated_band) is int and max(spent_band, allocated_band) >= 80
+                and type(levels.get("spent_percent")) is int and type(levels.get("allocated_percent")) is int):
+            recs.append(recommendation(priority="yellow", kind="advertising_budget_threshold",
+                title="Приближается недельный рекламный лимит", evidence=[f"Расходы: {levels['spent_percent']}%; с обязательствами: {levels['allocated_percent']}%"],
+                action="Сверить расходы и обязательства; не увеличивать лимит автоматически.", confidence="high", risk="medium"))
 
     if safe_int(ad_links.get("links")) == 0 or safe_int(ad_links.get("without_spend")) > 0:
         recs.append(recommendation(
@@ -163,6 +255,36 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                      and not safe_int(payments.get("unverified_count"))
                      and not safe_int(payments.get("refund_review_count")))
 
+    # Direct consent proves an observed start, not a website choice or an ad
+    # impression/click. Keep its fixed-window denominator completely separate.
+    direct = dict((snapshot.get("direct_entry") or {}).get("maturity") or {})
+    if direct.get("complete") and direct.get("horizon_hours") == 24 and not access_count:
+        for cohort in list(direct.get("items") or [])[:5]:
+            starts = safe_int(cohort.get("mature_starts"))
+            listened = safe_int(cohort.get("mature_demo_ack"))
+            tariffs = safe_int(cohort.get("mature_tariff_open"))
+            conversions = safe_int(cohort.get("mature_paid"))
+            if starts < 20 or not all(0 <= count <= starts for count in (listened, tariffs, conversions)):
+                continue
+            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']} (ссылка #{cohort['registered_link_id']})"
+            evidence = [f"Подтверждённые прямые входы, первые 24 ч: {starts}",
+                        f"Ручные подтверждения демо: {listened}; тарифы: {tariffs}; оплаты: {conversions}",
+                        "Расход и CAC не подтверждены; сайта и кликов в знаменателе нет."]
+            if listened * 100 < starts * 35:
+                recs.append(recommendation(priority="yellow", kind="direct_demo_confirmation_review",
+                    title=f"Проверить прямой пользовательский путь: {label}", evidence=evidence,
+                    action="Проверить выбор времени, доставку и ручное подтверждение демо. Это наблюдение, не доказанная причина. Бюджет не менять.",
+                    confidence="medium"))
+            elif listened >= 10 and conversions < 3 and payment_truth and payments.get("evidence_available") is True:
+                recs.append(recommendation(priority="yellow", kind="direct_offer_review",
+                    title=f"Проверить предложение после прямого входа: {label}", evidence=evidence,
+                    action="Проверить предложение и оплату в мессенджере; причинный эффект не установлен. Бюджет не менять.",
+                    confidence="medium"))
+            elif conversions >= 3 and payment_truth and payments.get("evidence_available") is True:
+                recs.append(recommendation(priority="white", kind="direct_cost_review",
+                    title=f"Сверить расходы прямого входа: {label}", evidence=evidence,
+                    action="Проверить подтверждённый расход и источник конверсий, не считать когорту победителем или причиной роста. Бюджет не менять.",
+                    confidence="medium"))
     start_to_demo = pct(demo_sent, start_users)
     if start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
         recs.append(recommendation(
@@ -228,8 +350,8 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             conversions = safe_int(cohort.get("mature_paid"))
             if choices < 20 or not 0 <= conversions <= starts <= choices:
                 continue
-            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']}"
-            evidence = [f"Подтверждённая когорта старше 24 ч: {choices}",
+            label = f"{cohort['campaign']} / {cohort['creative']} / {cohort['platform']} (ссылка #{cohort.get('registered_link_id', 'unknown')})"
+            evidence = [f"Подтверждённая когорта первых 24 ч: {choices}",
                         f"Входы: {starts}; оплаты: {conversions}"]
             if starts * 100 < choices * 35:
                 recs.append(recommendation(priority="yellow", kind="verified_entry_drop",
@@ -440,6 +562,30 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "",
     ]
 
+    if isinstance(snapshot.get("budget_readiness"), dict):
+        lines.extend(format_budget_admission_context(snapshot["budget_readiness"]))
+        lines.append("")
+    funding = snapshot.get("owner_funding")
+    if isinstance(funding, dict):
+        lines.append("Рекламный баланс Директа (отдельно от лимита):")
+        if funding.get("state") == "HISTORICAL_OBSERVATION":
+            amount = funding["amount_minor"]
+            whole, fraction = divmod(abs(amount), 100)
+            lines.append(f"Последнее подтверждённое наблюдение: {'-' if amount < 0 else ''}{whole}.{fraction:02d} {funding['currency']} ({funding['observed_at']}). Не текущие средства.")
+        else:
+            lines.append("Актуальная связь с кабинетом или баланс не подтверждены.")
+        if funding.get("warning"):
+            lines.append("Последний открытый сценарный эпизод: " + funding["warning"]["as_of"] + ". Сумма не является счётом; /adfunding forecast для свежей сверки.")
+        lines.append("Автопополнение не разрешено.")
+        lines.append("")
+
+    from services.admin_commercial_economics_view import format_commercial_economics
+
+    economics = payments.get("commercial_economics")
+    if isinstance(economics, dict):
+        lines.extend(format_commercial_economics(economics))
+        lines.append("")
+
     gaps = list(dq.get("gaps") or [])
     if gaps:
         lines.append("🧩 Дыры в данных")
@@ -467,3 +613,44 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "— пользовательские сценарии демо/оплат/тарифов не затрагивает.",
     ])
     return "\n".join(lines).strip()
+
+def direct_depletion_forecast(*, balance_minor: int, daily_spend_minor: dict[date, int | None],
+                              weekly_commitments_minor: int | None, until: date) -> dict[str, Any]:
+    """Scenario only: nominal balance / conservative VAT-inclusive rate.
+
+    All 30 completed calendar days must be present. The provider may revise
+    activity; a current campaign limit is a planning bound, not an actual cost.
+    """
+    result: dict[str, Any] = {"state": "INSUFFICIENT_EVIDENCE", "periods": [], "daily_rate_minor": None,
+        "depletion_hours": None, "recommended_topup_minor": None, "weekly_commitments_minor": weekly_commitments_minor}
+    if type(until) is not date or type(balance_minor) is not int or not -(2**63-1) <= balance_minor < 2**63:
+        return result
+    for count in (1, 7, 30):
+        since = until - timedelta(days=count-1)
+        amounts = [daily_spend_minor.get(since+timedelta(days=index)) for index in range(count)]
+        complete = all(type(n) is int and 0 <= n < 2**63 for n in amounts)
+        total = sum(n for n in amounts if type(n) is int) if complete else None
+        if total is not None and total >= 2**63:
+            total = None
+        result["periods"].append({"days": count, "since": since.isoformat(), "until": until.isoformat(),
+                                  "spend_minor": total, "average_daily_minor": ((total+count-1)//count if total is not None else None)})
+    if any(row["spend_minor"] is None for row in result["periods"]):
+        return result
+    if type(weekly_commitments_minor) is not int or not 0 <= weekly_commitments_minor < 2**63:
+        result["state"] = "CURRENT_COMMITMENTS_UNKNOWN"
+        return result
+    if not weekly_commitments_minor:
+        result["state"] = "NO_ACTIVE_COMMITMENTS"
+        return result
+    rate = max(row["average_daily_minor"] for row in result["periods"])
+    if rate == 0:
+        result["state"] = "NO_OBSERVED_SPEND"
+        return result
+    rate = max(rate, (weekly_commitments_minor+6)//7)
+    recommendation = max(0, rate*7-balance_minor)
+    if recommendation >= 2**63:
+        result["state"] = "ESTIMATE_OUT_OF_RANGE"
+        return result
+    result.update(state="SCENARIO", daily_rate_minor=rate, depletion_hours=max(0, balance_minor)*24//rate,
+                  recommended_topup_minor=recommendation)
+    return result

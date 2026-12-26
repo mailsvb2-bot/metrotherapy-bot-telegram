@@ -22,9 +22,9 @@ from services.growth_autopilot_core import (
 )
 from services.growth_creative_diagnostics import (
     build_creative_diagnostics,
-    build_verified_acquisition_cohorts,
+    build_cross_platform_attribution, build_verified_acquisition_cohorts,
     format_creative_diagnostics,
-    format_verified_acquisition_cohorts,
+    format_cross_platform_attribution, format_verified_acquisition_cohorts,
 )
 
 log = logging.getLogger(__name__)
@@ -190,22 +190,18 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
     A campaign label is not a link identity.  Only the registered short
     payload stored in the consent receipt may identify an individual link.
     """
-    from services.growth_conversion_event_bridge_core import parse_event_meta, supported_event_names
+    from services.admin_ad_links import resolve_ad_link_payload
+    from services.growth_conversion_event_bridge import _unique_entry_choice, measured_entry_progress
+    from services.growth_conversion_event_bridge_core import parse_event_meta, trusted_start_attribution
+    from services.growth_conversion_hub import _measurement_declined_since
 
     if horizon_hours is not None and horizon_hours not in (24, 168):
         raise ValueError("Некорректное окно наблюдения.")
 
-    # Match the complete JSON string value before the bounded scan, not a
-    # substring of another ad id. The canonical reducer verifies the actual
-    # payload, source, campaign and creative. JSON formatting is immaterial.
     quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
-    names = supported_event_names()
-    params = ("growth-measurement:%", start or "", end or "", end or "",
-              tracking_payload or "", quoted_payload, '%"measurement_declined"%', *names)
-    # Read the durable per-event projection proof with the receipt/outbox
-    # in the same statement. A high-water cursor cannot prove processing:
-    # PostgreSQL may make an earlier event ID visible after a later ID.
-    placeholders = ",".join("?" for _ in names)
+    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
+    # A chooser/start pair is a different denominator from direct starts;
+    # after either entry, exactly the same event/payment owner proves outcomes.
     sql = """
         WITH choices AS (
           SELECT id,correlation_id,meta,created_at FROM events e
@@ -217,106 +213,76 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
         SELECT c.correlation_id,c.meta,c.created_at,
            (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
-           (SELECT s.meta FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_meta,
-           (SELECT s.created_at FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_at,
-           (SELECT s.source FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_source,
-           EXISTS(SELECT 1 FROM events s JOIN events d ON d.user_id=s.user_id
-                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                    AND ((d.name='funnel_start_command' AND d.source=s.source) OR d.name='growth_measurement_withdrawn')
-                    AND d.id>s.id AND d.meta LIKE ?) AS withdrawn,
-           EXISTS(SELECT 1 FROM events s JOIN events t ON t.user_id=s.user_id
-                  WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                    AND s.source IN ('telegram','vk','max') AND s.user_id>0
-                    AND t.id>s.id AND t.growth_conversion_processed=0
-                    AND COALESCE(NULLIF(t.name,''),t.event,'') IN (""" + placeholders + """)
-                    AND (t.source=s.source OR (s.source='telegram' AND COALESCE(t.source,'')=''))
-                    AND NOT EXISTS(SELECT 1 FROM events newer WHERE newer.user_id=s.user_id
-                          AND newer.id>s.id AND newer.id<=t.id
-                          AND COALESCE(NULLIF(newer.name,''),newer.event,'') IN ('funnel_start_command','growth_measurement_withdrawn'))
-                  ) AS bridge_pending,
-           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
-                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
-                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
-                    AND t.user_id=o.user_id AND t.id>s.id
-                    AND COALESCE(NULLIF(t.name,''),t.event,'')=o.source_event
-                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.conversion_type='demo_ack'
-                  AND ((o.source_event='audio_listened' AND t.source=o.source_platform)
-                       OR (o.source_event='demo_ack' AND o.source_platform='telegram'
-                           AND COALESCE(t.source,'') IN ('','telegram')))) AS demo_ack_at,
-           (SELECT MIN(COALESCE(t.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
-                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source=o.source_platform
-                  JOIN events t ON o.external_event_id=('events:' || CAST(t.id AS TEXT))
-                    AND t.user_id=o.user_id AND t.id>s.id
-                    AND COALESCE(NULLIF(t.name,''),t.event,'')='sub_menu_open'
-                    AND (t.source=o.source_platform OR (COALESCE(t.source,'')='' AND o.source_platform='telegram'))
-                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
-                  AND o.conversion_type='tariff_open' AND o.source_event='sub_menu_open') AS tariff_open_at,
-           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
-                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  JOIN yookassa_checkout_quotes q ON q.provider_payment_id=o.external_event_id
-                    AND q.user_id=o.user_id AND q.source=s.source AND q.amount_minor=o.amount_minor AND q.currency=o.currency
-                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2' AND o.source_platform='yookassa'
-                  AND o.currency='RUB' AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_yookassa_at,
-           (SELECT MIN(COALESCE(o.created_at,'')) FROM growth_conversion_outbox o JOIN events s ON s.user_id=o.user_id
-                  AND s.correlation_id=c.correlation_id AND s.name='funnel_start_command' AND s.source='telegram'
-                  WHERE o.measurement_receipt=c.correlation_id AND o.mode='dry_run' AND o.status='planned'
-                  AND o.dispatch_allowed=0 AND o.measurement_scope='first_party_link_v2'
-                  AND o.source_platform='telegram_stars' AND o.currency='XTR'
-                  AND o.conversion_type IN ('payment_success','gift_paid')) AS paid_stars_at
+           (SELECT s.id FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
+                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_id
         FROM choices c ORDER BY c.id DESC
     """
+    as_of = _utc_now()
     try:
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
-        complete = len(rows) <= 2000
-        selected = rows[:2000]
-        if tracking_payload is not None:
-            exact = []
+            complete = len(rows) <= 2000
+            selected = rows[:2000]
+            if tracking_payload is not None:
+                exact = []
+                for row in selected:
+                    meta = parse_event_meta(row.get("meta"))
+                    if not meta:
+                        complete = False
+                        continue
+                    if meta.get("payload") == tracking_payload:
+                        exact.append(row)
+                selected = exact
+                if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
+                    return build_verified_acquisition_cohorts([], complete=False, now=as_of, horizon_hours=horizon_hours)
+                link = {**attribution, "payload": tracking_payload}
+            else:
+                link = None
             for row in selected:
+                # The event stores the chosen destination even when the link
+                # was not restricted to one messenger. Resolve the actual
+                # registration for every choice, including abandoned entries.
                 meta = parse_event_meta(row.get("meta"))
-                if not meta:
+                registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
+                if (not registered or not meta.get("registered_link_id")
+                        or any(meta.get(key) != registered.get(key) for key in (
+                            "registered_link_id", "source", "campaign", "creative", "campaign_id",
+                            "creative_id", "ad_provider", "ad_placement",
+                        )) or registered.get("destination_messenger") not in (None, "", meta.get("messenger"))):
                     complete = False
+                    row["registration_invalid"] = True
+                outcome_fields = ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars")
+                row.update(dict.fromkeys(outcome_fields, False))
+                row.update({field+"_at": None for field in outcome_fields})
+                if row["starts"] != 1:
                     continue
-                if meta.get("payload") != tracking_payload:
+                raw = conn.execute("SELECT id,user_id,source,meta,correlation_id,created_at FROM events WHERE id=?",
+                                   (row["start_id"],)).fetchone()
+                entry = dict(raw) if raw else {}
+                proof = trusted_start_attribution(entry.get("meta"), source=entry.get("source"),
+                                                  correlation_id=entry.get("correlation_id"))
+                if (not entry or not proof.get("measurement_receipt") or proof.get("entry_kind") == "direct_bot"
+                        or not _unique_entry_choice(conn, entry)):
+                    complete = False
+                    row["starts"] = 2
                     continue
-                exact.append(row)
-            selected = exact
-            if not attribution:
-                complete = False
-            link = {**(attribution or {}), "payload": tracking_payload}
-            if not attribution or not all(key in attribution for key in ("source", "campaign", "creative")):
-                return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
-        else:
-            link = None
-        # A receipt is not enough on its own: a joined start must be the same
-        # channel and the exact label/payload recorded by the anonymous choice.
-        for row in selected:
-            for field in ("demo_ack", "tariff_open", "paid_yookassa", "paid_stars"):
-                row[field] = row[field+"_at"] is not None
-            if row["starts"] != 1:
-                continue
-            choice = parse_event_meta(row["meta"])
-            entry = parse_event_meta(row["start_meta"])
-            if (not choice or not entry
-                    or row["start_source"] != choice.get("messenger")
-                    or entry.get("platform") != row["start_source"]
-                    or any(entry.get(key) != choice.get(key)
-                           for key in ("source", "campaign", "creative", "payload", "measurement_scope"))):
-                complete = False
-                # Preserve the anonymous choice count, but never let corrupt
-                # attribution produce an authenticated start or paid cohort.
-                row["starts"] = 2
-        return build_verified_acquisition_cohorts(selected, complete=complete, now=_utc_now(), link=link, horizon_hours=horizon_hours)
+                row["start_at"] = entry["created_at"]
+                row["withdrawn"] = _measurement_declined_since(conn, user_id=entry["user_id"], platform=entry["source"],
+                                                               after_event_id=entry["id"])
+                if row["withdrawn"]:
+                    # Money remains in the financial report, not this ad link.
+                    continue
+                outcomes, pending, valid = measured_entry_progress(conn, entry, as_of=as_of, require_start_projection=False)
+                row["bridge_pending"] = pending
+                if not valid:
+                    complete = False
+                for field in outcome_fields:
+                    row[field] = field in outcomes
+                    row[field+"_at"] = outcomes.get(field)
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=as_of, link=link, horizon_hours=horizon_hours)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
-        return build_verified_acquisition_cohorts([], complete=False, now=_utc_now(), horizon_hours=horizon_hours)
-
+        return build_verified_acquisition_cohorts([], complete=False, now=as_of, horizon_hours=horizon_hours)
 
 
 def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
@@ -436,7 +402,13 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
-    acquisition = _verified_acquisition_snapshot(period)
+    acquisition = _verified_acquisition_snapshot(period, horizon_hours=24)
+    from services.funnel_analytics import direct_entry_breakdown
+
+    try:
+        direct = direct_entry_breakdown(_period_start(period), now=_utc_now())
+    except (sqlite3.Error, OSError):
+        direct = {"complete": False, "platforms": {}}
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
 
@@ -479,8 +451,13 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     if acquisition.get("bridge_pending_choices"):
         quality["gaps"].append("Ещё не обработаны события согласованных переходов: повторить локальный отчёт после фоновой сверки. Данные не означают, что демо или тарифы не открывали.")
     if not acquisition["complete"] or not acquisition["choices"]:
-        quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
+        if acquisition["complete"] and direct.get("maturity", {}).get("complete") and direct["maturity"]["mature_starts"]:
+            quality["gaps"].append("Нет подтверждённых выборов сайта; локальная диагностика прямых входов доступна отдельно. CAC/ROMI и расход не подтверждены.")
+        else:
+            quality["gaps"].append("Нет полной подтверждённой рекламной когорты; не делать выводы о CAC/ROMI или росте бюджета по общим событиям.")
         quality["confidence"] = "low" if not acquisition["complete"] else "medium" if quality["confidence"] == "high" else quality["confidence"]
+    if not direct.get("maturity", {}).get("complete"):
+        quality["gaps"].append("Доказательства прямых входов неполны; рекомендации по их зрелым когортам отключены.")
     snapshot = {
         "ok": True,
         "period": period,
@@ -490,22 +467,72 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "ad_links": ad_links,
         "creative_diagnostics": creative_diagnostics,
         "verified_acquisition": acquisition,
+        "direct_entry": direct,
+        "cross_platform_attribution": build_cross_platform_attribution(acquisition),
         "funnel": funnel,
         "payments": payments,
         "access_alerts": {"count": safe_int(payments.get("fulfillment_review_count")), "rows": access_alert_rows[:5], "available": payments.get("evidence_available")},
         "segments": segments,
         "funnel2": funnel2,
     }
+    from services.growth_budget_reservations import read_budget_admin_snapshot
+    from services.growth_autopilot_core import budget_admission_context
+    snapshot["budget_readiness"] = budget_admission_context(read_budget_admin_snapshot())
     snapshot["recommendations"] = diagnose_growth_snapshot(snapshot)
     return snapshot
 
 
 def build_growth_autopilot_report(period: str = "today") -> str:
+    return _render_autopilot_snapshot(build_growth_autopilot_snapshot(period))
+
+
+def build_owner_autopilot_report(staff_id: int, period: str = "week") -> str:
+    """Private owner projection only; never probes or authorizes spending."""
+    from services.growth_funding_requests import _actor
+    from services import growth_yandex_balance as balance, growth_funding_warnings as warnings
+    from services.growth_yandex_campaigns import CampaignBlocked
+    _actor(staff_id)
     snapshot = build_growth_autopilot_snapshot(period)
+    funding = {"state": "NOT_OBSERVED"}
+    try:
+        adapter = balance._adapter()
+        identity = balance.read_direct_account_identity(staff_id, adapter.account)
+        if identity["state"] in {"RECENT_ACCOUNT_IDENTITY", "HISTORICAL_ACCOUNT_IDENTITY"}:
+            observed = balance.read_direct_balance_snapshot(staff_id)
+            if balance.read_direct_account_identity(staff_id, adapter.account) == identity:
+                balance._reauthorize(staff_id, adapter)
+                funding = observed
+                if funding.get("state") == "HISTORICAL_OBSERVATION":
+                    warning = warnings.read_warning_policy(staff_id).get("warning")
+                    if warning is not None:
+                        funding = {**funding, "warning": {"as_of": warning["as_of"]}}
+                balance._reauthorize(staff_id, adapter)
+    except (CampaignBlocked, ValueError, PermissionError):
+        funding = {"state": "NOT_OBSERVED"}
+    except (sqlite3.Error, OSError):
+        funding = {"state": "NOT_OBSERVED"}
+    from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, build_apply_gateway_report
+    try:
+        execution_report = build_apply_gateway_report()
+    except GrowthApplyGatewayUnavailable:
+        execution_report = "История рекламных операций недоступна."
+    except sqlite3.Error:
+        execution_report = "История рекламных операций недоступна."
+    except OSError:
+        execution_report = "История рекламных операций недоступна."
+    _actor(staff_id)
+    snapshot["owner_funding"] = funding
+    return _render_autopilot_snapshot(snapshot) + "\n\n" + execution_report
+
+
+def _render_autopilot_snapshot(snapshot: dict[str, Any]) -> str:
     base = format_growth_autopilot_report(snapshot)
     creative_lines = format_creative_diagnostics(dict(snapshot.get("creative_diagnostics") or {}))
+    from services.funnel_analytics import format_direct_entry_breakdown
+
     return base + "\n\n" + "\n".join(creative_lines) + "\n\n" + "\n".join(
-        format_verified_acquisition_cohorts(dict(snapshot.get("verified_acquisition") or {})))
+        format_verified_acquisition_cohorts(dict(snapshot.get("verified_acquisition") or {}))) + "\n\n" + "\n".join(
+        format_cross_platform_attribution(snapshot["cross_platform_attribution"])) + "\n\n" + format_direct_entry_breakdown(snapshot["direct_entry"])
 
 
 def build_growth_action_inbox_view(period: str = "today") -> tuple[str, list[dict[str, Any]]]:
@@ -929,3 +956,170 @@ def build_provider_monthly_spend_report(*, staff_id: int) -> tuple[str, bool]:
     else:
         lines.append("Сегодняшних и ещё не загруженных расходов здесь нет. Это не остаток бюджета и не автоостановка.")
     return "\n".join(lines), risk
+
+
+# The existing engine_state owner holds a bounded last-cycle checkpoint, not a
+# second event ledger. The scheduler never submits a paid operation.
+_GROWTH_CYCLE_KEY = "growth:commercial_cycle:v1"
+
+
+def _cycle_read() -> tuple[int, dict[str, Any]] | None:
+    import json
+
+    with db() as conn:
+        row = conn.execute("SELECT value, updated_at FROM engine_state WHERE key=?", (_GROWTH_CYCLE_KEY,)).fetchone()
+    if row is None:
+        return None
+    data = json.loads(row[0])
+    if not isinstance(data, dict):
+        raise ValueError("growth_cycle_checkpoint_invalid")
+    return int(row[1]), data
+
+
+def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Collect and persist at most one aggregate diagnostic checkpoint per UTC hour.
+
+    Repeated scheduler calls, process restarts and concurrent writers never
+    dispatch or create an approval. A mutable period snapshot is observational,
+    not proof of causal impact from any individual advertising change.
+    """
+    import json
+
+    now = now_utc or _utc_now()
+    if now.tzinfo is None or now.utcoffset() != timedelta(0):
+        raise ValueError("growth_cycle_requires_utc")
+    hour = int(now.timestamp()) // 3600 * 3600
+    existing = _cycle_read()
+    if existing is not None and existing[0] >= hour:
+        return existing[1]
+    snapshot = build_growth_autopilot_snapshot("week")
+    from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, apply_gateway_snapshot
+
+    try:
+        gateway = apply_gateway_snapshot(limit=100)
+        states = dict(gateway.get("counts") or {})
+        attempts = {}
+        for row in gateway.get("latest") or []:
+            status = str(row.get("execution_status") or "not_attempted")
+            attempts[status] = attempts.get(status, 0) + 1
+        execution_counts = gateway.get("execution_counts")
+        valid_counts = isinstance(execution_counts, dict) and all(
+            key in {"verified", "blocked", "unknown", "claimed"} and type(value) is int and value >= 0
+            for key, value in execution_counts.items())
+        if not valid_counts:
+            execution_counts = None
+        backlog_open = any(row.get("execution_status") in {"unknown", "claimed"} for row in gateway.get("reconciliation", ()))
+        gateway_available = gateway.get("ok") is True and execution_counts is not None
+    except (GrowthApplyGatewayUnavailable, ValueError):
+        gateway_available, states, attempts, execution_counts, backlog_open = False, {}, {}, None, False
+    except (sqlite3.Error, OSError):
+        gateway_available, states, attempts, execution_counts, backlog_open = False, {}, {}, None, False
+    payments = snapshot["payments"]
+    acquisition = snapshot["verified_acquisition"]
+    quality = snapshot["data_quality"]
+    reasons = ["autonomous_execution_not_authorized"]
+    if acquisition.get("complete") is not True:
+        reasons.append("acquisition_evidence_incomplete")
+    if payments.get("evidence_available") is not True or safe_int(payments.get("unverified_count")) or safe_int(payments.get("refund_review_count")):
+        reasons.append("payment_evidence_incomplete")
+    if safe_int(snapshot["access_alerts"].get("count")):
+        reasons.append("payment_access_review_required")
+    if not gateway_available:
+        reasons.append("gateway_unavailable")
+    if backlog_open or (execution_counts or {}).get("unknown") or (execution_counts or {}).get("claimed") or attempts.get("unknown") or attempts.get("claimed"):
+        reasons.append("previous_action_requires_reconciliation")
+    # Manual link labels cannot establish cost or a matched cohort. Only
+    # the existing payment evidence projection can mark these facts complete.
+    economics = payments.get("commercial_economics") or {}
+    rub = (economics.get("currencies") or {}).get("RUB") or {}
+    required_costs = ("ad_spend_minor", "provider_fees_minor", "cost_minor")
+    if (economics.get("evidence_available") is not True or economics.get("missing_inputs") != []
+            or any(type(rub.get(key)) is not int or rub[key] < 0 for key in required_costs)
+            or type(rub.get("profit_minor")) is not int):
+        reasons.append("matched_cost_and_profit_evidence_required")
+    budget_state = (snapshot.get("budget_readiness") or {}).get("state", "POLICY_UNAVAILABLE")
+    if budget_state != "LOCAL_HEADROOM":
+        reasons.append("advertising_budget_readback_required")
+    data_complete = not any(reason in reasons for reason in (
+        "acquisition_evidence_incomplete", "payment_evidence_incomplete",
+        "payment_access_review_required", "gateway_unavailable", "previous_action_requires_reconciliation",
+        "matched_cost_and_profit_evidence_required", "advertising_budget_readback_required"))
+    result = {
+        "hour_utc": datetime.fromtimestamp(hour, timezone.utc).isoformat(),
+        "period": "week", "mode": "observe", "dispatch_allowed": False,
+        "data_complete": data_complete, "confidence": str(quality.get("confidence") or "low"),
+        "blockers": reasons,
+        "recommendation_kinds": sorted({str(r.get("kind")) for r in snapshot["recommendations"] if r.get("kind")}),
+        "verified_choices": safe_int(acquisition.get("choices")) if acquisition.get("complete") is True else None,
+        "verified_starts": safe_int(acquisition.get("starts")) if acquisition.get("complete") is True else None,
+        "verified_paid": safe_int(acquisition.get("paid")) if acquisition.get("complete") is True else None,
+        "gateway_review_counts": states, "latest_execution_counts": attempts, "all_execution_counts": execution_counts,
+        "previous_cycle_hour_utc": existing[1].get("hour_utc") if existing else None,
+    }
+    encoded = json.dumps(result, sort_keys=True, ensure_ascii=False)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at "
+            "WHERE engine_state.updated_at < excluded.updated_at",
+            (_GROWTH_CYCLE_KEY, encoded, hour),
+        )
+    persisted = _cycle_read()
+    if persisted is None:
+        raise RuntimeError("growth_cycle_checkpoint_missing")
+    return persisted[1]
+
+
+def build_growth_cycle_report() -> str:
+    """Render the stored cycle checkpoint; the button itself issues no writes."""
+    try:
+        item = _cycle_read()
+    except (sqlite3.Error, OSError, ValueError):
+        item = None
+    lines = ["🔄 Коммерческий цикл", "Режим: наблюдение. Автономные расходы и postbacks выключены."]
+    if item is None:
+        return "\n".join((*lines, "Подтверждённый фоновый снимок пока отсутствует."))
+    cycle = item[1]
+    labels = {
+        "autonomous_execution_not_authorized": "автономное исполнение не разрешено",
+        "acquisition_evidence_incomplete": "рекламная когорта не подтверждена полностью",
+        "payment_evidence_incomplete": "финансовые данные требуют сверки",
+        "payment_access_review_required": "требуется проверка выдачи после оплаты",
+        "gateway_unavailable": "не удалось прочитать Guarded Apply",
+        "previous_action_requires_reconciliation": "предыдущая операция требует сверки",
+        "matched_cost_and_profit_evidence_required": "нужны сопоставленные расходы, себестоимость и подтверждённые покупки",
+        "advertising_budget_readback_required": "локальный доступный рекламный лимит не подтверждён; сверить бюджет/резервы",
+    }
+    def shown(value: Any) -> str:
+        return str(value) if type(value) is int else "не подтверждено"
+    lines.extend((f"Последний снимок UTC: {cycle['hour_utc']}",
+                  f"Предыдущий: {cycle.get('previous_cycle_hour_utc') or 'не было'}",
+                  f"Подтверждённые выборы / входы / оплаты: {shown(cycle.get('verified_choices'))} / {shown(cycle.get('verified_starts'))} / {shown(cycle.get('verified_paid'))}",
+                  f"Рекомендаций: {len(cycle.get('recommendation_kinds') or [])}",
+                  f"Согласования: {cycle.get('gateway_review_counts') or {}}",
+                  f"Недавние попытки исполнения (до 100): {cycle.get('latest_execution_counts') or {}}",
+                  "Все попытки исполнения: " + (str(cycle["all_execution_counts"]) if isinstance(cycle.get("all_execution_counts"), dict) else "не подтверждено"),
+                  "Блокеры автономного действия:"))
+    lines.extend("• " + labels.get(code, "неизвестный блокер") for code in cycle.get("blockers", ()))
+    lines.append("Согласование, попытка и подтверждённый результат — разные стадии. Эффект рекламы ещё не доказан.")
+    return "\n".join(lines)
+
+
+def build_provider_depletion_forecast(*, staff_id: int, expected_monitor: str | None = None,
+                                      extra_authorize: Any = None) -> dict[str, Any]:
+    """Owner-scoped read and local warning evidence; no funding or ad writes."""
+    from services.growth_yandex_balance import probe_direct_funding_evidence
+    from services.growth_autopilot_core import direct_depletion_forecast
+
+    evidence = probe_direct_funding_evidence(staff_id, extra_authorize=extra_authorize)
+    forecast = {"state": evidence["reason"], "periods": [], "daily_rate_minor": None,
+                "depletion_hours": None, "recommended_topup_minor": None, "weekly_commitments_minor": None}
+    if evidence["reason"] is None:
+        forecast = direct_depletion_forecast(balance_minor=evidence["balance"]["amount_minor"],
+            daily_spend_minor=evidence["daily_spend_minor"], weekly_commitments_minor=evidence["weekly_commitments_minor"],
+            until=evidence["until"])
+    from services.growth_funding_warnings import record_verified_forecast
+    warning = record_verified_forecast(staff_id, evidence=evidence, forecast=forecast, expected_monitor=expected_monitor) if forecast["state"] == "SCENARIO" else "UNVERIFIED"
+    return {"provider": "yandex_direct", "balance": evidence["balance"], "forecast": forecast, "warning": warning,
+            "as_of": evidence.get("as_of"), "campaigns_total": evidence.get("campaigns_total"),
+            "financial_write_authorized": False, "estimated_only": True}

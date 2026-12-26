@@ -82,7 +82,7 @@ def _claim_probe_stream_head(*, barrier: threading.Barrier | None = None, lock_t
     with db() as conn:
         with tx(conn):
             row = conn.execute(
-                delivery_outbox.inbound_origin_sql(conn, delivery_pool._POSTGRES_STREAM_HEAD_SQL),  # noqa: SLF001 - exact production SQL
+                delivery_pool._POSTGRES_STREAM_HEAD_SQL,  # noqa: SLF001 - probe intentionally exercises production SQL
                 (PROBE_PLATFORM, now_iso, stale_before, now_iso, token, now_iso),
             ).fetchone()
     if row is None:

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -31,8 +32,8 @@ DEFAULT_STEPS: list[str] = [
 ]
 
 _MONEY_CHAIN: tuple[tuple[str, str], ...] = (
-    ("demo", "Получили демо"),
-    ("listened", "Подтвердили/прослушали демо"),
+    ("demo", "Открыли/получили демо"),
+    ("listened", "Подтвердили демо"),
     ("offer", "Открыли предложение/тарифы"),
     ("checkout", "Создан checkout"),
     ("paid", "Оплатили пакет"),
@@ -327,6 +328,203 @@ def _rate_chain(points: list[tuple[str, int]]) -> list[dict[str, Any]]:
     return rates
 
 
+def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict:
+    """Anonymous consented choices are distinct receipts, never user counts."""
+    where = [f"name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})",
+             "name IN ('ad_click_redirect','messenger_choice','funnel_start_command')",
+             "correlation_id LIKE ?"]
+    params: list[Any] = ["growth-measurement:%"]
+    if start_utc:
+        where.append("created_at>=?")
+        params.append(start_utc)
+    if end_utc:
+        where.append("created_at<?")
+        params.append(end_utc)
+    with db() as conn:
+        rows = conn.execute("SELECT user_id,name,meta,source,correlation_id FROM events WHERE "
+                            + " AND ".join(where), tuple(params)).fetchall()
+    counts = {platform: {"choices": 0, "starts": 0} for platform in ("telegram", "vk", "max")}
+    # This is a choice-date cohort: starts count only when a matching
+    # receipt/route choice occurred in the same reporting window.
+    choices: set[tuple[str, str]] = set()
+    starts: set[tuple[str, str]] = set()
+    for row in rows:
+        try:
+            meta = json.loads(row["meta"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("measurement_scope") != "first_party_link_v2":
+            continue
+        platform = meta.get("messenger") or meta.get("platform")
+        if platform not in counts:
+            continue
+        receipt = str(row["correlation_id"])
+        if not re.fullmatch(r"growth-measurement:[0-9a-f]{64}", receipt):
+            continue
+        if row["name"] == "messenger_choice" and row["source"] == "growth_redirect" and int(row["user_id"]) == 0:
+            choices.add((platform, receipt))
+        elif row["name"] == "funnel_start_command" and row["source"] == platform and int(row["user_id"]) > 0:
+            starts.add((platform, receipt))
+    for platform, receipt in choices:
+        counts[platform]["choices"] += 1
+        if (platform, receipt) in starts:
+            counts[platform]["starts"] += 1
+    return counts
+
+
+def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None, *,
+                           now: datetime | None = None) -> dict[str, Any]:
+    """Strict direct-bot cohort, not a count of website visits or ad clicks."""
+    from services.growth_conversion_event_bridge import _unique_entry_choice, measured_entry_progress
+    from services.acquisition_attribution import registered_acquisition_dimensions
+    from services.commercial_funnel_contract import GROUP_BY_DIMENSIONS
+    from services.growth_conversion_event_bridge_core import canonical_evidence_time, parse_event_meta, trusted_start_attribution
+    from services.admin_ad_links import resolve_ad_link_payload
+    from services.growth_conversion_hub import _measurement_declined_since
+
+    as_of = now or datetime.now(timezone.utc)
+    if as_of.utcoffset() != timedelta(0):
+        raise ValueError("direct cohort as-of is not UTC")
+    horizons = (24, 168)
+    mature_buckets: dict[int, dict[tuple[str, str], dict[str, Any]]] = {h: {} for h in horizons}
+    immature = dict.fromkeys(horizons, 0)
+    maturity_complete = True
+
+    counts = {platform: {"starts": 0, "demo_ack": 0, "tariff_open": 0, "paid": 0}
+              for platform in ("telegram", "vk", "max")}
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    pending = 0
+    conflicts = 0
+    where = ["c.name='growth_direct_consent'", "s.name='funnel_start_command'",
+             "c.user_id=s.user_id", "s.id>c.id", "s.source=c.source",
+             "c.source IN ('telegram','vk','max')",
+             "c.correlation_id LIKE ?", "s.user_id>0"]
+    params: list[Any] = ["growth-measurement:%"]
+    if start_utc:
+        where.append("s.created_at>=?")
+        params.append(start_utc)
+    if end_utc:
+        where.append("s.created_at<?")
+        params.append(end_utc)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id,s.created_at FROM events c JOIN events s "
+            "ON s.correlation_id=c.correlation_id WHERE " + " AND ".join(where)
+            + " ORDER BY c.id DESC LIMIT 2001", tuple(params),
+        ).fetchall()
+        if len(rows) > 2000:
+            return {"complete": False, "platforms": counts, "reason": "bounded_evidence_limit"}
+        for row in rows:
+            entry = dict(row)
+            proof = trusted_start_attribution(entry["meta"], source=entry["source"], correlation_id=entry["correlation_id"])
+            if (proof.get("entry_kind") != "direct_bot" or not proof.get("measurement_receipt")
+                    or not _unique_entry_choice(conn, entry)):
+                conflicts += 1
+                continue
+            if _measurement_declined_since(conn, user_id=entry["user_id"], platform=entry["source"],
+                                           after_event_id=entry["id"]):
+                continue
+            platform = entry["source"]
+            dimensions = registered_acquisition_dimensions(parse_event_meta(entry["meta"]), actual_messenger=platform)
+            group_key = tuple(dimensions[key] for key in GROUP_BY_DIMENSIONS)
+            group = groups.setdefault(group_key, {**dimensions, **dict.fromkeys(("starts","demo_ack","tariff_open","paid"), 0),
+                                                   "verified_ad_spend_minor": None, "profit_minor": None})
+            counts[platform]["starts"] += 1
+            group["starts"] += 1
+            outcomes, bridge_pending, valid_evidence = measured_entry_progress(conn, entry, as_of=as_of)
+            kinds = outcomes.keys()
+            pending += int(bridge_pending)
+            conflicts += int(not valid_evidence)
+            for kind in ("demo_ack", "tariff_open"):
+                counts[platform][kind] += int(kind in kinds)
+                group[kind] += int(kind in kinds)
+            paid = int(bool(kinds & {"payment_success", "gift_paid"}))
+            counts[platform]["paid"] += paid
+            group["paid"] += paid
+            meta = parse_event_meta(entry["meta"])
+            registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
+            if (not registered or not meta.get("registered_link_id")
+                    or any(meta.get(key) != registered.get(key) for key in (
+                        "registered_link_id", "source", "campaign", "creative", "campaign_id", "creative_id", "ad_placement",
+                    )) or registered.get("destination_messenger") not in (None, "", platform)):
+                # Historical or changed registration remains visible as gross
+                # aggregate evidence, never assigned to a fabricated cohort.
+                maturity_complete = False
+                continue
+            created = canonical_evidence_time(entry["created_at"])
+            if created is None or created > as_of or any(
+                when is None or not created <= when <= as_of for when in outcomes.values()
+            ):
+                maturity_complete = False
+                continue
+            for horizon in horizons:
+                end = created+timedelta(hours=horizon)
+                if end > as_of:
+                    immature[horizon] += 1
+                    continue
+                key = (str(registered["registered_link_id"]), platform)
+                bucket = mature_buckets[horizon].setdefault(key, {
+                    **dimensions, "registered_link_id": key[0], "platform": platform,
+                    "campaign": registered["campaign"], "creative": registered["creative"],
+                    **dict.fromkeys(("mature_starts", "mature_demo_ack", "mature_tariff_open", "mature_paid",
+                                     "mature_paid_yookassa", "mature_paid_stars"), 0),
+                    "verified_ad_spend_minor": None, "cac_minor": None, "profit_minor": None,
+                })
+                bucket["mature_starts"] += 1
+                for kind in ("demo_ack", "tariff_open"):
+                    when = outcomes.get(kind)
+                    bucket["mature_"+kind] += int(when is not None and when <= end)
+                bucket["mature_paid"] += int(any(
+                    when is not None and when <= end for when in (outcomes.get("payment_success"), outcomes.get("gift_paid"))
+                ))
+                for kind in ("paid_yookassa", "paid_stars"):
+                    when = outcomes.get(kind)
+                    bucket["mature_"+kind] += int(when is not None and when <= end)
+    complete = pending == 0 and conflicts == 0
+    windows = {}
+    for horizon in horizons:
+        items = sorted(mature_buckets[horizon].values(), key=lambda row: (
+            -row["mature_starts"], row["registered_link_id"], row["platform"],
+        ))
+        windows[horizon] = {
+            "horizon_hours": horizon, "complete": complete and maturity_complete,
+            "pending_starts": immature[horizon], "mature_starts": sum(row["mature_starts"] for row in items),
+            "items": items,
+        }
+    return {"complete": complete, "platforms": counts, "bridge_pending": pending,
+            "evidence_conflicts": conflicts, "groups": [groups[key] for key in sorted(groups)],
+            "maturity": windows[24], "maturity_168h": windows[168]}
+
+
+def format_direct_entry_breakdown(report: dict[str, Any]) -> str:
+    lines = ["Прямой вход в боты (согласованный локальный учёт, без сайта):"]
+    if not report.get("complete"):
+        lines.append("Доказательства пока неполны; результаты не для оптимизации.")
+        if report.get("bridge_pending"):
+            lines.append(f"Ожидают обработки: {report['bridge_pending']}.")
+        if report.get("evidence_conflicts"):
+            lines.append(f"Не подтверждены локальные доказательства: {report['evidence_conflicts']}.")
+    for platform, row in report.get("platforms", {}).items():
+        lines.append(f"• {platform.upper()}: входы {row['starts']}, демо подтверждено {row['demo_ack']}, тариф {row['tariff_open']}, оплата {row['paid']}")
+    for group in report.get("groups", [])[:5]:
+        lines.append(f"• {group['ad_provider']} → {group['ad_placement']} → {group['destination_messenger']}, кампания {group['campaign_id']}, креатив {group['creative_id']}: входы {group['starts']}, оплаты {group['paid']}")
+    for key in ("maturity", "maturity_168h"):
+        window = report.get(key)
+        if not window:
+            continue
+        hours = window["horizon_hours"]
+        lines.append(f"Прямые входы, первые {hours} ч: зрелых {window['mature_starts']}; ещё созревают {window['pending_starts']}.")
+        if not window["complete"]:
+            lines.append("Окно неполно, выводы отключены.")
+            continue
+        for item in window["items"][:3]:
+            lines.append(f"• #{item['registered_link_id']} / {item['platform'].upper()}: входы {item['mature_starts']}, демо {item['mature_demo_ack']}, тариф {item['mature_tariff_open']}, оплата {item['mature_paid']}.")
+    lines.append("Окна наблюдения отдельно, их числа не складываются. Расход и CAC прямых когорт не подтверждены.")
+    lines.append("Оплата — подтверждённая выдача, до возвратов; не чистая выручка.")
+    lines.append("Показы, клики и прибыль рекламных площадок здесь не подтверждаются.")
+    return "\n".join(lines)
+
+
 def conversion_report(
     start_utc: str | None = None,
     end_utc: str | None = None,
@@ -334,6 +532,8 @@ def conversion_report(
     steps: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read-only commercial conversion report over canonical telemetry/money state."""
+
+    from services.demo_analytics import ordered_demo_evidence
 
     selected_steps = list(steps or DEFAULT_STEPS)
     counts = _counts(selected_steps, start_utc, end_utc)
@@ -361,6 +561,9 @@ def conversion_report(
         "counts": counts,
         "chain": legacy_chain,
         "money_chain": money_chain,
+        "ordered_demo_evidence": ordered_demo_evidence(start_utc, end_utc),
+        "measured_entry": measured_entry_breakdown(start_utc, end_utc),
+        "direct_entry": direct_entry_breakdown(start_utc, end_utc),
         "paid_users": strict["paid_total"],
         "strict_paid_users": strict["paid"],
         "start_utc": start_utc,
@@ -413,6 +616,19 @@ def format_conversion_report(report: dict[str, Any], *, title: str = "за 30 д
     elif chain:
         lines.extend(["", "🎯 Явной точки потери в строгой демо-цепочке пока нет."])
 
+    if "ordered_demo_evidence" in report:
+        evidence = report["ordered_demo_evidence"]
+        lines.extend(["", "Доставки демо / подтверждения пользователем:",
+                      f"• Первое: {evidence['first_delivered']} / {evidence['first_confirmed']}",
+                      f"• Второе: {evidence['second_delivered']} / {evidence['second_confirmed']}",
+                      "Доставкой считается также отправленная ссылка доступа. Подтверждение не доказывает воспроизведение."])
+    if "measured_entry" in report:
+        lines.extend(["", "Согласованные рекламные переходы (выбор / вход по той же квитанции):"])
+        for platform, evidence in report["measured_entry"].items():
+            lines.append(f"• {platform.upper()}: {evidence['choices']} / {evidence['starts']}")
+        lines.append("Пассивные просмотры лендинга не измеряются.")
+    if "direct_entry" in report:
+        lines.extend(["", format_direct_entry_breakdown(report["direct_entry"])])
     lines.extend(
         [
             "",

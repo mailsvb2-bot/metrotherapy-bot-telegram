@@ -139,7 +139,8 @@ def test_money_period_summary_and_format(tmp_path, monkeypatch):
 
     assert summary["count"] == 1
     assert summary["paid_users"] == 1
-    assert summary["amount"] == 790000
+    assert summary["amount"] is None
+    assert "Недостаточно проверенных данных платёжного реестра" in text
     assert "Деньги и клиенты" in text
     assert "Анна" in text
     assert "7900 RUB" in text
@@ -164,5 +165,5 @@ def test_payment_client_card_contains_business_fields(tmp_path, monkeypatch):
     assert "Прослушано/выдано по подписке: 17/40" in text
     assert "Подарков создано: 1" in text
     assert "Приглашено по реферальной записи: 1" in text
-    assert "Вероятность: высокая" in text
+    assert "Эвристика повторной покупки (не вероятность): высокая" in text
     assert "Что сделать:" in text

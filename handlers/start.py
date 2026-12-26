@@ -11,8 +11,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, U
 
 from handlers.menu import send_main_menu
 from keyboards.inline import kb_demo_kind, kb_main_async
-from services.acquisition_attribution import start_attribution_meta
-from services.growth_click_tracking import record_measured_start_safe
+from services.acquisition_attribution import unmeasured_start_meta
+from services.growth_click_tracking import handle_direct_measurement_entry, record_measured_start_safe
 from services.events import log_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.entrypoints import register_user_entry
@@ -208,13 +208,19 @@ async def start_cmd(message: Message):
         "entry_registration",
         asyncio.to_thread(_register_user_entry_safe, message, payload),
     )
+    if canonical_user_id and getattr(getattr(message, "chat", None), "type", None) == "private":
+        direct_reply = await asyncio.to_thread(handle_direct_measurement_entry, canonical_user_id, platform="telegram", payload=payload)
+        if direct_reply is not None:
+            if direct_reply:
+                await message.answer(direct_reply)
+            return
     if payload.casefold().startswith("acq_"):
         await _timed_start_stage("funnel_log", asyncio.to_thread(
             record_measured_start_safe, canonical_user_id, platform="telegram", payload=payload))
     else:
         await _timed_start_stage(
             "funnel_log",
-            asyncio.to_thread(_log_safe, canonical_user_id or _user_id(message), "funnel_start_command", start_attribution_meta(payload)),
+            asyncio.to_thread(_log_safe, canonical_user_id or _user_id(message), "funnel_start_command", unmeasured_start_meta(payload, platform="telegram")),
         )
 
 

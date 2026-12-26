@@ -26,10 +26,10 @@ _POSTGRES_CLAIM_SQL = """
 WITH due AS (
     SELECT id
     FROM messenger_delivery_outbox
-    WHERE (
+    WHERE origin='inbound_reply' AND (
         (status IN ('pending','retry') AND available_at<=?)
         OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)
-    ) /*inbound*/
+    )
     ORDER BY id ASC
     LIMIT ?
     FOR UPDATE SKIP LOCKED
@@ -49,10 +49,10 @@ RETURNING messenger_delivery_outbox.id, messenger_delivery_outbox.platform,
 _SQLITE_SELECT_DUE_SQL = """
 SELECT id
 FROM messenger_delivery_outbox
-WHERE (
+WHERE origin='inbound_reply' AND (
     (status IN ('pending','retry') AND available_at<=?)
     OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)
-) /*inbound*/
+)
 ORDER BY id ASC
 LIMIT ?
 """.strip()
@@ -69,35 +69,11 @@ class ClaimedDelivery:
     replies_json: str
     attempts: int
     lock_token: str
+    origin: str = "inbound_reply"
 
 
 def _row_value(row: Any, key: str, index: int) -> Any:
     return row[key] if hasattr(row, "keys") else row[index]
-
-
-def inbound_origin_sql(conn: Any, query: str) -> str:
-    """Fence the incumbent outbox owner when a future release adds typed origins.
-
-    Inspect live metadata on each transaction: the current service can remain
-    alive while a later release expands the schema. Unknown metadata fails closed.
-    Only fixed, internal SQL markers are replaced.
-    """
-    if CONFIG.uses_postgres:
-        # The table lock and metadata read share the same transaction. An ALTER
-        # TABLE must not insert the origin column between detection and claim.
-        conn.execute("LOCK TABLE messenger_delivery_outbox IN ACCESS SHARE MODE")
-    rows = conn.execute("PRAGMA table_info(messenger_delivery_outbox)").fetchall()
-    columns = {str(_row_value(row, "name", 1)) for row in rows}
-    if not {"id", "status", "event_key", "lock_token"}.issubset(columns):
-        raise RuntimeError("messenger_delivery_schema_unavailable")
-    typed = "origin" in columns
-    for marker, predicate in (
-        ("/*inbound*/", "AND origin='inbound_reply'"),
-        ("/*candidate_inbound*/", "AND candidate.origin='inbound_reply'"),
-        ("/*older_inbound*/", "AND older.origin='inbound_reply'"),
-    ):
-        query = query.replace(marker, predicate if typed else "")
-    return query
 
 
 def _positive_int(name: str, default: int, *, minimum: int = 1, maximum: int = 86_400) -> int:
@@ -252,13 +228,13 @@ def claim_due_deliveries(*, limit: int = 1, lock_ttl_sec: int = 900) -> list[Cla
         with tx(conn):
             if CONFIG.uses_postgres:
                 rows = conn.execute(
-                    inbound_origin_sql(conn, _POSTGRES_CLAIM_SQL),
+                    _POSTGRES_CLAIM_SQL,
                     (now_iso, stale_before, int(limit), now_iso, token, now_iso),
                 ).fetchall()
                 return _claimed_from_rows(list(rows), token)
 
             rows = conn.execute(
-                inbound_origin_sql(conn, _SQLITE_SELECT_DUE_SQL),
+                _SQLITE_SELECT_DUE_SQL,
                 (now_iso, stale_before, int(limit)),
             ).fetchall()
             ids = [int(_row_value(row, "id", 0)) for row in rows]
@@ -266,49 +242,57 @@ def claim_due_deliveries(*, limit: int = 1, lock_ttl_sec: int = 900) -> list[Cla
                 return []
             placeholders = ",".join("?" for _ in ids)
             conn.execute(
-                inbound_origin_sql(conn,
-                    "UPDATE messenger_delivery_outbox "
-                    "SET status='sending',locked_at=?,lock_token=?,updated_at=? "
-                    f"WHERE id IN ({placeholders}) AND "  # nosec B608 - placeholders are generated, never user input
-                    "((status IN ('pending','retry') AND available_at<=?) "
-                    "OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?)) /*inbound*/"),
+                "UPDATE messenger_delivery_outbox "
+                "SET status='sending',locked_at=?,lock_token=?,updated_at=? "
+                f"WHERE id IN ({placeholders}) AND origin='inbound_reply' AND "  # nosec B608 - placeholders are generated, never user input
+                "((status IN ('pending','retry') AND available_at<=?) "
+                "OR (status='sending' AND locked_at IS NOT NULL AND locked_at<=?))",
                 [now_iso, token, now_iso, *ids, now_iso, stale_before],
             )
             claimed = conn.execute(
-                inbound_origin_sql(conn,
-                    "SELECT id,platform,external_user_id,canonical_user_id,event_key,action,replies_json,attempts,lock_token "
-                    "FROM messenger_delivery_outbox WHERE lock_token=? "
-                    f"AND id IN ({placeholders}) /*inbound*/ ORDER BY id"),  # nosec B608 - placeholders are generated, never user input
+                "SELECT id,platform,external_user_id,canonical_user_id,event_key,action,replies_json,attempts,lock_token "
+                "FROM messenger_delivery_outbox WHERE lock_token=? "
+                f"AND id IN ({placeholders}) ORDER BY id",  # nosec B608 - placeholders are generated, never user input
                 [token, *ids],
             ).fetchall()
             return _claimed_from_rows(list(claimed), token)
 
 
 def mark_delivery_sent(item: ClaimedDelivery) -> None:
+    if item.origin != "inbound_reply":
+        raise ValueError("independent receipt required")
     now = utc_now_iso()
     with db() as conn:
         with tx(conn):
             conn.execute(
-                inbound_origin_sql(conn, "UPDATE messenger_delivery_outbox "
-                    "SET status='sent',sent_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error='' "
-                    "WHERE id=? AND lock_token=? /*inbound*/"),
+                "UPDATE messenger_delivery_outbox "
+                "SET status='sent',sent_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error='' "
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (now, now, int(item.id), item.lock_token),
             )
 
 
 def release_delivery_lease(item: ClaimedDelivery, *, reason: str = "worker_shutdown") -> None:
+    if item.origin == "funding_warning":
+        from services.messenger.funding_warning_delivery import finish
+        finish(item, "UNKNOWN")
+        return
     now = utc_now_iso()
     with db() as conn:
         with tx(conn):
             conn.execute(
-                inbound_origin_sql(conn, "UPDATE messenger_delivery_outbox "
-                    "SET status='retry',available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
-                    "WHERE id=? AND lock_token=? /*inbound*/"),
+                "UPDATE messenger_delivery_outbox "
+                "SET status='retry',available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (now, now, str(reason or "worker_shutdown")[:500], int(item.id), item.lock_token),
             )
 
 
 def reschedule_delivery(item: ClaimedDelivery, error: str) -> None:
+    if item.origin == "funding_warning":
+        from services.messenger.funding_warning_delivery import finish
+        finish(item, "UNKNOWN")
+        return
     attempts = int(item.attempts) + 1
     max_attempts = _positive_int("MESSENGER_OUTBOX_MAX_ATTEMPTS", 8, minimum=1, maximum=100)
     now = utc_now().replace(microsecond=0)
@@ -318,13 +302,13 @@ def reschedule_delivery(item: ClaimedDelivery, error: str) -> None:
     status = "dead" if terminal else "retry"
     with db() as conn:
         with tx(conn):
-            cursor = conn.execute(
-                inbound_origin_sql(conn, "UPDATE messenger_delivery_outbox "
-                    "SET status=?,attempts=?,available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
-                    "WHERE id=? AND lock_token=? /*inbound*/"),
+            conn.execute(
+                "UPDATE messenger_delivery_outbox "
+                "SET status=?,attempts=?,available_at=?,updated_at=?,locked_at=NULL,lock_token=NULL,last_error=? "
+                "WHERE id=? AND lock_token=? AND origin='inbound_reply'",
                 (status, attempts, available_at, now.isoformat(), str(error or "")[:500], int(item.id), item.lock_token),
             )
-    if terminal and int(getattr(cursor, "rowcount", 0) or 0) == 1:
+    if terminal:
         log_event(
             item.canonical_user_id,
             f"{item.platform}_delivery_dead_letter",
@@ -351,8 +335,8 @@ def checkpoint_reply_progress(item: ClaimedDelivery, next_reply_index: int) -> N
     with db() as conn:
         with tx(conn):
             cursor = conn.execute(
-                inbound_origin_sql(conn, "UPDATE messenger_delivery_outbox SET updated_at=? "
-                    "WHERE id=? AND lock_token=? AND status='sending' /*inbound*/"),
+                "UPDATE messenger_delivery_outbox SET updated_at=? "
+                "WHERE id=? AND lock_token=? AND status='sending' AND origin='inbound_reply'",
                 (now, int(item.id), item.lock_token),
             )
             if int(getattr(cursor, "rowcount", 0) or 0) != 1:
@@ -373,26 +357,15 @@ def checkpoint_reply_progress(item: ClaimedDelivery, next_reply_index: int) -> N
             )
 
 
-def assert_inbound_lease(item: ClaimedDelivery) -> None:
-    with db() as conn:
-        row = conn.execute(
-            inbound_origin_sql(conn, "SELECT 1 FROM messenger_delivery_outbox "
-                "WHERE id=? AND lock_token=? AND status='sending' /*inbound*/"),
-            (int(item.id), item.lock_token),
-        ).fetchone()
-    if row is None:
-        raise RuntimeError("messenger_delivery_lease_lost")
-
-
 async def _deliver_one(item: ClaimedDelivery) -> None:
-    await asyncio.to_thread(assert_inbound_lease, item)
+    if item.origin != "inbound_reply":
+        raise ValueError("independent delivery requires its typed pool path")
     replies = deserialize_replies(item.replies_json)
     start_index = await asyncio.to_thread(reply_progress_index, item.id)
     if start_index > len(replies):
         raise ValueError("messenger_delivery_reply_progress_out_of_range")
 
     for reply_index in range(start_index, len(replies)):
-        await asyncio.to_thread(assert_inbound_lease, item)
         with provider_delivery_scope(f"{item.platform}:{item.event_key}:{reply_index + 1}"):
             await send_reply_bundle(
                 item.platform,
