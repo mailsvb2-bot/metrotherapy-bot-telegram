@@ -43,6 +43,7 @@ _AD_WARNING_HARDENING_FILES = (
     "services/growth_budget_notifications.py",
     "services/growth_vk_oauth.py",
     "services/growth_vk_campaigns.py",
+    "services/growth_vk_balance.py",
     "services/messenger/funding_warning_delivery.py",
     "services/migrations/growth_budget_notifications_v1.py",
 )

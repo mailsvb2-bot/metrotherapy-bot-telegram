@@ -2,7 +2,9 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -97,6 +99,72 @@ def test_expiring_refresh_serialized_and_persisted(token_file, monkeypatch):
     assert not path.with_name(path.name + ".refresh").exists()
     assert "fixture-client-secret" not in path.read_text()
     assert oauth.load_yandex_oauth(refresh_if_expiring=False) == results[0]
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_refresh_caller_observing_inflight_marker_waits_for_exact_outcome(token_file, monkeypatch, lost):
+    path = token_file(expires_at=(datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat())
+    _client(path, monkeypatch)
+    dispatched, released, second_lock = Event(), Event(), Event()
+    original_lock = oauth._lock
+
+    @contextmanager
+    def observe_lock(directory, name):
+        if dispatched.is_set():
+            second_lock.set()
+        with original_lock(directory, name):
+            yield
+
+    def request(*args, **kwargs):
+        dispatched.set()
+        assert released.wait(8)
+        if lost:
+            raise requests.Timeout("fixture-response-lost")
+        return _success()
+
+    monkeypatch.setattr(oauth, "_lock", observe_lock)
+    transport = Mock(side_effect=request)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(oauth.load_yandex_oauth, transport=transport)
+        try:
+            assert dispatched.wait(8) and path.with_name(path.name + ".refresh").exists()
+            # Passive inspection is intentionally nonblocking and cannot authorize writes.
+            passive = oauth.load_yandex_oauth(refresh_if_expiring=False)
+            assert passive.pending_reason == "refresh_outcome_ambiguous" and not passive.write_lifecycle_ready
+            second = pool.submit(oauth.load_yandex_oauth, transport=transport)
+            assert second_lock.wait(5), "active refresh caller returned a transient marker without joining its lock"
+            assert not second.done()
+        finally:
+            released.set()
+        a, b = first.result(timeout=8), second.result(timeout=8)
+    transport.assert_called_once()
+    assert a == b
+    if lost:
+        assert a.pending_reason == "refresh_outcome_ambiguous" and not a.write_lifecycle_ready
+        assert path.with_name(path.name + ".refresh").exists()
+    else:
+        assert a.access_token == "new-access" and a.write_lifecycle_ready
+        assert not path.with_name(path.name + ".refresh").exists()
+
+
+def test_refresh_configuration_rechecked_inside_lock(token_file, monkeypatch):
+    path = token_file(expires_at=(datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat())
+    _client(path, monkeypatch)
+    original_lock = oauth._lock
+
+    @contextmanager
+    def changed_client(directory, name):
+        with original_lock(directory, name):
+            monkeypatch.setenv("GROWTH_YANDEX_OAUTH_CLIENT_ID", "invalid.client")
+            yield
+
+    monkeypatch.setattr(oauth, "_lock", changed_client)
+    transport = Mock()
+    credential = oauth.load_yandex_oauth(transport=transport)
+    assert credential.pending_reason == "refresh_configuration_invalid"
+    assert not credential.write_lifecycle_ready
+    assert not path.with_name(path.name + ".refresh").exists()
+    transport.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["lost_response", "invalid_grant", "malformed_success", "atomic_commit_failed"])

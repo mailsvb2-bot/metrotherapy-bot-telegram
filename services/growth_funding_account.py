@@ -62,8 +62,22 @@ def read_funding_account_identity(actor_id: int, provider: str, account_id: str,
             return read_direct_account_identity(actor_id, account_id, conn=conn, now=now)
         except (sqlite3.Error, OSError):
             pass
+    if provider == "vk_ads" and isinstance(account_id, str) and _ACCOUNT.fullmatch(account_id):
+        from services.growth_vk_balance import read_vk_account_identity
+        return read_vk_account_identity(actor_id, account_id, conn=conn, now=now)
     return {"state": "ACCOUNT_UNVERIFIED", "account_currency": None,
             "observed_at": None, "identity_digest": None, "observation_digest": None}
+
+
+def lock_funding_account_observation(conn: Any, provider: str, now: datetime) -> None:
+    if provider == "yandex_direct":
+        from services.growth_yandex_balance import _observation_lock
+        _observation_lock(conn, now)
+    elif provider == "vk_ads":
+        from services.growth_vk_balance import observation_lock
+        observation_lock(conn, now)
+    else:
+        raise ValueError("Unsupported advertising provider")
 
 
 def read_funding_account(provider: str, account_id: str) -> AdvertisingFundingCapabilities:
