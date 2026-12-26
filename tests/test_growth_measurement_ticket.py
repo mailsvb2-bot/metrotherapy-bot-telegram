@@ -97,6 +97,7 @@ def test_ticket_issuance_rolls_back_analytics_failure_and_redemption_can_retry(m
 def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_provider_metadata():
     from datetime import datetime, timedelta, timezone
     from services.growth_conversion_hub import conversion_hub_snapshot, record_payment_conversion_dry_run_safe
+    from growth_payment_fixture import fulfill_bound_quote
     from services.payments.yookassa_quotes import CheckoutQuote, bind_checkout_payment, reserve_checkout_quote
 
     buyer = 98217731
@@ -104,12 +105,12 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
     later = create_ad_link("telegram_ads", campaign="quote_later", creative="receipt")
     consent = growth.issue_measurement_ticket(first["payload"], platform="telegram")
     assert growth.redeem_measurement_ticket(buyer, platform="telegram", token=consent)
-    quote = CheckoutQuote("quote-consent-proof", buyer, "p10", 12300, "RUB", "telegram", "")
+    quote = CheckoutQuote("quote-consent-proof", buyer, "practice_start_7", 12300, "RUB", "telegram", "")
     assert reserve_checkout_quote(quote)
     payment = "consent-verified-payment"
     assert bind_checkout_payment(quote, {"id": payment, "amount":{"value":"123.00","currency":"RUB"},
         "metadata":{"intent_id":quote.intent_id,"user_id":str(buyer),"external_user_id":str(buyer),
-                    "kind":"tokens","source":"telegram","package_id":"p10","quote_version":"1"}})
+                    "kind":"tokens","source":"telegram","package_id":"practice_start_7","quote_version":"1"}})
     # Force distinct seconds deterministically without sleeping. A newer
     # measured start after checkout must not capture this completed payment.
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -120,13 +121,11 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
                      ((now-timedelta(seconds=5)).isoformat(),quote.intent_id))
     next_consent = growth.issue_measurement_ticket(later["payload"],platform="telegram")
     assert growth.redeem_measurement_ticket(buyer,platform="telegram",token=next_consent)
-    result = record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
-        external_event_id=payment,user_id=buyer,amount_minor=12300,currency="RUB",
-        attribution={"campaign":"provider-guess","measurement_scope":"first_party_link_v2"})
-    assert result.inserted and not result.error
+    result = fulfill_bound_quote(quote, payment, extra_metadata={"campaign": "provider-guess", "measurement_scope": "first_party_link_v2"})
+    assert result.inserted
     with db() as conn:
-        row=conn.execute("SELECT attribution_json,measurement_scope,dispatch_allowed FROM growth_conversion_outbox WHERE id=?",
-                         (result.row_id,)).fetchone()
+        row=conn.execute("SELECT attribution_json,measurement_scope,dispatch_allowed FROM growth_conversion_outbox WHERE external_event_id=?",
+                         (payment,)).fetchone()
         assert json.loads(row["attribution_json"])["campaign"]=="quote_first"
         assert row["measurement_scope"]=="first_party_link_v2" and row["dispatch_allowed"]==0
     assert conversion_hub_snapshot("all")["consent_counts"]["payment_success"] >= 1
@@ -134,8 +133,8 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
     cohorts = build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
     assert next(c for c in cohorts if c["campaign"] == "quote_first")["paid"] == 1
     assert next(c for c in cohorts if c["campaign"] == "quote_later")["paid"] == 0
-    # Consent withdrawal does not rewrite a previously fulfilled purchase, but
-    # excludes the original receipt from optimization even after new consent.
+    # Withdrawal removes the ad link, not the canonical completed payment.
+    # New consent cannot restore the preceding link.
     with db() as conn:
         conn.execute("UPDATE events SET created_at=? WHERE name='messenger_choice' AND meta LIKE ?",
                      ((now-timedelta(days=2)).isoformat(), "%quote_first%"))
@@ -145,7 +144,10 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
     summary = build_growth_autopilot_snapshot("all")["verified_acquisition"]
     first_cohort = next(c for c in summary["items"] if c["campaign"] == "quote_first")
     assert (first_cohort["paid"], first_cohort["paid_yookassa"], first_cohort["paid_stars"],
-            first_cohort["withdrawn"], first_cohort["mature_choices"], first_cohort["mature_paid"]) == (1,1,0,1,0,0)
+            first_cohort["withdrawn"], first_cohort["mature_choices"], first_cohort["mature_paid"]) == (0,0,0,1,0,0)
+
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payments WHERE provider_charge_id=? AND processing_status='side_effects_done'", (payment,)).fetchone()[0] == 1
 
     # Legacy/unbound provider metadata can never assert verified consent.
     other=record_payment_conversion_dry_run_safe(source_platform="yookassa",source_event="payment.succeeded",
@@ -270,7 +272,7 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
     from services.growth_autopilot import build_growth_autopilot_snapshot
     cohort = next(c for c in build_growth_autopilot_snapshot("all")["verified_acquisition"]["items"]
                   if c["campaign"] == campaign)
-    assert (cohort["choices"], cohort["starts"], cohort["tariff_open"]) == (1, 1, 1)
+    assert (cohort["choices"], cohort["starts"], cohort["tariff_open"]) == (1, 1, 0)
     assert cohort["withdrawn"] == 1
     if direct_campaign:
         from datetime import datetime, timedelta, timezone
@@ -282,7 +284,7 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
         scoped = _verified_acquisition_snapshot("all", start_utc=now-timedelta(hours=1),
                                                end_utc=now+timedelta(hours=1), link=link)
         assert scoped["complete"]
-        assert (scoped["choices"], scoped["starts"], scoped["tariff_open"], scoped["paid"]) == (1, 1, 1, 0)
+        assert (scoped["choices"], scoped["starts"], scoped["tariff_open"], scoped["paid"]) == (1, 1, 0, 0)
         assert different["campaign"] not in str(scoped)
 
 

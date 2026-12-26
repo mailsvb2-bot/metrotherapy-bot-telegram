@@ -845,6 +845,65 @@ def _exercise_direct_campaign_measurement() -> None:
         if after != before:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon report changed original receipts")
         print("POSTGRES_CI_FIXED_WINDOW_OK")
+        # A registered quote plus an outbox claim is not money; only the real
+        # canonical reconciliation/grant can establish the chooser outcome.
+        from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
+        from services.payments import verified_reconciliation
+        from services.growth_click_tracking import withdraw_local_measurement
+
+        quote = CheckoutQuote("pg-chooser-"+uuid.uuid4().hex, user_id, "practice_start_7", 12300, "RUB", "vk", "")
+        assert reserve_checkout_quote(quote)
+        provider = {"id": "pg-chooser-"+uuid.uuid4().hex, "status": "succeeded", "paid": True,
+                    "amount": {"value": "123.00", "currency": "RUB"},
+                    "metadata": {"quote_version": QUOTE_VERSION, "intent_id": quote.intent_id, "kind": "tokens",
+                                 "user_id": str(user_id), "external_user_id": str(user_id),
+                                 "package_id": quote.package_id, "source": "vk"}}
+        assert bind_checkout_payment(quote, provider)
+        with db() as conn:
+            conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                         ((old+timedelta(hours=2)).isoformat(), quote.intent_id))
+        fake = record_payment_conversion_dry_run_safe(source_platform="yookassa", source_event="payment.succeeded",
+            external_event_id=provider["id"], user_id=user_id, amount_minor=12300, currency="RUB")
+        assert fake.inserted
+        summary = _verified_acquisition_snapshot("all", link=link)
+        assert not summary["complete"] and summary["paid"] == 0
+        with db() as conn:
+            conn.execute("DELETE FROM growth_conversion_outbox WHERE id=?", (fake.row_id,))
+        with patch.object(verified_reconciliation, "verify_yookassa_webhook_with_provider", return_value=provider):
+            for _ in range(2):
+                result = verified_reconciliation.record_verified_yookassa_webhook({"event": "payment.succeeded", "object": provider})
+                assert result.ok and result.side_effects_done and result.processing_status == "side_effects_done"
+        summary = _verified_acquisition_snapshot("all", link=link)
+        assert summary["complete"] and summary["paid"] == summary["paid_yookassa"] == 1
+        withdraw_local_measurement(user_id, platform="vk")
+        summary = _verified_acquisition_snapshot("all", link=link)
+        assert summary["complete"] and summary["paid"] == 0 and summary["withdrawn"] == 1
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM payments WHERE provider_charge_id=? AND processing_status='side_effects_done'",
+                                (provider["id"],)).fetchone()[0] == 1
+        print("POSTGRES_CI_CHOOSER_CANONICAL_PAYMENT_OK")
+        # Exact registered links with duplicate labels and a choice with no
+        # start: stale registration cannot manufacture a denominator.
+        from services.admin_ad_links import create_ad_link
+        label = "pg-chooser-"+uuid.uuid4().hex
+        first = create_ad_link("yandex_direct", campaign=label, creative="one")
+        second = create_ad_link("yandex_direct", campaign=label, creative="one")
+        assert issue_measurement_ticket(first["payload"], platform="vk")
+        assert issue_measurement_ticket(second["payload"], platform="vk")
+        with db() as conn:
+            conn.execute("UPDATE events SET created_at=? WHERE name='messenger_choice' AND meta LIKE ?",
+                         (old.isoformat(), "%"+label+"%"))
+        exact = _verified_acquisition_snapshot("all", horizon_hours=24)
+        candidates = [row for row in exact["items"] if row["campaign"] == label]
+        assert {row["registered_link_id"] for row in candidates} == {str(first["id"]), str(second["id"])}
+        assert all(row["mature_choices"] == 1 and row["mature_starts"] == 0 for row in candidates)
+        with db() as conn:
+            conn.execute("UPDATE admin_ad_links SET creative='replaced' WHERE id=?", (first["id"],))
+        assert not _verified_acquisition_snapshot("all", link=first, horizon_hours=24)["complete"]
+        with db() as conn:
+            conn.execute("UPDATE admin_ad_links SET creative='one' WHERE id=?", (first["id"],))
+        assert _verified_acquisition_snapshot("all", link=first, horizon_hours=24)["complete"]
+        print("POSTGRES_CI_CHOOSER_EXACT_LINK_OK")
     print("POSTGRES_CI_DIRECT_MEASUREMENT_OK")
 
 
@@ -1151,6 +1210,39 @@ def _exercise_direct_configuration_review() -> None:
 
 
 
+def _exercise_conversion_hub_canonical_money() -> None:
+    from services.growth_conversion_hub import conversion_hub_snapshot, enqueue_conversion_dry_run
+    from services.payments.yookassa_refunds import record_yookassa_refund
+
+    before = conversion_hub_snapshot("all")
+    actor = 8_000_000_000+uuid.uuid4().int % 1_000_000_000
+    phantom = enqueue_conversion_dry_run(conversion_type="payment_success", source_platform="yookassa",
+        source_event="payment.succeeded", external_event_id="pg-hub-phantom-"+uuid.uuid4().hex,
+        user_id=actor, amount_minor=12300)
+    assert phantom.inserted
+    after = conversion_hub_snapshot("all")
+    assert after["counts"].get("payment_success", 0) == before["counts"].get("payment_success", 0)+1
+    assert after["canonical_fulfilled"] == before["canonical_fulfilled"]
+    amount = f"{current_price('practice_start_7').rub}.00"
+    payment_id = "pg-hub-real-"+uuid.uuid4().hex
+    payload = {"event":"payment.succeeded","object":{"id":payment_id,"status":"succeeded",
+               "amount":{"value":amount,"currency":"RUB"},"metadata":{"project":"metrotherapy","kind":"tokens",
+               "user_id":str(actor),"external_user_id":str(actor),"source":"telegram","package_id":"practice_start_7"}}}
+    result = record_yookassa_webhook(payload)
+    assert result.side_effects_done
+    actual = conversion_hub_snapshot("all")
+    rub_before = before["canonical_fulfilled"]["providers"]["yookassa"]
+    rub_after = actual["canonical_fulfilled"]["providers"]["yookassa"]
+    assert rub_after["products"] == rub_before["products"]+1
+    assert actual["counts"] == after["counts"]
+    refund = {"event":"refund.succeeded","object":{"id":"pg-hub-refund-"+uuid.uuid4().hex,"status":"succeeded",
+              "payment_id":payment_id,"amount":{"value":amount,"currency":"RUB"}}}
+    assert record_yookassa_refund(refund).processing_status == "refunded"
+    final = conversion_hub_snapshot("all")["canonical_fulfilled"]["providers"]["yookassa"]
+    assert final["products"] == rub_after["products"] and final["fully_refunded"] == rub_after["fully_refunded"]+1
+    print("POSTGRES_CI_CONVERSION_HUB_CANONICAL_MONEY_OK")
+
+
 def _exercise_native_direct_measurement() -> None:
     """A native opt-in has no fictional website click or chooser on PG."""
     import re
@@ -1238,6 +1330,45 @@ def _exercise_native_direct_measurement() -> None:
         conn.execute("UPDATE growth_conversion_outbox SET conversion_type='tariff_open' "
                      "WHERE conversion_type='payment_success' AND user_id=?", (uid,))
     assert direct_entry_breakdown()["complete"]
+    # Fixed first 24/168-hour windows read exact canonical source times.
+    external = 8_000_000_000+uuid.uuid4().int % 1_000_000_000
+    uid = int(register_user_entry(external, platform="telegram", external_user_id=str(external)).user_id)
+    prompt = handle_direct_measurement_entry(uid, platform="telegram", payload="acq_"+link["payload"])
+    match = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", prompt or "")
+    assert match and "включён" in (handle_direct_measurement_entry(uid, platform="telegram", payload=match.group(1)) or "")
+    start_at = now-timedelta(hours=192)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=?", (start_at.isoformat(), uid))
+    log_runtime_event(uid, event_type="audio_listened", source="telegram",
+                      payload={"sequence_key": "demo", "source": "manual_confirmed"})
+    log_runtime_event(uid, event_type="sub_menu_open", source="telegram", payload={})
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='audio_listened'",
+                     ((start_at+timedelta(hours=23)).isoformat(), uid))
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='sub_menu_open'",
+                     ((start_at+timedelta(hours=25)).isoformat(), uid))
+    assert not run_event_conversion_bridge_once(batch_size=500).error
+    report = direct_entry_breakdown()
+    assert report["maturity"]["complete"] and report["maturity_168h"]["complete"]
+    short, = report["maturity"]["items"]
+    long, = report["maturity_168h"]["items"]
+    assert short["mature_starts"] == long["mature_starts"] == 1
+    assert short["mature_demo_ack"] == long["mature_demo_ack"] == 1
+    assert short["mature_tariff_open"] == 0 and long["mature_tariff_open"] == 1
+    # The same private aggregate owner serves direct CSV/review with no
+    # chooser denominator and no native user/payment/receipt identifiers.
+    from services.growth_conversion_runtime_report import build_local_conversion_export, build_local_creative_review
+    from services.roles import grant_role, revoke_role
+    actor = 8_000_000_000+uuid.uuid4().int % 1_000_000_000
+    grant_role(actor, "marketing")
+    try:
+        raw = build_local_conversion_export("all", staff_id=actor, horizon_hours=168, entry_kind="direct")
+        assert b"local_direct_first_party_only" in raw and b"first_hours_from_start" in raw
+        assert b"choices" not in raw and str(uid).encode() not in raw
+        text, next_page = build_local_creative_review("all", staff_id=actor, horizon_hours=168, entry_kind="direct")
+        assert not next_page and "Прямые входы без сайта" in text
+    finally:
+        revoke_role(actor, "marketing")
     print("POSTGRES_CI_NATIVE_DIRECT_MEASUREMENT_OK")
 
 
@@ -1992,6 +2123,7 @@ def main() -> int:
     _exercise_metrika_goal_claim_and_reconciliation()
     _exercise_advertising_reconciliation_backlog()
     _exercise_gift_payment_claim_and_refund_ltv()
+    _exercise_conversion_hub_canonical_money()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

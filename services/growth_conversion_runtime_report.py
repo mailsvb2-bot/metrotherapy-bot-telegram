@@ -46,6 +46,7 @@ def build_growth_conversion_runtime_report(period: str = "today") -> str:
         "только подтверждённые переходы старше 24 часов без отзыва согласия. "
         "Оплата означает валовой оплаченный переход, не чистую выручку. "
         "Период — дата выбора канала (UTC). Способы оплаты могут пересекаться.\n"
+        "Прямые входы без сайта: отдельный анализ и CSV, первые 24/168 ч от подтверждённого старта; выбор сайта не требуется.\n"
         "Посетитель может отключить локальный учёт в боте командой /measurementoff; прежние переходы исключаются из рекомендаций.\n"
         "Яндекс Директ / VK Реклама: передача заблокирована. "
         "Нет отдельного согласия на передачу, подтверждённого идентификатора рекламного клика "
@@ -53,7 +54,37 @@ def build_growth_conversion_runtime_report(period: str = "today") -> str:
     )
 
 
-def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: int | None = None) -> bytes:
+def build_owner_conversion_hub_report(period: str, *, staff_id: int) -> str:
+    """Private native read through the existing report authority, no provider calls."""
+    from services.growth_autopilot import _require_provider_report, normalize_period
+
+    owner = _require_provider_report(staff_id)
+    if period != normalize_period(period):
+        raise ValueError("Некорректный период отчёта.")
+    text = build_growth_conversion_runtime_report(period)
+    if _require_provider_report(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки.")
+    return text
+
+
+def _direct_mature_summary(period: str, horizon_hours: int) -> dict[str, Any]:
+    from services.funnel_analytics import direct_entry_breakdown
+    from services.growth_autopilot import _period_start, _utc_now
+
+    if horizon_hours not in (24, 168):
+        raise ValueError("Некорректное окно наблюдения.")
+    report = direct_entry_breakdown(_period_start(period), now=_utc_now())
+    return report.get("maturity" if horizon_hours == 24 else "maturity_168h") or {"complete": False}
+
+
+def _csv_cell(value: Any) -> str:
+    # Imported labels cannot turn an aggregate CSV into a spreadsheet formula.
+    value = str(value).strip()
+    return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+
+
+def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: int | None = None,
+                                  entry_kind: str = "chooser") -> bytes:
     """Download only mature, non-withdrawn first-party aggregate counts.
 
     This is not a provider import format. The existing cohort read model is
@@ -71,6 +102,31 @@ def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: 
     owner = _require_provider_report(staff_id)
     if period != normalize_period(period):
         raise ValueError("Некорректный период отчёта.")
+    if entry_kind not in {"chooser", "direct"}:
+        raise ValueError("Некорректный вид входа.")
+    if entry_kind == "direct":
+        from services.growth_creative_diagnostics import direct_review_items
+
+        window = _direct_mature_summary(period, 24 if horizon_hours is None else horizon_hours)
+        items = direct_review_items(window)
+        if _require_provider_report(staff_id) != owner:
+            raise PermissionError("Права изменились во время проверки.")
+        if items is None:
+            raise ValueError("Доказательства неполны. Выгрузка недоступна.")
+        if not items:
+            raise ValueError("Нет зрелых подтверждённых прямых входов.")
+        stream = io.StringIO(newline="")
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["scope", "period_start_utc", "first_hours_from_start", "registered_link_id",
+                         "ad_provider", "campaign", "creative", "messenger",
+                         "starts", "demo_ack", "tariff_open", "gross_paid_starts",
+                         "gross_yookassa_starts_rub", "gross_stars_starts_xtr", "provider_import_allowed"])
+        fields = ("starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars")
+        for row in items:
+            writer.writerow(["local_direct_first_party_only", period, window["horizon_hours"],
+                             *[_csv_cell(row[key]) for key in ("registered_link_id", "ad_provider", "campaign", "creative", "platform")],
+                             *[row["mature_"+field] for field in fields], "false"])
+        return stream.getvalue().encode("utf-8-sig")
     summary = (_verified_acquisition_snapshot(period, horizon_hours=horizon_hours)
                if horizon_hours is not None else _verified_acquisition_snapshot(period))
     if not summary["complete"]:
@@ -85,27 +141,22 @@ def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: 
     if not eligible:
         raise ValueError(f"Нет подтверждённых переходов старше {horizon_hours or 24} ч без отзыва согласия.")
 
-    def cell(value: Any) -> str:
-        # Legacy imports could carry spreadsheet-formula characters even though
-        # the live ad-link owner sanitizes its labels.
-        value = str(value).strip()
-        return "'" + value if value.startswith(("=", "+", "-", "@")) else value
-
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
     window_header = ["first_hours_from_choice"] if horizon_hours is not None else []
-    writer.writerow(["scope", "period_choice_utc", *window_header, "source", "campaign", "creative", "messenger",
+    writer.writerow(["scope", "period_choice_utc", *window_header, "registered_link_id", "source", "campaign", "creative", "messenger",
                      "choices", "starts", "demo_ack", "tariff_open", "gross_paid_visits",
                      "gross_yookassa_visits_rub", "gross_stars_visits_xtr", "provider_import_allowed"])
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars")
     for row in eligible:
         writer.writerow(["local_first_party_only", period, *([horizon_hours] if horizon_hours is not None else []),
-                         *[cell(row[key]) for key in ("source", "campaign", "creative", "platform")],
+                         *[_csv_cell(row[key]) for key in ("registered_link_id", "source", "campaign", "creative", "platform")],
                          *[row["mature_" + key] for key in fields], "false"])
     return stream.getvalue().encode("utf-8-sig")
 
 
-def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, horizon_hours: int | None = None) -> tuple[str, bool]:
+def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, horizon_hours: int | None = None,
+                                entry_kind: str = "chooser") -> tuple[str, bool]:
     """Read the same verified cohort owner as local CSV, never a provider report."""
     from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period
     from services.growth_creative_diagnostics import format_local_creative_review
@@ -113,12 +164,46 @@ def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, ho
     owner = _require_provider_report(staff_id)
     if period != normalize_period(period):
         raise ValueError("Некорректный период отчёта.")
+    if entry_kind not in {"chooser", "direct"}:
+        raise ValueError("Некорректный вид входа.")
+    if entry_kind == "direct":
+        from services.growth_creative_diagnostics import format_direct_creative_review
+
+        summary = _direct_mature_summary(period, 24 if horizon_hours is None else horizon_hours)
+        result = format_direct_creative_review(summary, period=period, page=page)
+        if _require_provider_report(staff_id) != owner:
+            raise PermissionError("Права изменились во время проверки.")
+        return result
     summary = (_verified_acquisition_snapshot(period, horizon_hours=horizon_hours)
                if horizon_hours is not None else _verified_acquisition_snapshot(period))
     result = format_local_creative_review(summary, period=period, page=page)
     if _require_provider_report(staff_id) != owner:
         raise PermissionError("Права изменились во время проверки.")
     return result
+
+
+def build_native_direct_review(*, staff_id: int, parameters: tuple[str, int, int]) -> str:
+    """The same authorized direct review for private native text commands."""
+    import sqlite3
+
+    period, horizon, page = parameters
+    try:
+        text, has_next = build_local_creative_review(period, staff_id=staff_id, page=page,
+                                                    horizon_hours=horizon, entry_kind="direct")
+    except PermissionError:
+        raise
+    except sqlite3.Error:
+        return "Данные недоступны, никаких изменений."
+    except OSError:
+        return "Данные недоступны, никаких изменений."
+    except RuntimeError:
+        return "Данные недоступны, никаких изменений."
+    if page:
+        text += f"\nНазад: /adfunding direct-review {period} {horizon} {page-1}"
+    if has_next:
+        text += f"\nДалее: /adfunding direct-review {period} {horizon} {page+1}"
+    text += "\nCSV — в существующем Conversion Hub Telegram (Прямые входы без сайта)."
+    return text
 
 
 def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:

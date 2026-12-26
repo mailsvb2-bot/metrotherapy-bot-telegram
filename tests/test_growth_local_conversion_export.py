@@ -17,7 +17,6 @@ from services.db import db
 from services.events import log_runtime_event
 from services.growth_autopilot import _verified_acquisition_snapshot
 from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
-from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
 from services.growth_conversion_runtime_report import build_local_conversion_export
 from services.payments.yookassa_quotes import CheckoutQuote, bind_checkout_payment, reserve_checkout_quote
 from services.roles import grant_role, revoke_role
@@ -50,22 +49,21 @@ def test_owner_local_export_payment_journey_and_withdrawal():
     log_runtime_event(BUYER, event_type="sub_menu_open", source="telegram", payload={})
     log_runtime_event(BUYER, event_type="sub_menu_open", source="telegram", payload={})
     assert not run_event_conversion_bridge_once(batch_size=500).error
-    quote = CheckoutQuote("export-intent", BUYER, "p10", 12300, "RUB", "telegram", "")
+    quote = CheckoutQuote("export-intent", BUYER, "practice_start_7", 12300, "RUB", "telegram", "")
     assert reserve_checkout_quote(quote)
     payment = "private-synthetic-payment"
     assert bind_checkout_payment(quote, {"id": payment, "amount":{"value":"123.00","currency":"RUB"},
         "metadata":{"intent_id":quote.intent_id, "user_id":str(BUYER), "external_user_id":str(BUYER),
-                    "kind":"tokens", "source":"telegram", "package_id":"p10", "quote_version":"1"}})
+                    "kind":"tokens", "source":"telegram", "package_id":"practice_start_7", "quote_version":"1"}})
     now = datetime.now(timezone.utc).replace(microsecond=0)
     with db() as conn:
         conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
                      ((now-timedelta(seconds=10)).isoformat(),BUYER))
         conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
                      ((now-timedelta(seconds=5)).isoformat(),quote.intent_id))
-    args = dict(source_platform="yookassa", source_event="payment.succeeded", external_event_id=payment,
-                user_id=BUYER, amount_minor=12300, currency="RUB")
-    assert record_payment_conversion_dry_run_safe(**args).inserted
-    assert not record_payment_conversion_dry_run_safe(**args).inserted
+    from growth_payment_fixture import fulfill_bound_quote
+    assert fulfill_bound_quote(quote, payment).inserted
+    assert not fulfill_bound_quote(quote, payment).inserted
 
     raw = build_local_conversion_export("all", staff_id=MARKETER)
     assert ticket.encode() not in raw and payment.encode() not in raw and str(BUYER).encode() not in raw
@@ -114,6 +112,10 @@ def test_empty_or_invalid_export_and_spreadsheet_labels(monkeypatch):
         build_local_conversion_export("tomorrow", staff_id=MARKETER)
     _entry("legacy_label", platform="telegram", buyer=BUYER)
     with db() as conn:
+        # A legacy registered label may contain a spreadsheet formula.
+        # Keep the registration and events consistent; tampering only with
+        # the event metadata is now correctly rejected before export.
+        conn.execute("UPDATE admin_ad_links SET campaign='=unsafe' WHERE campaign='legacy_label'")
         for row in conn.execute("SELECT id,meta FROM events WHERE name IN ('messenger_choice','funnel_start_command')").fetchall():
             meta = json.loads(row["meta"])
             meta["campaign"] = "=unsafe"
@@ -183,8 +185,15 @@ def test_direct_enqueue_cannot_fabricate_measured_engagement(conversion_type):
         # appear as engagement in the exported readback.
         conn.execute("UPDATE growth_conversion_outbox SET measurement_scope='first_party_link_v2',measurement_receipt=? WHERE id=?",
                      (proof["measurement_receipt"],item.row_id))
-    row = _rows(build_local_conversion_export("all", staff_id=MARKETER))[0]
-    assert row[conversion_type] == "0"
+    with pytest.raises(ValueError, match="Доказательства неполны"):
+        build_local_conversion_export("all", staff_id=MARKETER)
+    cohort = _verified_acquisition_snapshot("all")
+    assert not cohort["complete"]
+    row, = cohort["items"]
+    assert row[conversion_type] == 0
+    # Remove only this deliberately corrupted fixture row to test recovery.
+    with db() as conn:
+        conn.execute("DELETE FROM growth_conversion_outbox WHERE id=?", (item.row_id,))
     log_runtime_event(BUYER, event_type="demo_ack" if conversion_type == "demo_ack" else "sub_menu_open",
                       source="telegram", payload={})
     assert not run_event_conversion_bridge_once(batch_size=500).error

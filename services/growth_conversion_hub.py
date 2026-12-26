@@ -420,7 +420,7 @@ def _stars_invoice_attribution(conn: Any, *, user_id: int, invoice_reference: st
     )
 
 
-def verified_payment_projection(conn: Any, projection: dict[str, Any]) -> bool:
+def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of: datetime) -> tuple[bool, datetime | None]:
     """Read back a measured purchase from the existing fulfilled-payment owner.
 
     The opaque Stars charge reference is matched locally; raw charge/invoice
@@ -429,7 +429,9 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any]) -> bool:
     """
     import hashlib
 
-    from services.growth_unit_economics import _base_rows, _classified
+    from services.growth_conversion_event_bridge_core import canonical_evidence_time
+
+    from services.growth_unit_economics import _base_rows, _classified, _capture_is_verified
 
     platform = projection["source_platform"]
     user_id = int(projection["user_id"])
@@ -437,10 +439,10 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any]) -> bool:
     gift = projection["conversion_type"] == "gift_paid"
     if (projection["source_event"] not in {"payment.succeeded", "succeeded"}
             or platform not in {"yookassa", "telegram_stars"}):
-        return False
-    rows = _base_rows(conn, user_id)
+        return False, None
+    rows = _base_rows(conn, user_id, cohort=True)
     if rows is None:
-        return False
+        return False, None
     candidates = [
         row for row in _classified(rows)
         if row["provider"] == platform and isinstance(row["purchase_id"], str) and (
@@ -449,39 +451,54 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any]) -> bool:
         ) == external_id
     ]
     if len(candidates) != 1:
-        return False
+        return False, None
     fact = candidates[0]
-    if (not fact["captured"] or not fact["fulfilled"]
+    if (not _capture_is_verified(fact, as_of)
             or fact["amount"] != projection["amount_minor"]
             or fact["currency"] != projection["currency"]
             or bool(fact["gift"]) != gift or bool(fact["own_package"]) == gift):
-        return False
+        return False, None
     if platform == "yookassa":
         quote = conn.execute(
-            "SELECT amount_minor,currency,gift_token_digest FROM yookassa_checkout_quotes "
+            "SELECT amount_minor,currency,gift_token_digest,created_at FROM yookassa_checkout_quotes "
             "WHERE provider_payment_id=? AND user_id=?", (external_id, user_id),
         ).fetchone()
         if (not quote or quote[0] != fact["amount"] or quote[1] != fact["currency"]
                 or bool(quote[2]) != gift):
-            return False
+            return False, None
         proof = _quote_attribution(conn, payment_id=external_id, user_id=user_id) or {}
+        # The immutable database quote timestamp is canonical UTC even when
+        # PostgreSQL/SQLite represent TIMESTAMP without a zone.
+        try:
+            issued = canonical_evidence_time(normalize_utc_iso(quote[3]))
+        except (ValueError, TypeError):
+            issued = None
     else:
         from services.payments.telegram_stars import parse_stars_payload
 
         payment = conn.execute("SELECT payload FROM payments WHERE id=? AND user_id=?",
                                (fact["id"], user_id)).fetchone()
         if not payment:
-            return False
+            return False, None
         try:
             order = parse_stars_payload(payment[0])
         except ValueError:
-            return False
+            return False, None
         if (order.buyer_user_id != user_id or order.amount_xtr != fact["amount"]
                 or order.is_gift != gift):
-            return False
+            return False, None
         proof = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=order.invoice_reference)
-    return (proof.get("measurement_receipt") == projection["measurement_receipt"]
-            and normalize_attribution(proof) == parse_event_meta(projection["attribution_json"]))
+        reservations = conn.execute(
+            "SELECT created_at FROM events WHERE user_id=? AND name='stars_invoice_measurement' "
+            "AND source='telegram' AND correlation_id=? LIMIT 2", (user_id, _stars_invoice_key(order.invoice_reference)),
+        ).fetchall()
+        issued = canonical_evidence_time(reservations[0][0]) if len(reservations) == 1 else None
+    completed = canonical_evidence_time(fact["side_effects_done_at_utc"])
+    if issued is not None and completed is not None and issued > completed:
+        return False, None  # impossible receipt chronology cannot claim a purchase
+    valid = (proof.get("measurement_receipt") == projection["measurement_receipt"]
+             and normalize_attribution(proof) == parse_event_meta(projection["attribution_json"]))
+    return valid, completed if valid and issued is not None else None
 
 
 def record_payment_conversion_dry_run_safe(
@@ -558,7 +575,9 @@ def record_payment_conversion_dry_run_safe(
 
 
 def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
-    """Admin read model: aggregate local previews without reading individual records."""
+    """Return only aggregates: prepared rows and canonical payment proof separately."""
+    from services.growth_unit_economics import read_fulfilled_counts_in_conn
+
     normalized_period = normalize_period(period)
     start = _period_start(normalized_period)
     with db() as conn:
@@ -580,6 +599,7 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
             """.strip(),
             tuple(params),
         ).fetchall()
+        canonical = read_fulfilled_counts_in_conn(conn, start=start)
 
     counts: dict[str, int] = {}
     payment_counts: dict[str, dict[str, int]] = {}
@@ -617,8 +637,10 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         "mode": "dry_run",
         "dispatch_allowed": False,
         "total": sum(counts.values()),
+        # These fields describe queued local preparations, not canonical money.
         "counts": counts,
         "payment_counts_by_provider": payment_counts,
+        "canonical_fulfilled": canonical,
         "consent_counts": consent_counts,
         "messenger_counts": messenger_counts,
         "external_delivery": external_delivery,
