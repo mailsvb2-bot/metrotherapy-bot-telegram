@@ -2,29 +2,29 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from services.db import db, tx
+from services.db import db
 from services.events import log_event
 
 
 def record_demo_sent(user_id: int, kind: str, message_id: int, sent_at_utc: str, voice_duration_sec: int | None):
-    with db() as conn, tx(conn):
-        result = conn.execute(
+    with db() as conn:
+        conn.execute(
             """
             INSERT INTO demo_events(user_id, kind, message_id, sent_at_utc, voice_duration_sec)
-            VALUES(?,?,?,?,?) ON CONFLICT(user_id, kind, message_id) DO NOTHING
+            VALUES(?,?,?,?,?)
             """,
             (int(user_id), kind, int(message_id), sent_at_utc, voice_duration_sec),
         )
-        if result.rowcount == 1:
-            log_event(user_id, "demo_sent", {"kind": kind, "message_id": message_id, "duration": voice_duration_sec}, conn=conn)
+    log_event(user_id, "demo_sent", {"kind": kind, "message_id": message_id, "duration": voice_duration_sec})
 
 
 def record_demo_ack(user_id: int, kind: str, message_id: int, ack_at_utc: str) -> bool:
-    with db() as conn, tx(conn):
+    with db() as conn:
         row = conn.execute(
             "SELECT id, sent_at_utc, ack_at_utc FROM demo_events WHERE user_id=? AND kind=? AND message_id=?",
             (int(user_id), kind, int(message_id)),
         ).fetchone()
+
         if not row:
             return False
         if row["ack_at_utc"]:
@@ -32,71 +32,15 @@ def record_demo_ack(user_id: int, kind: str, message_id: int, ack_at_utc: str) -
 
         sent = datetime.fromisoformat(row["sent_at_utc"])
         ack = datetime.fromisoformat(ack_at_utc)
-        if ack < sent:
-            return False
-        delay = int((ack - sent).total_seconds())
-        result = conn.execute(
-            "UPDATE demo_events SET ack_at_utc=?, ack_delay_sec=? WHERE id=? AND ack_at_utc IS NULL",
+        delay = int(max(0, (ack - sent).total_seconds()))
+
+        conn.execute(
+            "UPDATE demo_events SET ack_at_utc=?, ack_delay_sec=? WHERE id=?",
             (ack_at_utc, delay, int(row["id"])),
         )
-        if result.rowcount == 1:
-            log_event(user_id, "demo_ack", {"kind": kind, "message_id": message_id, "delay_sec": delay}, conn=conn)
+
+    log_event(user_id, "demo_ack", {"kind": kind, "message_id": message_id, "delay_sec": delay})
     return True
-
-
-def ordered_demo_evidence(start_utc: str | None = None, end_utc: str | None = None) -> dict[str, int]:
-    """Unique accounts by distinct delivered tracks, in actual delivery order.
-
-    Delivery may include a native VK audio-access link; completion is a manual
-    confirmation, not evidence that the audio played to its end. Rank tracks
-    before applying the reporting window so a historical first demo cannot
-    become a new first demo.
-    """
-    with db() as conn:
-        rows = conn.execute(
-            """
-            WITH first_track AS (
-                SELECT user_id, kind, sent_at_utc AS sent_at, id,
-                    ROW_NUMBER() OVER (PARTITION BY user_id, kind ORDER BY sent_at_utc, id) AS duplicate_rank
-                FROM demo_events WHERE kind IN ('work','home') AND user_id<>0
-            ), ordered AS (
-                SELECT user_id, kind, sent_at,
-                    ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY sent_at, id) AS position
-                FROM first_track WHERE duplicate_rank=1
-            ), evidence AS (
-                SELECT o.*,
-                    CASE WHEN EXISTS (
-                        SELECT 1 FROM demo_events d WHERE d.user_id=o.user_id AND d.kind=o.kind
-                        AND d.ack_at_utc>=d.sent_at_utc
-                        AND d.ack_at_utc>=? AND d.ack_at_utc<?
-                    ) OR EXISTS (
-                        SELECT 1 FROM user_audio_timeline t WHERE t.user_id=o.user_id
-                        AND t.sequence_key='demo' AND t.event_type='manual_confirmed'
-                        AND t.anchor=CASE o.kind WHEN 'work' THEN 1 ELSE 2 END
-                        AND t.created_at>=o.sent_at
-                        AND t.created_at>=? AND t.created_at<?
-                    ) THEN 1 ELSE 0 END AS confirmed
-                FROM ordered o
-                WHERE o.sent_at<?
-            )
-            SELECT position,
-                SUM(CASE WHEN sent_at>=? THEN 1 ELSE 0 END) AS delivered,
-                SUM(confirmed) AS confirmed
-            FROM evidence GROUP BY position
-            """,
-            (start_utc or "", end_utc or "9999", start_utc or "", end_utc or "9999",
-             end_utc or "9999", start_utc or ""),
-        ).fetchall()
-    counts = {
-        "first_delivered": 0, "first_confirmed": 0,
-        "second_delivered": 0, "second_confirmed": 0,
-    }
-    for row in rows:
-        stage = {1: "first", 2: "second"}.get(int(row["position"]))
-        if stage:
-            counts[f"{stage}_delivered"] = int(row["delivered"] or 0)
-            counts[f"{stage}_confirmed"] = int(row["confirmed"] or 0)
-    return counts
 
 
 def demo_sent_kinds(user_id: int) -> set[str]:

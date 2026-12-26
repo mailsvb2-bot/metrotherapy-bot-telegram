@@ -215,33 +215,6 @@ def test_get_connection_postgres_reuse_and_one_shot(monkeypatch: pytest.MonkeyPa
     assert psycopg.connections[-1].close_calls == 1
 
 
-def test_nested_postgres_scope_never_releases_outer_lease(monkeypatch: pytest.MonkeyPatch) -> None:
-    psycopg = PsycopgDouble()
-    local = SimpleNamespace()
-    monkeypatch.setattr(core, "_PG_LOCAL", local)
-    monkeypatch.setattr(core, "is_postgres_enabled", lambda: True)
-    monkeypatch.setattr(core, "_load_psycopg", lambda: (psycopg, object()))
-    monkeypatch.setattr(core, "DATABASE_URL", "postgresql://db")
-    monkeypatch.setenv("POSTGRES_REUSE_CONNECTIONS", "1")
-    outer = core.get_connection()
-    raw = psycopg.connections[0]
-    nested = core.get_connection()
-    assert nested._conn is not raw
-    assert raw.rollback_calls == 0 and raw.execute_calls == []
-    nested.close()
-    assert local.postgres_connection_leased is True
-    assert psycopg.connections[1].close_calls == 1
-    outer.close()
-    assert local.postgres_connection_leased is False
-    next_lease = core.get_connection()
-    assert next_lease._conn is raw
-    outer.close()
-    outer.force_close()
-    assert local.postgres_connection_leased is True and raw.close_calls == 0
-    next_lease.close()
-    assert local.postgres_connection_leased is False
-
-
 def test_get_connection_sqlite_configures_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     db_path = tmp_path / "runtime" / "data.db"
     monkeypatch.setattr(core, "is_postgres_enabled", lambda: False)

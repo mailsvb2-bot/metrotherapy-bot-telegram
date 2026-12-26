@@ -281,12 +281,8 @@ async def start_messenger_webhook_runtime(
         site = web.TCPSite(runner, host=host, port=port)
         await site.start()
 
-        from services.messenger.funding_warning_delivery import enabled as funding_warning_enabled
-        if max_enabled or vk_enabled or (funding_warning_enabled() and bot is not None):
-            if funding_warning_enabled() and bot is not None:
-                start_delivery_worker(bot=bot)
-            else:
-                start_delivery_worker()
+        if max_enabled or vk_enabled:
+            start_delivery_worker()
             delivery_worker_started = True
 
         if telegram_enabled:

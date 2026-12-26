@@ -6,7 +6,6 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from core.time_utils import utc_now_iso
 from services.db import db, tx
 from services.practice_token_contract import package_by_id
 from services.practice_tokens import grant_tokens_for_payment
@@ -111,7 +110,7 @@ def mark_gift_paid(
                 INSERT INTO gift_claims(
                     gift_token, buyer_user_id, package_id, provider,
                     provider_payment_id, source_platform, status, paid_at
-                ) VALUES(?,?,?,?,?,?, 'paid', ?)
+                ) VALUES(?,?,?,?,?,?, 'paid', CURRENT_TIMESTAMP)
                 ON CONFLICT(gift_token) DO UPDATE SET
                     buyer_user_id=CASE
                         WHEN gift_claims.status IN ('claiming','claimed') THEN gift_claims.buyer_user_id
@@ -137,9 +136,9 @@ def mark_gift_paid(
                         WHEN gift_claims.status IN ('claiming','claimed') THEN gift_claims.status
                         ELSE 'paid'
                     END,
-                    paid_at=COALESCE(gift_claims.paid_at, excluded.paid_at)
+                    paid_at=COALESCE(gift_claims.paid_at, CURRENT_TIMESTAMP)
                 """.strip(),
-                (token, int(buyer_user_id or 0), package_id, provider, provider_payment_id, source_platform, utc_now_iso()),
+                (token, int(buyer_user_id or 0), package_id, provider, provider_payment_id, source_platform),
             )
 
 
@@ -240,10 +239,10 @@ def claim_gift_token(*, gift_token: str, recipient_user_id: int, platform: str) 
             updated = conn.execute(
                 """
                 UPDATE gift_claims
-                SET status='claimed', claimed_at=COALESCE(claimed_at, ?)
+                SET status='claimed', claimed_at=COALESCE(claimed_at, CURRENT_TIMESTAMP)
                 WHERE gift_token=? AND status='claiming' AND recipient_user_id=?
                 """.strip(),
-                (utc_now_iso(), token, int(recipient_user_id)),
+                (token, int(recipient_user_id)),
             )
             if int(getattr(updated, "rowcount", 0) or 0) != 1:
                 current = _gift_row_in_conn(conn, token)

@@ -58,9 +58,8 @@ def test_period_and_conversion_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert money._rowdict([("broken",)]) is None
     assert money._rows([{"a": 1}, None, [("b", 2)]]) == [{"a": 1}, {"b": 2}]
 
-    assert money._amount_rub(12345, "RUB") == "123.45 RUB"
-    assert money._amount_rub("bad", None) == "не подтверждено"
-    assert money._amount_rub(1500, "XTR") == "1500 XTR"
+    assert money._amount_rub(12345, "RUB") == "123 RUB"
+    assert money._amount_rub("bad", None) == "0 RUB"
     assert money._parse_dt("") is None
     assert money._parse_dt("bad") is None
     assert money._parse_dt("2026-07-20T10:00:00Z") == datetime(2026, 7, 20, 10, tzinfo=timezone.utc)
@@ -106,14 +105,11 @@ def test_payment_where_and_period_summary(monkeypatch: pytest.MonkeyPatch) -> No
         Cursor(rows=[{"id": 9, "user_id": 7, "amount": 5000}]),
     ])
     monkeypatch.setattr(money, "db", lambda: DbContext(conn))
-    from services import growth_unit_economics
-    monkeypatch.setattr(growth_unit_economics, "read_commercial_economics_in_conn", lambda *_args, **_kwargs: {"evidence_available": False})
     summary = money.money_period_summary("nonsense", limit=5)
     assert summary == {
         "period": "today",
         "count": 3,
-        "amount": None,
-        "commercial_economics": {"evidence_available": False},
+        "amount": 12300,
         "paid_users": 2,
         "problems": 1,
         "rows": [{"id": 9, "user_id": 7, "amount": 5000}],
@@ -228,8 +224,6 @@ def test_payment_client_card_not_found_and_full(monkeypatch: pytest.MonkeyPatch)
             "invited_count": 1,
         },
     )
-    from services import growth_unit_economics
-    monkeypatch.setattr(growth_unit_economics, "read_commercial_economics_in_conn", lambda *_args, **_kwargs: {"evidence_available": False})
     card = money.payment_client_card(9)
     assert card["ok"] is True
     assert card["gift_created"] == 2
@@ -294,4 +288,4 @@ def test_money_and_client_formatters() -> None:
     })
     assert "Клиент: Name @person" in card_text
     assert "Прослушано/выдано по подписке: 3/10" in card_text
-    assert "Эвристика повторной покупки (не вероятность): высокая" in card_text
+    assert "Вероятность: высокая" in card_text

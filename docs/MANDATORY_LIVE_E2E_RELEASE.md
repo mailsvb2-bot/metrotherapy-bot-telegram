@@ -90,17 +90,11 @@ fails, an explicit recovery dispatch on main with the exact accepted
 `expected_release_sha` may retry through the same gate. A changed main,
 missing or failed evidence blocks recovery.
 
-The queue-maintenance job removes never-started same-tree audit leases and
-strictly superseded material main-push leases in the current groups. The latter
-must be ancestors of the exact current material candidate, on their first
-attempt, with no assigned runner, completed job, or executed step. The current
-material run must already be waiting and the ordered concurrency API must prove
-the obsolete run is ahead of it. Main, run identity, queue position and job
-state are rechecked before each cancellation. Manual dispatch, active tests,
-reruns, forks, and the current candidate are protected. A trusted successful
-software workflow completion retries maintenance after push-time races; a
-protected blocker is reported by exact run ID, not treated as passing evidence.
-No cancellation supplies release proof or replaces either mandatory live job.
+The queue-maintenance job may cancel only never-started, same-tree historical
+audit jobs in the current candidate concurrency groups using the existing
+narrow Actions token and current main recheck. It never cancels a real material
+candidate or fabricates a passing job. Previous policy queues are not considered
+release proof or silently converted to successful checks.
 
 No real payment, charge/refund, AI request or advertising spend is part of
 candidate testing. Browser screenshots, recordings and traces remain disabled.

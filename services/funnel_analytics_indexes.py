@@ -14,9 +14,9 @@ COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL = ", ".join(
 
 ONLINE_INDEX_SPECS: tuple[OnlineIndexSpec, ...] = (
     OnlineIndexSpec(
-        name="idx_events_commercial_funnel_v2",
+        name="idx_events_commercial_funnel_v1",
         ddl=f"""
-        CREATE INDEX CONCURRENTLY idx_events_commercial_funnel_v2
+        CREATE INDEX CONCURRENTLY idx_events_commercial_funnel_v1
         ON events (name, created_at, user_id)
         WHERE name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})
         """.strip(),

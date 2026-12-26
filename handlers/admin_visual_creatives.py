@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import logging
 import re
-import sqlite3
 from pathlib import Path
 from secrets import token_hex
 from time import time
@@ -18,14 +17,13 @@ from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, Inli
 
 from core.callback_utils import safe_answer_callback
 from handlers.admin_inline_common import AdminCtx, safe_edit, safe_edit_admin
-from handlers import admin_visual_intake
 
 from services.admin import (
     can_use_scoped_admin_permission,
     is_superadmin,
     staff_roles,
 )
-from services.admin_permissions import GROWTH_AD_CREATIVE_PERMISSION, VISUAL_CREATIVE_PERMISSION
+from services.admin_permissions import VISUAL_CREATIVE_PERMISSION
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable, create_campaign_change, list_creative_attachment_campaigns,
     preview_image_attachment, preview_video_attachment, require_campaign_operator,
@@ -33,7 +31,6 @@ from services.growth_apply_gateway import (
 from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
     MetrotherapyStudioVariant,
-    build_campaign_creative_brief,
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
 )
@@ -77,9 +74,11 @@ def _command_payload(message: Message) -> str:
     return text.split(maxsplit=1)[1].strip() if " " in text else ""
 
 
-def _can_access_creative_workspace(user_id: int) -> bool:
-    """Local planning uses the same staff role and scoped permission, not a provider flag."""
+def _can_use_visual_creatives(user_id: int) -> bool:
+    """Authorize the enabled marketing capability without widening staff access."""
 
+    if not visual_creative_enabled():
+        return False
     uid = int(user_id)
     if is_superadmin(uid):
         return True
@@ -88,176 +87,34 @@ def _can_access_creative_workspace(user_id: int) -> bool:
     return can_use_scoped_admin_permission(uid, VISUAL_CREATIVE_PERMISSION)
 
 
-def _can_use_visual_creatives(user_id: int) -> bool:
-    """Paid/gateway-backed capability remains independently disabled by its rollout flag."""
-    return visual_creative_enabled() and _can_access_creative_workspace(user_id)
-
-
 def _can_use_creative_studio(user_id: int) -> bool:
     return bool(visual_creative_studio_enabled() and _can_use_visual_creatives(user_id))
 
 
-_CONCEPT_PREFIX = VISUAL_CREATIVE_PERMISSION + ":concepts:"
-_LOCAL_EXAMPLE = "Аудиопрактики Метротерапии для спокойного ритма дня. Пакет [[price:practice_start_7:rub]]."
-_CONFIG_ISSUES = {
-    "gateway_url": "адрес шлюза",
-    "gateway_token": "доступ к шлюзу",
-    "deployment_country": "страна развёртывания",
-    "secure_transport": "защищённое HTTPS-подключение",
-    "invalid_enabled_flag": "флаг генерации",
-    "invalid_studio_enabled_flag": "флаг render pack",
-    "studio_requires_visual_creative": "основная возможность генерации",
-}
-
-
-def _workspace_buttons(ctx: AdminCtx) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="🖼 Концепции изображений", callback_data=_CONCEPT_PREFIX + "image")],
-        [InlineKeyboardButton(text="🎬 Концепции видео", callback_data=_CONCEPT_PREFIX + "video")],
-        [InlineKeyboardButton(text="📎 Проверить своё изображение", callback_data=admin_visual_intake.PREFIX + "begin")],
-    ]
-    permissions = ctx.allowed_perms
-    growth_access = ctx.is_superadmin or permissions is None or "admin:growth:autopilot" in permissions
-    # Advertising mutation intents require the existing explicit action grant,
-    # even when ordinary staff navigation has no explicit restrictions.
-    if growth_access and (ctx.is_superadmin or GROWTH_AD_CREATIVE_PERMISSION in (permissions or set())):
-        rows.append([InlineKeyboardButton(text="🎞 Готовое видео Директа (заявка)",
-                                           callback_data="admin:growth:autopilot:video:list:0")])
-    if growth_access:
-        rows.append([InlineKeyboardButton(text="📋 Черновики рекламы", callback_data="admin:growth:autopilot:campaigns")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) -> bool:
     status = visual_creative_configuration_snapshot()
-    lines = ["🎨 Visual Creative Engine", "",
-             "Подготовка без внешней генерации доступна: три направления для изображения или видео, "
-             "актуальная цена из тарифов, текст, форматы и требования к макету.",
-             "Своя идея: /creative_concepts image <идея> или /creative_concepts video <идея>.",
-             "Цена в идее: [[price:practice_start_7:rub]] либо [[price:practice_start_7:xtr]].",
-             "Это текстовые задания дизайнеру, а не готовые изображения или видео. "
-             "Своё изображение JPEG/PNG можно проверить локально. "
-             "Регистрация файла в шлюзе или загрузка в Директ из этого раздела пока не поддерживаются.",
-             "Готовое видео кабинета можно согласовать отдельной заявкой через управление рекламой; показы не запускаются.", ""]
-    if not status.get("visual_creative_enabled"):
-        lines.append("Генерация отключена. Для включения нужен отдельный Visual Creative Gateway: "
-                     "HTTPS-адрес, доступ, страна развёртывания и разрешение на расходы. "
-                     "Локальная подготовка не расходует бюджет.")
-    elif status.get("visual_creative_budget_blocked"):
-        reason = str(status.get("visual_creative_paid_block_reason") or "")
-        if reason.startswith(("compliance_", "visual_compliance_", "telegram_advertising_blocked_")):
-            lines.append("Платная генерация заблокирована: нет подтверждённой юридической допустимости выбранной площадки и страны. Локальная подготовка доступна.")
-        else:
-            lines.append("Платные операции заблокированы общим режимом или отсутствием подтверждённого резерва. Локальная подготовка доступна.")
-    elif not status.get("visual_creative_ready"):
-        issues = [_CONFIG_ISSUES[item] for item in status.get("visual_creative_configuration_errors", ())
-                  if item in _CONFIG_ISSUES]
-        lines.append("Генерация включена, но подключение не готово."
-                     + (" Проверьте: " + ", ".join(issues) + "." if issues else "")
-                     + " Обратитесь к администратору.")
+    lines = ["🎨 Visual Creative Engine", ""]
+    if not status["visual_creative_enabled"]:
+        lines.append("Генерация отключена. Для включения обратитесь к администратору.")
+    elif not status["visual_creative_ready"]:
+        lines.append("Генерация включена, но подключение не настроено. Обратитесь к администратору.")
     else:
         lines.extend((
-            "Внешняя генерация настроена отдельно:",
             "/creative_image — создать изображение по описанию",
             "/creative_video — создать видео по описанию",
             "/creative_status — проверить готовность по номеру задачи",
             "/creative_attach ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ЗАДАЧИ — оформить прикрепление готового изображения в Директе",
+            "/creative_attach_video ID_КАМПАНИИ ID_ОБЪЯВЛЕНИЯ ID_ВИДЕО — оформить прикрепление подготовленного в Директе видео",
         ))
-        if status.get("visual_creative_studio_enabled"):
+        if status["visual_creative_studio_enabled"]:
             lines.extend((
-                "/creative_pack image|video 1|2|3 <идея> — создать материал из выбранного варианта",
-                "Готовые и опубликованные материалы не обновляются автоматически.",
+                "/creative_concepts — подобрать варианты по идее",
+                "/creative_pack — создать материал из выбранного варианта",
+                "Актуальная цена на макете: [[price:practice_start_7:rub]] или [[price:practice_start_7:xtr]].",
+                "Коды пакетов: Панель → Тарифы. Готовые и опубликованные материалы не обновляются автоматически.",
             ))
-    await safe_edit_admin(cb, state, "\n".join(lines), reply_markup=_workspace_buttons(ctx))
+    await safe_edit_admin(cb, state, "\n".join(lines))
     return True
-
-
-def _local_concept_payload(raw: str) -> tuple[str, str]:
-    text = " ".join(raw.split())
-    first, _, rest = text.partition(" ")
-    if first.lower() in {"image", "video"}:
-        return first.lower(), rest
-    return "image", text
-
-
-def _local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...]) -> str:
-    if len(variants) != 3 or any(v.safety_score < 70 or v.safety_issues for v in variants):
-        raise ValueError("unsafe_metrotherapy_creative_variant")
-    campaign = build_campaign_creative_brief(variants)
-    first = variants[0]
-    composition = first.composition
-    brand = composition["brand"]
-    if not isinstance(brand, dict):
-        raise ValueError("invalid_metrotherapy_brand")
-    kind = "видео" if first.kind == "video" else "изображения"
-    lines = [
-        f"Creative Studio подготовил 3 направления для {kind} без платной AI-генерации:",
-        "", f"Заголовок: {escape(str(composition['headline']))}",
-        f"Текст: {escape(str(composition['body']))}", f"Призыв: {escape(str(composition['cta']))}",
-        "Форматы: " + ", ".join(first.formats),
-        f"Коммерческая гипотеза: {campaign['hypothesis']}",
-        "Цель: первая подтверждённая покупка. Контрольный вариант: №1; рекламная площадка пока не выбрана.",
-        f"Окно наблюдения: {campaign['minimum_observation_hours']} ч; минимум {campaign['minimum_receipts_per_variant']} переходов на вариант.",
-        "Бюджет генерации в этом задании: 0 ₽. Распределение аудитории и запуск не подтверждены.",
-        f"Исходный формат: {first.brief.aspect_ratio}" +
-        (f", длительность {first.brief.duration_seconds} с" if first.kind == "video" else ""),
-        "Цвета: " + " / ".join(str(brand[key]) for key in ("primary_color", "accent_color", "text_color")),
-        "", "Варианты для ручной подготовки:",
-    ]
-    for index, variant in enumerate(variants, start=1):
-        label = _STUDIO_LABELS.get(str(variant.angle_id), str(variant.angle_id))
-        layout = "свободная зона снизу" if variant.composition.get("layout") == "minimal_bottom" else "нижняя карточка с текстом"
-        lines.append(f"{index}. {label} — {layout}.")
-    lines.extend((
-        "", "Не использовать медицинские процедуры, диагнозы, обещания излечения, страх или принуждение.",
-        "Цена в тексте соответствует каталогу сейчас. Перед публикацией проверьте актуальные тарифы.",
-        "Материалы не сгенерированы, не отправлены в рекламный кабинет и не оплачены.",
-    ))
-    status = visual_creative_configuration_snapshot()
-    if status.get("visual_creative_ready") and status.get("visual_creative_studio_enabled") and not status.get("visual_creative_budget_blocked"):
-        lines.append(f"Если внешняя генерация разрешена: /creative_pack {first.kind} 1 <та же идея>.")
-    return "\n".join(lines)
-
-
-def _build_local_concept_report(kind: str, concept: str) -> str:
-    variants = build_metrotherapy_studio_variants(concept, kind=kind, country_code=visual_creative_country_code())
-    return _local_concept_report(variants)
-
-
-async def local_concept_callback(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
-    message = cb.message
-    if not isinstance(message, Message) or message.chat.type != "private":
-        await safe_answer_callback(cb, "Подготовка креативов доступна только в личном чате.", show_alert=True)
-        return True
-    if not await asyncio.to_thread(_can_access_creative_workspace, ctx.uid):
-        await safe_answer_callback(cb, "Недоступно.", show_alert=True)
-        return True
-    kind = (cb.data or "").removeprefix(_CONCEPT_PREFIX)
-    if kind not in {"image", "video"}:
-        await safe_answer_callback(cb, "Неизвестный формат.", show_alert=True)
-        return True
-    try:
-        text = await asyncio.to_thread(_build_local_concept_report, kind, _LOCAL_EXAMPLE)
-    except ValueError:
-        await safe_answer_callback(cb, "Не удалось безопасно подготовить варианты. Проверьте тарифы.", show_alert=True)
-        return True
-    except sqlite3.Error:
-        await safe_answer_callback(cb, "Каталог цен временно недоступен. Повторите позже.", show_alert=True)
-        return True
-    await safe_edit_admin(cb, state, text + f"\n\nСвоя идея: /creative_concepts {kind} <идея>",
-                          reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                              InlineKeyboardButton(text="К студии креативов", callback_data=VISUAL_CREATIVE_PERMISSION),
-                          ]]))
-    return True
-
-
-async def local_intake_callback(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
-    return await admin_visual_intake.run(cb, state, ctx, can_access=_can_access_creative_workspace)
-
-
-@router.message(admin_visual_intake.IntakeReply())
-async def local_intake_document(message: Message, state: FSMContext) -> None:
-    await admin_visual_intake.handle_document(message, state, can_access=_can_access_creative_workspace)
 
 
 def _parse_pack_payload(raw: str) -> tuple[str, int, str]:
@@ -630,25 +487,41 @@ async def creative_attach_video(message: Message) -> None:
 @router.message(Command("creative_concepts"))
 async def creative_concepts(message: Message) -> None:
     uid = _uid(message)
-    if uid is None or message.chat.type != "private":
-        return
-    if not await asyncio.to_thread(_can_access_creative_workspace, uid):
+    if uid is None or not _can_use_creative_studio(uid):
         await message.answer("Недоступно.")
         return
 
-    kind, concept = _local_concept_payload(_command_payload(message))
+    concept = _command_payload(message)
     if not concept:
-        await message.answer("Использование: /creative_concepts image|video <идея рекламного материала>")
+        await message.answer("Использование: /creative_concepts <идея рекламного материала>")
         return
+
     try:
-        text = await asyncio.to_thread(_build_local_concept_report, kind, concept)
+        variants = build_metrotherapy_studio_variants(
+            concept,
+            kind="image",
+            country_code=visual_creative_country_code(),
+        )
     except ValueError:
-        await message.answer("Не удалось безопасно подготовить концепции. Проверьте цену и исключите опасные обещания лечения.")
+        await message.answer("Не удалось безопасно подготовить концепции.")
         return
-    except sqlite3.Error:
-        await message.answer("Каталог цен временно недоступен. Повторите позже.")
-        return
-    await message.answer(text)
+
+    lines = ["Creative Studio подготовил 3 направления без платной AI-генерации:"]
+    for index, variant in enumerate(variants, start=1):
+        label = _STUDIO_LABELS.get(str(variant.angle_id), str(variant.angle_id))
+        lines.append(f"{index}. {label}")
+    lines.extend(
+        [
+            "",
+            "Запустить выбранный вариант:",
+            "/creative_pack image 1 <та же идея>",
+            "или /creative_pack video 1 <та же идея>",
+            "",
+            "AI вызывается только после выбора варианта.",
+        ]
+    )
+    await message.answer("\n".join(lines))
+
 
 @router.message(Command("creative_pack"))
 async def creative_pack(message: Message, state: FSMContext | None = None) -> None:

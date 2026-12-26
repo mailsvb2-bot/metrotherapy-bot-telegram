@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import logging
 import math
 import shutil
@@ -157,18 +156,6 @@ def _validated_ad_image(path: Path) -> bytes:
 
 
 
-def inspect_owner_supplied_ad_image(path: Path, *, expected_mime: str) -> dict[str, Any]:
-    """Reuse the bounded native image owner; return metadata, never persist media."""
-    if expected_mime not in {"image/jpeg", "image/png"}:
-        raise ValueError("Разрешены только файлы JPEG и PNG.")
-    data = _validated_ad_image(path)
-    actual_mime = ("image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else
-                   "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "")
-    if actual_mime != expected_mime:
-        raise ValueError("Содержимое файла не соответствует заявленному формату JPEG/PNG.")
-    return {"mime_type": actual_mime, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-
-
 # Direct supports up to 100 MB, but this bot deliberately limits a single
 # binary upload to 20 MiB to avoid a large base64/JSON memory amplification.
 DIRECT_VIDEO_MAX_BYTES = 20 * 1024 * 1024
@@ -273,7 +260,6 @@ __all__ = [
     "build_metrotherapy_visual_brief",
     "create_metrotherapy_visual",
     "materialize_metrotherapy_visual",
-    "inspect_owner_supplied_ad_image",
     "poll_metrotherapy_visual",
     "read_metrotherapy_ad_image",
     "read_metrotherapy_ad_video",

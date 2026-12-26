@@ -267,10 +267,6 @@ def _default_link_label(text: str) -> str:
     return "Открыть"
 
 
-def funding_cabinet_attachment(links: tuple[tuple[str, str], ...]) -> dict[str, Any]:
-    return inline_keyboard_attachment([[max_link_button(label, url)] for label, url in links])
-
-
 def link_action_attachment(text: str) -> dict[str, Any] | None:
     pairs = extract_labeled_urls(text)
     rows: list[list[dict[str, Any]]] = []

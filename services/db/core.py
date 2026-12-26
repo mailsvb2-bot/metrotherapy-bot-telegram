@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 from services.db.runtime import CONFIG, is_postgres_enabled, postgres_driver_error_hint
 from services.db.sql_compat_guard import (
@@ -138,11 +138,9 @@ class PostgresCompatCursor:
 
 
 class PostgresCompatConnection:
-    def __init__(self, conn, *, reusable: bool = False, release_lease: Callable[[], None] | None = None):
+    def __init__(self, conn, *, reusable: bool = False):
         self._conn = conn
         self._reusable = bool(reusable)
-        self._lease_release = release_lease
-        self._has_lease = release_lease is not None
         self.last_rowcount = 0
 
     def __enter__(self):
@@ -188,25 +186,11 @@ class PostgresCompatConnection:
         # the existing sqlite-like context manager API. Transaction boundaries
         # are still owned by get_db()/get_db_ro() through commit/rollback.
         if self._reusable:
-            release = self._lease_release
-            self._lease_release = None
-            if release is not None:
-                release()
             return
         self._conn.close()
 
     def force_close(self):
-        # A stale wrapper must not close a connection leased to a newer
-        # operation. A standalone compatibility wrapper keeps its old API.
-        if self._has_lease and self._lease_release is None:
-            return
-        try:
-            self._conn.close()
-        finally:
-            release = self._lease_release
-            self._lease_release = None
-            if release is not None:
-                release()
+        self._conn.close()
 
 
 def _wrap_pg_row(row):
@@ -417,17 +401,9 @@ def _get_reusable_postgres_connection(psycopg: Any, dict_row: Any) -> Any:
 def get_connection():
     if is_postgres_enabled():
         psycopg, dict_row = _load_psycopg()
-        if _env_flag("POSTGRES_REUSE_CONNECTIONS", "1") and not getattr(_PG_LOCAL, "postgres_connection_leased", False):
+        if _env_flag("POSTGRES_REUSE_CONNECTIONS", "1"):
             conn = _get_reusable_postgres_connection(psycopg, dict_row)
-            _PG_LOCAL.postgres_connection_leased = True
-
-            def release() -> None:
-                _PG_LOCAL.postgres_connection_leased = False
-
-            return PostgresCompatConnection(conn, reusable=True, release_lease=release)
-        # A nested logical DB scope must never ping/rollback or commit the
-        # active outer transaction (which may hold serialization locks).
-        # It gets an independent one-shot connection just like reuse-off.
+            return PostgresCompatConnection(conn, reusable=True)
         conn = psycopg.connect(DATABASE_URL, autocommit=False, row_factory=dict_row)
         return PostgresCompatConnection(conn)
 

@@ -6,7 +6,6 @@ from pathlib import Path
 from services import admin_ad_links
 from services.migrations.admin_ad_links_v1 import apply as apply_admin_ad_links_v1
 from services.migrations.admin_ad_links_provider_scope_v2 import apply as apply_admin_ad_links_v2
-from services.migrations.admin_ad_links_dimensions_v3 import apply as apply_admin_ad_links_v3
 
 
 class _DbCtx:
@@ -35,7 +34,6 @@ def _prepare_ad_links_db(path: Path) -> None:
     with _fake_db(path) as conn:
         apply_admin_ad_links_v1(conn)
         apply_admin_ad_links_v2(conn)
-        apply_admin_ad_links_v3(conn)
 
 
 def test_build_start_payload_never_exceeds_telegram_limit():
@@ -139,11 +137,6 @@ def test_acquisition_sources_cover_owned_and_partner_channels():
     assert set(admin_ad_links.ad_link_sources()) == {
         "telegram_ads",
         "yandex_direct",
-        "vk_ads",
-        "direct_placement",
-        "unknown",
-        "organic",
-        "referral",
         "telegram_post",
         "vk_post",
         "max_post",
@@ -196,23 +189,3 @@ def test_direct_scope_migration_preserves_manual_links_and_rejects_bad_binding(t
     with pytest.raises(ValueError, match="campaign payload"):
         admin_ad_links.direct_campaign_link("account", 20)
     assert admin_ad_links.manual_tracking_link(old["payload"])["utm_campaign"] == "existing"
-
-
-def test_registered_dimensions_are_strict_and_survive_link_resolution(tmp_path, monkeypatch):
-    import pytest
-    path = tmp_path / "dimensions.db"
-    monkeypatch.setattr(admin_ad_links, "db", lambda: _fake_db(path))
-    _prepare_ad_links_db(path)
-    link = admin_ad_links.create_ad_link("vk_ads", campaign="real", dimensions={
-        "campaign_id": 37, "creative_id": "creative-abc", "variant_id": "a",
-    })
-    resolved = admin_ad_links.resolve_ad_link_payload(link["payload"])
-    assert resolved["ad_provider"] == "vk_ads"
-    assert resolved["campaign_id"] == "37" and resolved["creative_id"] == "creative-abc"
-    assert admin_ad_links.list_ad_links()[0]["dimensions"]["variant_id"] == "a"
-    for dimensions in ({"yclid": "secret"}, {"client_id": "123"}, {"creative_id": "private name"}, {"ad_id": True}):
-        with pytest.raises(ValueError):
-            admin_ad_links.create_ad_link("vk_ads", dimensions=dimensions)
-    with _fake_db(path) as conn:
-        conn.execute("UPDATE admin_ad_links SET start_payload='wrong' WHERE id=?", (link["id"],))
-    assert admin_ad_links.resolve_ad_link_payload(link["payload"]) is None

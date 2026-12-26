@@ -21,8 +21,8 @@ from runtime.messenger_payloads import (
 )
 from runtime.messenger_demo_prewarm import prewarm_selected_demo_media
 from runtime.messenger_senders import MessengerTransportError, VkBotSender
-from services.acquisition_attribution import unmeasured_start_meta
-from services.growth_click_tracking import handle_direct_measurement_entry, record_measured_start_safe
+from services.acquisition_attribution import start_attribution_meta
+from services.growth_click_tracking import record_measured_start_safe
 from services.bg import tm
 from services.events import log_event, log_runtime_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
@@ -120,16 +120,15 @@ def _entry_start_text(text: str) -> str:
 
 def _log_acquisition_start_if_needed(user_id: int, *, platform: str, normalized_text: str) -> None:
     raw = str(normalized_text or "").strip()
-    lowered = raw.casefold()
-    if lowered in {"start", "/start"}:
-        payload = ""
-    elif lowered.startswith("/start "):
-        payload = raw.split(maxsplit=1)[1].strip()
-    else:
+    if not raw.casefold().startswith("/start "):
+        return
+    payload = raw.split(maxsplit=1)[1].strip()
+    if not _is_acquisition_start_payload(payload):
         return
     if record_measured_start_safe(user_id, platform=platform, payload=payload):
         return
-    meta = unmeasured_start_meta(payload, platform=platform)
+    meta = start_attribution_meta(payload)
+    meta["platform"] = platform
     log_runtime_event(
         int(user_id), event_type="funnel_start_command", payload=meta, source=platform
     )
@@ -299,30 +298,14 @@ def _process_and_persist(
             normalized_text=normalized_text,
             event_key=event_key,
         )
-        from services.messenger.admin_growth_budget import handle_native_budget_command
-
-        budget_result = handle_native_budget_command(platform=platform, payload=payload, extracted=extracted,
-                                                      text=normalized_text)
-        claim_result = None if budget_result is not None else _claim_replies_if_needed(
+        claim_result = _claim_replies_if_needed(
             platform=platform,
             extracted={**extracted, "text": normalized_text},
         )
-        if budget_result is not None:
-            canonical_user_id, replies = budget_result
-            action = "admin_growth_budget"
-        elif claim_result is not None:
+        if claim_result is not None:
             canonical_user_id, replies = claim_result
             action = "gift_claim"
         else:
-            referral_ref = str(extracted.get("referral_ref") or "")
-            if referral_ref:
-                # A verified VK ref is functional, not advertising consent.
-                # Preserve the user's actual command after canonical attribution.
-                register_user_entry(
-                    extracted["user_id"], platform=platform, external_user_id=extracted["external_user_id"],
-                    username=extracted["username"], display_name=extracted["display_name"],
-                    first_name=extracted["first_name"], start_payload=referral_ref,
-                )
             canonical_user_id, replies = handle_incoming_text(
                 extracted["user_id"],
                 platform=platform,
@@ -334,13 +317,7 @@ def _process_and_persist(
             )
             action = classify_messenger_action(normalized_text)
             measurement_ref = str(extracted.get("measurement_ref") or "")
-            direct_payload = measurement_ref or (normalized_text.split(maxsplit=1)[1]
-                                                  if normalized_text.casefold().startswith("/start ") else "")
-            direct_reply = handle_direct_measurement_entry(int(canonical_user_id), platform=platform, payload=direct_payload)
-            if direct_reply is not None:
-                if direct_reply:
-                    replies = [*replies, MessengerReply(text=direct_reply)]
-            elif not (measurement_ref and record_measured_start_safe(
+            if not (measurement_ref and record_measured_start_safe(
                 int(canonical_user_id), platform=platform, payload=measurement_ref
             )):
                 _log_acquisition_start_if_needed(

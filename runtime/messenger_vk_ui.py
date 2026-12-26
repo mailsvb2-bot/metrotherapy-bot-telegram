@@ -158,11 +158,6 @@ def _looks_like_main_menu_text(text: str) -> bool:
     )
 
 
-def vk_funding_cabinet_keyboard_json(links: tuple[tuple[str, str], ...]) -> str:
-    """Staff-only navigation buttons, never consumer checkout actions."""
-    return _keyboard([[_open_link_button(label, url)] for label, url in links], inline=True) if links else vk_clear_keyboard_json()
-
-
 def vk_payment_keyboard_json(text: str) -> str | None:
     rows = [[_open_link_button(label, url)] for label, url in extract_labeled_urls(text)]
     if not rows:

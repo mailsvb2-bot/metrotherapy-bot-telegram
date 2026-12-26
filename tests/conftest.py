@@ -126,26 +126,3 @@ def _phase2_stars_invoice_transport_bridge(request, monkeypatch):
     )
     monkeypatch.setattr(transport, "log_event", lambda *args, **kwargs: stars.log_event(*args, **kwargs))
     yield
-
-
-@pytest.fixture
-def verified_ad_policy(monkeypatch):
-    """Explicit synthetic compliance scope for tests using fake provider I/O.
-
-    Never inherited by unrelated tests or by application environments.
-    """
-    import json
-    from datetime import date, timedelta
-
-    today = date.today()
-    records = [dict(provider='yandex_direct', placement=placement, account='test-agency',
-                    advertiser_country='RU', target_country='RU', policy_verified=True,
-                    verified_on=today.isoformat(), valid_until=(today + timedelta(days=1)).isoformat(),
-                    evidence_reference='test-only simulated legal and territory review', territory_scope_verified=True,
-                    allowed_region_ids=[1, 2, 47, 225]) for placement in ('yandex_search','yandex_network')]
-    monkeypatch.setenv('GROWTH_AD_COMPLIANCE_POLICY_JSON', json.dumps(records))
-    monkeypatch.setenv('GROWTH_VISUAL_AD_PROVIDER', 'yandex_direct')
-    monkeypatch.setenv('GROWTH_VISUAL_AD_PLACEMENT', 'yandex_search')
-    monkeypatch.setenv('GROWTH_VISUAL_AD_ACCOUNT', 'test-agency')
-    monkeypatch.setenv('GROWTH_VISUAL_AD_TARGET_COUNTRY', 'RU')
-    return records

@@ -41,7 +41,7 @@ def test_choice_page_uses_internal_tracking_routes(messenger_settings: None) -> 
     assert html.index("Telegram") < html.index("ВКонтакте") < html.index("MAX")
 
 
-def test_legacy_landing_and_choice_cannot_write_measurement_events(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_growth_events_track_landing_and_messenger_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: list[dict[str, object]] = []
 
     def fake_log(user_id: int, *, event_type: str, payload: dict, source: str, **_kwargs: object) -> None:
@@ -53,8 +53,9 @@ def test_legacy_landing_and_choice_cannot_write_measurement_events(monkeypatch: 
 
     assert landing["redirect_target"] == "messenger_choice"
     assert choice["messenger"] == "vk"
-    assert captured == []
-    assert "source" not in landing and "campaign" not in choice
+    assert [item["event_type"] for item in captured] == ["ad_click_redirect", "messenger_choice"]
+    assert captured[0]["payload"]["source"] == "partner"
+    assert captured[1]["payload"]["campaign"] == "launch"
 
 
 @pytest.mark.asyncio
@@ -220,16 +221,9 @@ def test_acquisition_payloads_become_common_start_entrypoints(monkeypatch: pytes
         normalized_text="/start src_partner__camp_launch__creative_email",
     )
     assert events[0][0:2] == (77, "funnel_start_command")
-    assert events[0][2] == {"platform": "vk", "measurement_declined": True}
-    for platform in ("vk", "max"):
-        messenger_ingress._log_acquisition_start_if_needed(
-            77, platform=platform, normalized_text="/start",
-        )
-        assert events[-1] == (77, "funnel_start_command", {"platform": platform})
-        messenger_ingress._log_acquisition_start_if_needed(
-            77, platform=platform, normalized_text="/start yclid=secret",
-        )
-        assert events[-1] == (77, "funnel_start_command", {"platform": platform, "measurement_declined": True})
+    assert events[0][2]["source"] == "partner"
+    assert events[0][2]["campaign"] == "launch"
+    assert events[0][2]["platform"] == "vk"
 
 
 def test_messenger_choice_is_visible_in_creative_diagnostics() -> None:

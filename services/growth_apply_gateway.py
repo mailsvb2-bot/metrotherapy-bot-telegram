@@ -11,15 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from services.db import db, tx
-from services.growth_budget_reservations import (
-    BudgetAdmissionBlocked, SpendEnvelope, account_digest, evidence_digest, global_budget_required, reserve_execution,
-    unverified_provider_sources, current_budget_policy, assert_current_policy, record_weekly_observation, week_start, budget_credential_digest,
-)
 from services.growth_apply_gateway_core import (
     ApplyPolicy,
     GATEWAY_MODE,
     action_request_key,
-    commercial_explicit_write_block,
     evaluate_apply_policy,
     next_status,
     normalize_action_type,
@@ -69,26 +64,10 @@ def current_apply_policy() -> ApplyPolicy:
         allow_pause_resume=_env_bool("GROWTH_APPLY_ALLOW_PAUSE_RESUME", False),
         allow_campaign_launch=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_LAUNCH", False),
         allow_campaign_create=_env_bool("GROWTH_APPLY_ALLOW_CAMPAIGN_CREATE", False),
-        allow_metrika_goal_create=_env_bool("GROWTH_METRIKA_GOAL_WRITES_ENABLED", False),
-        allow_metrika_owner_approval=_env_bool("GROWTH_METRIKA_OWNER_GOAL_APPROVAL_ENABLED", False),
         allow_creative_rotate=_env_bool("GROWTH_APPLY_ALLOW_CREATIVE_ROTATE", False),
         require_distinct_approver=_env_bool("GROWTH_APPLY_REQUIRE_DISTINCT_APPROVER", True),
         kill_switch_enabled=_env_bool("GROWTH_APPLY_KILL_SWITCH", True),
     )
-
-
-def metrika_owner_goal_approval_enabled(actor: int, *, policy: ApplyPolicy | None = None) -> bool:
-    """Explicit, current immutable superadmin only; no staff or other action inherits this."""
-    from services.admin import is_superadmin
-
-    return bool(type(actor) is int and actor > 0 and (policy or current_apply_policy()).allow_metrika_owner_approval
-                and is_superadmin(actor))
-
-
-def metrika_owner_review_allowed(request: dict[str, Any], actor: int, *, policy: ApplyPolicy) -> bool:
-    return bool(request.get("action_type") == "metrika_goal_create" and request.get("target_platform") == "yandex_metrika"
-                and type(request.get("requested_by")) is int and request["requested_by"] == actor
-                and metrika_owner_goal_approval_enabled(actor, policy=policy))
 
 
 def ensure_schema(conn: Any) -> None:
@@ -148,15 +127,6 @@ def create_apply_request(
 ) -> dict[str, Any]:
     normalized_type = normalize_action_type(action_type)
     normalized_payload = normalize_payload(payload)
-    # Bind the deployment-reviewed policy at the canonical request owner; never
-    # trust a caller-provided fingerprint or country declaration as authority.
-    if normalized_payload.get("intent") == "direct_campaign_weekly_v2":
-        from services.growth_ad_compliance import compliance_for_action
-
-        normalized_payload.pop("compliance_fingerprint", None)
-        compliance = compliance_for_action(normalized_type, target_platform, normalized_payload)
-        if compliance.allowed and compliance.policy_fingerprint:
-            normalized_payload["compliance_fingerprint"] = compliance.policy_fingerprint
     policy = current_apply_policy()
     evaluation = evaluate_apply_policy(
         action_type=normalized_type,
@@ -164,7 +134,6 @@ def create_apply_request(
         requester_id=int(requested_by),
         approver_id=None,
         policy=policy,
-        target_platform=target_platform if normalized_payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
     )
     request_key = action_request_key(
         action_type=normalized_type,
@@ -236,7 +205,6 @@ def decide_apply_request(
     decision: str,
     decided_by: int,
     reason: str,
-    confirmation_token_hash: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     expired = False
@@ -285,34 +253,12 @@ def decide_apply_request(
             else:
                 payload = json.loads(str(data.get("payload_json") or "{}"))
                 policy = current_apply_policy()
-                owner_approval = decision == "approve" and metrika_owner_review_allowed(data, decided_by, policy=policy)
-                if owner_approval:
-                    ref = f"{payload.get('counter_id')}:{payload.get('goal_code')}" if isinstance(payload, dict) else ""
-                    if (not ref or data.get("target_ref") != ref or data.get("request_key") != action_request_key(
-                            action_type="metrika_goal_create", target_platform="yandex_metrika", target_ref=ref, payload=payload)):
-                        raise ValueError("metrika_request_binding_invalid")
-                    # Generic review calls cannot invent this exception. A consumed, unexpired
-                    # one-time confirmation must be bound to the exact request and owner.
-                    receipt = _rowdict(conn.execute(
-                        "SELECT * FROM growth_apply_confirmations WHERE token_hash=?", (confirmation_token_hash or "",),
-                    ).fetchone())
-                    if (reason != "telegram_two_step_approve" or not receipt
-                            or receipt.get("request_id") != request_id or receipt.get("admin_id") != decided_by
-                            or receipt.get("decision") != "approve" or receipt.get("status") != "consumed"
-                            or not receipt.get("consumed_at")
-                            or not datetime.fromisoformat(receipt["created_at"]) <= datetime.fromisoformat(receipt["consumed_at"]) <= now < datetime.fromisoformat(receipt["expires_at"])):
-                        raise ValueError("metrika_owner_confirmation_required")
-                    reason = "telegram_metrika_owner_two_step_approve"
-                elif reason == "telegram_metrika_owner_two_step_approve":
-                    raise ValueError("metrika_owner_confirmation_required")
                 evaluation = evaluate_apply_policy(
                     action_type=str(data.get("action_type") or ""),
                     payload=payload if isinstance(payload, dict) else {},
                     requester_id=int(data.get("requested_by") or 0),
                     approver_id=int(decided_by),
                     policy=policy,
-                    target_platform=str(data.get("target_platform") or "") if isinstance(payload, dict) and payload.get("intent") in {"direct_campaign_weekly_v2", "metrika_site_goal_v1"} else None,
-                    metrika_owner_verified=owner_approval,
                 )
                 target_status = next_status(
                     current_status=current_status,
@@ -346,8 +292,7 @@ def decide_apply_request(
                     actor_id=int(decided_by),
                     before_status=current_status,
                     after_status=target_status,
-                    details={"reason": reason, "policy_passed": evaluation["policy_passed"],
-                             **({"metrika_owner_approval": True} if owner_approval else {})},
+                    details={"reason": reason, "policy_passed": evaluation["policy_passed"]},
                 )
                 updated = conn.execute(
                     "SELECT * FROM growth_apply_requests WHERE id=? LIMIT 1",
@@ -443,40 +388,16 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             "SELECT status, COUNT(*) AS n FROM growth_apply_requests GROUP BY status"
         ).fetchall()
         latest = [_rowdict(row) for row in rows]
-        execution_counts = None
-        reconciliation = []
-        if table_exists(conn, "growth_apply_executions"):
-            # A bounded recent list is navigation, never global execution evidence.
-            totals = conn.execute("SELECT status, COUNT(*) AS n FROM growth_apply_executions GROUP BY status").fetchall()
-            execution_counts = {str(row["status"]): int(row["n"]) for row in totals}
-            # Old unresolved requests remain discoverable even after new requests
-            # displace them. Unknown outcomes precede in-flight claims.
-            reconciliation = [_rowdict(row) for row in conn.execute(
-                """SELECT r.id,r.action_type,r.target_platform,r.target_ref,r.status,r.mode,
-                          r.dispatch_allowed,r.requested_by,r.requested_at,r.decided_by,
-                          r.decided_at,r.decision_reason,r.expires_at
-                   FROM growth_apply_requests r JOIN growth_apply_executions e ON r.id=e.request_id
-                   WHERE e.status IN ('unknown','claimed')
-                   ORDER BY CASE WHEN e.status='unknown' THEN 0 ELSE 1 END,r.id LIMIT 20"""
-            ).fetchall()]
-            all_rows = latest + reconciliation
-            by_id = {}
-            ids = sorted({row["id"] for row in all_rows})
-            if ids:
-                marks = ",".join("?" for _ in ids)
-                attempts = conn.execute(
-                    f"SELECT request_id, status, evidence_json, claimed_at FROM growth_apply_executions WHERE request_id IN ({marks})",
-                    tuple(ids),
-                ).fetchall()
-                by_id = {row["request_id"]: _rowdict(row) for row in attempts}
-            for row in all_rows:
+        if latest and table_exists(conn, "growth_apply_executions"):
+            marks = ",".join("?" for _ in latest)
+            attempts = conn.execute(
+                f"SELECT request_id, status, evidence_json, claimed_at FROM growth_apply_executions WHERE request_id IN ({marks})",
+                tuple(row["id"] for row in latest),
+            ).fetchall()
+            by_id = {row["request_id"]: _rowdict(row) for row in attempts}
+            for row in latest:
                 attempt = by_id.get(row["id"], {})
                 row["execution_status"] = attempt.get("status")
-                if row["action_type"] == "metrika_goal_create" and attempt:
-                    row["metrika_goal_reconciliation"] = (
-                        attempt["status"] == "unknown" or (attempt["status"] == "claimed"
-                        and datetime.fromisoformat(attempt["claimed_at"]) <= _utc_now() - timedelta(minutes=5))
-                    )
                 if row["action_type"] == "creative_upload_video" and attempt:
                     row["video_upload_reconciliation"] = _upload_claim_can_recheck(
                         attempt["status"], attempt["claimed_at"], _video_upload_identity(attempt["evidence_json"]),
@@ -499,15 +420,12 @@ def apply_gateway_snapshot(*, limit: int = 20) -> dict[str, Any]:
             for row in counts
         },
         "latest": latest,
-        "execution_counts": execution_counts,
-        "reconciliation": reconciliation,
     }
 
 
-def build_apply_gateway_report(snapshot: dict[str, Any] | None = None) -> str:
+def build_apply_gateway_report() -> str:
     try:
-        if snapshot is None:
-            snapshot = apply_gateway_snapshot()
+        snapshot = apply_gateway_snapshot()
     except GrowthApplyGatewayUnavailable as exc:
         return "\n".join([
             "🛡 Guarded Apply Gateway",
@@ -530,15 +448,6 @@ def build_apply_gateway_report(snapshot: dict[str, Any] | None = None) -> str:
         "",
         "Approved — только согласование. Исполнение запускается отдельно и проверяется по ответу кабинета.",
     ]
-    executions = snapshot.get("execution_counts")
-    if executions is None:
-        lines.append("История исполнения недоступна; отсутствие подтверждённых операций не доказано.")
-    else:
-        lines.append(f"Все попытки: подтверждено {executions.get('verified', 0)}, заблокировано {executions.get('blocked', 0)}, "
-                     f"неопределено {executions.get('unknown', 0)}, в исполнении {executions.get('claimed', 0)}.")
-        lines.append("Подтверждённое состояние кабинета не доказывает коммерческий эффект.")
-    for item in snapshot.get("reconciliation", [])[:8]:
-        lines.append(f"Требует внимания #{item['id']} / {item['action_type']} / {item.get('execution_status') or 'не подтверждено'}")
     for item in snapshot["latest"][:8]:
         lines.append(
             f"#{item.get('id')} {item.get('action_type')} / {item.get('target_platform')} / {item.get('status')}"
@@ -552,69 +461,6 @@ def _campaign_adapter():
     return YandexCampaigns.from_env()
 
 
-def _provider_report_adapter(staff_id: int, provider: str):
-    from services.growth_autopilot import _require_provider_report
-    from services.growth_yandex_campaigns import CampaignBlocked
-
-    owner = _require_provider_report(staff_id)
-    if provider == "vk_ads":
-        from services.growth_vk_campaigns import require_verified_contract
-        require_verified_contract()
-    if provider != "yandex_direct":
-        raise CampaignBlocked("Неизвестный рекламный кабинет.")
-    return owner, _campaign_adapter()
-
-
-def read_provider_campaign_inventory(*, staff_id: int, provider: str = "yandex_direct") -> dict[str, Any]:
-    """Authorized inventory, not proof of actual serving or permission to write."""
-    from services.growth_autopilot import _check_report_scope
-
-    owner, cabinet = _provider_report_adapter(staff_id, provider)
-    campaigns = cabinet.list_campaign_inventory(account_scope=owner)
-    _check_report_scope(staff_id, owner, cabinet)
-    return {"provider": provider, "account_scope": owner, "campaigns": campaigns,
-            "write_supported": True, "write_authorized": False}
-
-
-def read_provider_campaign_insights(*, staff_id: int, provider: str = "yandex_direct",
-                                    campaign_id: int, days: int = 7) -> dict[str, Any]:
-    """Read-only completed days in Moscow; no external conversion identifiers."""
-    from zoneinfo import ZoneInfo
-    from services.growth_autopilot import _check_report_scope
-    from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed
-
-    owner, cabinet = _provider_report_adapter(staff_id, provider)
-    if type(days) is not int or days not in (1, 7, 30):
-        raise CampaignBlocked("Поддерживаются только периоды 1, 7 и 30 дней.")
-    cabinet.require_target(campaign_id)
-    until = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() - timedelta(days=1)
-    since = until - timedelta(days=days - 1)
-
-    def checked(method, *args):
-        _check_report_scope(staff_id, owner, cabinet)
-        result = method(*args)
-        _check_report_scope(staff_id, owner, cabinet)
-        return result
-
-    summary = checked(cabinet.results, campaign_id, since, until)
-    groups = checked(cabinet.list_ad_groups, campaign_id)
-    ads = checked(cabinet.list_ads, campaign_id)
-    if any(row["ad_group_id"] not in {group["ad_group_id"] for group in groups} for row in ads):
-        raise CampaignUnconfirmed("Группы и объявления не совпадают; повторите чтение.")
-    ad_performance = checked(cabinet.get_ad_performance, campaign_id, since, until)
-    criterion_performance = checked(cabinet.get_keyword_performance, campaign_id, since, until)
-    placement_performance = checked(cabinet.get_placement_performance, campaign_id, since, until)
-    totals = None
-    if summary["row_count"]:
-        metrics = {key: summary[key] for key in ("impressions", "clicks", "spend_minor")}
-        totals = {**metrics, **cabinet._performance_ratios(metrics)}
-    return {"provider": provider, "campaign_id": campaign_id, "since": since.isoformat(), "until": until.isoformat(),
-            "state": summary["state"], "moderation": summary["moderation"], "currency": "RUB",
-            "totals": totals, "ad_groups": groups, "ads": ads, "ad_performance": ad_performance,
-            "keyword_performance": criterion_performance, "placement_performance": placement_performance,
-            "provider_conversions": "not_requested_privacy", "write_supported": True, "write_authorized": False}
-
-
 def campaign_action_permission(action: str) -> str | None:
     from services.admin_permissions import (
         GROWTH_AD_BUDGET_PERMISSION,
@@ -623,11 +469,9 @@ def campaign_action_permission(action: str) -> str | None:
         GROWTH_AD_LAUNCH_PERMISSION,
         GROWTH_AD_PAUSE_PERMISSION,
         GROWTH_AD_RESUME_PERMISSION,
-        GROWTH_METRIKA_GOAL_PERMISSION,
     )
 
     return {
-        "metrika_goal_create": GROWTH_METRIKA_GOAL_PERMISSION,
         "campaign_create": GROWTH_AD_CREATE_PERMISSION,
         "ad_draft_prepare": GROWTH_AD_CREATE_PERMISSION,
         "campaign_launch": GROWTH_AD_LAUNCH_PERMISSION,
@@ -697,12 +541,6 @@ def list_campaign_control_choices(*, actor: int, action: str, offset: int) -> tu
     return _list_campaign_choices(offset)
 
 
-def preview_emergency_pause_candidates(*, actor: int) -> list[dict[str, Any]]:
-    """Read the same configured/verified targets as individual pause requests."""
-    _require_campaign_control(actor, "campaign_pause")
-    return _campaign_adapter().active_pause_candidates()
-
-
 def preview_campaign_control(*, actor: int, action: str, campaign_id: int) -> dict[str, Any]:
     from services.growth_yandex_campaigns import bounded_int
 
@@ -746,53 +584,6 @@ def _verified_draft_record(account: str, campaign_id: int) -> tuple[dict[str, An
         return payload, proof
     except (TypeError, ValueError, RecursionError):
         return None
-
-
-def verified_managed_campaign_ids(account: str) -> frozenset[int]:
-    """Only our durable, approved and exact read-back verified new drafts.
-
-    Preexisting cabinet campaigns and legacy target=0 creation receipts are
-    never silently adopted. Ambiguous duplicate proof cannot authorize writes.
-    """
-    prefix = f"yandex_direct:{account}:"
-    with db() as conn:
-        if not table_exists(conn, "growth_apply_executions"):
-            return frozenset()
-        rows = conn.execute(
-            """SELECT e.target_key,r.payload_json,e.evidence_json FROM growth_apply_executions e
-               JOIN growth_apply_requests r ON r.id=e.request_id
-               WHERE substr(e.target_key,1,?)=? AND e.status='verified' AND r.status='approved'
-                 AND r.target_platform='yandex_direct' AND r.action_type='campaign_create' AND r.target_ref='0'
-                 AND COALESCE(e.finished_at,'')<>'' LIMIT 101""", (len(prefix), prefix)
-        ).fetchall()
-    from services.growth_yandex_campaigns import CampaignBlocked
-    if len(rows) > 100:
-        raise CampaignBlocked("Список зарегистрированных черновиков превышает проверяемый предел.")
-    ids: set[int] = set()
-    seen: set[int] = set()
-    duplicates: set[int] = set()
-    for row in rows:
-        try:
-            target = str(row["target_key"])[len(prefix):]
-            if not re.fullmatch(r"[1-9][0-9]{0,17}", target):
-                continue
-            cid = int(target)
-            if cid in seen:
-                duplicates.add(cid)
-            seen.add(cid)
-            payload, proof = json.loads(row["payload_json"]), json.loads(row["evidence_json"])
-            if (not isinstance(payload, dict) or not isinstance(proof, dict)
-                    or payload.get("account") != account or payload.get("intent") != "direct_campaign_weekly_v2"
-                    or type(proof.get("campaign_id")) is not int or proof["campaign_id"] != cid
-                    or proof.get("draft") is not True or proof.get("state") != "OFF"
-                    or type(proof.get("weekly_budget_minor")) is not int
-                    or proof["weekly_budget_minor"] <= 0 or proof["weekly_budget_minor"] != payload.get("weekly_budget_minor")
-                    or not (proof.get("changed") is True or proof.get("observed_only") is True)):
-                continue
-            ids.add(cid)
-        except (ValueError, TypeError, RecursionError):
-            continue
-    return frozenset(ids - duplicates)
 
 
 def _verified_draft_idea(account: str, campaign_id: int) -> dict[str, Any] | None:
@@ -1471,14 +1262,7 @@ def _required_monthly_threshold(action: str, payload: dict[str, Any], raw_thresh
     if action == "budget_change" and bounded_int(payload.get("weekly_budget_minor")) <= bounded_int(payload.get("previous_weekly_minor")):
         return None
     if not raw_threshold:
-        try:
-            policy = current_budget_policy(connection_factory=db)
-        except BudgetAdmissionBlocked as exc:
-            raise CampaignBlocked("Месячный порог расходов не настроен. Запуск, возобновление и повышение бюджета заблокированы; остановка и снижение доступны.") from exc
-        # A calendar month spans at most six weeks. This conservative monitor
-        # is not an allowance: the weekly policy, reservations and execution
-        # approval remain independent and mandatory before every write.
-        return policy.monthly_limit_minor or policy.weekly_limit_minor * 6
+        raise CampaignBlocked("Месячный порог расходов не настроен. Запуск, возобновление и повышение бюджета заблокированы; остановка и снижение доступны.")
     try:
         return bounded_int(raw_threshold)
     except CampaignBlocked as exc:
@@ -1654,8 +1438,6 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
 
     action = str(request.get("action_type") or "")
     require_campaign_operator(actor, action)
-    if commercial_explicit_write_block():
-        raise CampaignBlocked("Коммерческие записи отключены общим режимом или аварийным ограничением.")
     if (
         not _env_bool("GROWTH_AD_EXECUTION_ENABLED", False)
         or request.get("status") != "approved"
@@ -1681,7 +1463,7 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
         payload = {**payload, "delta_minor": after - before, "delta_pct": abs(after - before) * 100 / before}
     if not evaluate_apply_policy(
         action_type=action, payload=payload, requester_id=requester,
-        approver_id=reviewer, policy=current_apply_policy(), target_platform=str(request["target_platform"]),
+        approver_id=reviewer, policy=current_apply_policy(),
     )["policy_passed"]:
         raise CampaignBlocked("Действующие ограничения не разрешают исполнение.")
     adapter = _campaign_adapter()
@@ -1750,44 +1532,6 @@ def preview_campaign_execution(*, request_id: int, actor: int) -> dict[str, Any]
             "ad_draft": payload if request["action_type"] in {"ad_draft_prepare", "campaign_launch"} else None}
 
 
-def _global_spend_settings() -> tuple[str, ...]:
-    return tuple(os.getenv(name, "").strip() for name in (
-        "GROWTH_MONTHLY_BUDGET_MINOR", "GROWTH_DAILY_BUDGET_MINOR",
-        "GROWTH_VK_ADS_ENABLED", "GROWTH_VK_ADS_WRITES_ENABLED", "GROWTH_VK_ADS_ACCESS_TOKEN", "GROWTH_VK_ADS_ACCOUNT_ID",
-        "VISUAL_CREATIVE_ENABLED", "VISUAL_GATEWAY_URL", "VISUAL_GATEWAY_TOKEN",
-        "GROWTH_TELEGRAM_ADS_ENABLED", "GROWTH_TELEGRAM_ADS_WRITES_ENABLED",
-    ))
-
-
-def _global_spend_limits(policy: Any = None) -> tuple[int, int] | None:
-    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
-
-    monthly, daily, *_ = _global_spend_settings()
-    if policy is None:
-        try:
-            policy = current_budget_policy(connection_factory=db)
-        except BudgetAdmissionBlocked:
-            policy = None
-    if policy is not None:
-        # Weekly limit is the common authority. Legacy day/month settings, if
-        # supplied, can only narrow it; monthly monitor remains independent.
-        caps = (min(bounded_int(monthly) if monthly else 10**12, policy.monthly_limit_minor or 10**12),
-                min(bounded_int(daily) if daily else policy.weekly_limit_minor, policy.weekly_limit_minor,
-                    getattr(policy, "daily_limit_minor", None) or policy.weekly_limit_minor))
-        if unverified_provider_sources():
-            raise CampaignBlocked("Обязательства других рекламных или визуальных провайдеров не подтверждены.")
-        return caps
-    if not monthly and not daily:
-        if global_budget_required():
-            raise CampaignBlocked("Нужны общий месячный и дневной лимиты. Повышение расходов заблокировано.")
-        # Synthetic legacy test only, not a cross-provider claim.
-        return None
-    caps = (bounded_int(monthly), bounded_int(daily))
-    if unverified_provider_sources():
-        raise CampaignBlocked("Обязательства других рекламных или визуальных провайдеров не подтверждены. Повышение расходов заблокировано.")
-    return caps
-
-
 def _require_no_other_budget_execution(*, request_id: int, account: str) -> None:
     from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
 
@@ -1796,10 +1540,10 @@ def _require_no_other_budget_execution(*, request_id: int, account: str) -> None
         rows = conn.execute(
             """SELECT r.action_type, r.payload_json FROM growth_apply_executions e
                JOIN growth_apply_requests r ON r.id=e.request_id
-               WHERE e.request_id<>? AND (? OR substr(e.target_key, 1, ?)=?)
+               WHERE e.request_id<>? AND substr(e.target_key, 1, ?)=?
                  AND e.status IN ('claimed', 'unknown')
                  AND r.action_type IN ('campaign_launch', 'campaign_resume', 'budget_change')""",
-            (request_id, bool(_global_spend_limits()), len(prefix), prefix),
+            (request_id, len(prefix), prefix),
         ).fetchall()
     for row in rows:
         if row["action_type"] == "budget_change":
@@ -1815,112 +1559,34 @@ def _require_no_other_budget_execution(*, request_id: int, account: str) -> None
 
 def _check_monthly_spend_before_write(
     action: str, payload: dict[str, Any], adapter: Any, raw_threshold: str, *, request_id: int, campaign_id: int,
-) -> SpendEnvelope | None:
-    """Read current whole-account exposure; later atomically reserve before the write."""
+) -> None:
+    """Mandatory admission for increased exposure; not a provider-side hard limit."""
     from zoneinfo import ZoneInfo
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int, monthly_spend_envelope
 
     threshold = _required_monthly_threshold(action, payload, raw_threshold)
     if threshold is None:
-        return None
-    policy = None
-    try:
-        policy = current_budget_policy(connection_factory=db)
-    except BudgetAdmissionBlocked as exc:
-        if global_budget_required():
-            raise CampaignBlocked(str(exc)) from exc
-    if policy is not None and policy.emergency_stop:
-        raise CampaignBlocked("Включена аварийная остановка рекламы.")
-    global_caps = _global_spend_limits(policy)
+        return
     budget = bounded_int(payload.get("weekly_budget_minor"))
     # All operations already hold their existing durable campaign claim.
     # Check before reading the provider: two different campaigns may not
     # both spend the same headroom while their results are still uncertain.
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
-    observed_at = _utc_now()
-    checked_day = observed_at.astimezone(ZoneInfo("Europe/Moscow")).date()
+    checked_day = _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date()
     # Read through today, rather than only the finished days shown in the reporting screen.
     try:
         recorded, expected, other_limits = adapter.monthly_spend_admission(campaign_id, checked_day.replace(day=1), checked_day)
     except (CampaignBlocked, CampaignUnconfirmed) as exc:
         raise CampaignBlocked("Месячный расход или лимиты кампаний Директа не подтверждены. Повышение расходов заблокировано.") from exc
-    if (not expected or set(recorded) != set(expected)
-            or any(type(value) is not int or value < 0 for value in recorded.values())):
+    if not expected or set(recorded) != set(expected):
         raise CampaignBlocked("Не все кампании есть в отчёте. Повышение расходов заблокировано.")
     envelope = monthly_spend_envelope(today=checked_day, spent_minor=sum(recorded.values()),
                                      net_weekly_minor=budget, other_net_weekly_minor=other_limits)
     if envelope.required_minor > threshold:
         raise CampaignBlocked("Месячного порога не хватает на согласованный лимит с учётом других кампаний, НДС и всех недель месяца.")
-    day_recorded: dict[int, int] | None = None
-    week_recorded = None
-    week_commitments = None
-    week_required = None
-    week = None
-    weekly_digest = None
-    if policy is not None:
-        from datetime import date
-
-        week = week_start(observed_at)
-        try:
-            week_recorded, active_limits = adapter.weekly_budget_admission(campaign_id, date.fromisoformat(week), checked_day)
-        except (CampaignBlocked, CampaignUnconfirmed) as exc:
-            raise CampaignBlocked("Недельный расход или лимиты не подтверждены.") from exc
-        if (campaign_id not in expected or set(week_recorded) != set(expected) or not set(active_limits) <= set(expected)
-                or any(type(n) is not int or n < 0 for n in (*week_recorded.values(), *active_limits.values()))):
-            raise CampaignBlocked("Не подтверждён полный недельный расход.")
-        gross_limits = {cid: (cap * 122 + 99) // 100 for cid, cap in active_limits.items()}
-        current_commitments = sum(max(0, cap - week_recorded[cid]) for cid, cap in gross_limits.items())
-        proposed = {**gross_limits, campaign_id: (budget * 122 + 99) // 100}
-        week_commitments = sum(max(0, cap - week_recorded[cid]) for cid, cap in proposed.items())
-        week_required = sum(week_recorded.values()) + week_commitments
-        weekly_digest = sha256(stable_json({"expenses": week_recorded, "limits": active_limits,
-                                            "proposed": proposed}).encode()).hexdigest()
-        try:
-            record_weekly_observation(account=adapter.account, observed_at=observed_at, confirmed_expenses_minor=sum(week_recorded.values()),
-                                      active_commitments_minor=current_commitments, digest=weekly_digest,
-                                      proposed_commitments_minor=week_commitments,
-                                      campaign_exposures_minor={cid: amount + max(0, proposed.get(cid, 0) - amount)
-                                                                for cid, amount in week_recorded.items()},
-                                      credential_digest=budget_credential_digest(adapter.account, adapter.token), connection_factory=db)
-        except BudgetAdmissionBlocked as exc:
-            raise CampaignBlocked(str(exc)) from exc
-        if week_required > policy.weekly_limit_minor:
-            raise CampaignBlocked("Общего недельного бюджета с НДС не хватает на согласованные обязательства.")
-    if global_caps is not None:
-        global_monthly, global_daily = global_caps
-        if envelope.required_minor > global_monthly:
-            raise CampaignBlocked("Общий месячный резерв расходов исчерпан.")
-        try:
-            day_result, day_expected = adapter.monthly_spend(checked_day, checked_day, account_scope=True)
-        except (CampaignBlocked, CampaignUnconfirmed) as exc:
-            raise CampaignBlocked("Дневной расход не подтверждён.") from exc
-        if not isinstance(day_result, dict) or day_expected != expected or set(day_result) != set(expected):
-            raise CampaignBlocked("Не подтверждён полный дневной расход.")
-        # No provider-side daily hard cap is assumed: the entire gross weekly
-        # envelope could be consumed today. Unknown data can never become zero.
-        if (any(type(value) is not int or value < 0 for value in day_result.values())
-                or (week_recorded is not None and any(day_result[cid] > week_recorded[cid] for cid in expected))
-                or sum(day_result.values()) + (week_commitments if week_commitments is not None else envelope.gross_weekly_minor) > global_daily):
-            raise CampaignBlocked("Общего дневного резерва не хватает.")
-        day_recorded = day_result
     _require_no_other_budget_execution(request_id=request_id, account=adapter.account)
     if _utc_now().astimezone(ZoneInfo("Europe/Moscow")).date() != checked_day:
         raise CampaignBlocked("Отчёт устарел во время проверки. Действие не выполнено.")
-    return SpendEnvelope(
-        provider="yandex_direct", account_digest=account_digest(adapter.account),
-        scope="global" if global_caps is not None else "direct_only",
-        observed_day=checked_day.isoformat(), observed_at=observed_at,
-        month_spent_minor=sum(recorded.values()), day_spent_minor=sum(day_recorded.values()) if day_recorded is not None else None,
-        month_required_minor=envelope.required_minor,
-        day_required_minor=sum(day_recorded.values()) + (week_commitments if week_commitments is not None else envelope.gross_weekly_minor) if day_recorded is not None else None,
-        weekly_gross_minor=envelope.gross_weekly_minor,
-        month_cap_minor=min(threshold, global_caps[0]) if global_caps is not None else threshold,
-        day_cap_minor=global_caps[1] if global_caps is not None else None,
-        provider_evidence_digest=evidence_digest(recorded, day_recorded, other_limits, requested_weekly_minor=budget),
-        policy_version=policy.version if policy is not None else None, week_start=week,
-        week_spent_minor=sum(week_recorded.values()) if week_recorded is not None else None,
-        week_commitments_minor=week_commitments, week_required_minor=week_required, week_evidence_digest=weekly_digest,
-    )
 
 
 def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
@@ -2010,8 +1676,7 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
             def authorize_provider_write() -> None:
                 authorize()
                 month_threshold = os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip()
-                global_snapshot = _global_spend_settings()
-                envelope = _check_monthly_spend_before_write(
+                _check_monthly_spend_before_write(
                     request["action_type"], payload, adapter, month_threshold, request_id=request_id, campaign_id=campaign_id,
                 )
                 if request["action_type"] == "campaign_resume":
@@ -2032,25 +1697,8 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
                                 or placement_payload(current) != placement_payload(payload)):
                             raise CampaignBlocked("Бюджет или размещение РСЯ изменились при проверке расходов.")
                 authorize()
-                if (_global_spend_settings() != global_snapshot
-                        or os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold):
+                if os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold:
                     raise CampaignBlocked("Месячный порог изменился во время проверки. Действие не выполнено.")
-                if envelope is not None:
-                    try:
-                        reserve_execution(request_id=request_id, target_key=target_key, envelope=envelope, now=_utc_now(), connection_factory=db)
-                    except BudgetAdmissionBlocked as exc:
-                        raise CampaignBlocked(str(exc)) from exc
-                    # A reservation is not approval; recheck unchanged configuration
-                    # and the exact authorization immediately before dispatch.
-                    authorize()
-                    if envelope.policy_version is not None:
-                        try:
-                            assert_current_policy(envelope.policy_version, connection_factory=db)
-                        except BudgetAdmissionBlocked as exc:
-                            raise CampaignBlocked(str(exc)) from exc
-                    if (_global_spend_settings() != global_snapshot
-                            or os.getenv("GROWTH_YANDEX_MONTHLY_MONITOR_MINOR", "").strip() != month_threshold):
-                        raise CampaignBlocked("Лимиты изменились во время резервирования. Действие не выполнено.")
 
             evidence = adapter.execute(request["action_type"], campaign_id, payload, authorize=authorize_provider_write)
         status = "blocked" if evidence.get("video_upload_status") == "ERROR" else "verified"
@@ -2064,7 +1712,8 @@ def execute_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         log.exception("Campaign execution storage unavailable: request=%s", request_id)
         status, evidence = "unknown", {"reason": "Проверьте кабинет вручную. Повтора не будет."}
 
-    if status == "verified" and request["action_type"] == "campaign_create":
+    if (status == "verified" and request["action_type"] == "campaign_create"
+            and (payload.get("brief_keyword") or payload.get("placement") == "network")):
         # A pending/unknown create still locks target 0. Only provider-confirmed
         # creation binds this execution and its request to the actual campaign.
         target_key = f"yandex_direct:{adapter.account}:{bounded_int(evidence['campaign_id'])}"
@@ -2189,7 +1838,7 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
     if _campaign_adapter() != adapter:
         raise CampaignUnconfirmed("Настройки Директа изменились во время сверки.")
     evidence["observed_at"] = _utc_now().isoformat()
-    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id
+    target_key = (f"yandex_direct:{adapter.account}:{created_id}" if created_id and (payload.get("brief_keyword") or payload.get("placement") == "network")
                   else row["target_key"])
     final_status = "blocked" if evidence.get("video_upload_status") == "ERROR" else "verified"
     with db() as conn, tx(conn):
@@ -2204,233 +1853,3 @@ def reconcile_campaign_change(*, request_id: int, actor: int) -> dict[str, Any]:
         _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
                before_status="approved", after_status="approved", details=evidence)
     return evidence
-
-# Configuration-only Metrika writes use the same immutable approval, execution
-# claim and audit tables as Direct. Never send listener/conversion data here.
-def _metrika_goal_request(request_id: int) -> dict[str, Any]:
-    with db() as conn:
-        ensure_schema(conn)
-        if not table_exists(conn, "growth_apply_executions"):
-            raise GrowthApplyGatewayUnavailable("growth_apply_executions_schema_not_migrated")
-        result = _rowdict(conn.execute("SELECT * FROM growth_apply_requests WHERE id=?", (request_id,)).fetchone())
-    if not result:
-        raise ValueError("metrika_request_missing")
-    return result
-
-
-def _metrika_owned_plan(adapter):
-    from services.growth_yandex_metrika import MetrikaBlocked
-
-    plan = adapter.reconcile_goals(strict_mutation=True)
-    if plan["counter_id"] != adapter.counter_id or not plan["owner_permission_verified"] or plan["counter_status"] != "active":
-        raise MetrikaBlocked("metrika_owned_active_counter_required")
-    return plan
-
-
-def preview_metrika_goal_setup(*, actor: int) -> dict[str, Any]:
-    from services.growth_yandex_metrika import YandexMetrika, MetrikaBlocked
-
-    require_campaign_operator(actor, "metrika_goal_create")
-    if current_apply_policy().kill_switch_enabled or commercial_explicit_write_block():
-        raise MetrikaBlocked("metrika_goal_writes_disabled")
-    adapter = YandexMetrika.from_env_for_goal_write()
-    plan = _metrika_owned_plan(adapter)
-    require_campaign_operator(actor, "metrika_goal_create")
-    if adapter != YandexMetrika.from_env_for_goal_write():
-        raise MetrikaBlocked("metrika_configuration_changed")
-    return plan
-
-
-def create_metrika_goal_request(*, actor: int, counter_id: int, code: str) -> dict[str, Any]:
-    from services.growth_yandex_metrika import MetrikaBlocked
-
-    plan = preview_metrika_goal_setup(actor=actor)
-    if plan["counter_id"] != counter_id or plan["goals"].get(code, {}).get("status") != "missing":
-        raise MetrikaBlocked("metrika_goal_not_missing_on_configured_counter")
-    return create_apply_request(action_type="metrika_goal_create", target_platform="yandex_metrika",
-                                target_ref=f"{counter_id}:{code}", requested_by=actor,
-                                payload={"intent": "metrika_site_goal_v1", "counter_id": counter_id,
-                                         "goal_code": code, "risk": "high"})
-
-
-def _authorized_metrika(request: dict[str, Any], actor: int, *, recovery: bool = False):
-    from services.growth_apply_review import can_review_growth_apply
-    from services.growth_yandex_metrika import YandexMetrika, MetrikaBlocked
-
-    require_campaign_operator(actor, "metrika_goal_create")
-    requester = int(request.get("requested_by") or 0)
-    reviewer = int(request.get("decided_by") or 0)
-    require_campaign_operator(requester, "metrika_goal_create")
-    policy = current_apply_policy()
-    recorded_owner_approval = False
-    if request.get("decision_reason") == "telegram_metrika_owner_two_step_approve":
-        try:
-            record = json.loads(request.get("policy_json") or "{}")
-            recorded_evaluation = record.get("evaluation") if isinstance(record, dict) else None
-            recorded_owner_approval = isinstance(recorded_evaluation, dict) and recorded_evaluation.get("metrika_owner_approval") is True
-        except (TypeError, ValueError):
-            pass  # Corrupt approval evidence never authorizes a write.
-    owner_approval = bool(reviewer == requester == actor and metrika_owner_review_allowed(request, actor, policy=policy)
-                          and recorded_owner_approval)
-    distinct_approval = reviewer != requester and request.get("decision_reason") == "telegram_two_step_approve"
-    if (request.get("action_type") != "metrika_goal_create"
-            or request.get("target_platform") != "yandex_metrika"
-            or request.get("status") != "approved"
-            or not (distinct_approval or owner_approval)
-            or requester <= 0 or reviewer <= 0 or not can_review_growth_apply(reviewer)
-            or not request.get("expires_at")
-            or (not recovery and datetime.fromisoformat(request["expires_at"]) <= _utc_now())):
-        raise MetrikaBlocked("metrika_current_distinct_or_owner_approval_required")
-    payload = json.loads(request["payload_json"])
-    if not evaluate_apply_policy(action_type="metrika_goal_create", payload=payload, requester_id=requester,
-                                 approver_id=reviewer, policy=policy, target_platform="yandex_metrika",
-                                 metrika_owner_verified=owner_approval)["policy_passed"]:
-        raise MetrikaBlocked("metrika_current_policy_blocked")
-    ref = f"{payload['counter_id']}:{payload['goal_code']}"
-    if request["target_ref"] != ref or request["request_key"] != action_request_key(
-            action_type="metrika_goal_create", target_platform="yandex_metrika", target_ref=ref, payload=payload):
-        raise MetrikaBlocked("metrika_request_binding_invalid")
-    adapter = YandexMetrika.from_env_for_goal_write()
-    if adapter.counter_id != payload["counter_id"]:
-        raise MetrikaBlocked("metrika_counter_changed")
-    return adapter, payload["goal_code"]
-
-
-def _metrika_execution_row(request_id: int) -> dict[str, Any]:
-    with db() as conn:
-        return _rowdict(conn.execute("SELECT * FROM growth_apply_executions WHERE request_id=?", (request_id,)).fetchone())
-
-
-def preview_metrika_goal_execution(*, request_id: int, actor: int) -> dict[str, Any]:
-    request = _metrika_goal_request(request_id)
-    if _metrika_execution_row(request_id):
-        raise ValueError("metrika_already_attempted")
-    adapter, code = _authorized_metrika(request, actor)
-    plan = _metrika_owned_plan(adapter)
-    if plan["goals"][code]["status"] == "conflict":
-        raise ValueError("metrika_goal_conflict")
-    if _authorized_metrika(_metrika_goal_request(request_id), actor) != (adapter, code):
-        raise ValueError("metrika_configuration_changed")
-    return {"counter_id": adapter.counter_id, "goal_code": code, **plan["goals"][code]}
-
-
-def execute_metrika_goal(*, request_id: int, actor: int) -> dict[str, Any]:
-    from services.growth_yandex_metrika import MetrikaUnavailable, MetrikaGoalUnknown, MetrikaBlocked
-
-    request = _metrika_goal_request(request_id)
-    adapter, code = _authorized_metrika(request, actor)
-    target = f"yandex_metrika:{adapter.counter_id}:goal:{code}"
-    with db() as conn, tx(conn):
-        result = conn.execute("""INSERT INTO growth_apply_executions(request_id, executor_id, target_key, status, claimed_at)
-                                  VALUES (?, ?, ?, 'claimed', ?) ON CONFLICT DO NOTHING""",
-                              (request_id, actor, target, _utc_now().isoformat()))
-        if result.rowcount != 1:
-            raise MetrikaBlocked("metrika_goal_attempt_already_claimed")
-        _audit(conn, request_id=request_id, event_type="execution_claimed", actor_id=actor,
-               before_status="approved", after_status="approved", details={})
-    evidence = {"counter_id": adapter.counter_id, "goal_code": code}
-    dispatched = False
-
-    def authorize():
-        current = _metrika_goal_request(request_id)
-        if current != request or _authorized_metrika(current, actor) != (adapter, code):
-            raise MetrikaBlocked("metrika_authorization_changed")
-
-    def record():
-        nonlocal dispatched
-        authorize()
-        marker = {**evidence, "dispatch_recorded": True}
-        with db() as conn, tx(conn):
-            updated = conn.execute("""UPDATE growth_apply_executions SET evidence_json=? WHERE request_id=?
-                                      AND status='claimed' AND executor_id=? AND evidence_json='{}'""",
-                                   (stable_json(marker), request_id, actor))
-            if updated.rowcount != 1:
-                raise GrowthApplyGatewayUnavailable("metrika_dispatch_marker_unconfirmed")
-            _audit(conn, request_id=request_id, event_type="execution_metrika_dispatch", actor_id=actor,
-                   before_status="approved", after_status="approved", details=marker)
-        dispatched = True
-        evidence.update(marker)
-
-    status = "blocked"
-    try:
-        authorize()
-        actual = _metrika_owned_plan(adapter)["goals"][code]
-        if actual["status"] == "conflict":
-            raise MetrikaBlocked("metrika_goal_conflict")
-        if actual["status"] == "verified":
-            authorize()
-            evidence.update(goal_id=actual["id"], already_present=True, independent_readback=True)
-        else:
-            goal_id = adapter._create_site_goal_once(code, authorize=authorize, record_dispatched=record)
-            evidence["returned_goal_id"] = goal_id
-            with db() as conn, tx(conn):
-                updated = conn.execute("""UPDATE growth_apply_executions SET evidence_json=? WHERE request_id=?
-                                          AND status='claimed' AND executor_id=?""", (stable_json(evidence), request_id, actor))
-                if updated.rowcount != 1:
-                    raise GrowthApplyGatewayUnavailable("metrika_returned_id_unconfirmed")
-                _audit(conn, request_id=request_id, event_type="execution_metrika_returned_id", actor_id=actor,
-                       before_status="approved", after_status="approved", details=evidence)
-            authorize()
-            actual = _metrika_owned_plan(adapter)["goals"][code]
-            if actual != {"status": "verified", "id": goal_id}:
-                raise MetrikaGoalUnknown("metrika_readback_mismatch")
-            authorize()
-            evidence.update(goal_id=goal_id, independent_readback=True)
-        status = "verified"
-    except (ValueError, PermissionError):
-        status = "unknown" if dispatched else "blocked"
-    except (MetrikaUnavailable, MetrikaGoalUnknown):
-        status = "unknown" if dispatched else "blocked"
-    except (GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
-        status = "unknown" if dispatched else "blocked"
-        log.warning("Metrika execution storage unavailable: request=%s", request_id)
-    if status != "verified":
-        evidence["reason"] = "metrika_requires_read_only_reconciliation" if dispatched else "metrika_pre_dispatch_blocked"
-    with db() as conn, tx(conn):
-        result = conn.execute("""UPDATE growth_apply_executions SET status=?, evidence_json=?, finished_at=?
-                                  WHERE request_id=? AND status='claimed' AND executor_id=?""",
-                              (status, stable_json(evidence), _utc_now().isoformat(), request_id, actor))
-        if result.rowcount != 1:
-            raise GrowthApplyGatewayUnavailable("metrika_result_unconfirmed")
-        _audit(conn, request_id=request_id, event_type=f"execution_{status}", actor_id=actor,
-               before_status="approved", after_status="approved", details=evidence)
-    return {"status": status, **evidence}
-
-
-def metrika_reconciliation_available(request_id: int, *, actor: int | None = None) -> bool:
-    row = _metrika_execution_row(request_id)
-    available = bool(row and (row["status"] == "unknown" or (row["status"] == "claimed"
-                and datetime.fromisoformat(row["claimed_at"]) <= _utc_now() - timedelta(minutes=5))))
-    if available and actor is not None:
-        adapter, code = _authorized_metrika(_metrika_goal_request(request_id), actor, recovery=True)
-        evidence = json.loads(row["evidence_json"])
-        return (row["target_key"] == f"yandex_metrika:{adapter.counter_id}:goal:{code}" and evidence.get("dispatch_recorded") is True)
-    return available
-
-
-def reconcile_metrika_goal_execution(*, request_id: int, actor: int) -> dict[str, Any]:
-    request = _metrika_goal_request(request_id)
-    adapter, code = _authorized_metrika(request, actor, recovery=True)
-    row = _metrika_execution_row(request_id)
-    if not metrika_reconciliation_available(request_id):
-        raise ValueError("metrika_no_uncertain_attempt")
-    target = f"yandex_metrika:{adapter.counter_id}:goal:{code}"
-    evidence = json.loads(row["evidence_json"])
-    if row["target_key"] != target or evidence.get("dispatch_recorded") is not True:
-        raise ValueError("metrika_no_verified_dispatch_marker")
-    actual = _metrika_owned_plan(adapter)["goals"][code]
-    if (_metrika_goal_request(request_id) != request
-            or _authorized_metrika(request, actor, recovery=True) != (adapter, code)):
-        raise ValueError("metrika_authorization_changed")
-    if actual["status"] != "verified" or ("returned_goal_id" in evidence and evidence["returned_goal_id"] != actual["id"]):
-        return {"status": "unknown", "reason": "metrika_exact_goal_not_confirmed"}
-    evidence.update(goal_id=actual["id"], independent_readback=True, observed_exact=True)
-    with db() as conn, tx(conn):
-        updated = conn.execute("""UPDATE growth_apply_executions SET status='verified', evidence_json=?, finished_at=?
-                                  WHERE request_id=? AND status=? AND evidence_json=? AND target_key=?""",
-                               (stable_json(evidence), _utc_now().isoformat(), request_id, row["status"], row["evidence_json"], target))
-        if updated.rowcount != 1:
-            raise GrowthApplyGatewayUnavailable("metrika_reconciliation_raced")
-        _audit(conn, request_id=request_id, event_type="execution_reconciled", actor_id=actor,
-               before_status="approved", after_status="approved", details=evidence)
-    return {"status": "verified", **evidence}

@@ -250,13 +250,14 @@ async def test_start_cmd_plain_entry(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(start, "_open_main_menu_fail_open", open_menu)
     monkeypatch.setattr(start, "_register_user_entry_safe", lambda message, payload: order.append(("register", payload)))
+    monkeypatch.setattr(start, "start_attribution_meta", lambda payload: {"payload": payload})
     monkeypatch.setattr(start, "_log_safe", lambda uid, event, data: order.append((event, (uid, data))))
 
     message = FakeMessage(7, text="/start campaign")
     await start.start_cmd(message)
     assert order[0][0] == "menu"
     assert ("register", "campaign") in order
-    assert ("funnel_start_command", (7, {"platform": "telegram", "measurement_declined": True})) in order
+    assert ("funnel_start_command", (7, {"payload": "campaign"})) in order
 
     no_payload = FakeMessage(7, text="/start")
     await start.start_cmd(no_payload)

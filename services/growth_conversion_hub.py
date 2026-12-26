@@ -67,7 +67,7 @@ def _conversion_time(item: dict[str, Any]) -> str:
     # First-party bridge backfill keeps the original event day. Provider
     # purchase evidence is recorded at fulfillment, never at an untrusted
     # payload date. Old rows are not rewritten.
-    if item["source_event"] in {"audio_listened", "demo_ack", "sub_menu_open", "funnel_start_command", "payment_started"} and item["external_event_id"].startswith("events:"):
+    if item["source_event"] in {"audio_listened", "demo_ack", "sub_menu_open"} and item["external_event_id"].startswith("events:"):
         raw = str(item["payload"].get("event_created_at") or "")
         try:
             timestamp = datetime.fromisoformat(raw)
@@ -83,11 +83,7 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_refer
                          payment_owner: bool = False, event_bridge_owner: bool = False) -> ConversionEnqueueResult:
     ensure_schema(conn)
     receipt = item["measurement_receipt"]
-    if item["conversion_type"] in {"bot_start", "payment_started"} and not event_bridge_owner:
-        raise ValueError("conversion_requires_canonical_event_bridge")
-    if item["conversion_type"] == "bot_start" and not receipt:
-        raise ValueError("bot_start_requires_verified_receipt")
-    if receipt and item["conversion_type"] in {"demo_ack", "tariff_open", "bot_start", "payment_started"} and not event_bridge_owner:
+    if receipt and item["conversion_type"] in {"demo_ack", "tariff_open"} and not event_bridge_owner:
         # The canonical event bridge maps actual events and their latest entry;
         # a generic caller can log a dry-run diagnostic, not measured progress.
         item = {**item, "measurement_receipt": "", "attribution": {}}
@@ -137,8 +133,6 @@ def _insert_dry_run_item(conn: Any, item: dict[str, Any], *, stars_invoice_refer
     elif item["attribution"].get("measurement_scope") == "first_party_link_v2":
         # A caller cannot turn a label into a verified conversion.
         item = {**item, "attribution": {}}
-    if item["conversion_type"] == "bot_start" and not receipt:
-        raise ValueError("bot_start_requires_verified_receipt")
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO growth_conversion_outbox(
@@ -420,87 +414,6 @@ def _stars_invoice_attribution(conn: Any, *, user_id: int, invoice_reference: st
     )
 
 
-def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of: datetime) -> tuple[bool, datetime | None]:
-    """Read back a measured purchase from the existing fulfilled-payment owner.
-
-    The opaque Stars charge reference is matched locally; raw charge/invoice
-    material never leaves this read. Historical fulfilled gross outcomes remain
-    distinct from net revenue/refunds, which belong to unit economics.
-    """
-    import hashlib
-
-    from services.growth_conversion_event_bridge_core import canonical_evidence_time
-
-    from services.growth_unit_economics import _base_rows, _classified, _capture_is_verified
-
-    platform = projection["source_platform"]
-    user_id = int(projection["user_id"])
-    external_id = projection["external_event_id"]
-    gift = projection["conversion_type"] == "gift_paid"
-    if (projection["source_event"] not in {"payment.succeeded", "succeeded"}
-            or platform not in {"yookassa", "telegram_stars"}):
-        return False, None
-    rows = _base_rows(conn, user_id, cohort=True)
-    if rows is None:
-        return False, None
-    candidates = [
-        row for row in _classified(rows)
-        if row["provider"] == platform and isinstance(row["purchase_id"], str) and (
-            row["purchase_id"] if platform == "yookassa" else
-            "xtr:" + hashlib.sha256(row["purchase_id"].encode("utf-8")).hexdigest()
-        ) == external_id
-    ]
-    if len(candidates) != 1:
-        return False, None
-    fact = candidates[0]
-    if (not _capture_is_verified(fact, as_of)
-            or fact["amount"] != projection["amount_minor"]
-            or fact["currency"] != projection["currency"]
-            or bool(fact["gift"]) != gift or bool(fact["own_package"]) == gift):
-        return False, None
-    if platform == "yookassa":
-        quote = conn.execute(
-            "SELECT amount_minor,currency,gift_token_digest,created_at FROM yookassa_checkout_quotes "
-            "WHERE provider_payment_id=? AND user_id=?", (external_id, user_id),
-        ).fetchone()
-        if (not quote or quote[0] != fact["amount"] or quote[1] != fact["currency"]
-                or bool(quote[2]) != gift):
-            return False, None
-        proof = _quote_attribution(conn, payment_id=external_id, user_id=user_id) or {}
-        # The immutable database quote timestamp is canonical UTC even when
-        # PostgreSQL/SQLite represent TIMESTAMP without a zone.
-        try:
-            issued = canonical_evidence_time(normalize_utc_iso(quote[3]))
-        except (ValueError, TypeError):
-            issued = None
-    else:
-        from services.payments.telegram_stars import parse_stars_payload
-
-        payment = conn.execute("SELECT payload FROM payments WHERE id=? AND user_id=?",
-                               (fact["id"], user_id)).fetchone()
-        if not payment:
-            return False, None
-        try:
-            order = parse_stars_payload(payment[0])
-        except ValueError:
-            return False, None
-        if (order.buyer_user_id != user_id or order.amount_xtr != fact["amount"]
-                or order.is_gift != gift):
-            return False, None
-        proof = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=order.invoice_reference)
-        reservations = conn.execute(
-            "SELECT created_at FROM events WHERE user_id=? AND name='stars_invoice_measurement' "
-            "AND source='telegram' AND correlation_id=? LIMIT 2", (user_id, _stars_invoice_key(order.invoice_reference)),
-        ).fetchall()
-        issued = canonical_evidence_time(reservations[0][0]) if len(reservations) == 1 else None
-    completed = canonical_evidence_time(fact["side_effects_done_at_utc"])
-    if issued is not None and completed is not None and issued > completed:
-        return False, None  # impossible receipt chronology cannot claim a purchase
-    valid = (proof.get("measurement_receipt") == projection["measurement_receipt"]
-             and normalize_attribution(proof) == parse_event_meta(projection["attribution_json"]))
-    return valid, completed if valid and issued is not None else None
-
-
 def record_payment_conversion_dry_run_safe(
     *,
     source_platform: str,
@@ -575,9 +488,7 @@ def record_payment_conversion_dry_run_safe(
 
 
 def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
-    """Return only aggregates: prepared rows and canonical payment proof separately."""
-    from services.growth_unit_economics import read_fulfilled_counts_in_conn
-
+    """Admin read model: aggregate local previews without reading individual records."""
     normalized_period = normalize_period(period)
     start = _period_start(normalized_period)
     with db() as conn:
@@ -599,7 +510,6 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
             """.strip(),
             tuple(params),
         ).fetchall()
-        canonical = read_fulfilled_counts_in_conn(conn, start=start)
 
     counts: dict[str, int] = {}
     payment_counts: dict[str, dict[str, int]] = {}
@@ -613,37 +523,20 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
         if kind in {"payment_success", "gift_paid"}:
             payment_counts.setdefault(platform, {})[kind] = count
         consent_counts[kind] = consent_counts.get(kind, 0) + int((row["consent_n"] if hasattr(row, "keys") else row[3]) or 0)
-        if kind in {"demo_ack", "tariff_open", "bot_start", "payment_started"}:
+        if kind in {"demo_ack", "tariff_open"}:
             messenger = platform if platform in {"telegram", "vk", "max"} else "unknown"
             bucket = messenger_counts.setdefault(messenger, {})
             bucket[kind] = bucket.get(kind, 0) + count
-    from services.growth_goal_mapping import external_delivery_policy
-
-    external_delivery = {}
-    for provider in ("yandex_metrika", "yandex_direct", "vk_ads"):
-        blocked_reasons: dict[str, int] = {}
-        for kind, count in counts.items():
-            status, reason = external_delivery_policy(kind, provider)
-            if status == "blocked":
-                blocked_reasons[reason] = blocked_reasons.get(reason, 0) + count
-        external_delivery[provider] = {
-            "status": "blocked", "eligible": 0, "submitted": 0, "confirmed": 0,
-            "blocked_local_previews": sum(blocked_reasons.values()),
-            "blocked_reasons": blocked_reasons,
-        }
     return {
         "ok": True,
         "period": normalized_period,
         "mode": "dry_run",
         "dispatch_allowed": False,
         "total": sum(counts.values()),
-        # These fields describe queued local preparations, not canonical money.
         "counts": counts,
         "payment_counts_by_provider": payment_counts,
-        "canonical_fulfilled": canonical,
         "consent_counts": consent_counts,
         "messenger_counts": messenger_counts,
-        "external_delivery": external_delivery,
     }
 
 

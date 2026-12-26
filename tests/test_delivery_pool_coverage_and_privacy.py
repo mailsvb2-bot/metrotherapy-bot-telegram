@@ -76,7 +76,7 @@ def test_bounds_metrics_mapping_and_delete_helpers(monkeypatch: pytest.MonkeyPat
         {
             "id": "1", "platform": "vk", "external_user_id": 2,
             "canonical_user_id": "3", "event_key": "e", "action": None,
-            "replies_json": None, "attempts": None, "lock_token": "", "origin": "inbound_reply",
+            "replies_json": None, "attempts": None, "lock_token": "",
         },
         "fallback",
     )
@@ -84,7 +84,7 @@ def test_bounds_metrics_mapping_and_delete_helpers(monkeypatch: pytest.MonkeyPat
         1, "", "[]", "fallback"
     )
     tuple_mapped = delivery_pool._claimed_from_row(
-        (2, "max", "4", 5, "event", "audio", "[]", 1, "token", "inbound_reply"), "fallback"
+        (2, "max", "4", 5, "event", "audio", "[]", 1, "token"), "fallback"
     )
     assert tuple_mapped.lock_token == "token"
 
@@ -110,11 +110,13 @@ def test_claim_stream_head_postgres_and_sqlite(monkeypatch: pytest.MonkeyPatch) 
         def __init__(self, row: Any) -> None:
             self.row = row
 
-        def execute(self, _query: str, _params: Any) -> Result:
+        def execute(self, query: str, _params: Any = ()) -> Result:
+            if "PRAGMA table_info" in query:
+                return Result(rows=[{"name": name} for name in ("id", "status", "event_key", "lock_token")])
             return Result(row=self.row)
 
     monkeypatch.setattr(delivery_pool, "CONFIG", SimpleNamespace(uses_postgres=True))
-    pg = PostgresConn((1, "vk", "2", 3, "e", "text", "[]", 0, "token", "inbound_reply"))
+    pg = PostgresConn((1, "vk", "2", 3, "e", "text", "[]", 0, "token"))
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(pg))
     result = delivery_pool.claim_stream_head(platform=" VK ", lock_ttl_sec=10)
     assert result is not None and result.platform == "vk"
@@ -125,7 +127,9 @@ def test_claim_stream_head_postgres_and_sqlite(monkeypatch: pytest.MonkeyPatch) 
         def __init__(self, selected: Any, rowcount: int = 1, row: Any = None) -> None:
             self.values = [Result(row=selected), Result(rowcount=rowcount), Result(row=row)]
 
-        def execute(self, _query: str, _params: Any) -> Result:
+        def execute(self, query: str, _params: Any = ()) -> Result:
+            if "PRAGMA table_info" in query:
+                return Result(rows=[{"name": name} for name in ("id", "status", "event_key", "lock_token")])
             return self.values.pop(0)
 
     monkeypatch.setattr(delivery_pool, "CONFIG", SimpleNamespace(uses_postgres=False))
@@ -134,7 +138,7 @@ def test_claim_stream_head_postgres_and_sqlite(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(SqliteConn({"id": 5}, 0)))
     assert delivery_pool.claim_stream_head(platform="vk") is None
     sqlite = SqliteConn(
-        (5,), 1, (5, "max", "8", 8, "event", "text", "[]", 2, "token", "inbound_reply")
+        (5,), 1, (5, "max", "8", 8, "event", "text", "[]", 2, "token")
     )
     monkeypatch.setattr(delivery_pool, "db", lambda: DbContext(sqlite))
     result = delivery_pool.claim_stream_head(platform="max")
@@ -148,7 +152,9 @@ def test_cleanup_delivery_history(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(delivery_pool, "tx", lambda _conn: nullcontext())
 
     class Conn:
-        def execute(self, query: str, params: Any) -> Result:
+        def execute(self, query: str, params: Any = ()) -> Result:
+            if "PRAGMA table_info" in query:
+                return Result(rows=[{"name": name} for name in ("id", "status", "event_key", "lock_token")])
             if "SELECT id" in query and "status='sent'" in query:
                 return Result(rows=[{"id": 1}, (2,)])
             if "SELECT id" in query and "status='dead'" in query:

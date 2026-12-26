@@ -154,7 +154,7 @@ def _from_short_ad_link(payload: str) -> dict[str, str]:
 
 
 def start_attribution_meta(payload: str | None) -> dict[str, str]:
-    """Parse historical attribution metadata; not proof of consent or source.
+    """Return safe attribution metadata extracted from Telegram /start payload.
 
     Supported formats:
     - DB-backed short ad IDs: ad_123
@@ -163,13 +163,9 @@ def start_attribution_meta(payload: str | None) -> dict[str, str]:
     - Telegram-safe tokens: src_telegram_ads__camp_may__creative_video1__cost_340rub
     """
     raw = _clean(payload or "", limit=512)
-    meta: dict[str, str] = {}
+    meta: dict[str, str] = {"payload": raw} if raw else {}
     if not raw:
         return meta
-    # Preserve the recognized compact public identifiers for legacy report
-    # parsing. Unknown/raw query bodies may include credentials or click IDs.
-    if raw == "site" or (raw.startswith("ad_") and raw[3:].isdigit()):
-        meta["payload"] = raw
 
     for source in (
         _from_direct_payload(raw),
@@ -188,49 +184,3 @@ def start_attribution_meta(payload: str | None) -> dict[str, str]:
     if "utm_creative" in meta:
         meta["creative"] = meta["utm_creative"]
     return meta
-
-
-def unmeasured_start_meta(payload: str | None, *, platform: str) -> dict[str, object]:
-    """Record only the entry surface, never self-asserted advertising metadata.
-
-    A registered-link identifier alone is not consent. The ticket redeemer is
-    the existing owner of first-party attribution; functional deep links
-    continue to work without copying their raw tokens into the event ledger.
-    """
-    meta: dict[str, object] = {"platform": platform}
-    if str(payload or "").strip():
-        meta["measurement_declined"] = True
-    return meta
-
-
-def registered_acquisition_dimensions(meta: dict, *, actual_messenger: str,
-                                       verified_plan_id: str | None = None) -> dict[str, str]:
-    """Project verified receipt metadata into independent commercial dimensions.
-
-    Call only after verifying the registered consent receipt. The destination
-    comes from the actual route, never from ad placement or publisher labels.
-    Plan selection from URL is not a purchase and is therefore ignored.
-    Historical missing placement/IDs remain unknown rather than being inferred.
-    """
-    import re
-    from services.commercial_funnel_contract import AD_PROVIDERS, AD_PLACEMENTS, DESTINATION_MESSENGERS
-
-    def identifier(value: object) -> str:
-        if type(value) not in {str, int}:
-            return "unknown"
-        token = str(value)
-        return token if re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", token) else "unknown"
-
-    provider = identifier(meta.get("ad_provider") or meta.get("source"))
-    placement = identifier(meta.get("ad_placement") or meta.get("placement"))
-    if meta.get("ad_placement") and meta.get("placement") and meta["ad_placement"] != meta["placement"]:
-        placement = "unknown"
-    destination = actual_messenger if actual_messenger in DESTINATION_MESSENGERS else "unknown"
-    return {
-        "ad_provider": provider if provider in AD_PROVIDERS else "unknown",
-        "ad_placement": placement if placement in AD_PLACEMENTS else "unknown",
-        "destination_messenger": destination,
-        "campaign_id": identifier(meta.get("campaign_id")),
-        "creative_id": identifier(meta.get("creative_id")),
-        "plan_id": identifier(verified_plan_id),
-    }

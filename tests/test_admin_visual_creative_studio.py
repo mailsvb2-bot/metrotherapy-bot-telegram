@@ -18,7 +18,7 @@ def message(text: str, *, uid: int = 101):
     return SimpleNamespace(
         text=text,
         message_id=7001,
-        chat=SimpleNamespace(id=9001, type="private"),
+        chat=SimpleNamespace(id=9001),
         from_user=SimpleNamespace(id=uid),
         answer=AsyncMock(),
         answer_photo=AsyncMock(),
@@ -41,79 +41,18 @@ def test_studio_authorization_requires_studio_flag():
 
 @pytest.mark.asyncio
 async def test_concepts_are_local_and_country_bound():
-    msg = message("/creative_concepts video quiet city")
-    from services.metrotherapy_creative_studio import build_metrotherapy_studio_variants
-    variants = build_metrotherapy_studio_variants("quiet city", kind="video", country_code="NL")
+    msg = message("/creative_concepts quiet city")
+    variants = tuple(
+        SimpleNamespace(angle_id=x) for x in ("night_city", "nature_breath", "warm_human")
+    )
     with (
-        patch.object(ui, "_can_access_creative_workspace", return_value=True),
+        patch.object(ui, "_can_use_creative_studio", return_value=True),
         patch.object(ui, "visual_creative_country_code", return_value="NL"),
         patch.object(ui, "build_metrotherapy_studio_variants", return_value=variants) as build,
-        patch.object(ui, "submit_metrotherapy_studio_variant") as paid,
     ):
         await ui.creative_concepts(msg)
     assert build.call_args.kwargs["country_code"] == "NL"
-    assert build.call_args.kwargs["kind"] == "video"
     assert "3 направления" in msg.answer.await_args.args[0]
-    assert "длительность 8 с" in msg.answer.await_args.args[0]
-    assert "не оплачены" in msg.answer.await_args.args[0]
-    paid.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_disabled_gateway_does_not_hide_local_concepts_or_enable_paid_generation(monkeypatch):
-    for key in ("VISUAL_CREATIVE_ENABLED", "VISUAL_CREATIVE_STUDIO_ENABLED", "VISUAL_GATEWAY_URL",
-                "VISUAL_GATEWAY_TOKEN", "VISUAL_DEPLOYMENT_COUNTRY"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(ui, "is_superadmin", lambda uid: uid == 101)
-    monkeypatch.setattr(ui, "staff_roles", lambda uid: {"support"})
-    local = message("/creative_concepts image Спокойный город")
-    paid_image = message("/creative_image Спокойный город")
-    paid_studio = message("/creative_pack image 1 Спокойный город")
-    denied = message("/creative_concepts Спокойный город", uid=202)
-    with (
-        patch.object(ui, "create_metrotherapy_visual") as generate,
-        patch.object(ui, "submit_metrotherapy_studio_variant") as submit,
-    ):
-        await ui.creative_concepts(local)
-        await ui.creative_image(paid_image)
-        await ui.creative_pack(paid_studio)
-        await ui.creative_concepts(denied)
-    assert "3 направления" in local.answer.await_args.args[0]
-    assert "/creative_pack" not in local.answer.await_args.args[0]
-    assert paid_image.answer.await_args.args[0] == paid_studio.answer.await_args.args[0] == "Недоступно."
-    assert denied.answer.await_args.args[0] == "Недоступно."
-    generate.assert_not_called()
-    submit.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_local_concept_rejects_unsafe_copy_and_group_invocation():
-    with patch.object(ui, "_can_access_creative_workspace", return_value=True):
-        unsafe = message("/creative_concepts гарантированно вылечит")
-        await ui.creative_concepts(unsafe)
-        assert "опасные обещания лечения" in unsafe.answer.await_args.args[0]
-        group = message("/creative_concepts Спокойствие")
-        group.chat.type = "supergroup"
-        await ui.creative_concepts(group)
-        group.answer.assert_not_awaited()
-
-
-def test_local_role_grant_separate_from_provider_and_scoped():
-    with (
-        patch.object(ui, "visual_creative_enabled", return_value=False),
-        patch.object(ui, "is_superadmin", return_value=False),
-        patch.object(ui, "staff_roles", return_value={"marketing"}),
-        patch.object(ui, "can_use_scoped_admin_permission", return_value=True),
-    ):
-        assert ui._can_access_creative_workspace(101) is True
-        assert ui._can_use_visual_creatives(101) is False
-    with (
-        patch.object(ui, "is_superadmin", return_value=False),
-        patch.object(ui, "staff_roles", return_value={"marketing"}),
-        patch.object(ui, "can_use_scoped_admin_permission", return_value=False),
-    ):
-        assert ui._can_access_creative_workspace(101) is False
-
 
 
 @pytest.mark.asyncio

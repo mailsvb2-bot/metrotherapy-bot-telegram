@@ -305,16 +305,3 @@ This is a regression lock. Future versions must not silently weaken it.
 6. Guarded apply gateway with budget limits and kill-switch.
 7. Platform adapters: Yandex Direct, VK Ads, TgAds manual/import, MAX manual/channel tracking.
 8. Autopilot limited mode only after evidence, guardrails, tests, and rollback are production-ready.
-
-## Current admission and observations
-
-The shared versioned weekly gross budget is the spend authority for new
-commitments, not a financial ledger; provider-confirmed expenses, unresolved
-whole-envelope reservations and explicit optional stricter limits are shown
-separately. Missing provider expenses remain unknown, not zero. The local
-emergency flag blocks new expense rights; external pause is a separate guarded
-operation. Native registered link entry (with voluntary local measurement) is
-separate from site choice, from a provider-reported click, and from actual
-confirmed payment. The existing autopilot remains observational when evidence,
-permissions or provider contracts are unavailable; it never raises the total
-budget or starts a paid operation by itself.

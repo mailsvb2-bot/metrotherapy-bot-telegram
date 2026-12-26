@@ -5,11 +5,8 @@ import math
 from dataclasses import dataclass
 from statistics import NormalDist
 
+_OBJECTIVES = frozenset({"ctr", "open_rate", "purchase_rate", "cost_per_purchase"})
 _RATE_OBJECTIVES = frozenset({"ctr", "open_rate", "purchase_rate"})
-_RECEIPT_RATE_OBJECTIVES = frozenset({"messenger_start_rate", "first_purchase_rate", "retention"})
-_FINANCIAL_OBJECTIVES = frozenset({"cac", "roas", "contribution_after_ads"})
-_OBJECTIVES = _RATE_OBJECTIVES | _RECEIPT_RATE_OBJECTIVES | _FINANCIAL_OBJECTIVES | {"cost_per_purchase"}
-EXPERIMENT_OBJECTIVES = tuple(sorted(_OBJECTIVES))
 
 
 def stable_marketing_experiment_id(*, concept: str, kind: str, country_code: str = "") -> str:
@@ -32,17 +29,6 @@ class MarketingVariantPerformance:
     opens: int = 0
     purchases: int = 0
     spend_micros: int | None = None
-    # New evidence is optional. Unknown is not zero, and a delivery receipt
-    # is not an impression or a confirmed first purchase.
-    messenger_choices: int | None = None
-    messenger_starts: int | None = None
-    first_purchases: int | None = None
-    retention_eligible: int | None = None
-    retained_customers: int | None = None
-    financial_currency: str | None = None
-    verified_ad_spend_minor: int | None = None
-    verified_net_revenue_minor: int | None = None
-    verified_contribution_after_ads_minor: int | None = None
 
     def normalized(self) -> "MarketingVariantPerformance":
         variant_id = str(self.variant_id or "").strip()
@@ -65,23 +51,14 @@ class MarketingVariantPerformance:
         spend = None if self.spend_micros is None else int(self.spend_micros)
         if spend is not None and spend < 0:
             raise ValueError("marketing_spend_must_be_non_negative")
-        extra_names = ("messenger_choices", "messenger_starts", "first_purchases", "retention_eligible",
-                       "retained_customers", "verified_ad_spend_minor", "verified_net_revenue_minor",
-                       "verified_contribution_after_ads_minor")
-        extra = {name: getattr(self, name) for name in extra_names}
-        for name, value in extra.items():
-            if value is not None and (type(value) is not int or (name not in {"verified_net_revenue_minor", "verified_contribution_after_ads_minor"} and value < 0)):
-                raise ValueError("invalid_verified_marketing_metric")
-        for count, denominator in (("messenger_starts", "messenger_choices"), ("first_purchases", "messenger_starts"),
-                                   ("retained_customers", "retention_eligible")):
-            if extra[count] is not None and (extra[denominator] is None or extra[count] > extra[denominator]):
-                raise ValueError("marketing_metric_missing_or_exceeds_denominator")
-        currency = self.financial_currency
-        if any(extra[k] is not None for k in extra_names[-3:]) and currency != "RUB":
-            # Never blend XTR and RUB; only RUB currently has a verified ad-spend owner.
-            raise ValueError("verified_marketing_currency_required")
-        return MarketingVariantPerformance(variant_id, impressions, clicks, opens, purchases, spend,
-                                           financial_currency=currency, **extra)
+        return MarketingVariantPerformance(
+            variant_id,
+            impressions,
+            clicks,
+            opens,
+            purchases,
+            spend,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,14 +89,14 @@ def evaluate_marketing_experiment(
     if len({item.variant_id for item in normalized}) != len(normalized):
         raise ValueError("duplicate_marketing_variant")
 
-    eligible = tuple(item.variant_id for item in normalized if _denominator(item, selected) >= threshold)
+    eligible = tuple(item.variant_id for item in normalized if item.impressions >= threshold)
     values = {item.variant_id: _metric(item, selected) for item in normalized}
     rows = [
         item
         for item in normalized
         if item.variant_id in eligible and values[item.variant_id] is not None
     ]
-    reverse = selected not in {"cost_per_purchase", "cac"}
+    reverse = selected != "cost_per_purchase"
     ranking = tuple(
         item.variant_id
         for item in sorted(
@@ -132,10 +109,6 @@ def evaluate_marketing_experiment(
     winner: str | None = None
     if not ranking:
         reason = "insufficient_observed_sample"
-    elif selected in _RECEIPT_RATE_OBJECTIVES | _FINANCIAL_OBJECTIVES:
-        # These inputs are aggregate observational evidence. Statistical
-        # random assignment and comparable exposure are not proved here.
-        reason = "observed_commercial_leader_no_causal_or_budget_claim"
     elif selected not in _RATE_OBJECTIVES:
         reason = "observed_cost_leader_no_significance_claim"
     elif len(ranking) < 2:
@@ -194,38 +167,7 @@ def _significant_rate(
     return True
 
 
-def _denominator(item: MarketingVariantPerformance, objective: str) -> int:
-    if objective == "messenger_start_rate":
-        return item.messenger_choices or 0
-    if objective == "first_purchase_rate":
-        return item.messenger_starts or 0
-    if objective == "retention":
-        return item.retention_eligible or 0
-    if objective in _FINANCIAL_OBJECTIVES:
-        return item.first_purchases or 0
-    return item.impressions
-
-
-def _verified_ratio(numerator: int | None, denominator: int | None) -> float | None:
-    if numerator is None or denominator is None or denominator <= 0:
-        return None
-    return numerator / denominator
-
-
 def _metric(item: MarketingVariantPerformance, objective: str) -> float | None:
-    if objective == "messenger_start_rate":
-        return _verified_ratio(item.messenger_starts, item.messenger_choices)
-    if objective == "first_purchase_rate":
-        return _verified_ratio(item.first_purchases, item.messenger_starts)
-    if objective == "retention":
-        return _verified_ratio(item.retained_customers, item.retention_eligible)
-    if objective == "cac":
-        return _verified_ratio(item.verified_ad_spend_minor, item.first_purchases)
-    if objective == "roas":
-        return _verified_ratio(item.verified_net_revenue_minor, item.verified_ad_spend_minor)
-    if objective == "contribution_after_ads":
-        return (None if item.verified_contribution_after_ads_minor is None
-                else float(item.verified_contribution_after_ads_minor))
     if objective == "ctr":
         return _ratio(item.clicks, item.impressions)
     if objective == "open_rate":
@@ -242,7 +184,6 @@ def _ratio(numerator: int, denominator: int) -> float:
 
 
 __all__ = [
-    "EXPERIMENT_OBJECTIVES",
     "MarketingExperimentEvidence",
     "MarketingVariantPerformance",
     "evaluate_marketing_experiment",
