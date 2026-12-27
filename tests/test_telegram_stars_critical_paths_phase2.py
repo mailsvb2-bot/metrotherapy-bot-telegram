@@ -197,6 +197,7 @@ def test_pre_checkout_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
 class InvoiceMessage:
     def __init__(self, user: Any) -> None:
         self.from_user = user
+        self.chat = SimpleNamespace(id=getattr(user, "id", None), type="private")
         self.calls: list[dict[str, Any]] = []
 
     async def answer_invoice(self, **kwargs: Any) -> None:
@@ -208,18 +209,18 @@ async def test_send_stars_invoice_guards_and_success(monkeypatch: pytest.MonkeyP
     patch_packages(monkeypatch)
     monkeypatch.setattr(stars, "telegram_stars_enabled", lambda: False)
     with pytest.raises(stars.StarsPaymentError, match="payments_disabled"):
-        await stars.send_stars_invoice(InvoiceMessage(SimpleNamespace(id=7)), package_id="pkg")
+        await stars.send_stars_invoice(InvoiceMessage(SimpleNamespace(id=7, is_bot=False)), package_id="pkg")
 
     monkeypatch.setattr(stars, "telegram_stars_enabled", lambda: True)
     with pytest.raises(stars.StarsPaymentError, match="buyer_missing"):
         await stars.send_stars_invoice(InvoiceMessage(None), package_id="pkg")
     with pytest.raises(stars.StarsPaymentError, match="package_not_public"):
-        await stars.send_stars_invoice(InvoiceMessage(SimpleNamespace(id=7)), package_id="private")
+        await stars.send_stars_invoice(InvoiceMessage(SimpleNamespace(id=7, is_bot=False)), package_id="private")
 
     events: list[Any] = []
     monkeypatch.setattr(stars, "log_event", lambda *args: events.append(args))
     monkeypatch.setattr(stars, "create_gift_checkout_token", lambda **_kwargs: "gift_abc")
-    message = InvoiceMessage(SimpleNamespace(id=7))
+    message = InvoiceMessage(SimpleNamespace(id=7, is_bot=False))
     token = await stars.send_stars_invoice(message, package_id="pkg", as_gift=True)
     assert token == "gift_abc"
     assert message.calls[0]["currency"] == "XTR"

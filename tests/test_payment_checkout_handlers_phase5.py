@@ -10,7 +10,8 @@ from handlers import payments
 
 class FakeMessage:
     def __init__(self, user_id: int | None = 7, *, successful_payment: Any = None) -> None:
-        self.from_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False) if user_id is not None else None
+        self.chat = SimpleNamespace(id=user_id, type="private")
         self.successful_payment = successful_payment
         self.answers: list[tuple[str, dict[str, Any]]] = []
 
@@ -22,7 +23,7 @@ class FakeCallback:
     def __init__(self, data: str | None, message: Any, user_id: Any = 7) -> None:
         self.data = data
         self.message = message
-        self.from_user = SimpleNamespace(id=user_id)
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False)
         self.answers: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
 
@@ -124,7 +125,9 @@ async def test_invoice_callback_success_and_errors(monkeypatch: pytest.MonkeyPat
     await payments._send_stars_from_callback(
         FakeCallback("stars:gift:pkg", FakeMessage()), as_gift=True
     )
-    assert calls == [{"package_id": "pkg", "as_gift": True}]
+    assert len(calls) == 1
+    assert (calls[0]["package_id"], calls[0]["as_gift"]) == ("pkg", True)
+    assert calls[0]["payer_user"].id == 7 and calls[0]["payer_user"].is_bot is False
 
     async def payment_error(*_args: Any, **_kwargs: Any) -> None:
         raise payments.StarsPaymentError("bad")

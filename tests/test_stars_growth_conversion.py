@@ -169,7 +169,9 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
             invoices.append(payload)
             return "https://t.me/$synthetic-stars"
 
-    message = SimpleNamespace(from_user=SimpleNamespace(id=buyer), bot=Bot(), answer=AsyncMock())
+    message = SimpleNamespace(from_user=SimpleNamespace(id=buyer, is_bot=False),
+                              chat=SimpleNamespace(id=buyer, type="private"),
+                              bot=Bot(), answer=AsyncMock())
     await send_stars_invoice(message, package_id="practice_start_7")
 
     other_ticket = growth.issue_measurement_ticket(second["payload"], platform="telegram")
@@ -271,7 +273,9 @@ async def test_stars_invoice_without_current_consent_or_with_forged_receipt_stay
             payloads.append(kwargs["payload"])
             return "https://t.me/$synthetic-stars-gift"
 
-    message = SimpleNamespace(from_user=SimpleNamespace(id=buyer), bot=Bot(), answer=AsyncMock())
+    message = SimpleNamespace(from_user=SimpleNamespace(id=buyer, is_bot=False),
+                              chat=SimpleNamespace(id=buyer, type="private"),
+                              bot=Bot(), answer=AsyncMock())
     gift_token = await send_stars_invoice(message, package_id="practice_start_7", as_gift=True)
     order = stars.parse_stars_payload(payloads[0])
     assert order.gift_token == gift_token and order.invoice_reference

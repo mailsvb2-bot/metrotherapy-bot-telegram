@@ -143,7 +143,8 @@ async def test_invoice_uses_xtr_without_external_provider_token(monkeypatch) -> 
     captured = {}
 
     class FakeMessage:
-        from_user = SimpleNamespace(id=781031)
+        from_user = SimpleNamespace(id=781031, is_bot=False)
+        chat = SimpleNamespace(id=781031, type="private")
 
         async def answer_invoice(self, **kwargs):
             captured.update(kwargs)
@@ -278,3 +279,186 @@ def test_database_failure_during_grant_is_marked_for_manual_recovery(monkeypatch
         ).fetchone()
     assert payment["processing_status"] == "action_required"
     assert "OperationalError" in payment["problem"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_gift", [False, True])
+async def test_bot_authored_stars_callback_uses_human_payer_through_receipt_and_grant(monkeypatch, as_gift):
+    from datetime import datetime, timezone
+
+    from aiogram.types import CallbackQuery, Chat, Message, PreCheckoutQuery, SuccessfulPayment, User as TelegramUser
+    from services.messenger.entrypoints import register_user_entry
+    from services.payments import stars_invoice_transport
+
+    monkeypatch.setenv("TELEGRAM_STARS_ENABLED", "1")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.setenv("TELEGRAM_STARS_UNIQUE_INVOICES_ENABLED", "1")
+    buyer = TelegramUser(id=781091, is_bot=False, first_name="Покупатель")
+    bot_author = TelegramUser(id=78199001, is_bot=True, first_name="Synthetic Bot")
+    foreign = TelegramUser(id=781093, is_bot=False, first_name="Другой")
+    assert register_user_entry(buyer.id, platform="telegram", external_user_id=str(buyer.id)).user_id == buyer.id
+    invoices, answers, pre_answers = [], [], []
+
+    class LocalBot:
+        async def create_invoice_link(self, **kwargs):
+            invoices.append(kwargs)
+            return "https://t.me/$hermetic-stars-invoice"
+
+    bot = LocalBot()
+
+    async def fake_answer(self, text, **kwargs):
+        answers.append((self.chat.id, text, kwargs))
+
+    async def fake_pre_answer(self, **kwargs):
+        pre_answers.append((self.id, kwargs))
+
+    async def safe_ack(_cb, *_args, **_kwargs):
+        return None
+
+    # Actual Aiogram models and application handlers; only transport I/O is fake.
+    monkeypatch.setattr(Message, "answer", fake_answer)
+    monkeypatch.setattr(Message, "bot", property(lambda _message: bot))
+    monkeypatch.setattr(PreCheckoutQuery, "answer", fake_pre_answer)
+    monkeypatch.setattr(payment_handler, "safe_answer_callback", safe_ack)
+    monkeypatch.setattr(stars_invoice_transport, "_message_bot", lambda _message: bot)
+
+    private = Chat(id=buyer.id, type="private")
+    keyboard = Message(message_id=7, date=datetime.now(timezone.utc), chat=private,
+                       from_user=bot_author, text="Пакет практик")
+    cb = CallbackQuery(id="local-buy", from_user=buyer, chat_instance="local",
+                       message=keyboard, data=("stars:gift:" if as_gift else "stars:buy:") + "practice_start_7")
+    assert cb.message.from_user.id == bot_author.id != cb.from_user.id
+    await payment_handler._send_stars_from_callback(cb, as_gift=as_gift)
+    assert len(invoices) == 1
+    invoice = invoices[0]
+    order = parse_stars_payload(invoice["payload"])
+    assert order.buyer_user_id == buyer.id
+    assert order.is_gift is as_gift
+    assert invoice["currency"] == "XTR" and "provider_token" not in invoice
+    assert invoice["prices"][0].amount == order.amount_xtr
+    assert order.invoice_reference
+    assert answers[0][0] == buyer.id
+    with db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE user_id=? AND name='telegram_stars_invoice_created'",
+            (buyer.id,),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM events WHERE user_id=? AND name='telegram_stars_invoice_created'",
+            (bot_author.id,),
+        ).fetchone()[0] == 0
+        if as_gift:
+            row = conn.execute("SELECT buyer_user_id,status FROM gift_claims WHERE gift_token=?",
+                               (order.gift_token,)).fetchone()
+            assert (int(row["buyer_user_id"]), row["status"]) == (buyer.id, "created")
+
+    for name, actor in (("foreign", foreign), ("actual", buyer)):
+        pre = PreCheckoutQuery(id=name, from_user=actor, currency="XTR",
+                               total_amount=order.amount_xtr, invoice_payload=invoice["payload"])
+        await payment_handler._pre_checkout(pre)
+    assert pre_answers[0][0] == "foreign" and pre_answers[0][1]["ok"] is False
+    assert pre_answers[1][0] == "actual" and pre_answers[1][1]["ok"] is True
+
+    charge = "hermetic-callback-gift" if as_gift else "hermetic-callback-personal"
+    successful = SuccessfulPayment(currency="XTR", total_amount=order.amount_xtr,
+                                    invoice_payload=invoice["payload"], telegram_payment_charge_id=charge,
+                                    provider_payment_charge_id="synthetic-provider")
+    receipt = Message(message_id=8, date=datetime.now(timezone.utc), chat=private,
+                      from_user=buyer, successful_payment=successful)
+    await payment_handler._successful_payment(receipt)
+    await payment_handler._successful_payment(receipt)
+    with db() as conn:
+        row = conn.execute("SELECT user_id,currency,amount,processing_status FROM payments WHERE telegram_charge_id=?",
+                           (charge,)).fetchone()
+        assert (int(row["user_id"]), row["currency"], int(row["amount"]), row["processing_status"]) == (
+            buyer.id, "XTR", order.amount_xtr, "side_effects_done")
+        assert conn.execute("SELECT COUNT(*) FROM payments WHERE telegram_charge_id=?", (charge,)).fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE user_id=?", (bot_author.id,)).fetchone()[0] == 0
+        stars_grants = conn.execute(
+            "SELECT COUNT(*) FROM payment_token_grants WHERE provider='telegram_stars' AND provider_payment_id=?",
+            (charge,),
+        ).fetchone()[0]
+        if as_gift:
+            assert stars_grants == 0
+            row = conn.execute("SELECT buyer_user_id,status FROM gift_claims WHERE gift_token=?",
+                               (order.gift_token,)).fetchone()
+            assert (int(row["buyer_user_id"]), row["status"]) == (buyer.id, "paid")
+        else:
+            assert stars_grants == 1
+    if as_gift:
+        assert get_wallet(buyer.id).available_tokens == 0
+        recipient = register_user_entry(781092, platform="max", external_user_id="781092").user_id
+        for _ in range(2):
+            assert claim_gift_token(gift_token=order.gift_token, recipient_user_id=recipient, platform="max").ok
+        assert not claim_gift_token(gift_token=order.gift_token, recipient_user_id=foreign.id, platform="vk").ok
+        assert get_wallet(recipient).available_tokens == 7
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='gift_claim' AND provider_payment_id=?",
+                                (order.gift_token,)).fetchone()[0] == 1
+    else:
+        assert get_wallet(buyer.id).available_tokens == 7
+    assert all(chat_id == buyer.id for chat_id, _text, _kwargs in answers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["bot_actor", "foreign_private", "group", "missing_actor"])
+async def test_stars_callback_requires_human_in_own_private_chat(monkeypatch, denial):
+    from datetime import datetime, timezone
+
+    from aiogram.types import CallbackQuery, Chat, Message, User as TelegramUser
+    from services.payments import stars_invoice_transport
+
+    monkeypatch.setenv("TELEGRAM_STARS_ENABLED", "1")
+    human = TelegramUser(id=781094, is_bot=False, first_name="Human")
+    bot = TelegramUser(id=78199002, is_bot=True, first_name="Bot")
+    answers = []
+
+    async def fake_answer(self, text, **_kwargs):
+        answers.append((self.chat.id, text))
+
+    async def safe_ack(_cb, *_args, **_kwargs):
+        return None
+
+    def unexpected_invoice_transport(_message):
+        raise AssertionError("Invalid callback must never reach provider transport")
+
+    monkeypatch.setattr(Message, "answer", fake_answer)
+    monkeypatch.setattr(payment_handler, "safe_answer_callback", safe_ack)
+    monkeypatch.setattr(stars_invoice_transport, "_message_bot", unexpected_invoice_transport)
+    chat_id = bot.id if denial == "bot_actor" else (781095 if denial == "foreign_private" else human.id)
+    chat = Chat(id=-781094 if denial == "group" else chat_id,
+                type="group" if denial == "group" else "private")
+    keyboard = Message(message_id=9, date=datetime.now(timezone.utc), chat=chat, from_user=bot, text="Подарок")
+    actor = bot if denial == "bot_actor" else human
+    cb = (SimpleNamespace(message=keyboard, data="stars:gift:practice_start_7", from_user=None)
+          if denial == "missing_actor" else CallbackQuery(id="deny", from_user=actor, chat_instance="local",
+                     message=keyboard, data="stars:gift:practice_start_7"))
+    await payment_handler._send_stars_from_callback(cb, as_gift=True)
+    assert len(answers) == 1 and "Не удалось создать счёт" in answers[0][1]
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gift_claims").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE name='telegram_stars_invoice_created'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_stars_direct_message_compatibility_rejects_bot_sender_and_foreign_chat(monkeypatch):
+    from datetime import datetime, timezone
+
+    from aiogram.types import Chat, Message, User as TelegramUser
+    from services.payments import stars_invoice_transport
+
+    monkeypatch.setenv("TELEGRAM_STARS_ENABLED", "1")
+    bot = TelegramUser(id=78199003, is_bot=True, first_name="Bot")
+    human = TelegramUser(id=781096, is_bot=False, first_name="Human")
+
+    def unexpected_transport(_message):
+        raise AssertionError("No direct invoice for invalid sender/chat")
+
+    monkeypatch.setattr(stars_invoice_transport, "_message_bot", unexpected_transport)
+    for actor, chat_id in ((bot, bot.id), (human, 781097)):
+        message = Message(message_id=10, date=datetime.now(timezone.utc),
+                          chat=Chat(id=chat_id, type="private"), from_user=actor, text="invoice")
+        with pytest.raises(telegram_stars.StarsPaymentError):
+            await stars_invoice_transport.send_stars_invoice(message, package_id="practice_start_7", as_gift=True)
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gift_claims").fetchone()[0] == 0

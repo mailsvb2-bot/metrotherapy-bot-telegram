@@ -47,7 +47,8 @@ async def test_runtime_stars_transport_uses_focused_invoice_link(monkeypatch) ->
             return "https://t.me/$metrotherapy-stars-test"
 
     class FakeMessage:
-        from_user = SimpleNamespace(id=782001)
+        from_user = SimpleNamespace(id=782001, is_bot=False)
+        chat = SimpleNamespace(id=782001, type="private")
         bot = FakeBot()
 
         async def answer(self, text, **kwargs):
@@ -118,7 +119,8 @@ async def test_gift_invoice_preserves_gift_back_callback(monkeypatch) -> None:
             return "https://t.me/$metrotherapy-stars-gift-test"
 
     class FakeMessage:
-        from_user = SimpleNamespace(id=782002)
+        from_user = SimpleNamespace(id=782002, is_bot=False)
+        chat = SimpleNamespace(id=782002, type="private")
         bot = FakeBot()
 
         async def answer(self, text, **kwargs):
