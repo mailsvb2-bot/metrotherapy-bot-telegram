@@ -689,36 +689,36 @@ def _pause_batches(conn: Any, account: str, now: datetime) -> list[dict[str, Any
     row = conn.execute("SELECT value FROM engine_state WHERE key=?", (_PAUSE_BATCH_PREFIX + account_digest(account),)).fetchone()
     if row is None:
         return []
-    try:
-        from services.growth_yandex_oauth import _unique_pairs
-        raw = row["value"]
-        if not isinstance(raw, str) or len(raw) > 16000:
-            raise ValueError
-        value = json.loads(raw, object_pairs_hook=_unique_pairs)
-        if not isinstance(value, dict) or set(value) != {"account_digest", "batches", "evidence_digest"}:
-            raise ValueError
-        evidence = value.pop("evidence_digest")
-        batches = value["batches"]
-        if (value["account_digest"] != account_digest(account) or evidence != _pause_batches_digest(value)
-                or not isinstance(batches, list) or not 0 < len(batches) <= _PAUSE_BATCH_LIMIT):
-            raise ValueError
-        seen = set()
-        for batch in batches:
-            if (not isinstance(batch, dict) or set(batch) != {"actor_digest", "policy_version", "submission_id",
-                     "confirmed_at", "campaign_ids", "plan_digest"}
-                    or not all(isinstance(batch[key], str) and _HEX64.fullmatch(batch[key])
-                               for key in ("actor_digest", "plan_digest"))
-                    or type(batch["policy_version"]) is not int or batch["policy_version"] <= 0
-                    or not isinstance(batch["submission_id"], str) or not _PAUSE_BATCH_ID.fullmatch(batch["submission_id"])
-                    or batch["submission_id"] in seen or not _pause_ids_valid(batch["campaign_ids"])):
-                raise ValueError
-            confirmed = _pause_time(batch["confirmed_at"])
-            if confirmed is None or confirmed > now:
-                raise ValueError
-            seen.add(batch["submission_id"])
-        return batches
-    except (ValueError, KeyError, TypeError, RecursionError):
-        raise BudgetAdmissionBlocked("Журнал планов остановки не подтверждён. Не повторяйте заявки автоматически.") from None
+    failed = "Журнал планов остановки не подтверждён. Не повторяйте заявки автоматически."
+    raw = row["value"]
+    value = _pause_json(raw) if isinstance(raw, str) and len(raw) <= 16000 else None
+    if value is None or set(value) != {"account_digest", "batches", "evidence_digest"}:
+        raise BudgetAdmissionBlocked(failed)
+    evidence = value.pop("evidence_digest")
+    batches = value["batches"]
+    if (value["account_digest"] != account_digest(account)
+            or not isinstance(evidence, str) or not _HEX64.fullmatch(evidence)
+            or not isinstance(batches, list) or not 0 < len(batches) <= _PAUSE_BATCH_LIMIT):
+        raise BudgetAdmissionBlocked(failed)
+    seen = set()
+    for batch in batches:
+        if (not isinstance(batch, dict) or set(batch) != {"actor_digest", "policy_version", "submission_id",
+                 "confirmed_at", "campaign_ids", "plan_digest"}
+                or not all(isinstance(batch[key], str) and _HEX64.fullmatch(batch[key])
+                           for key in ("actor_digest", "plan_digest"))
+                or type(batch["policy_version"]) is not int or batch["policy_version"] <= 0
+                or not isinstance(batch["submission_id"], str) or not _PAUSE_BATCH_ID.fullmatch(batch["submission_id"])
+                or batch["submission_id"] in seen or not _pause_ids_valid(batch["campaign_ids"])):
+            raise BudgetAdmissionBlocked(failed)
+        confirmed = _pause_time(batch["confirmed_at"])
+        if confirmed is None or confirmed > now:
+            raise BudgetAdmissionBlocked(failed)
+        seen.add(batch["submission_id"])
+    # Hash only the bounded, validated scalar/list shape. Malformed or deeply
+    # nested JSON is rejected by the parser/shape guards, not a wide handler.
+    if evidence != _pause_batches_digest(value):
+        raise BudgetAdmissionBlocked(failed)
+    return batches
 
 
 def _pause_batch_store(conn: Any, account: str, batches: list[dict[str, Any]], now: datetime) -> None:

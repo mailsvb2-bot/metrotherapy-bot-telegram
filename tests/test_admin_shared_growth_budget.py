@@ -972,12 +972,19 @@ def test_emergency_stop_status_account_rotation_and_malformed_durable_evidence(b
 
     # Fail closed on various corruption shapes, including well-hashed but
     # impossible future confirmations and duplicate plan identity.
-    for damage in ("oversize","wrong-shape","duplicate-batch","future"):
+    for damage in ("oversize","wrong-shape","duplicate-key","deep-json","evidence-type","evidence-format","duplicate-batch","future"):
         value=json.loads(initial)
         if damage=="oversize":
             raw="x"*16001
         elif damage=="wrong-shape":
             raw="[]"
+        elif damage=="duplicate-key":
+            raw=initial[:-1]+',"evidence_digest":"duplicate"}'
+        elif damage=="deep-json":
+            raw='{"batches":'+('['*1500)+'0'+(']'*1500)+'}'
+        elif damage in ("evidence-type","evidence-format"):
+            value["evidence_digest"]=7 if damage=="evidence-type" else "z"*64
+            raw=json.dumps(value)
         else:
             value.pop("evidence_digest")
             if damage=="duplicate-batch":
