@@ -11,7 +11,7 @@ from functools import partial
 from secrets import token_hex
 from typing import Any
 
-from aiogram.types import LabeledPrice, Message
+from aiogram.types import LabeledPrice, Message, User
 
 from core.time_utils import utc_now
 from services.db import db, tx
@@ -40,6 +40,25 @@ _PAYLOAD_PREFIX = "xtr:v1"
 
 class StarsPaymentError(RuntimeError):
     pass
+
+
+def private_stars_invoice_buyer(message: Message, *, payer_user: User | None = None) -> int:
+    """Bind the payer to the human in the private chat, never a keyboard's author.
+
+    For a callback the caller supplies CallbackQuery.from_user. A direct
+    message may use its own human sender, but an absent/bot sender or a chat
+    not belonging to that actor cannot create an invoice.
+    """
+    actor = payer_user if payer_user is not None else getattr(message, "from_user", None)
+    if actor is None or getattr(actor, "is_bot", None) is not False:
+        raise StarsPaymentError("stars_buyer_missing")
+    buyer = getattr(actor, "id", None)
+    if type(buyer) is not int or buyer <= 0:
+        raise StarsPaymentError("stars_buyer_missing")
+    chat = getattr(message, "chat", None)
+    if getattr(chat, "type", None) != "private" or getattr(chat, "id", None) != buyer:
+        raise StarsPaymentError("stars_buyer_private_chat_required")
+    return buyer
 
 
 @dataclass(frozen=True)
@@ -231,12 +250,11 @@ async def send_stars_invoice(
     *,
     package_id: str,
     as_gift: bool = False,
+    payer_user: User | None = None,
 ) -> str:
     if not telegram_stars_enabled():
         raise StarsPaymentError("stars_payments_disabled")
-    user = message.from_user
-    if user is None:
-        raise StarsPaymentError("stars_buyer_missing")
+    buyer_user_id = private_stars_invoice_buyer(message, payer_user=payer_user)
     package: PracticePackage = package_by_id(package_id)
     if not package.public:
         raise StarsPaymentError("stars_package_not_public")
@@ -244,12 +262,12 @@ async def send_stars_invoice(
     gift_token = ""
     if as_gift:
         gift_token = create_gift_checkout_token(
-            buyer_user_id=int(user.id),
+            buyer_user_id=buyer_user_id,
             package_id=package.package_id,
             source_platform="telegram",
         )
     payload = build_stars_payload(
-        buyer_user_id=int(user.id),
+        buyer_user_id=buyer_user_id,
         package_id=package.package_id,
         gift_token=gift_token,
         unique_invoice=stars_invoice_measurement_enabled(),
@@ -271,7 +289,7 @@ async def send_stars_invoice(
         start_parameter=f"xtr_{package.package_id}"[:64],
     )
     log_event(
-        int(user.id),
+        buyer_user_id,
         "telegram_stars_invoice_created",
         {
             "package_id": package.package_id,

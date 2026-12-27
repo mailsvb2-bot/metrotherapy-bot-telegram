@@ -93,17 +93,21 @@ def test_gift_purchase_journey_keeps_gift_context(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_after_stars_are_ready_personal_invoice_can_be_recreated(monkeypatch) -> None:
-    sent: list[tuple[str, bool]] = []
+    sent: list[tuple[str, bool, int]] = []
 
     async def fake_safe_answer(_cb, *_args, **_kwargs):
         return None
 
-    async def fake_send(_message, *, package_id: str, as_gift: bool = False):
-        sent.append((package_id, as_gift))
+    async def fake_send(_message, *, package_id: str, as_gift: bool = False, payer_user=None):
+        assert payer_user is not None
+        sent.append((package_id, as_gift, payer_user.id))
         return ""
 
-    message = SimpleNamespace(answer=lambda *_args, **_kwargs: None)
-    cb = SimpleNamespace(data="stars:buy:practice_start_7")
+    payer = SimpleNamespace(id=730001, is_bot=False)
+    message = SimpleNamespace(answer=lambda *_args, **_kwargs: None,
+                              from_user=SimpleNamespace(id=999999, is_bot=True),
+                              chat=SimpleNamespace(id=payer.id, type="private"))
+    cb = SimpleNamespace(data="stars:buy:practice_start_7", from_user=payer)
     monkeypatch.setattr(payment_handlers, "safe_answer_callback", fake_safe_answer)
     monkeypatch.setattr(payment_handlers, "_callback_message", lambda _cb: message)
     monkeypatch.setattr(payment_handlers, "send_stars_invoice", fake_send)
@@ -112,28 +116,32 @@ async def test_after_stars_are_ready_personal_invoice_can_be_recreated(monkeypat
     await payment_handlers._send_stars_from_callback(cb, as_gift=False)
 
     assert sent == [
-        ("practice_start_7", False),
-        ("practice_start_7", False),
+        ("practice_start_7", False, 730001),
+        ("practice_start_7", False, 730001),
     ]
 
 
 @pytest.mark.asyncio
 async def test_after_stars_are_ready_gift_invoice_can_be_created(monkeypatch) -> None:
-    sent: list[tuple[str, bool]] = []
+    sent: list[tuple[str, bool, int]] = []
 
     async def fake_safe_answer(_cb, *_args, **_kwargs):
         return None
 
-    async def fake_send(_message, *, package_id: str, as_gift: bool = False):
-        sent.append((package_id, as_gift))
+    async def fake_send(_message, *, package_id: str, as_gift: bool = False, payer_user=None):
+        assert payer_user is not None
+        sent.append((package_id, as_gift, payer_user.id))
         return "gift_test"
 
-    message = SimpleNamespace(answer=lambda *_args, **_kwargs: None)
-    cb = SimpleNamespace(data="stars:gift:practice_start_7")
+    payer = SimpleNamespace(id=730002, is_bot=False)
+    message = SimpleNamespace(answer=lambda *_args, **_kwargs: None,
+                              from_user=SimpleNamespace(id=999999, is_bot=True),
+                              chat=SimpleNamespace(id=payer.id, type="private"))
+    cb = SimpleNamespace(data="stars:gift:practice_start_7", from_user=payer)
     monkeypatch.setattr(payment_handlers, "safe_answer_callback", fake_safe_answer)
     monkeypatch.setattr(payment_handlers, "_callback_message", lambda _cb: message)
     monkeypatch.setattr(payment_handlers, "send_stars_invoice", fake_send)
 
     await payment_handlers._send_stars_from_callback(cb, as_gift=True)
 
-    assert sent == [("practice_start_7", True)]
+    assert sent == [("practice_start_7", True, 730002)]

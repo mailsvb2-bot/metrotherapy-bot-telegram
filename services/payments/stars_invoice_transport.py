@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Message, User
 
 from services.checkout_telemetry import record_payment_started
 from services.events import log_event
@@ -113,6 +113,7 @@ async def send_stars_invoice(
     *,
     package_id: str,
     as_gift: bool = False,
+    payer_user: User | None = None,
 ) -> str:
     """Create a native XTR invoice only after the buyer chose the payment path.
 
@@ -127,15 +128,14 @@ async def send_stars_invoice(
         StarsPaymentError,
         build_stars_payload,
         parse_stars_payload,
+        private_stars_invoice_buyer,
         reserve_invoice_measurement,
         stars_invoice_measurement_enabled,
     )
 
     if not telegram_stars_enabled():
         raise StarsPaymentError("stars_payments_disabled")
-    user = message.from_user
-    if user is None:
-        raise StarsPaymentError("stars_buyer_missing")
+    buyer_user_id = private_stars_invoice_buyer(message, payer_user=payer_user)
     package: PracticePackage = package_by_id(package_id)
     if not package.public:
         raise StarsPaymentError("stars_package_not_public")
@@ -143,12 +143,12 @@ async def send_stars_invoice(
     gift_token = ""
     if as_gift:
         gift_token = create_gift_checkout_token(
-            buyer_user_id=int(user.id),
+            buyer_user_id=buyer_user_id,
             package_id=package.package_id,
             source_platform="telegram",
         )
     payload = build_stars_payload(
-        buyer_user_id=int(user.id),
+        buyer_user_id=buyer_user_id,
         package_id=package.package_id,
         gift_token=gift_token,
         unique_invoice=stars_invoice_measurement_enabled(),
@@ -203,9 +203,9 @@ async def send_stars_invoice(
     )
     # Preserve provider-specific diagnostics while emitting one canonical
     # commercial event only after the payable invoice surface really exists.
-    log_event(int(user.id), "telegram_stars_invoice_created", meta)
+    log_event(buyer_user_id, "telegram_stars_invoice_created", meta)
     record_payment_started(
-        int(user.id),
+        buyer_user_id,
         provider="telegram_stars",
         source="telegram",
         package_id=package.package_id,

@@ -30,6 +30,7 @@ from services.payments.subscription import cmd_subscribe, sub_menu
 from services.payments.telegram_stars import (
     STARS_CURRENCY,
     StarsPaymentError,
+    private_stars_invoice_buyer,
     record_successful_stars_payment,
     send_stars_invoice,
     validate_stars_pre_checkout,
@@ -303,7 +304,14 @@ async def _send_stars_from_callback(cb: CallbackQuery, *, as_gift: bool) -> None
     prefix = "stars:gift:" if as_gift else "stars:buy:"
     try:
         package_id = _package_id(cb.data, prefix)
-        await send_stars_invoice(message, package_id=package_id, as_gift=as_gift)
+        payer_user = getattr(cb, "from_user", None)
+        if payer_user is None:
+            raise StarsPaymentError("stars_buyer_missing")
+        # CallbackQuery.message is normally authored by the bot, not by the
+        # person who tapped its keyboard. Use the actual authenticated actor.
+        private_stars_invoice_buyer(message, payer_user=payer_user)
+        await send_stars_invoice(message, package_id=package_id, as_gift=as_gift,
+                                 payer_user=payer_user)
     except (StarsPaymentError, ValueError):
         log.exception("Telegram Stars invoice creation failed")
         await message.answer(
