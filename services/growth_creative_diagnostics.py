@@ -164,7 +164,8 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
     return lines
 
 def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: bool, now: datetime,
-                                       link: dict[str, Any] | None = None, horizon_hours: int | None = None) -> dict[str, Any]:
+                                       link: dict[str, Any] | None = None, horizon_hours: int | None = None,
+                                       include_money: bool = False) -> dict[str, Any]:
     """Reduce only one-shot consent receipts, never merge unrelated users or campaigns.
 
     The receipt is deliberately removed at this boundary; admin reports receive
@@ -173,6 +174,7 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
     if horizon_hours is not None and horizon_hours not in (24, 168):
         raise ValueError("Некорректное окно наблюдения.")
     horizon = timedelta(hours=horizon_hours or 24)
+    from services.growth_unit_economics import empty_receipt_money, add_receipt_money
 
     def utc(raw: Any) -> datetime:
         # Receipt and event owners record UTC. A missing, non-UTC or
@@ -220,6 +222,11 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
         key = (registered_link_id,) + tuple(_clean(meta.get(k)) for k in _ATTR_KEYS) + (platform,) + tuple(dimensions[k] for k in GROUP_BY_DIMENSIONS)
         bucket = buckets.setdefault(key, {**dict(zip(("registered_link_id", *_ATTR_KEYS, "platform", *GROUP_BY_DIMENSIONS), key, strict=True)),
                                          **dict.fromkeys(fields, 0), **{"mature_"+f:0 for f in fields}})
+        if include_money:
+            bucket.setdefault("money", empty_receipt_money())
+            bucket.setdefault("pending_maturity", 0)
+            bucket["experiment_id"] = meta.get("experiment_id")
+            bucket["variant_id"] = meta.get("variant_id")
         try:
             created = datetime.fromisoformat(str(row.get("created_at") or ""))
             if horizon_hours is not None:
@@ -252,6 +259,8 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
             fixed = dict(flags)
             if age < horizon:
                 pending_maturity += int(not flags["withdrawn"])
+                if include_money:
+                    bucket["pending_maturity"] += int(not flags["withdrawn"])
             elif not flags["withdrawn"]:
                 try:
                     choice_at = created
@@ -268,6 +277,12 @@ def build_verified_acquisition_cohorts(rows: list[dict[str, Any]], *, complete: 
                     fixed["paid"] = fixed["paid_yookassa"] or fixed["paid_stars"]
                 except (ValueError, KeyError, TypeError):
                     complete = False
+        if include_money and age >= horizon and not flags["withdrawn"] and fixed["starts"]:
+            facts = row.get("verified_money")
+            if not isinstance(facts, list):
+                complete = False
+            else:
+                add_receipt_money(bucket["money"], facts, through=created+horizon)
         for field in fields:
             bucket[field] += int(flags[field])
             # Keep already-observed historical counts, but do not use a
@@ -559,3 +574,150 @@ def format_direct_creative_review(summary: dict[str, Any], *, period: str, page:
         lines.append("Нет строк на этой странице.")
     lines.append(footer)
     return "\n".join(lines), (page+1)*size < len(rows)
+
+
+def _studio_money_valid(money: Any, paid_visits: int) -> bool:
+    if not isinstance(money, dict) or set(money)!={"RUB","XTR"}:
+        return False
+    total=0
+    for row in money.values():
+        if not isinstance(row, dict):
+            return False
+        count,gross,net,complete=(row.get(k) for k in ("payments","gross_minor","net_minor","net_complete"))
+        if type(count) is not int or count<0 or type(complete) is not bool:
+            return False
+        if count==0:
+            if gross is not None or net is not None or not complete:
+                return False
+        elif (type(gross) is not int or gross<=0 or (complete and (type(net) is not int or not 0<=net<=gross))
+              or (not complete and net is not None)):
+            return False
+        total+=count
+    return total>=paid_visits and bool(total)==bool(paid_visits)
+
+
+def format_studio_experiment_comparison(inventory: list[dict[str,Any]], chooser: dict[str,Any],
+                                        direct: dict[str,Any], *, experiment_id: str, period: str,
+                                        horizon_hours: int, page: int) -> str:
+    """Compare exact registered variants within the same receipt and placement scope."""
+    from services.growth_unit_economics import empty_receipt_money
+
+    header=(f"🎯 Локальный эксперимент {experiment_id}\nПериод (UTC): {period}, первые {horizon_hours} ч.\n"
+            "Выбор на сайте и прямой вход без сайта — разные наблюдения, их не складываем.")
+    footer=("Оплаты — подтверждённые исполнения по локальному согласию; суммы RUB и XTR отдельно. "
+            "Чистые поступления после подтверждённых возвратов, до комиссий; не прибыль. "
+            "Неподтверждённый возврат делает чистую сумму неизвестной. Это наблюдаемая выборка, не все продажи. "
+            "Внешний расход, CTR/CPC/CAC/ROAS/ROMI не подтверждены. Нет причинного победителя, запуска или изменения бюджета.")
+    incomplete=f"{header}\n\nДоказательства неполны. Сравнение и денежные суммы заблокированы.\n\n{footer}"
+    if type(page) is not int or not 0<=page<2000 or horizon_hours not in (24,168):
+        raise ValueError("Некорректная страница эксперимента.")
+    if (chooser.get("complete") is not True or direct.get("complete") is not True
+            or chooser.get("horizon_hours")!=horizon_hours or direct.get("horizon_hours")!=horizon_hours):
+        return incomplete
+    direct_rows=direct_review_items(direct)
+    chooser_rows=chooser.get("items")
+    if direct_rows is None or not isinstance(chooser_rows,list) or len(chooser_rows)>2000:
+        return incomplete
+    registered={row["registered_link_id"]:row for row in inventory}
+    if len(registered)!=len(inventory) or len(inventory)>120:
+        return incomplete
+
+    entries: dict[tuple[str,str,str],dict[str,Any]]={}
+    for lane,rows in (("chooser",chooser_rows),("direct",direct_rows)):
+        for row in rows:
+            if not isinstance(row,dict):
+                return incomplete
+            link_id,platform=row.get("registered_link_id"),row.get("platform")
+            if not isinstance(link_id,str) or not isinstance(platform,str):
+                return incomplete
+            link=registered.get(link_id)
+            if (not link or platform not in ("telegram","vk","max") or row.get("experiment_id")!=experiment_id
+                    or row.get("variant_id")!=link["variant_id"] or row.get("creative")!=link["variant_id"]
+                    or row.get("campaign")!=experiment_id or row.get("ad_placement")!=link["placement"]
+                    or link["destination"] not in ("site",platform)
+                    or (lane=="chooser" and row.get("source")!=link["source"])):
+                return incomplete
+            starts,paid=row.get("mature_starts"),row.get("mature_paid")
+            denominator=row.get("mature_choices") if lane=="chooser" else starts
+            pending=row.get("pending_maturity",0) if lane=="chooser" else 0
+            key=(lane,link_id,platform)
+            if (key in entries or type(starts) is not int or type(paid) is not int or type(denominator) is not int
+                    or type(pending) is not int or pending<0 or not 0<=paid<=starts<=denominator
+                    or not _studio_money_valid(row.get("money"),paid)):
+                return incomplete
+            entries[key]={"lane":lane,"link":link,"platform":platform,"starts":starts,"denominator":denominator,
+                          "paid":paid,"pending":pending,"money":row["money"]}
+    pending_rows=direct.get("pending_by_link")
+    if not isinstance(pending_rows,list) or len(pending_rows)>2000:
+        return incomplete
+    seen_pending=set()
+    for row in pending_rows:
+        if not isinstance(row,dict):
+            return incomplete
+        link_id,platform,pending=(row.get(k) for k in ("registered_link_id","platform","pending"))
+        if not isinstance(link_id,str) or not isinstance(platform,str):
+            return incomplete
+        link=registered.get(link_id)
+        key=("direct",link_id,platform)
+        if (key in seen_pending or not link or platform not in ("telegram","vk","max")
+                or link["destination"] not in ("site",platform) or type(pending) is not int or pending<=0):
+            return incomplete
+        seen_pending.add(key)
+        entry=entries.setdefault(key,{"lane":"direct","link":link,"platform":platform,"starts":0,
+                                     "denominator":0,"paid":0,"pending":0,"money":empty_receipt_money()})
+        entry["pending"]=pending
+    if (sum(entry["pending"] for entry in entries.values() if entry["lane"]=="direct")!=direct["pending_starts"]
+            or sum(entry["pending"] for entry in entries.values() if entry["lane"]=="chooser")!=chooser.get("pending_maturity")
+            or sum(entry["denominator"] for entry in entries.values() if entry["lane"]=="chooser")!=chooser.get("mature_choices")):
+        return incomplete
+    # Keep registrations that have no observations. No imaginary denominator
+    # or zero CAC/ROAS. Historical withdrawn receipts do not make a cohort.
+    observed={entry["link"]["registered_link_id"] for entry in entries.values()}
+    for link_id,link in registered.items():
+        if link_id not in observed:
+            entries[("none",link_id,"unknown")]={"lane":"none","link":link,"platform":"unknown",
+                    "starts":0,"denominator":0,"paid":0,"pending":0,"money":empty_receipt_money()}
+    if not entries:
+        return f"{header}\n\nНет подтверждённых регистраций этого эксперимента. Не нулевая эффективность.\n\n{footer}"
+
+    def group(entry: dict[str,Any]) -> tuple[str,...]:
+        link=entry["link"]
+        return entry["lane"],link["source"],link["placement"],link["destination"],entry["platform"]
+    ordered=sorted(entries.values(),key=lambda entry:(group(entry),entry["link"]["variant_id"],entry["link"]["registered_link_id"]))
+    comparisons: dict[tuple[str,...],set[str]]={}
+    for entry in ordered:
+        if entry["starts"]>=20:
+            comparisons.setdefault(group(entry),set()).add(entry["link"]["variant_id"])
+    page_size=4
+    if page*page_size>=len(ordered):
+        raise ValueError("Страница изменилась. Откройте эксперимент заново.")
+    lines=[header,f"\nРегистраций: {len(inventory)} · страница {page+1}/{(len(ordered)+page_size-1)//page_size}."]
+    def amount(currency: str, value: int | None) -> str:
+        if value is None:
+            return "не подтверждено"
+        return f"{value//100}.{value%100:02d} ₽" if currency=="RUB" else f"{value} XTR"
+    for entry in ordered[page*page_size:(page+1)*page_size]:
+        entry_link=entry["link"]
+        lane={"direct":"прямой вход","chooser":"выбор на сайте","none":"нет наблюдения"}[entry["lane"]]
+        lines.append(f"\n• {entry_link['variant_id']} · ссылка #{entry_link['registered_link_id']} · {lane}")
+        lines.append(f"Источник / площадка: {entry_link['source']} / {entry_link['placement']}; назначение {entry_link['destination']}; фактический бот {entry['platform']}.")
+        if entry["denominator"]==0:
+            lines.append(f"Нет зрелых согласованных переходов; незрелых: {entry['pending']}. Не нулевая эффективность.")
+            continue
+        if entry["lane"]=="chooser":
+            lines.append(f"Зрелые выборы: {entry['denominator']}.")
+        lines.append(f"Зрелые входы: {entry['starts']}; оплатившие переходы: {entry['paid']}; незрелых: {entry['pending']}.")
+        if entry["starts"]>=20 and len(comparisons.get(group(entry),set()))>=2:
+            lines.append(f"Наблюдаемая доля оплаченных входов: {fmt_pct(pct(entry['paid'],entry['starts']))}; сравнение лишь в этом точном сегменте.")
+        else:
+            lines.append("Для сравнения долей нужно ≥20 зрелых входов каждого из ≥2 точных вариантов в этом сегменте.")
+        for currency,row in entry["money"].items():
+            if row["payments"]:
+                lines.append(f"{currency}: подтверждённых покупок {row['payments']}; валовые {amount(currency,row['gross_minor'])}; чистые {amount(currency,row['net_minor'])}.")
+            else:
+                lines.append(f"{currency}: в наблюдаемой выборке нет подтверждённых покупок; сумма не подтверждена.")
+    if page:
+        lines.append(f"Назад: /adfunding experiment {experiment_id} {period} {horizon_hours} {page-1}")
+    if (page+1)*page_size<len(ordered):
+        lines.append(f"Далее: /adfunding experiment {experiment_id} {period} {horizon_hours} {page+1}")
+    return "\n".join((*lines,"\n"+footer))

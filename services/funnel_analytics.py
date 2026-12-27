@@ -4,8 +4,12 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+if TYPE_CHECKING:
+    from services.admin_ad_links import StudioExperimentScope
+    from services.growth_unit_economics import VerifiedReceiptMoney
 
 from services.commercial_funnel_contract import COMMERCIAL_STEP_EVENT_NAMES
 from services.db import db
@@ -373,7 +377,7 @@ def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None =
 
 
 def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None, *,
-                           now: datetime | None = None) -> dict[str, Any]:
+                           now: datetime | None = None, studio_scope: StudioExperimentScope | None = None) -> dict[str, Any]:
     """Strict direct-bot cohort, not a count of website visits or ad clicks."""
     from services.growth_conversion_event_bridge import _unique_entry_choice, measured_entry_progress
     from services.acquisition_attribution import registered_acquisition_dimensions
@@ -381,6 +385,7 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
     from services.growth_conversion_event_bridge_core import canonical_evidence_time, parse_event_meta, trusted_start_attribution
     from services.admin_ad_links import resolve_ad_link_payload
     from services.growth_conversion_hub import _measurement_declined_since
+    from services.growth_unit_economics import empty_receipt_money, add_receipt_money
 
     as_of = now or datetime.now(timezone.utc)
     if as_of.utcoffset() != timedelta(0):
@@ -388,6 +393,7 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
     horizons = (24, 168)
     mature_buckets: dict[int, dict[tuple[str, str], dict[str, Any]]] = {h: {} for h in horizons}
     immature = dict.fromkeys(horizons, 0)
+    pending_by_link: dict[int, dict[tuple[str,str], int]] = {h:{} for h in horizons}
     maturity_complete = True
 
     counts = {platform: {"starts": 0, "demo_ack": 0, "tariff_open": 0, "paid": 0}
@@ -406,9 +412,13 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
     if end_utc:
         where.append("s.created_at<?")
         params.append(end_utc)
+    if studio_scope is not None:
+        patterns = studio_scope.patterns()
+        where.append("(" + " OR ".join("(s.meta LIKE ? ESCAPE '!' OR c.meta LIKE ? ESCAPE '!')" for _ in patterns) + ")")
+        params.extend(value for pattern in patterns for value in (pattern, pattern))
     with db() as conn:
         rows = conn.execute(
-            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id,s.created_at FROM events c JOIN events s "
+            "SELECT s.id,s.user_id,s.source,s.meta,s.correlation_id,s.created_at,c.meta AS consent_meta FROM events c JOIN events s "
             "ON s.correlation_id=c.correlation_id WHERE " + " AND ".join(where)
             + " ORDER BY c.id DESC LIMIT 2001", tuple(params),
         ).fetchall()
@@ -416,6 +426,10 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
             return {"complete": False, "platforms": counts, "reason": "bounded_evidence_limit"}
         for row in rows:
             entry = dict(row)
+            if studio_scope is not None and not (
+                studio_scope.includes(parse_event_meta(entry["meta"])) or studio_scope.includes(parse_event_meta(entry["consent_meta"]))
+            ):
+                continue
             proof = trusted_start_attribution(entry["meta"], source=entry["source"], correlation_id=entry["correlation_id"])
             if (proof.get("entry_kind") != "direct_bot" or not proof.get("measurement_receipt")
                     or not _unique_entry_choice(conn, entry)):
@@ -431,7 +445,11 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
                                                    "verified_ad_spend_minor": None, "profit_minor": None})
             counts[platform]["starts"] += 1
             group["starts"] += 1
-            outcomes, bridge_pending, valid_evidence = measured_entry_progress(conn, entry, as_of=as_of)
+            if studio_scope is not None:
+                money: list[VerifiedReceiptMoney] = []
+                outcomes, bridge_pending, valid_evidence = measured_entry_progress(conn, entry, as_of=as_of, money=money)
+            else:
+                outcomes, bridge_pending, valid_evidence = measured_entry_progress(conn, entry, as_of=as_of)
             kinds = outcomes.keys()
             pending += int(bridge_pending)
             conflicts += int(not valid_evidence)
@@ -443,9 +461,12 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
             group["paid"] += paid
             meta = parse_event_meta(entry["meta"])
             registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
-            if (not registered or not meta.get("registered_link_id")
+            if ((studio_scope is not None and (meta.get("payload") not in studio_scope.payloads
+                    or meta.get("experiment_id") != studio_scope.experiment_id))
+                    or not registered or not meta.get("registered_link_id")
                     or any(meta.get(key) != registered.get(key) for key in (
                         "registered_link_id", "source", "campaign", "creative", "campaign_id", "creative_id", "ad_placement",
+                        "ad_provider", "experiment_id", "variant_id",
                     )) or registered.get("destination_messenger") not in (None, "", platform)):
                 # Historical or changed registration remains visible as gross
                 # aggregate evidence, never assigned to a fabricated cohort.
@@ -459,10 +480,12 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
                 continue
             for horizon in horizons:
                 end = created+timedelta(hours=horizon)
+                key = (str(registered["registered_link_id"]), platform)
                 if end > as_of:
                     immature[horizon] += 1
+                    if studio_scope is not None:
+                        pending_by_link[horizon][key] = pending_by_link[horizon].get(key, 0)+1
                     continue
-                key = (str(registered["registered_link_id"]), platform)
                 bucket = mature_buckets[horizon].setdefault(key, {
                     **dimensions, "registered_link_id": key[0], "platform": platform,
                     "campaign": registered["campaign"], "creative": registered["creative"],
@@ -470,6 +493,11 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
                                      "mature_paid_yookassa", "mature_paid_stars"), 0),
                     "verified_ad_spend_minor": None, "cac_minor": None, "profit_minor": None,
                 })
+                if studio_scope is not None:
+                    bucket.setdefault("money", empty_receipt_money())
+                    bucket["experiment_id"] = registered["experiment_id"]
+                    bucket["variant_id"] = registered["variant_id"]
+                    add_receipt_money(bucket["money"], money, through=end)
                 bucket["mature_starts"] += 1
                 for kind in ("demo_ack", "tariff_open"):
                     when = outcomes.get(kind)
@@ -491,6 +519,11 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
             "pending_starts": immature[horizon], "mature_starts": sum(row["mature_starts"] for row in items),
             "items": items,
         }
+        if studio_scope is not None:
+            windows[horizon]["pending_by_link"] = [
+                {"registered_link_id": key[0], "platform": key[1], "pending": count}
+                for key,count in sorted(pending_by_link[horizon].items())
+            ]
     return {"complete": complete, "platforms": counts, "bridge_pending": pending,
             "evidence_conflicts": conflicts, "groups": [groups[key] for key in sorted(groups)],
             "maturity": windows[24], "maturity_168h": windows[168]}

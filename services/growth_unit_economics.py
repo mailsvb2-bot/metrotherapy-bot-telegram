@@ -6,6 +6,7 @@ for captured money. Currency units remain distinct; unmeasured inputs are null.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -286,6 +287,35 @@ def _net_capture(row: dict[str, Any], now: datetime) -> int | None:
             or (row.get("processing_status") == "refund_action_required")):
         return None
     return amount - refunded
+
+
+@dataclass(frozen=True)
+class VerifiedReceiptMoney:
+    """Local canonical fulfillment; never includes payer, invoice or charge identity."""
+    currency: str
+    gross_minor: int
+    net_minor: int | None
+    completed_at: datetime
+
+
+def empty_receipt_money() -> dict[str, dict[str, Any]]:
+    return {currency: {"payments": 0, "gross_minor": None, "net_minor": None, "net_complete": True}
+            for currency in _CURRENCIES}
+
+
+def add_receipt_money(bucket: dict[str, dict[str, Any]], facts: list[VerifiedReceiptMoney], *, through: datetime) -> None:
+    """Aggregate already verified, nonduplicate objects within the receipt horizon."""
+    for fact in facts:
+        if fact.completed_at > through:
+            continue
+        item = bucket[fact.currency]
+        item["payments"] += 1
+        item["gross_minor"] = (item["gross_minor"] or 0) + fact.gross_minor
+        if fact.net_minor is None:
+            item["net_complete"] = False
+            item["net_minor"] = None
+        elif item["net_complete"]:
+            item["net_minor"] = (item["net_minor"] or 0) + fact.net_minor
 
 
 def read_fulfilled_counts_in_conn(conn: Any, *, start: str | None = None,

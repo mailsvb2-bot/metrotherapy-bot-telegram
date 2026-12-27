@@ -102,6 +102,7 @@ TYPE_CONTRACT_FILES = (
     "services/sales_desk_sync.py",
     *_REWARD_HARDENING_FILES,
     *_AD_WARNING_HARDENING_FILES,
+    "services/admin_creative_planning.py",
     *_RUNTIME_HARDENING_FILES,
 )
 
@@ -152,6 +153,7 @@ SECURITY_SCAN_PATHS = (
     "services/sales_desk_sync.py",
     *_REWARD_HARDENING_FILES,
     *_AD_WARNING_HARDENING_FILES,
+    "services/admin_creative_planning.py",
     *_RUNTIME_HARDENING_FILES,
 )
 
