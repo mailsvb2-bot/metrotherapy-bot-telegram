@@ -296,13 +296,18 @@ def load_yandex_oauth(*, refresh_if_expiring: bool = True,
         raw, credential, marker = _snapshot(directory, name)
         needs_refresh = refresh_if_expiring and (credential.expires_at is not None
             and credential.expires_at <= _now() + _MARGIN or refresh_unknown and credential.expires_at is None)
-        if not needs_refresh or credential.pending_reason:
+        if not needs_refresh:
             return credential
-        try:
-            if _refresh_client(credential) is None:
-                return credential
-        except OAuthBlocked:
-            return replace(credential, pending_reason="refresh_configuration_invalid")
+        # A marker observed before taking the lock may describe an in-flight
+        # refresh, not an ambiguous final outcome. Active callers must join
+        # the same lock and re-read its committed outcome. Passive status
+        # calls above remain nonblocking and cannot authorize writes.
+        if not credential.pending_reason:
+            try:
+                if _refresh_client(credential) is None:
+                    return credential
+            except OAuthBlocked:
+                return replace(credential, pending_reason="refresh_configuration_invalid")
         with _lock(directory, name):
             raw, credential, marker = _snapshot(directory, name)
             if marker is not None and credential.attempt_id == marker["attempt_id"]:
@@ -311,7 +316,10 @@ def load_yandex_oauth(*, refresh_if_expiring: bool = True,
                 os.fsync(directory)
             if credential.pending_reason or (credential.expires_at is not None and credential.expires_at > _now() + _MARGIN):
                 return credential
-            client_config = _refresh_client(credential)
+            try:
+                client_config = _refresh_client(credential)
+            except OAuthBlocked:
+                return replace(credential, pending_reason="refresh_configuration_invalid")
             if client_config is None:
                 return credential
             client, secret = client_config

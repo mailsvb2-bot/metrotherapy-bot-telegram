@@ -338,3 +338,39 @@ def test_funding_attention_keyset_keeps_old_unresolved_and_foreign_cursor_hidden
         funding.read_funding_attention(actor_id=1,cursor=foreign["request_id"])
     assert funding.read_funding_attention(actor_id=2)["count"]==1
     with pytest.raises(PermissionError): funding.read_funding_attention(actor_id=3)
+
+
+def test_local_plan_validates_input_before_observation_or_persistence(monkeypatch):
+    args, _, _ = _setup(monkeypatch)
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("invalid plan must not reach account observation")
+    monkeypatch.setattr(funding, "_planning_binding", unexpected)
+    before = funding.list_funding_requests(actor_id=1)
+    for invalid in (
+        {"provider": "unknown"}, {"account_id": None}, {"account_id": "bad account"},
+        {"amount_minor": True}, {"amount_minor": 0}, {"amount_minor": 10**14},
+        {"currency": None}, {"currency": "rub"},
+        {"idempotency_key": None}, {"idempotency_key": "bad key"},
+    ):
+        with pytest.raises(funding.FundingRequestBlocked, match="Некорректный локальный план"):
+            funding.prepare_funding_plan(**{**args, **invalid})
+    assert funding.list_funding_requests(actor_id=1) == before
+
+
+def test_expired_local_plan_does_not_block_fresh_plan_or_cross_request_confirmation(monkeypatch):
+    args, clock, caps = _setup(monkeypatch)
+    policy = current_budget_policy()
+    monkeypatch.setattr(funding, "_planning_binding", lambda *_a, **_k: ("a"*64, "b"*64))
+    original = funding.prepare_funding_plan(**args)
+    clock[0] += funding._MAX_CONFIRMATION_AGE + timedelta(seconds=1)
+    _fresh = funding.prepare_funding_plan(**{**args, "idempotency_key": "fresh-plan"})
+    assert _fresh["request_id"] != original["request_id"]
+    assert funding.read_funding_request(actor_id=1, request_id=original["request_id"])["status"] == "expired"
+    assert funding.cancel_funding_request(actor_id=1, request_id=_fresh["request_id"])["status"] == "cancelled"
+    caps[0] = replace(caps[0], verified_at=clock[0])
+    validated = funding.prepare_funding_request(**{**args, "idempotency_key": "validated-request"})
+    with pytest.raises(funding.FundingRequestBlocked, match="Это не локальный план"):
+        funding.confirm_funding_plan(actor_id=1, request_id=validated["request_id"],
+                                     confirmation_token=validated["confirmation_token"])
+    assert funding.read_funding_request(actor_id=1, request_id=validated["request_id"])["status"] == "validated"
+    assert current_budget_policy() == policy

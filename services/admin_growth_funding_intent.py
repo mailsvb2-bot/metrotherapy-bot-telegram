@@ -178,9 +178,10 @@ def execute_intent(actor_id: int, route: str, text: str, source_id: str = "", *,
             except ValueError:
                 return "Настройки не изменены: проверьте сумму, кабинет и версию в /adfunding policy."
             return format_warning_policy(policy)
-        if op == "plan" and len(parts) in (5, 6) and parts[2] == "direct" and re.fullmatch(r"[A-Z]{3}", parts[4]):
-            account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
-            row = funding.prepare_funding_plan(actor_id=actor_id, provider="yandex_direct", account_id=account,
+        if op == "plan" and len(parts) in (5, 6) and parts[2] in _PROVIDERS and re.fullmatch(r"[A-Z]{3}", parts[4]):
+            provider, env = _PROVIDERS[parts[2]]
+            account = os.getenv(env, "").strip()
+            row = funding.prepare_funding_plan(actor_id=actor_id, provider=provider, account_id=account,
                 amount_minor=_amount(parts[3], parts[4], parts[5] if len(parts) == 6 else ""),
                 currency=parts[4], idempotency_key=_key(route, source_id))
         elif op == "plan-confirm" and len(parts) == 4 and _UUID.fullmatch(parts[2]) and _TOKEN.fullmatch(parts[3]):

@@ -14,7 +14,13 @@ Telegram admin connection button verifies the exact account via GET
 snapshot. The result only exposes status and count, never account PII or secrets.
 An incomplete, mismatched or unverified inventory cannot become zero campaigns.
 The owner may explicitly request `/adfunding vk` for the provider-reported
-nominal account balance and held amount, or `/adconnect vk report` for the
+nominal account balance and held amount. Its normalized credential-bound
+observation is retained in existing engine state; an old observation is
+historical, and an ambiguous identity or rotated credential cannot authorize
+a planning handoff. The fresh verified RUB identity enables only
+`/adfunding plan vk 500 RUB`, followed by one explicit confirmation to the
+official generic VK cabinet (not an invoice, transaction or payment link).
+`/adconnect vk report` requests the
 previous seven complete provider reporting dates. An empty or incomplete
 statistics response is unknown, not zero spend. The reported base cost is not
 verified gross cost (VAT, fees and reconciliation are not established); it

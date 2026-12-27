@@ -1970,6 +1970,58 @@ def _exercise_direct_balance_observation() -> None:
     print("POSTGRES_CI_FUNDING_NOTIFICATION_CONSENT_OK")
 
 
+def _exercise_vk_funding_local_plan() -> None:
+    from tempfile import TemporaryDirectory
+    from time import time
+    from types import SimpleNamespace
+    from services import growth_funding_requests as funding
+    from services import growth_vk_balance as balance
+    from services import growth_vk_campaigns as vk
+    from services import growth_vk_oauth as oauth
+    from services.growth_budget_reservations import current_budget_policy
+
+    account = str(10**10 + uuid.uuid4().int % 10**10)
+    policy = current_budget_policy()
+    def response(body):
+        raw = json.dumps(body).encode()
+        return SimpleNamespace(status_code=200,iter_content=lambda **_: [raw],close=lambda:None)
+    user = {"id":int(account),"currency":"RUB","account":{"id":int(account)+1,"currency":"RUB",
+            "balance":"1500.00","currency_balance_hold":"0.00"}}
+    with TemporaryDirectory(prefix="metro-vk-funding-ci-") as temp:
+        path=Path(temp)/"protected.json"
+        path.write_text(json.dumps({"client_id":"pg-vk-fixture-client","client_secret":"pg-vk-fixture-secret",
+            "obtained_at":int(time()),"tokens":{"access_token":"pg-vk-fixture-token","refresh_token":"pg-vk-fixture-refresh",
+            "token_type":"Bearer","expires_in":86400}}))
+        path.chmod(0o600)
+        config={"GROWTH_VK_ADS_ENABLED":"1","GROWTH_VK_ADS_ACCOUNT_ID":account,"GROWTH_VK_ADS_OAUTH_TOKEN_FILE":str(path)}
+        with patch.dict(os.environ,config), patch("services.admin.is_platform_admin",return_value=True), \
+             patch("services.growth_apply_gateway.require_campaign_operator"), patch("services.growth_provider_readiness._require_provider_report",return_value=True), \
+             patch.object(vk.requests,"get",side_effect=[response(user),response({"count":0,"offset":0,"items":[]})]) as get, \
+             patch.object(oauth.requests,"post",side_effect=AssertionError("no monetary or refresh call")) as post:
+            observed=balance.probe_vk_funding_balance(101)
+            assert observed["state"]=="OBSERVED" and observed["amount_minor"]==150000
+            assert balance.read_vk_balance_snapshot(101)["state"]=="HISTORICAL_OBSERVATION"
+            plan=funding.prepare_funding_plan(actor_id=101,provider="vk_ads",account_id=account,
+                    amount_minor=50000,currency="RUB",idempotency_key="pg-vk-"+account)
+            gate=Barrier(2)
+            def handoff(_):
+                gate.wait(timeout=10)
+                return funding.confirm_funding_plan(actor_id=101,request_id=plan["request_id"],confirmation_token=plan["confirmation_token"])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(handoff,(1,2)))
+            assert sum(item["official_cabinet_url"]=="https://ads.vk.com/" for item in results)==1
+            assert all(item["credited_at"] is None and item["manual_provider_url"] is None for item in results)
+            assert funding.cancel_funding_request(actor_id=101,request_id=plan["request_id"])["status"]=="cancelled"
+            assert get.call_count==2 and post.call_count==0
+            with db() as conn:
+                raw=conn.execute("SELECT value FROM engine_state WHERE key=?",(balance._key(account),)).fetchone()[0]
+                assert "pg-vk-fixture-token" not in raw and "pg-vk-fixture-secret" not in raw and account not in raw
+                row=conn.execute("SELECT credited_at,evidence_digest,external_transaction_digest FROM growth_funding_requests WHERE request_id=?",(plan["request_id"],)).fetchone()
+                assert all(row[key] is None for key in ("credited_at","evidence_digest","external_transaction_digest"))
+    assert current_budget_policy()==policy
+    print("POSTGRES_CI_VK_FUNDING_LOCAL_PLANNING_OK")
+
+
 def _exercise_nested_postgres_scope() -> None:
     marker = "pg-ci-nested-transaction-" + uuid.uuid4().hex
     try:
@@ -2162,6 +2214,7 @@ def main() -> int:
     _exercise_advertising_funding_requests()
     _exercise_scoped_growth_budget_policy()
     _exercise_direct_balance_observation()
+    _exercise_vk_funding_local_plan()
     _exercise_admin_destination_link_concurrency()
     _exercise_metrika_goal_claim_and_reconciliation()
     _exercise_advertising_reconciliation_backlog()

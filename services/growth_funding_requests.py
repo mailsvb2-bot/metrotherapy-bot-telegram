@@ -277,16 +277,16 @@ def prepare_funding_plan(*, actor_id: int, provider: str, account_id: str, amoun
                          currency: str, idempotency_key: str) -> dict[str, Any]:
     """Record an owner-entered local planning amount, not a validated funding request."""
     _actor(actor_id)
-    if (provider != "yandex_direct" or not isinstance(account_id, str) or not _ID.fullmatch(account_id)
+    if (provider not in _PROVIDERS or not isinstance(account_id, str) or not _ID.fullmatch(account_id)
             or type(amount_minor) is not int or not 0 < amount_minor < 10**14
             or not isinstance(currency, str) or not _CURRENCY.fullmatch(currency)
             or not isinstance(idempotency_key, str) or not _ID.fullmatch(idempotency_key)):
         raise FundingRequestBlocked("Некорректный локальный план.")
-    from services.growth_yandex_balance import _observation_lock
+    from services.growth_funding_account import lock_funding_account_observation
     now = _now()
     with db() as conn, tx(conn):
         _lock(conn, now)
-        _observation_lock(conn, now)
+        lock_funding_account_observation(conn, provider, now)
         now = _now()
         binding, observation = _planning_binding(actor_id, provider, account_id, currency, now, conn)
         _actor(actor_id)
@@ -326,15 +326,16 @@ def confirm_funding_plan(*, actor_id: int, request_id: str, confirmation_token: 
     _actor(actor_id)
     if not isinstance(confirmation_token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", confirmation_token):
         raise FundingRequestBlocked("Некорректное подтверждение.")
-    from services.growth_yandex_balance import _observation_lock
+    from services.growth_funding_account import lock_funding_account_observation
     now = _now()
     with db() as conn, tx(conn):
         _lock(conn, now)
-        _observation_lock(conn, now)
-        now = _now()
-        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
-        if row["request_kind"] != "planning_only":
+        prior = _snapshot(conn, request_id, actor_id)
+        if prior["request_kind"] != "planning_only":
             raise FundingRequestBlocked("Это не локальный план.")
+        lock_funding_account_observation(conn, prior["provider"], now)
+        now = _now()
+        row = _expiry(conn, prior, now)
         if row["status"] != "created" or row["confirmed_at"] is not None:
             _actor(actor_id)
             # One-time confirmation cannot be replayed into another handoff.

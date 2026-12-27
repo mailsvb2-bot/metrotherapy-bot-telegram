@@ -228,11 +228,12 @@ def test_funding_view_can_explicitly_read_nominal_balance_but_never_topup(protec
     monkeypatch.setattr('services.admin.is_platform_admin',lambda uid:uid==1)
     monkeypatch.setattr('services.growth_apply_gateway.require_campaign_operator',lambda uid,action:None)
     get=Mock(side_effect=[_response(_account()),_response({'count':1,'offset':0,'items':[{'id':11}]})]);monkeypatch.setattr(vk.requests,'get',get)
-    passive=funding.read_funding_view(1);get.assert_not_called();assert passive['providers'][1]['balance'] is None
+    passive=funding.read_funding_view(1);get.assert_not_called();assert passive['providers'][1]['balance']['state']=='ACCOUNT_UNVERIFIED'
     result=funding.read_funding_view(1,probe_vk=True);assert result['providers'][1]['balance']['amount_minor']==150000
     assert not result['providers'][1]['verified'] and not result['autotopup_enabled']
     rendered=funding.format_funding_view(result);assert '1500.00 RUB' in rendered and 'Не подтверждение суммы для расходования' in rendered
-    assert funding.read_funding_view(1)['providers'][1]['balance'] is None
+    assert funding.read_funding_view(1)['providers'][1]['balance']['state']=='HISTORICAL_OBSERVATION'
+    assert result['providers'][1]['identity']['state']=='RECENT_ACCOUNT_IDENTITY'
     assert get.call_count==2
 
 
@@ -325,3 +326,270 @@ def test_empty_inventory_skips_stats_and_failed_stats_never_imply_zero(protected
     get=Mock(side_effect=[_response(_account()),_response({'count':1,'offset':0,'items':[{'id':11}]}),_response({},503)]);monkeypatch.setattr(vk.requests,'get',get)
     result=readiness.build_provider_readiness_snapshot(1,'vk_report')['vk'];assert result['campaigns']==1
     assert result['statistics']['reported_spend_minor'] is None and result['balance']['amount_minor']==150000
+
+@pytest.mark.parametrize("route", ["telegram", "vk", "max"])
+def test_vk_balance_identity_local_plan_handoff_without_spend(protected, monkeypatch, route):
+    from services import growth_funding_requests as funding
+    from services import growth_vk_balance as balance
+    from services.admin_growth_funding_intent import execute_intent
+    from services.admin_growth_funding_ui import format_funding_view, read_funding_view
+    from services.db import db
+    from services.growth_budget_reservations import current_budget_policy
+    from services.growth_funding_account import read_funding_account, read_funding_account_identity
+
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid == 1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda uid, action: None)
+    get = Mock(side_effect=[_response(_account()), _response({"count": 1, "offset": 0, "items": [{"id": 11}]})])
+    monkeypatch.setattr(vk.requests, "get", get)
+    post = Mock(side_effect=AssertionError("no monetary or refresh request"))
+    monkeypatch.setattr(oauth.requests, "post", post)
+    budget = current_budget_policy()
+    args = dict(actor_id=1, provider="vk_ads", account_id="42", amount_minor=50000, currency="RUB", idempotency_key="vk-fixture-" + route)
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**args)
+    assert balance.probe_vk_funding_balance(1)["state"] == "OBSERVED"
+    identity = read_funding_account_identity(1, "vk_ads", "42")
+    assert identity["state"] == "RECENT_ACCOUNT_IDENTITY" and identity["account_currency"] == "RUB"
+    assert not read_funding_account("vk_ads", "42").verified
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_request(**args)
+    for wrong in ({"account_id": "43"}, {"currency": "USD"}):
+        with pytest.raises(funding.FundingRequestBlocked):
+            funding.prepare_funding_plan(**{**args, **wrong})
+    view = read_funding_view(1)
+    assert view["providers"][1]["balance"]["state"] == "HISTORICAL_OBSERVATION"
+    assert "/adfunding plan vk" in format_funding_view(view)
+    text = execute_intent(1, route, "/adfunding plan vk 500 RUB", "source-1")
+    assert "planning_local_only" in text and "не подтвердила допустимость" in text
+    command = next(line.split(": ",1)[1] for line in text.splitlines() if "/adfunding plan-confirm" in line)
+    _,_,request_id,token = command.split()
+    with pytest.raises(PermissionError):
+        funding.confirm_funding_plan(actor_id=2, request_id=request_id, confirmation_token=token)
+    handoff = execute_intent(1, route, command, "source-2")
+    assert "planning_handoff_local_only" in handoff and "не платёжная ссылка" in handoff and "https://ads.vk.com/" in handoff
+    assert "https://ads.vk.com/" not in execute_intent(1,route,command,"source-3")
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.verify_funding_request(actor_id=1, request_id=request_id)
+    row = funding.read_funding_request(actor_id=1,request_id=request_id)
+    assert row["credited_at"] is None and row["manual_provider_url"] is None
+    assert current_budget_policy() == budget
+    with db() as conn:
+        raw = conn.execute("SELECT value FROM engine_state WHERE key=?", (balance._key("42"),)).fetchone()["value"]
+        assert "fixture-token" not in raw and "fixture-secret" not in raw and "fixture-refresh" not in raw
+        payment = conn.execute("SELECT external_transaction_digest,evidence_digest,credited_at FROM growth_funding_requests WHERE request_id=?", (request_id,)).fetchone()
+        assert all(payment[k] is None for k in ("external_transaction_digest","evidence_digest","credited_at"))
+    assert get.call_count == 2
+    post.assert_not_called()
+
+
+def test_vk_plan_blocks_expired_observation_credential_and_account_change(protected, monkeypatch):
+    from datetime import timedelta
+    from services import growth_funding_requests as funding
+    from services import growth_vk_balance as balance
+    from services.db import db, tx
+
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid == 1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda uid, action: None)
+    get = Mock(side_effect=[_response(_account()), _response({"count": 0, "offset": 0, "items": []})])
+    monkeypatch.setattr(vk.requests, "get", get)
+    assert balance.probe_vk_funding_balance(1)["state"] == "OBSERVED"
+    args = dict(actor_id=1, provider="vk_ads", account_id="42", amount_minor=50000, currency="RUB", idempotency_key="vk-fixture-stale")
+    plan = funding.prepare_funding_plan(**args)
+    now = funding._now()
+    monkeypatch.setattr(funding, "_now", lambda: now+timedelta(minutes=16))
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args,"idempotency_key":"vk-fixture-expired"})
+    monkeypatch.setattr(funding,"_now",lambda:now)
+    p,_ = protected
+    data = json.loads(p.read_text());data["tokens"]["access_token"]="rotated-fixture-token";p.write_text(json.dumps(data))
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.confirm_funding_plan(actor_id=1,request_id=plan["request_id"],confirmation_token=plan["confirmation_token"])
+    assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_UNVERIFIED"
+    funding.cancel_funding_request(actor_id=1,request_id=plan["request_id"])
+    changed = _account(); changed["account"]["id"]=99
+    monkeypatch.setattr(vk.requests,"get",Mock(side_effect=[_response(changed),_response({"count":0,"offset":0,"items":[]})]))
+    assert balance.probe_vk_funding_balance(1)["state"]=="ACCOUNT_ID_CHANGED"
+    assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_ID_CHANGED"
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args,"idempotency_key":"vk-fixture-conflict"})
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?",("malformed",balance._key("42")))
+    assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_ID_CHANGED"
+
+def test_vk_concurrent_plan_confirmation_is_one_cabinet_handoff(protected, monkeypatch):
+    from services import growth_funding_requests as funding
+    from services import growth_vk_balance as balance
+
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid == 1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda uid, action: None)
+    monkeypatch.setattr(vk.requests, "get", Mock(side_effect=[_response(_account()), _response({"count": 0, "offset": 0, "items": []})]))
+    assert balance.probe_vk_funding_balance(1)["state"] == "OBSERVED"
+    plan = funding.prepare_funding_plan(actor_id=1,provider="vk_ads",account_id="42",amount_minor=50_000,currency="RUB",idempotency_key="vk-confirm-race")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = list(pool.map(lambda _: funding.confirm_funding_plan(actor_id=1,request_id=plan["request_id"],
+                            confirmation_token=plan["confirmation_token"]),range(2)))
+    assert sum(row["official_cabinet_url"] == "https://ads.vk.com/" for row in result) == 1
+    assert all(row["credited_at"] is None and row["manual_provider_url"] is None for row in result)
+
+
+@pytest.mark.parametrize("value", ['{"conflict":false,"conflict":true}', "[]", "x"*4097])
+def test_corrupt_vk_snapshot_fails_closed(protected, monkeypatch, value):
+    from services import growth_vk_balance as balance
+    from services.db import db,tx
+
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid == 1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda uid, action: None)
+    with db() as conn, tx(conn):
+        conn.execute("INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?)",(balance._key("42"),value,0))
+    assert balance.read_vk_balance_snapshot(1)["state"] == "ACCOUNT_ID_CHANGED"
+    assert balance.read_vk_account_identity(1,"42")["identity_digest"] is None
+
+
+def _funding_owner(monkeypatch):
+    monkeypatch.setattr("services.admin.is_platform_admin", lambda uid: uid == 1)
+    monkeypatch.setattr("services.growth_apply_gateway.require_campaign_operator", lambda uid, action: None)
+
+
+def test_vk_balance_local_boundaries_and_monotonic_observations(protected, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services import growth_vk_balance as balance
+
+    _funding_owner(monkeypatch)
+    credential = oauth.load_vk_oauth()
+    observed = vk._nominal_balance(_account())
+    assert observed is not None
+    with pytest.raises(PermissionError):
+        balance.record_vk_balance(1, "43", 73, observed, credential)
+    for provider_id, changes in (
+        (True, {}),
+        (73, {"observed_at": None}),
+        (73, {"observed_at": (datetime.now(timezone.utc)-timedelta(minutes=3)).isoformat()}),
+        (73, {"amount_minor": True}),
+        (73, {"held_minor": -1}),
+    ):
+        assert balance.record_vk_balance(1, "42", provider_id, {**observed, **changes}, credential)["state"] == "ACCOUNT_UNVERIFIED"
+    assert balance.read_vk_balance_snapshot(1)["state"] == "ACCOUNT_UNVERIFIED"
+    first = balance.record_vk_balance(1, "42", 73, observed, credential)
+    assert first["state"] == "OBSERVED"
+    older = dict(observed, observed_at=(datetime.fromisoformat(observed["observed_at"])-timedelta(seconds=1)).isoformat(),
+                 amount_minor=first["amount_minor"]+500)
+    historical = balance.record_vk_balance(1, "42", 73, older, credential)
+    assert historical["state"] == "HISTORICAL_OBSERVATION" and historical["amount_minor"] == first["amount_minor"]
+    assert balance.read_vk_account_identity(1, "42", now=datetime.now())["state"] == "ACCOUNT_UNVERIFIED"
+    monkeypatch.setattr(balance, "_now", lambda: datetime.fromisoformat(observed["observed_at"])-timedelta(seconds=1))
+    assert balance.read_vk_balance_snapshot(1)["state"] == "ACCOUNT_UNVERIFIED"
+
+
+@pytest.mark.parametrize("during", ["lock", "store", "read"])
+def test_rotated_vk_credential_never_authorizes_inflight_observation(protected, monkeypatch, during):
+    from services import growth_vk_balance as balance
+
+    _funding_owner(monkeypatch)
+    p,_ = protected
+    credential = oauth.load_vk_oauth()
+    observation = vk._nominal_balance(_account())
+    assert observation is not None
+    def rotate():
+        data = json.loads(p.read_text())
+        data["tokens"]["access_token"] = "rotated-fixture-boundary"
+        p.write_text(json.dumps(data))
+    if during == "read":
+        assert balance.record_vk_balance(1,"42",73,observation,credential)["state"]=="OBSERVED"
+        original=balance._read
+        def read(*args):
+            row=original(*args)
+            rotate()
+            return row
+        monkeypatch.setattr(balance,"_read",read)
+        assert balance.read_vk_account_identity(1,"42")["state"]=="ACCOUNT_UNVERIFIED"
+    else:
+        original = balance.observation_lock if during == "lock" else balance._store
+        def change(*args):
+            original(*args)
+            rotate()
+        monkeypatch.setattr(balance,"observation_lock" if during=="lock" else "_store",change)
+        with pytest.raises(PermissionError):
+            balance.record_vk_balance(1,"42",73,observation,credential)
+        assert balance.read_vk_account_identity(1,"42")["state"]=="ACCOUNT_UNVERIFIED"
+
+
+def test_vk_protected_file_and_database_failure_are_not_authority(protected, monkeypatch):
+    import sqlite3
+    from services import growth_vk_balance as balance
+    _funding_owner(monkeypatch)
+    p,write = protected
+    saved=p.read_bytes()
+    p.unlink()
+    assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_UNVERIFIED"
+    p.write_bytes(saved);p.chmod(0o600)
+    raw=json.loads(saved)
+    raw["obtained_at"]-=90000
+    p.write_text(json.dumps(raw))
+    assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_UNVERIFIED"
+    write()
+    with monkeypatch.context() as mp:
+        mp.setattr(balance,"_read",Mock(side_effect=sqlite3.OperationalError("synthetic")))
+        assert balance.read_vk_balance_snapshot(1)["state"]=="ACCOUNT_UNVERIFIED"
+    with monkeypatch.context() as mp:
+        mp.setattr(balance,"record_vk_balance",Mock(side_effect=sqlite3.OperationalError("synthetic")))
+        mp.setattr(vk.requests,"get",Mock(side_effect=[_response(_account()),_response({"count":0,"offset":0,"items":[]})]))
+        assert balance.probe_vk_funding_balance(1)["state"]=="OBSERVATION_UNAVAILABLE"
+    with monkeypatch.context() as mp:
+        mp.setattr(balance,"record_vk_balance",Mock(side_effect=PermissionError("revoked")))
+        mp.setattr(vk.requests,"get",Mock(return_value=_response(_account())))
+        with pytest.raises(PermissionError):
+            balance.probe_vk_funding_balance(1)
+        vk.requests.get.assert_called_once()
+
+
+def test_vk_statistics_invalid_counts_negative_and_overflow_never_imply_zero():
+    args = {"ids": frozenset({11}), "account_id": 42, "since": "2026-12-19", "until": "2026-12-25", "currency": "RUB"}
+    base = {"shows": 12, "clicks": 2, "spent": "4.50"}
+    for invalid in (
+        {"shows": 2, "clicks": 3, "spent": "4.50"},
+        {**base, "spent": "-1.00"},
+        {**base, "spent": "unknown"},
+    ):
+        body = {"count": 1, "offset": 0, "items": [{"id": 11, "user_id": 42, "total": {"base": invalid}}],
+                "total": {"base": invalid}}
+        result = vk._report_summary(body, **args)
+        assert result["reported_spend_minor"] is None and not result["spend_verified"]
+    huge = {**base, "spent": "99999999999999999"}
+    body = {"count": 1, "offset": 0, "items": [{"id": 11, "user_id": 42, "total": {"base": huge}}],
+            "total": {"base": huge}}
+    assert vk._report_summary(body, **args)["reported_spend_minor"] is None
+
+
+def test_vk_local_plan_exact_retry_rotation_and_cross_request_rejection(protected, monkeypatch):
+    from services import growth_funding_requests as funding
+    from services import growth_vk_balance as balance
+    from services.growth_funding_account import lock_funding_account_observation
+    from services.db import db, tx
+
+    _funding_owner(monkeypatch)
+    get = Mock(side_effect=[_response(_account()), _response({"count": 0, "offset": 0, "items": []})])
+    monkeypatch.setattr(vk.requests, "get", get)
+    post = Mock(side_effect=AssertionError("no monetary calls"))
+    monkeypatch.setattr(oauth.requests, "post", post)
+    assert balance.probe_vk_funding_balance(1)["state"] == "OBSERVED"
+    args = dict(actor_id=1, provider="vk_ads", account_id="42", amount_minor=50_000, currency="RUB", idempotency_key="vk-fixture-repeat")
+    first = funding.prepare_funding_plan(**args)
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args, "amount_minor": 60_000})
+    with pytest.raises(funding.FundingRequestBlocked):
+        funding.prepare_funding_plan(**{**args, "idempotency_key": "vk-fixture-second"})
+    second = funding.prepare_funding_plan(**args)
+    assert first["request_id"] == second["request_id"] and first["confirmation_token"] != second["confirmation_token"]
+    def confirm(token):
+        return funding.confirm_funding_plan(actor_id=1, request_id=first["request_id"], confirmation_token=token)
+    for invalid in ("short", first["confirmation_token"]):
+        with pytest.raises(funding.FundingRequestBlocked):
+            confirm(invalid)
+    result = confirm(second["confirmation_token"])
+    assert result["confirmed_at"] and result["credited_at"] is None
+    repeated = funding.prepare_funding_plan(**args)
+    assert repeated["request_id"] == result["request_id"] and repeated.get("confirmation_token") is None
+    with db() as conn, tx(conn), pytest.raises(ValueError, match="Unsupported advertising provider"):
+        lock_funding_account_observation(conn, "unsupported", funding._now())
+    assert get.call_count == 2
+    post.assert_not_called()
