@@ -643,3 +643,234 @@ def read_budget_admin_snapshot() -> dict[str, Any]:
         result['available'] = False
     result["thresholds"] = budget_thresholds(result)
     return result
+
+
+# Durable review scope for emergency pause-all. This only records the planned
+# campaign IDs; the existing apply owner alone proves review and execution.
+# Unknown outcomes never become automatic retries or current provider states.
+_PAUSE_BATCH_PREFIX = "growth_budget_emergency_pause_plans_v1:"
+_PAUSE_BATCH_LIMIT = 4
+_PAUSE_BATCH_ID = re.compile(r"stop-all:[a-f0-9]{32}")
+_PAUSE_TERMINAL = frozenset({"REJECTED", "EXPIRED", "EXECUTION_BLOCKED", "VERIFIED_SUSPENDED_HISTORICAL"})
+
+
+def _pause_actor_digest(actor: int) -> str:
+    return hashlib.sha256(f"growth-pause-actor:v1:{actor}".encode()).hexdigest()
+
+
+def _pause_account() -> str:
+    account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", account):
+        raise BudgetAdmissionBlocked("Кабинет Директа не подтверждён.")
+    return account
+
+
+def _pause_time(value: object) -> datetime | None:
+    try:
+        if not isinstance(value, str):
+            return None
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.utcoffset() == timedelta(0) else None
+    except ValueError:
+        return None
+
+
+def _pause_batches_digest(value: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def _pause_ids_valid(ids: Any) -> bool:
+    return (isinstance(ids, list) and 0 < len(ids) <= 24
+            and all(type(cid) is int and 0 < cid < 10**18 for cid in ids)
+            and ids == sorted(set(ids)))
+
+
+def _pause_batches(conn: Any, account: str, now: datetime) -> list[dict[str, Any]]:
+    row = conn.execute("SELECT value FROM engine_state WHERE key=?", (_PAUSE_BATCH_PREFIX + account_digest(account),)).fetchone()
+    if row is None:
+        return []
+    try:
+        from services.growth_yandex_oauth import _unique_pairs
+        raw = row["value"]
+        if not isinstance(raw, str) or len(raw) > 16000:
+            raise ValueError
+        value = json.loads(raw, object_pairs_hook=_unique_pairs)
+        if not isinstance(value, dict) or set(value) != {"account_digest", "batches", "evidence_digest"}:
+            raise ValueError
+        evidence = value.pop("evidence_digest")
+        batches = value["batches"]
+        if (value["account_digest"] != account_digest(account) or evidence != _pause_batches_digest(value)
+                or not isinstance(batches, list) or not 0 < len(batches) <= _PAUSE_BATCH_LIMIT):
+            raise ValueError
+        seen = set()
+        for batch in batches:
+            if (not isinstance(batch, dict) or set(batch) != {"actor_digest", "policy_version", "submission_id",
+                     "confirmed_at", "campaign_ids", "plan_digest"}
+                    or not all(isinstance(batch[key], str) and _HEX64.fullmatch(batch[key])
+                               for key in ("actor_digest", "plan_digest"))
+                    or type(batch["policy_version"]) is not int or batch["policy_version"] <= 0
+                    or not isinstance(batch["submission_id"], str) or not _PAUSE_BATCH_ID.fullmatch(batch["submission_id"])
+                    or batch["submission_id"] in seen or not _pause_ids_valid(batch["campaign_ids"])):
+                raise ValueError
+            confirmed = _pause_time(batch["confirmed_at"])
+            if confirmed is None or confirmed > now:
+                raise ValueError
+            seen.add(batch["submission_id"])
+        return batches
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise BudgetAdmissionBlocked("Журнал планов остановки не подтверждён. Не повторяйте заявки автоматически.") from None
+
+
+def _pause_batch_store(conn: Any, account: str, batches: list[dict[str, Any]], now: datetime) -> None:
+    value = {"account_digest": account_digest(account), "batches": batches}
+    persisted = {**value, "evidence_digest": _pause_batches_digest(value)}
+    conn.execute("INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                 (_PAUSE_BATCH_PREFIX + account_digest(account), json.dumps(persisted, ensure_ascii=True, separators=(",", ":")), int(now.timestamp())))
+
+
+def _pause_json(raw: Any) -> dict[str, Any] | None:
+    from services.growth_yandex_oauth import _unique_pairs
+    if not isinstance(raw, str) or len(raw) > 65536:
+        return None
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_pairs)
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def _pause_request_state(row: Any, account: str, campaign_id: int, now: datetime) -> tuple[str, str | None]:
+    rstatus, estatus = row["request_status"], row["execution_status"]
+    if estatus is None:
+        return {"pending_review": "REVIEW_PENDING", "approved": "REVIEW_APPROVED",
+                "rejected": "REJECTED", "expired": "EXPIRED"}.get(rstatus, "EVIDENCE_UNVERIFIED"), None
+    if rstatus != "approved" or row["target_key"] != f"yandex_direct:{account}:{campaign_id}":
+        return "EVIDENCE_UNVERIFIED", None
+    if estatus != "verified":
+        return {"claimed": "EXECUTION_CLAIMED", "blocked": "EXECUTION_BLOCKED",
+                "unknown": "EXECUTION_UNKNOWN"}.get(estatus, "EVIDENCE_UNVERIFIED"), None
+    proof = _pause_json(row["evidence_json"])
+    claimed, finished = _pause_time(row["claimed_at"]), _pause_time(row["finished_at"])
+    observed = _pause_time(proof.get("observed_at", row["finished_at"])) if proof is not None else None
+    if (proof is None or type(proof.get("campaign_id")) is not int or proof["campaign_id"] != campaign_id
+            or proof.get("state") != "SUSPENDED" or claimed is None or finished is None or observed is None
+            or not claimed <= finished <= now or not claimed <= observed <= now):
+        return "EVIDENCE_UNVERIFIED", None
+    return "VERIFIED_SUSPENDED_HISTORICAL", observed.isoformat()
+
+
+def _pause_batch_rows(conn: Any, batch: dict[str, Any], account: str, now: datetime) -> list[dict[str, Any]]:
+    # Stable canonical payload stores submission actor:stop-all:<digest>. The
+    # SQL predicate is only bounded selection; parse/recheck every exact binding.
+    suffix = ":" + batch["submission_id"]
+    rows = conn.execute(
+        """SELECT r.id,r.requested_by,r.target_ref,r.payload_json,r.status AS request_status,
+                  e.status AS execution_status,e.target_key,e.evidence_json,e.claimed_at,e.finished_at
+           FROM growth_apply_requests r LEFT JOIN growth_apply_executions e ON r.id=e.request_id
+           WHERE r.action_type='campaign_pause' AND r.target_platform='yandex_direct'
+             AND r.payload_json LIKE ?
+           ORDER BY r.id LIMIT 50""", ("%" + suffix + '"%',)).fetchall()
+    grouped: dict[int, list[Any]] = {}
+    conflict = len(rows) >= 50
+    for row in rows:
+        payload = _pause_json(row["payload_json"])
+        try:
+            cid, requester, rid = int(row["target_ref"]), int(row["requested_by"]), int(row["id"])
+        except (ValueError, TypeError):
+            conflict = True
+            continue
+        if (payload is None or payload.get("submission") != str(requester) + suffix
+                or payload.get("intent") != "direct_campaign_weekly_v2" or payload.get("account") != account
+                or _pause_actor_digest(requester) != batch["actor_digest"] or requester <= 0 or rid <= 0
+                or str(cid) != row["target_ref"] or cid not in batch["campaign_ids"]):
+            conflict = True
+            continue
+        grouped.setdefault(cid, []).append(row)
+    result = []
+    for cid in batch["campaign_ids"]:
+        candidates = grouped.get(cid, [])
+        state, observed_at, rid, request_status = "REQUEST_NOT_CONFIRMED", None, None, None
+        if conflict or len(candidates) > 1:
+            state = "REQUEST_CONFLICT"
+        elif candidates:
+            row = candidates[0]
+            state, observed_at = _pause_request_state(row, account, cid, now)
+            rid, request_status = int(row["id"]), str(row["request_status"])
+        result.append({"campaign_id": cid, "request_id": rid, "request_status": request_status,
+                       "state": state, "verified_at": observed_at})
+    return result
+
+
+def _pause_batch_terminal(conn: Any, batch: dict[str, Any], account: str, now: datetime) -> bool:
+    return all(row["state"] in _PAUSE_TERMINAL for row in _pause_batch_rows(conn, batch, account, now))
+
+
+def record_emergency_pause_batch(*, actor: int, expected_version: int, plan: list[dict[str, Any]],
+                                 plan_digest: str, submission_id: str, authorize: Callable[[], None]) -> bool:
+    """Claim the confirmed plan once, before request creation. Never dispatch."""
+    authorize()
+    account = _pause_account()
+    if (type(actor) is not int or not 0 < actor < 2**63 or type(expected_version) is not int or expected_version <= 0
+            or not isinstance(submission_id, str) or not _PAUSE_BATCH_ID.fullmatch(submission_id)
+            or not isinstance(plan_digest, str) or not _HEX64.fullmatch(plan_digest)
+            or not isinstance(plan, list) or not 0 < len(plan) <= 24
+            or any(not isinstance(row, dict) or set(row) != {"account", "name", "campaign_id"}
+                   or row["account"] != account or not isinstance(row["name"], str) or len(row["name"]) > 120 for row in plan)):
+        raise BudgetAdmissionBlocked("Подтверждённый план или кабинет изменился.")
+    ids = [row["campaign_id"] for row in plan]
+    if (not _pause_ids_valid(ids) or hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest() != plan_digest):
+        raise BudgetAdmissionBlocked("Подтверждённый список кампаний изменился.")
+    now = datetime.now(timezone.utc)
+    actor_digest = _pause_actor_digest(actor)
+    with db() as conn, tx(conn):
+        _lock(conn, now)
+        authorize()
+        if _pause_account() != account:
+            raise BudgetAdmissionBlocked("Кабинет Директа изменился.")
+        policy = _policy_in_conn(conn)
+        if policy.version != expected_version or not policy.emergency_stop:
+            raise BudgetAdmissionBlocked("Аварийная политика изменилась.")
+        now = datetime.now(timezone.utc)
+        batches = _pause_batches(conn, account, now)
+        for previous in batches:
+            if previous["submission_id"] == submission_id:
+                if (previous["actor_digest"], previous["policy_version"], previous["plan_digest"], previous["campaign_ids"]) != (actor_digest, expected_version, plan_digest, ids):
+                    raise BudgetAdmissionBlocked("Конфликт подтверждённого плана.")
+                return False
+            if set(ids).intersection(previous["campaign_ids"]) and not _pause_batch_terminal(conn, previous, account, now):
+                raise BudgetAdmissionBlocked("Есть незавершённый план остановки пересекающихся кампаний. Откройте статус остановки и журнал заявок; не повторяйте автоматически.")
+        if len(batches) == _PAUSE_BATCH_LIMIT:
+            removable = next((i for i in range(len(batches)-1, -1, -1)
+                              if _pause_batch_terminal(conn, batches[i], account, now)), None)
+            if removable is None:
+                raise BudgetAdmissionBlocked("Журнал содержит незавершённые планы. Откройте статус и используйте отдельные заявки после сверки.")
+            batches.pop(removable)
+        batch = {"actor_digest": actor_digest, "policy_version": expected_version, "submission_id": submission_id,
+                 "confirmed_at": now.isoformat(), "campaign_ids": ids, "plan_digest": plan_digest}
+        _pause_batch_store(conn, account, [batch, *batches], now)
+        return True
+
+
+def read_emergency_pause_status(*, actor: int, page: int = 0, submission_id: str | None = None,
+                                authorize: Callable[[], None]) -> dict[str, Any]:
+    """Local-only receipt projection; no provider read, write or recovery."""
+    authorize()
+    if type(actor) is not int or not 0 < actor < 2**63 or type(page) is not int or not 0 <= page < _PAUSE_BATCH_LIMIT:
+        raise BudgetAdmissionBlocked("Неверная страница статуса остановки.")
+    if submission_id is not None and (not isinstance(submission_id, str) or not _PAUSE_BATCH_ID.fullmatch(submission_id)):
+        raise BudgetAdmissionBlocked("Неверное подтверждение плана.")
+    account = _pause_account()
+    now = datetime.now(timezone.utc)
+    with db() as conn:
+        policy = _policy_in_conn(conn)
+        batches = [b for b in _pause_batches(conn, account, now) if b["actor_digest"] == _pause_actor_digest(actor)]
+        selected = next((b for b in batches if b["submission_id"] == submission_id), None) if submission_id else batches[page] if page < len(batches) else None
+        rows = _pause_batch_rows(conn, selected, account, now) if selected is not None else []
+    authorize()
+    if _pause_account() != account:
+        raise BudgetAdmissionBlocked("Кабинет Директа изменился.")
+    return {"page": page, "count": len(batches), "rows": rows, "current_policy_version": policy.version,
+            "emergency_stop": policy.emergency_stop,
+            "plan_version": selected["policy_version"] if selected else None,
+            "confirmed_at": selected["confirmed_at"] if selected else None}

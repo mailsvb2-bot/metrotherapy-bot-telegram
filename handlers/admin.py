@@ -126,7 +126,9 @@ async def ad_connect_cmd(message: Message) -> None:
         result = "Нет права на это действие."
     except (ValueError, OSError):
         result = "Данные недоступны, никаких изменений."
-    await message.answer(result + "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report")
+    from core.telegram_text import telegram_report_pages
+    for page in telegram_report_pages(result + "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report · /adconnect vk history"):
+        await message.answer(page)
 
 
 @router.message(Command("ad_request"))

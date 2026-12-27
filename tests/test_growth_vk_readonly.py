@@ -593,3 +593,226 @@ def test_vk_local_plan_exact_retry_rotation_and_cross_request_rejection(protecte
         lock_funding_account_observation(conn, "unsupported", funding._now())
     assert get.call_count == 2
     post.assert_not_called()
+
+
+def _base_report(ids=(11,), spent="7.00", *, user_id=42):
+    from decimal import Decimal
+    base = {"shows": 100, "clicks": 5, "spent": spent}
+    total = {"shows": 100*len(ids), "clicks": 5*len(ids),
+             "spent": str(Decimal(spent)*len(ids))}
+    return {"count":len(ids), "offset":0, "items":[{"id":i,"user_id":user_id,"total":{"base":base}} for i in ids],
+            "total":{"base":total}}
+
+
+def _get_report(monkeypatch, *, ids=(11,), spent="7.00", user=None):
+    calls=Mock(side_effect=[_response(user or _account()), _response({"count":len(ids),"offset":0,"items":[{"id":i} for i in ids]}),
+                            _response(_base_report(ids,spent))])
+    monkeypatch.setattr(vk.requests,"get",calls)
+    return calls
+
+
+def _report_clock(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from services import growth_vk_balance as balance
+    now=[(datetime.now(timezone.utc)-timedelta(days=1)).replace(hour=12,minute=0,second=0,microsecond=0)]
+    class ReportClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0].astimezone(tz) if tz is not None else now[0].replace(tzinfo=None)
+    monkeypatch.setattr(vk,"datetime",ReportClock)
+    monkeypatch.setattr(balance,"_now",lambda:now[0])
+    return now
+
+
+def test_vk_report_local_history_reopen_deduplicate_revision_and_scope(protected,monkeypatch):
+    from datetime import timedelta
+    from services import growth_vk_balance as balance
+    from services.db import db
+    from services.growth_budget_reservations import current_budget_policy
+    from services.growth_funding_requests import list_funding_requests
+
+    _funding_owner(monkeypatch)
+    policy=current_budget_policy()
+    post=Mock(side_effect=AssertionError("no monetary or refresh calls"))
+    monkeypatch.setattr(oauth.requests,"post",post)
+    now=_report_clock(monkeypatch)
+    calls=_get_report(monkeypatch)
+    first=readiness.build_provider_readiness_snapshot(1,"vk_report")
+    assert first["vk"]["report_observation"]=="OBSERVATION_SAVED"
+    assert first["vk"]["statistics"]["spend_verified"] is False
+    assert "Снимок сохранён локально" in readiness.format_provider_readiness(first)
+    assert calls.call_count==3
+    no_get=Mock(side_effect=AssertionError("history must not call provider"))
+    monkeypatch.setattr(vk.requests,"get",no_get)
+    local=readiness.build_provider_readiness_snapshot(1,"vk_history")
+    assert local["vk"]["balance"] is None and not local["vk"]["account_identity_verified"]
+    assert local["vk_report_history"]["source"]=="vk_ads_base_campaign_day"
+    assert local["vk_report_history"]["state"]=="HISTORICAL_OBSERVATIONS"
+    assert len(local["vk_report_history"]["rows"])==1
+    assert local["vk_report_history"]["rows"][0]["reported_average_daily_minor"]==100
+    assert not local["writes_authorized"]
+    no_get.assert_not_called()
+    # Same exact totals update the observation timestamp without growing history.
+    now[0]+=timedelta(milliseconds=5)
+    _get_report(monkeypatch)
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    assert len(balance.read_vk_report_observations(1)["rows"])==1
+    # Provider revises the same report. Different campaign inventory cannot be
+    # treated as a correction to the same report even with equal dates.
+    now[0]+=timedelta(milliseconds=5)
+    _get_report(monkeypatch,spent="0.00")
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    rows=balance.read_vk_report_observations(1)["rows"]
+    assert rows[0]["reported_spend_minor"]==0 and rows[0]["same_scope_revision"] is True
+    now[0]+=timedelta(milliseconds=5)
+    _get_report(monkeypatch,ids=(12,),spent="14.00")
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    rows=balance.read_vk_report_observations(1)["rows"]
+    assert rows[0]["same_scope_revision"] is False and rows[1]["same_scope_revision"] is True
+    # Storage is bounded, no provider account/campaign identifiers or tokens in
+    # normalized evidence or UI. Explicit accepted zero is distinct from failure.
+    for cost in ("21.00","28.00","35.00"):
+        now[0]+=timedelta(milliseconds=5)
+        _get_report(monkeypatch,ids=(12,),spent=cost)
+        readiness.build_provider_readiness_snapshot(1,"vk_report")
+    assert len(balance.read_vk_report_observations(1)["rows"])==4
+    with db() as conn:
+        raw=conn.execute("SELECT value FROM engine_state WHERE key=?",(balance._report_key("42"),)).fetchone()["value"]
+        data=json.loads(raw)
+        assert data["source"]=="vk_ads_base_campaign_day" and len(data["rows"])==4
+        assert "fixture-token" not in raw and "fixture-secret" not in raw
+        assert all("campaign_id" not in item and "ids" not in item for item in data["rows"])
+    assert current_budget_policy()==policy and list_funding_requests(actor_id=1)==[]
+    post.assert_not_called()
+
+
+def test_vk_history_scope_revocation_reopen_and_mismatched_financial_identity(protected,monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from datetime import timedelta
+    from services import growth_vk_balance as balance
+    from services.db import core
+    now=_report_clock(monkeypatch)
+    p,_=protected
+    _get_report(monkeypatch)
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    no_get=Mock(side_effect=AssertionError("no history provider read"))
+    monkeypatch.setattr(vk.requests,"get",no_get)
+    # A new process with the same actual SQLite database and protected account
+    # reopens the report, not any process-local cache.
+    script="""from unittest.mock import patch
+import json
+from services.growth_vk_balance import read_vk_report_observations
+with patch('services.growth_provider_readiness._require_provider_report',return_value=True), patch('requests.get',side_effect=AssertionError('no external GET')), patch('requests.post',side_effect=AssertionError('no external POST')):
+    print(json.dumps(read_vk_report_observations(1)))
+"""
+    fresh=subprocess.run([sys.executable,"-c",script],env={**os.environ,"METRO_DB_PATH":str(core.DB_PATH)},
+                        text=True,capture_output=True,check=True,timeout=20)
+    reopened=json.loads(fresh.stdout.splitlines()[-1])
+    assert reopened["state"]=="HISTORICAL_OBSERVATIONS" and reopened["rows"][0]["reported_spend_minor"]==700
+    with pytest.raises(PermissionError):
+        readiness.build_provider_readiness_snapshot(2,"vk_history")
+    monkeypatch.setenv("GROWTH_VK_ADS_ACCOUNT_ID","99")
+    assert balance.read_vk_report_observations(1)["rows"]==[]
+    monkeypatch.setenv("GROWTH_VK_ADS_ACCOUNT_ID","42")
+    raw=json.loads(p.read_text());raw["tokens"]["access_token"]="rotated-fixture-token";p.write_text(json.dumps(raw))
+    assert balance.read_vk_report_observations(1)["rows"]==[]
+    no_get.assert_not_called()
+    now[0]+=timedelta(milliseconds=5)
+    _get_report(monkeypatch,spent="8.00")
+    assert readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]["report_observation"]=="OBSERVATION_SAVED"
+    assert len(balance.read_vk_report_observations(1)["rows"])==1
+    now[0]+=timedelta(milliseconds=5)
+    foreign=_account();foreign["account"]["id"]=74
+    _get_report(monkeypatch,user=foreign)
+    conflict=readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]
+    assert conflict["report_observation"]=="ACCOUNT_ID_CHANGED" and conflict["balance"] is None
+    assert conflict["statistics"]["reported_spend_minor"] is None and not conflict["account_identity_verified"]
+    assert balance.read_vk_report_observations(1)["state"]=="ACCOUNT_ID_CHANGED"
+    _get_report(monkeypatch)
+    assert readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]["report_observation"]=="ACCOUNT_ID_CHANGED"
+
+
+def test_vk_report_failed_observation_and_corrupt_history_fail_closed(protected,monkeypatch):
+    from services import growth_vk_balance as balance
+    from services.db import db,tx
+    _get_report(monkeypatch)
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    original=balance.read_vk_report_observations(1)
+    # Missing rows/transport failures do not replace the previous observation
+    # with zero, and no new observation is recorded.
+    calls=Mock(side_effect=[_response(_account()),_response({"count":1,"offset":0,"items":[{"id":11}]}),_response({},503)])
+    monkeypatch.setattr(vk.requests,"get",calls)
+    result=readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]
+    assert result["statistics"]["reported_spend_minor"] is None and result["report_observation"] is None
+    assert balance.read_vk_report_observations(1)==original
+    with db() as conn,tx(conn):
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?",('{"rows":[]}',balance._report_key("42")))
+    assert balance.read_vk_report_observations(1)["state"]=="ACCOUNT_ID_CHANGED"
+
+
+def test_vk_report_projection_rejects_malformed_authority_and_older_observations(protected,monkeypatch):
+    from datetime import timedelta
+    from services import growth_vk_balance as balance
+    now=_report_clock(monkeypatch)
+    _get_report(monkeypatch)
+    current=readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]["statistics"]
+    cred=oauth.load_vk_oauth()
+    before=balance.read_vk_report_observations(1)
+    for provider_id,ids,report in (
+        (True,frozenset({11}),current),(73,frozenset(),current),(73,frozenset({True}),current),
+        (73,frozenset({11}),{**current,"spend_verified":True}),
+        (73,frozenset({11}),{**current,"vat_included":True}),
+        (73,frozenset({11}),{**current,"fees_included":False}),
+        (73,frozenset({11}),{**current,"currency":"USD"}),
+        (73,frozenset({11}),{**current,"state":"NO_VERIFIED_ROWS"}),
+        (73,frozenset({11}),{**current,"since":"invalid"}),
+        (73,frozenset({11}),{**current,"until":current["since"]}),
+        (73,frozenset({11}),{**current,"clicks":current["impressions"]+1}),
+        (73,frozenset({11}),{**current,"reported_spend_minor":True}),
+        (73,frozenset({11}),{**current,"reported_spend_minor":-1}),
+    ):
+        assert balance.record_vk_report_observation(1,"42",provider_id,ids,report,cred)=="OBSERVATION_UNAVAILABLE"
+        assert balance.read_vk_report_observations(1)==before
+    assert balance.record_vk_report_observation(1,"42",73,frozenset({11}),current,cred)=="OBSERVATION_NOT_NEWER"
+    now[0]-=timedelta(milliseconds=5)
+    assert balance.record_vk_report_observation(1,"42",73,frozenset({11}),current,cred)=="OBSERVATION_NOT_NEWER"
+    assert balance.read_vk_report_observations(1)["rows"]==[]  # future-dated evidence cannot be displayed
+    now[0]+=timedelta(milliseconds=10)
+    assert balance.read_vk_report_observations(1)==before
+    now[0]+=timedelta(days=1)
+    assert balance.record_vk_report_observation(1,"42",73,frozenset({11}),current,cred)=="OBSERVATION_UNAVAILABLE"
+
+
+def test_vk_report_history_rechecks_owner_after_read_and_financial_conflict(protected,monkeypatch):
+    from services import growth_vk_balance as balance
+    from services.db import db,tx
+    _funding_owner(monkeypatch)
+    _get_report(monkeypatch)
+    readiness.build_provider_readiness_snapshot(1,"vk_report")
+    saved=balance.read_vk_report_observations(1)
+    read=balance._report_read
+    allowed=[True]
+    monkeypatch.setattr(readiness,"_require_provider_report",lambda uid:uid==1 and allowed[0])
+    def revoke(*args):
+        row=read(*args);allowed[0]=False;return row
+    monkeypatch.setattr(balance,"_report_read",revoke)
+    with pytest.raises(PermissionError):
+        balance.read_vk_report_observations(1)
+    allowed[0]=True
+    monkeypatch.setattr(balance,"_report_read",read)
+    assert balance.read_vk_report_observations(1)==saved
+    get=Mock(side_effect=[_response(_account()),_response({"count":0,"offset":0,"items":[]})])
+    monkeypatch.setattr(vk.requests,"get",get)
+    assert balance.probe_vk_funding_balance(1)["state"]=="OBSERVED"
+    # The existing balance observation owner records the sticky account conflict.
+    foreign=_account();foreign["account"]["id"]=74
+    monkeypatch.setattr(vk.requests,"get",Mock(side_effect=[_response(foreign),_response({"count":0,"offset":0,"items":[]})]))
+    assert balance.probe_vk_funding_balance(1)["state"]=="ACCOUNT_ID_CHANGED"
+    assert balance.read_vk_report_observations(1)["state"]=="ACCOUNT_ID_CHANGED"
+    with db() as conn,tx(conn):
+        # Synthetic corruption cannot silently regenerate old history.
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?",('{"rows":[]}',balance._report_key("42")))
+    _get_report(monkeypatch)
+    assert readiness.build_provider_readiness_snapshot(1,"vk_report")["vk"]["report_observation"]=="ACCOUNT_ID_CHANGED"

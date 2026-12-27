@@ -281,12 +281,19 @@ def test_pause_all_requires_local_stop_and_exact_plan_and_is_replay_bound(budget
     def create(**kwargs):
         assert kwargs["action"] == "campaign_pause" and kwargs["reviewed_control"] in plan
         key = (kwargs["submission_id"], kwargs["campaign_id"])
-        return requests.setdefault(key, {"id": 100 + kwargs["campaign_id"], "status": "pending_review"})
+        assert key not in requests  # replay must use the durable canonical journal, not create again
+        row = gateway.create_apply_request(action_type="campaign_pause", target_platform="yandex_direct",
+            target_ref=str(kwargs["campaign_id"]), requested_by=ACTOR,
+            payload={"intent":"direct_campaign_weekly_v2","account":"fake","risk":"high",
+                     "submission":f"{ACTOR}:{kwargs['submission_id']}"})
+        requests[key] = row
+        return row
     monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: copy.deepcopy(plan))
     monkeypatch.setattr(gateway, "create_campaign_change", create)
     with pytest.raises(budget.BudgetAdminError, match="Сначала"):
         budget.make_preview(ACTOR, "telegram", action="pauseall")
     state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch,state)
     preview, token = budget.make_preview(ACTOR, "telegram", action="pauseall")
     assert "#11" in preview and "#12" in preview and "Показы не остановятся сейчас" in preview
     assert not calls and not requests
@@ -298,7 +305,8 @@ def test_pause_all_requires_local_stop_and_exact_plan_and_is_replay_bound(budget
     assert not requests
     plan[0]["name"] = "Тест 11"
     result = budget.confirm(ACTOR, "telegram", token)
-    assert result == {"pause_requests": [(11, 111, "pending_review"), (12, 112, "pending_review")], "pause_remaining": []}
+    assert result == {"pause_requests": [(cid, requests[(submission,cid)]["id"], "pending_review") for submission,cid in requests], "pause_remaining": []}
+    assert [row[0] for row in result["pause_requests"]]==[11,12]
     assert budget.confirm(ACTOR, "telegram", token) == result and len(requests) == 2
     assert "Показы не остановлены" in budget.format_confirmation_result(result)
     assert not calls  # only local guarded requests, no policy/financial mutation
@@ -311,6 +319,7 @@ def test_pause_all_partial_failure_never_claims_the_remaining_campaigns(budget_o
     import sqlite3
     state, _ = budget_owner
     state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch,state)
     plan = [{"account": "fake", "campaign_id": n, "name": f"Test {n}"} for n in (1, 2, 3)]
     seen = []
     def create(**kwargs):
@@ -335,6 +344,7 @@ def test_native_pauseall_preview_confirmation_reuses_same_guarded_service(platfo
     from services import growth_apply_gateway as gateway
     state, calls = budget_owner
     state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch,state)
     external = ACTOR + 300
     register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
     token = issue_bridge_token(ACTOR, target_platform=platform, created_from_platform="telegram", created_from_external_user_id=str(ACTOR))
@@ -356,6 +366,7 @@ async def test_telegram_pauseall_has_private_confirmation_and_journal_receipt(bu
     from services import growth_apply_gateway as gateway
     state, calls = budget_owner
     state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch,state)
     edit = AsyncMock()
     monkeypatch.setattr(Message, "edit_text", edit)
     monkeypatch.setattr(handler, "safe_answer_callback", AsyncMock())
@@ -597,3 +608,410 @@ async def test_telegram_commercial_read_failure_is_not_a_payment_or_probe_succes
     assert await growth_autopilot.run(_cb("admin:growth:autopilot:funding"),None,ctx,None)
     assert "Данные пополнения недоступны" in answer.await_args.args[1] and edit.await_count==0
     assert not budget_owner[1]
+
+
+@pytest.mark.asyncio
+async def test_vk_base_report_reopens_across_three_actual_owner_routes(monkeypatch,budget_owner,tmp_path):
+    import json
+    from time import time
+    from unittest.mock import Mock
+    from handlers import admin
+    from services import growth_provider_readiness as readiness, growth_vk_campaigns as vk, growth_vk_oauth as oauth
+    from services.growth_vk_balance import read_vk_report_observations
+    from tests.test_growth_vk_readonly import _response,_account,_base_report
+
+    state,budget_calls=budget_owner
+    credentials=tmp_path/"protected-report.json"
+    credentials.write_text(json.dumps({"client_id":"test-vk-client","client_secret":"test-vk-secret",
+        "obtained_at":int(time()),"tokens":{"access_token":"test-vk-token","refresh_token":"test-vk-refresh",
+        "token_type":"Bearer","expires_in":86400}}))
+    credentials.chmod(0o600)
+    monkeypatch.setenv("GROWTH_VK_ADS_ENABLED","1")
+    monkeypatch.setenv("GROWTH_VK_ADS_ACCOUNT_ID","42")
+    monkeypatch.setenv("GROWTH_VK_ADS_OAUTH_TOKEN_FILE",str(credentials))
+    monkeypatch.setattr(readiness,"_require_provider_report",lambda uid:uid==ACTOR)
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    external={"vk":ACTOR+810,"max":ACTOR+811}
+    for platform,uid in external.items():
+        token=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+        register_user_entry(uid,platform=platform,external_user_id=str(uid),start_payload="bridge_"+token)
+    post=Mock(side_effect=AssertionError("no monetary or refresh call"))
+    get=Mock(side_effect=[_response(_account()),_response({"count":1,"offset":0,"items":[{"id":11}]}),_response(_base_report())])
+    monkeypatch.setattr(vk.requests,"get",get);monkeypatch.setattr(oauth.requests,"post",post)
+    answer=AsyncMock()
+    monkeypatch.setattr(Message,"answer",answer)
+    await admin.ad_connect_cmd(_message(text="/adconnect vk report"))
+    assert "Снимок сохранён локально" in answer.await_args.args[0]
+    assert get.call_count==3
+    no_get=Mock(side_effect=AssertionError("local report history must not call provider"))
+    monkeypatch.setattr(vk.requests,"get",no_get)
+    expected=read_vk_report_observations(ACTOR)
+    assert expected["rows"][0]["reported_spend_minor"]==700
+    await admin.ad_connect_cmd(_message(text="/adconnect vk history"))
+    assert "История локальных снимков VK" in answer.await_args.args[0]
+    assert "не история платежей" in answer.await_args.args[0] and "24 часа, 30 дней" in answer.await_args.args[0]
+    for platform,uid in external.items():
+        actor,replies=_native(platform,uid,"/adconnect vk history")
+        assert actor==ACTOR
+        report="\n".join(reply.text for reply in replies)
+        assert "История локальных снимков VK" in report and "не история платежей" in report
+        assert _native(platform,uid,"/adconnect vk history",group=True) is None
+        assert _native(platform,uid+200,"/adconnect vk history") is None
+    edit=AsyncMock()
+    monkeypatch.setattr(growth_autopilot,"safe_edit_report",edit)
+    ctx=SimpleNamespace(uid=ACTOR)
+    assert await growth_autopilot.run(_cb("admin:growth:autopilot:connect:vkhistory"),None,ctx,None)
+    assert "История локальных снимков VK" in edit.await_args.args[1]
+    assert read_vk_report_observations(ACTOR)==expected
+    assert not budget_calls and state["policy"]["weekly_limit_minor"]==500000
+    no_get.assert_not_called();post.assert_not_called()
+
+
+def _pause_fixture_policy(monkeypatch, state):
+    from services.db import db, tx
+    from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN", "fake")
+    set_perm(ACTOR,GROWTH_AD_PAUSE_PERMISSION,True)
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE growth_budget_policy SET emergency_stop=1,version=? WHERE id=1", (state["policy"]["version"],))
+
+@pytest.mark.asyncio
+async def test_emergency_stop_status_reopens_exact_plan_and_historical_execution_all_routes(monkeypatch,budget_owner):
+    import json
+    from services import growth_apply_gateway as gateway
+    from services.db import db,tx
+    state,calls=budget_owner
+    state["policy"]["emergency_stop"]=True
+    _pause_fixture_policy(monkeypatch,state)
+    plan=[{"account":"fake","campaign_id":n,"name":f"Test {n}"} for n in (11,12,13,14,15)]
+    monkeypatch.setattr(gateway,"preview_emergency_pause_candidates",lambda **_:plan)
+    created=[]
+    def create(**kw):
+        cid=kw["campaign_id"]
+        if cid==15:
+            raise sqlite3.OperationalError("uncertain local write")
+        row=gateway.create_apply_request(action_type="campaign_pause",target_platform="yandex_direct",
+            target_ref=str(cid),requested_by=ACTOR,payload={"intent":"direct_campaign_weekly_v2","account":"fake",
+                "risk":"high","submission":f"{ACTOR}:{kw['submission_id']}"})
+        created.append(row["id"])
+        return row
+    import sqlite3
+    monkeypatch.setattr(gateway,"create_campaign_change",create)
+    _, token=budget.make_preview(ACTOR,"telegram",action="pauseall")
+    result=budget.confirm(ACTOR,"telegram",token)
+    assert len(result["pause_requests"])==4 and result["pause_remaining"]==[15]
+    now=datetime.now(timezone.utc).isoformat()
+    with db() as conn,tx(conn):
+        for cid,rid,estate,proof in ((11,created[0],"verified",{"campaign_id":11,"state":"SUSPENDED"}),
+                                     (12,created[1],"unknown",{"reason":"private"}),
+                                     (13,created[2],"verified",{"campaign_id":999,"state":"SUSPENDED"})):
+            conn.execute("UPDATE growth_apply_requests SET status='approved' WHERE id=?",(rid,))
+            conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at,finished_at) VALUES(?,?,?,?,?,?,?)",
+                         (rid,ACTOR+1,f"yandex_direct:fake:{cid}",estate,json.dumps(proof),now,now))
+    # Local-only history reads and repeated confirmation cannot create, dispatch
+    # or approve a new request. Keep the synthetic preview read for replay.
+    monkeypatch.setattr(gateway,"create_campaign_change",lambda **_:pytest.fail("no repeat request creation"))
+    replay=budget.confirm(ACTOR,"telegram",token)
+    assert len(replay["pause_requests"])==4 and replay["pause_remaining"]==[15]
+    clock=budget.time
+    monkeypatch.setattr(budget,"time",lambda:clock()+2)
+    _, competing=budget.make_preview(ACTOR,"telegram",action="pauseall")
+    assert competing!=token
+    with pytest.raises(budget.BudgetAdminError,match="незавершённый план"):
+        budget.confirm(ACTOR,"telegram",competing)
+    monkeypatch.setattr(gateway,"preview_emergency_pause_candidates",lambda **_:pytest.fail("status must not read provider"))
+    status=budget.read_stop_status(ACTOR)
+    assert [row["state"] for row in status["rows"]]==[
+        "VERIFIED_SUSPENDED_HISTORICAL","EXECUTION_UNKNOWN","EVIDENCE_UNVERIFIED","REVIEW_PENDING","REQUEST_NOT_CONFIRMED"]
+    assert status["emergency_stop"] and status["rows"][0]["verified_at"]==now
+    rendered=budget.format_stop_status(status)
+    assert "не текущие состояния кампаний" in rendered and "private" not in rendered and "fake" not in rendered
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
+    for platform,uid in (("vk",ACTOR+710),("max",ACTOR+711)):
+        bridge=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
+        register_user_entry(uid,platform=platform,external_user_id=str(uid),start_payload="bridge_"+bridge)
+        actor,replies=_native(platform,uid,"/adbudget stopstatus")
+        assert actor==ACTOR and "зафиксировано SUSPENDED" in replies[0].text
+        assert _native(platform,uid,"/adbudget stopstatus",group=True) is None
+    edit=AsyncMock()
+    monkeypatch.setattr(handler,"safe_edit_report",edit)
+    ctx=SimpleNamespace(uid=ACTOR)
+    fsm=FSMContext(MemoryStorage(),StorageKey(bot_id=1,chat_id=ACTOR,user_id=ACTOR))
+    assert await handler.run(_cb(handler.PREFIX+":stopstatus:0"),fsm,ctx)
+    assert "не текущие состояния кампаний" in edit.await_args.args[1] and not calls
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","other")
+    assert budget.read_stop_status(ACTOR)["rows"]==[]
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","fake")
+    from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION
+    set_perm(ACTOR,GROWTH_AD_PAUSE_PERMISSION,False)
+    with pytest.raises(PermissionError):
+        budget.read_stop_status(ACTOR)
+
+
+def test_emergency_stop_concurrent_distinct_admins_restart_and_corruption(monkeypatch, budget_owner):
+    import json
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    import sys
+    from threading import Barrier, Lock
+
+    from services import growth_apply_gateway as gateway
+    from services.admin_permissions import GROWTH_AD_PAUSE_PERMISSION
+    from services.db import core, db, tx
+
+    state, calls = budget_owner
+    state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch, state)
+    actors = (ACTOR, ACTOR + 1)
+    for actor, platform in zip(actors, ("vk", "max")):
+        grant_role(actor, ROLE_ADMIN)
+        for permission in (GROWTH_AD_BUDGET_PERMISSION, GROWTH_AD_PAUSE_PERMISSION, "admin:growth:autopilot"):
+            set_perm(actor, permission, True)
+        register_user_entry(actor, platform="telegram", external_user_id=str(actor))
+        bridge = issue_bridge_token(actor, target_platform=platform, created_from_platform="telegram",
+                                    created_from_external_user_id=str(actor))
+        register_user_entry(actor + 900, platform=platform, external_user_id=str(actor + 900),
+                            start_payload="bridge_" + bridge)
+        linked_actor, replies = _native(platform, actor + 900, "/adbudget stopstatus")
+        assert linked_actor == actor and replies
+    plan = [{"account": "fake", "campaign_id": n, "name": f"Test {n}"} for n in (71, 72)]
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: plan)
+    routes = ("vk", "max")
+    tokens = [budget.make_preview(actor, route, action="pauseall")[1] for actor, route in zip(actors, routes)]
+    synchronized = Barrier(2)
+    lock = Lock()
+    created = []
+
+    def competing_preview(**_):
+        synchronized.wait(timeout=10)
+        return plan
+
+    def create(**kw):
+        cid, actor = kw["campaign_id"], kw["actor"]
+        row = gateway.create_apply_request(action_type="campaign_pause", target_platform="yandex_direct",
+            target_ref=str(cid), requested_by=actor, payload={"intent":"direct_campaign_weekly_v2","account":"fake",
+                "risk":"high","submission":f"{actor}:{kw['submission_id']}"})
+        with lock:
+            created.append((actor, cid, row["id"]))
+        return row
+
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", competing_preview)
+    monkeypatch.setattr(gateway, "create_campaign_change", create)
+
+    def confirm_one(index):
+        try:
+            return budget.confirm(actors[index], routes[index], tokens[index])
+        except budget.BudgetAdminError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(confirm_one, (0, 1)))
+    winners = [i for i, result in enumerate(outcomes) if isinstance(result, dict)]
+    assert len(winners) == 1, outcomes
+    win = winners[0]
+    lose = 1 - win
+    assert "незавершённый план" in outcomes[lose]
+    winner, loser = actors[win], actors[lose]
+    assert len(created) == 2 and {item[0] for item in created} == {winner}
+    assert sorted(item[1] for item in created) == [71, 72]
+    assert not calls
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: plan)
+    monkeypatch.setattr(gateway, "create_campaign_change", lambda **_: pytest.fail("no repeated local requests"))
+
+    now = datetime.now(timezone.utc).isoformat()
+    first = next(item[2] for item in created if item[1] == 71)
+    key = owner._PAUSE_BATCH_PREFIX + owner.account_digest("fake")
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE growth_apply_requests SET status='approved' WHERE id=?", (first,))
+        conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at,finished_at) VALUES(?,?,?,?,?,?,?)",
+                     (first, loser, "yandex_direct:fake:71", "verified", json.dumps({"campaign_id":71,"state":"SUSPENDED"}), now, now))
+        manifest = conn.execute("SELECT value FROM engine_state WHERE key=?", (key,)).fetchone()["value"]
+        assert len(json.loads(manifest)["batches"]) == 1
+        assert conn.execute("SELECT COUNT(*) FROM growth_apply_requests WHERE action_type='campaign_pause'").fetchone()[0] == 2
+    expected = budget.read_stop_status(winner)
+    assert [r["state"] for r in expected["rows"]] == ["VERIFIED_SUSPENDED_HISTORICAL", "REVIEW_PENDING"]
+    assert budget.read_stop_status(loser)["rows"] == []
+
+    # Truly fresh interpreter, no monkeypatched owner, reads the identical
+    # persistent DB and rights; no schema initialization or provider access.
+    env = dict(os.environ, LOAD_DOTENV="0", PYTHONDONTWRITEBYTECODE="1",
+               METRO_DB_PATH=str(core.DB_PATH))
+    script = f"""
+import json
+from services import admin_growth_budget_ui as budget, growth_apply_gateway as gateway
+def fail(**kwargs):
+    raise AssertionError('provider called on restart')
+gateway.preview_emergency_pause_candidates = fail
+gateway.create_campaign_change = fail
+print(json.dumps([budget.read_stop_status({winner}), budget.read_stop_status({loser})]))
+"""
+    child = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True,
+                           text=True, timeout=30, check=True)
+    reopened, foreign = json.loads(child.stdout.splitlines()[-1])
+    assert reopened == expected and foreign["rows"] == []
+    assert reopened["rows"][0]["verified_at"] == now
+
+    # A stale UI snapshot must not override a changed durable policy. Exact
+    # existing receipt is still readable as historical, not actual current OFF.
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE growth_budget_policy SET version=2 WHERE id=1")
+    with pytest.raises(budget.BudgetAdminError, match="Аварийная политика изменилась"):
+        budget.confirm(winner, routes[win], tokens[win])
+    assert budget.read_stop_status(winner)["current_policy_version"] == 2
+    state["policy"]["version"] = 2
+    fresh_token = budget.make_preview(winner, routes[win], action="pauseall")[1]
+
+    # Damage a manifest without silently replacing it or leaking its contents.
+    with db() as conn, tx(conn):
+        corrupted = json.loads(manifest)
+        corrupted["batches"][0]["campaign_ids"] = [999]
+        text = json.dumps(corrupted)
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?", (text, key))
+    with pytest.raises(budget.BudgetAdminError, match="Журнал планов остановки не подтверждён"):
+        budget.read_stop_status(winner)
+    with pytest.raises(budget.BudgetAdminError, match="Журнал планов остановки не подтверждён"):
+        budget.confirm(winner, routes[win], fresh_token)
+    with db() as conn:
+        assert conn.execute("SELECT value FROM engine_state WHERE key=?", (key,)).fetchone()["value"] == text
+        assert conn.execute("SELECT COUNT(*) FROM growth_apply_requests WHERE action_type='campaign_pause'").fetchone()[0] == 2
+
+
+def test_emergency_stop_bounded_history_only_terminal_eviction_and_exact_page(budget_owner, monkeypatch):
+    from services import growth_apply_gateway as gateway
+    from services.db import db, tx
+
+    state, _ = budget_owner
+    state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch, state)
+    active = []
+    monkeypatch.setattr(gateway, "preview_emergency_pause_candidates", lambda **_: list(active))
+    def create(**kw):
+        return gateway.create_apply_request(action_type="campaign_pause", target_platform="yandex_direct",
+            target_ref=str(kw["campaign_id"]), requested_by=kw["actor"], payload={
+                "intent":"direct_campaign_weekly_v2","account":"fake","risk":"high",
+                "submission":f"{kw['actor']}:{kw['submission_id']}"})
+    monkeypatch.setattr(gateway, "create_campaign_change", create)
+
+    def plan(cid):
+        active[:] = [{"account":"fake","campaign_id":cid,"name":f"Test {cid}"}]
+        return budget.make_preview(ACTOR, "telegram", action="pauseall")[1]
+    def request(cid):
+        return budget.confirm(ACTOR, "telegram", plan(cid))["pause_requests"][0][1]
+    oldest = request(101)
+    for cid in (102,103,104):
+        request(cid)
+    assert [budget.read_stop_status(ACTOR, i)["rows"][0]["campaign_id"] for i in range(4)] == [104,103,102,101]
+    blocked = plan(105)
+    with pytest.raises(budget.BudgetAdminError, match="Журнал содержит незавершённые планы"):
+        budget.confirm(ACTOR, "telegram", blocked)
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE growth_apply_requests SET status='rejected' WHERE id=?", (oldest,))
+    assert budget.read_stop_status(ACTOR, 3)["rows"][0]["state"] == "REJECTED"
+    assert budget.confirm(ACTOR, "telegram", blocked)["pause_requests"][0][0] == 105
+    pages = [budget.read_stop_status(ACTOR,i)["rows"][0]["campaign_id"] for i in range(4)]
+    assert pages == [105,104,103,102]
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_apply_requests WHERE action_type='campaign_pause'").fetchone()[0] == 5
+    with pytest.raises(budget.BudgetAdminError, match="Неверная страница"):
+        budget.read_stop_status(ACTOR,4)
+    with pytest.raises(budget.BudgetAdminError, match="Неверное подтверждение"):
+        budget.read_stop_status(ACTOR,submission_id="not-a-plan")
+    assert budget.read_stop_status(ACTOR,submission_id="stop-all:"+"0"*32)["rows"]==[]
+    # A same submission id cannot be re-bound to a different campaign by an
+    # authorized caller, even after its original request completed.
+    import hashlib
+    stored_submission = "stop-all:" + hashlib.sha256(blocked.encode()).hexdigest()[:32]
+    different = [{"account":"fake","campaign_id":999,"name":"Other"}]
+    with pytest.raises(owner.BudgetAdmissionBlocked, match="Конфликт подтверждённого"):
+        owner.record_emergency_pause_batch(actor=ACTOR,expected_version=1,plan=different,
+            plan_digest=budget._pause_digest(different),submission_id=stored_submission,
+            authorize=lambda:budget._require_pause_status(ACTOR))
+
+
+def test_emergency_stop_status_account_rotation_and_malformed_durable_evidence(budget_owner, monkeypatch):
+    import json
+    from datetime import timedelta
+    from services import growth_apply_gateway as gateway
+    from services.db import db, tx
+
+    state, _ = budget_owner
+    state["policy"]["emergency_stop"] = True
+    _pause_fixture_policy(monkeypatch,state)
+    plan = [{"account":"fake","campaign_id":cid,"name":f"Test {cid}"} for cid in (121,122,123,124)]
+    def authorize():
+        budget._require_pause_status(ACTOR)
+    submission = "stop-all:" + "a"*32
+    assert owner.record_emergency_pause_batch(actor=ACTOR,expected_version=1,plan=plan,
+        plan_digest=budget._pause_digest(plan),submission_id=submission,authorize=authorize)
+    rows = []
+    for item in plan:
+        rows.append(gateway.create_apply_request(action_type="campaign_pause",target_platform="yandex_direct",
+            target_ref=str(item["campaign_id"]),requested_by=ACTOR,payload={"intent":"direct_campaign_weekly_v2",
+                "account":"fake","risk":"high","submission":f"{ACTOR}:{submission}"})["id"])
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as conn,tx(conn):
+        for rid,cid,target,proof,finished in (
+            (rows[0],121,"yandex_direct:other:121",'{"campaign_id":121,"state":"SUSPENDED"}',now),
+            (rows[1],122,"yandex_direct:fake:122","{"+"x"*65537,now),
+            (rows[2],123,"yandex_direct:fake:123",'{"campaign_id":123,"state":"SUSPENDED"}',"bad-ts"),
+            (rows[3],124,"yandex_direct:fake:124",'{"campaign_id":124,"state":"SUSPENDED","observed_at":7}',now)):
+            conn.execute("UPDATE growth_apply_requests SET status='approved' WHERE id=?",(rid,))
+            conn.execute("INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at,finished_at) VALUES(?,?,?,?,?,?,?)",
+                         (rid,ACTOR+1,target,"verified",proof,now,finished))
+    assert all(r["state"]=="EVIDENCE_UNVERIFIED" for r in budget.read_stop_status(ACTOR)["rows"])
+    # The payload happened to contain the matching submission suffix but
+    # belongs to another cabinet: it must poison readback instead of count.
+    with db() as conn,tx(conn):
+        payload=json.dumps({"intent":"direct_campaign_weekly_v2","account":"other","risk":"high","submission":f"{ACTOR}:{submission}"})
+        conn.execute("UPDATE growth_apply_requests SET payload_json=? WHERE id=?",(payload,rows[0]))
+    assert all(r["state"]=="REQUEST_CONFLICT" and r["request_id"] is None for r in budget.read_stop_status(ACTOR)["rows"])
+    key=owner._PAUSE_BATCH_PREFIX+owner.account_digest("fake")
+    with db() as conn:
+        initial=conn.execute("SELECT value FROM engine_state WHERE key=?",(key,)).fetchone()["value"]
+
+    # Fail closed on various corruption shapes, including well-hashed but
+    # impossible future confirmations and duplicate plan identity.
+    for damage in ("oversize","wrong-shape","duplicate-batch","future"):
+        value=json.loads(initial)
+        if damage=="oversize":
+            raw="x"*16001
+        elif damage=="wrong-shape":
+            raw="[]"
+        else:
+            value.pop("evidence_digest")
+            if damage=="duplicate-batch":
+                value["batches"].append(dict(value["batches"][0]))
+            else:
+                value["batches"][0]["confirmed_at"]=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
+            raw=json.dumps({**value,"evidence_digest":owner._pause_batches_digest(value)})
+        with db() as conn,tx(conn):
+            conn.execute("UPDATE engine_state SET value=? WHERE key=?",(raw,key))
+        with pytest.raises(budget.BudgetAdminError,match="Журнал планов остановки не подтверждён"):
+            budget.read_stop_status(ACTOR)
+    with db() as conn,tx(conn):
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?",(initial,key))
+
+    with pytest.raises(owner.BudgetAdmissionBlocked,match="план или кабинет"):
+        owner.record_emergency_pause_batch(actor=ACTOR,expected_version=1,plan=plan,
+            plan_digest=budget._pause_digest(plan),submission_id="invalid",authorize=authorize)
+    with pytest.raises(owner.BudgetAdmissionBlocked,match="список кампаний"):
+        owner.record_emergency_pause_batch(actor=ACTOR,expected_version=1,plan=list(reversed(plan)),
+            plan_digest=budget._pause_digest(plan),submission_id=submission,authorize=authorize)
+    monkeypatch.delenv("GROWTH_YANDEX_CLIENT_LOGIN")
+    with pytest.raises(budget.BudgetAdminError,match="Кабинет Директа не подтверждён"):
+        budget.read_stop_status(ACTOR)
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","fake")
+    calls=[]
+    def rotating_authorize():
+        authorize()
+        calls.append(True)
+        if len(calls)==2:
+            monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","other")
+    with pytest.raises(owner.BudgetAdmissionBlocked,match="Кабинет Директа изменился"):
+        owner.read_emergency_pause_status(actor=ACTOR,authorize=rotating_authorize)
+    monkeypatch.setenv("GROWTH_YANDEX_CLIENT_LOGIN","fake")
+    calls.clear()
+    with pytest.raises(owner.BudgetAdmissionBlocked,match="Кабинет Директа изменился"):
+        owner.record_emergency_pause_batch(actor=ACTOR,expected_version=1,plan=plan,
+            plan_digest=budget._pause_digest(plan),submission_id=submission,authorize=rotating_authorize)

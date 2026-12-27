@@ -1,4 +1,4 @@
-"""VK Ads read-only account/inventory; statistics and writes remain blocked."""
+"""VK Ads bounded read-only account, inventory and base-report observations; writes blocked."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -71,6 +71,7 @@ def configuration_status() -> dict[str, object]:
         "campaigns": None,
         "balance": None,
         "statistics": None,
+        "report_observation": None,
         "spend_verified": False,
         "spend_minor": None,
         "currency": None,
@@ -155,7 +156,8 @@ def _report_summary(body: dict[str, Any], *, ids: frozenset[int], account_id: in
 
 
 def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = False,
-                      observe_balance: Callable[[str, int, dict[str, Any], VKCredential], dict[str, Any]] | None = None) -> dict[str, Any]:
+                      observe_balance: Callable[[str, int, dict[str, Any], VKCredential], dict[str, Any]] | None = None,
+                      observe_report: Callable[[str, int, frozenset[int], dict[str, Any], VKCredential], str] | None = None) -> dict[str, Any]:
     """Explicit owner-only read: identity followed by complete bounded inventory.
 
     Official docs: /en/doc/api/resource/User, /en/doc/api/resource/AdPlans.
@@ -197,6 +199,7 @@ def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = F
         if type(user.get("id")) is not int or user["id"] != int(account):
             return {**status, "state": "ACCOUNT_UNVERIFIED"}
         balance = _nominal_balance(user)
+        report_account_id = user["account"]["id"] if balance is not None else None
         if balance is not None and observe_balance is not None:
             balance = observe_balance(account, user["account"]["id"], balance, credential)
             current_scope()
@@ -225,8 +228,19 @@ def probe_vk_readonly(authorize: Callable[[], None], *, include_report: bool = F
                     report = {}
             else:
                 report = {}
-            status["statistics"] = _report_summary(report, ids=ids, account_id=int(account),
-                                                   since=since.isoformat(), until=until.isoformat(), currency=user.get("currency"))
+            statistics = _report_summary(report, ids=ids, account_id=int(account),
+                                         since=since.isoformat(), until=until.isoformat(), currency=user.get("currency"))
+            status["statistics"] = statistics
+            if (observe_report is not None and report_account_id is not None
+                    and statistics["state"] == "PROVIDER_REPORTED_TOTALS"):
+                current_scope()
+                if load_vk_oauth() != credential:
+                    raise PermissionError("Конфигурация изменилась.")
+                status["report_observation"] = observe_report(account, report_account_id, ids, statistics, credential)
+                if status["report_observation"] == "ACCOUNT_ID_CHANGED":
+                    status.update(state="ACCOUNT_UNVERIFIED", account_identity_verified=False, balance=None,
+                                  statistics=_report_summary({}, ids=ids, account_id=int(account),
+                                                             since=since.isoformat(), until=until.isoformat(), currency=user.get("currency")))
         current_scope()
         if load_vk_oauth() != credential:
             raise PermissionError("Конфигурация изменилась.")
