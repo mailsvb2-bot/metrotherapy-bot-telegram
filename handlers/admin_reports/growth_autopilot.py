@@ -918,7 +918,7 @@ async def _show_provider_readiness(cb: CallbackQuery, ctx: AdminCtx, data: str) 
         return True
     from services.growth_provider_readiness import build_provider_readiness_snapshot, format_provider_readiness
 
-    probe = {"setup": "", "direct": "yandex_direct", "metrika": "yandex_metrika", "vk": "vk_ads", "vkreport": "vk_report"}.get(data.rsplit(":", 1)[-1])
+    probe = {"setup": "", "direct": "yandex_direct", "metrika": "yandex_metrika", "vk": "vk_ads", "vkreport": "vk_report", "vkhistory": "vk_history"}.get(data.rsplit(":", 1)[-1])
     if probe is None:
         return False
     try:
@@ -933,6 +933,7 @@ async def _show_provider_readiness(cb: CallbackQuery, ctx: AdminCtx, data: str) 
             [InlineKeyboardButton(text="Проверить Метрику", callback_data="admin:growth:autopilot:connect:metrika")],
             [InlineKeyboardButton(text="Проверить VK Рекламу", callback_data="admin:growth:autopilot:connect:vk")],
             [InlineKeyboardButton(text="Статистика VK за 7 дней", callback_data="admin:growth:autopilot:connect:vkreport")],
+            [InlineKeyboardButton(text="История снимков VK", callback_data="admin:growth:autopilot:connect:vkhistory")],
             [InlineKeyboardButton(text="Обновить настройки", callback_data="admin:growth:autopilot:connect:setup")],
             [InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data="admin:growth:autopilot:report:today")]]
     await safe_edit_report(cb, format_provider_readiness(result), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))

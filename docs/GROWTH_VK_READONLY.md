@@ -24,7 +24,24 @@ official generic VK cabinet (not an invoice, transaction or payment link).
 previous seven complete provider reporting dates. An empty or incomplete
 statistics response is unknown, not zero spend. The reported base cost is not
 verified gross cost (VAT, fees and reconciliation are not established); it
-must not feed campaign profitability or automatic budget decisions.
+must not feed campaign profitability or automatic budget decisions. The
+existing exact report response also records a local bounded snapshot (at most
+four observations), with the account, financial account, credential and exact
+campaign-set bindings kept as digests, provider source, period and observed time.
+The owner can reopen it from Telegram, VK or MAX with `/adconnect vk history`
+or the Telegram history button without another provider call. Repeated
+identical reports update observation time without duplicating history;
+revisions are called out only for the same dates and identical campaign set.
+Credential rotation requires another explicit successful read; financial
+account conflicts or corrupt observations hide history. No unsupported or
+missing report is interpreted as zero. The simple seven-day base-report
+average is rounded down to the kopeck; it is not gross cost or a depletion
+forecast. 24-hour/30-day gross costs, account-wide costs outside the returned
+campaign inventory, transaction history, provider credits, fees, VAT and
+provider payment links remain unverified. No new transport endpoints or
+report periods are enabled; primary official User/AdPlans/Statistics docs
+were not independently accessible on 27 December. The observation cache is
+not a ledger, funding source or authorization to change advertising budgets.
 `require_verified_contract` remains blocked for campaign and financial
 operations. The global budget guard treats the credential file as an
 unverified external obligation.

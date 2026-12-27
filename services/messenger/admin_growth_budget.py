@@ -107,14 +107,14 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                 if ad_probe is None:
                     return None
                 result = format_provider_readiness(build_provider_readiness_snapshot(actor, ad_probe))
-                result += "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report · /adfunding"
+                result += "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report · /adconnect vk history · /adfunding"
         except PermissionError:
             result = "Нет права на это действие."
         except (FundingRequestBlocked, ValueError, OSError):
             result = "Данные недоступны, никаких изменений."
         if text.startswith("/adfunding"):
             return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
-        return actor, [MessengerReply(text=result)]
+        return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
     args = text.split(maxsplit=2)
     op = args[1] if len(args) > 1 else "menu"
     value = args[2] if len(args) > 2 else ""
@@ -122,7 +122,10 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if op in {"menu", "expenses", "allocations", "history"} and not value:
             result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
             result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
-                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget stopstatus · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+        elif op == "stopstatus" and value in {"", "1", "2", "3", "4"}:
+            result = budget.format_stop_status(budget.read_stop_status(actor, int(value or "1")-1))
+            result += "\n\nСтраницы сохранённых планов: /adbudget stopstatus 1 … 4."
         elif op == "cap" and value:
             selector, amount = budget.parse_limit(value)
             preview, token = budget.make_preview(actor, platform, action="cap", amount=amount, selector=selector)
@@ -141,4 +144,4 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         result = "Нет права на это действие."
     except budget.BudgetAdminError as exc:
         result = str(exc)
-    return actor, [MessengerReply(text=result)]
+    return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]

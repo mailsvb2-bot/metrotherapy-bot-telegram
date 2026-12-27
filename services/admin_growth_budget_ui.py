@@ -255,11 +255,33 @@ def _confirm_pause_plan(actor: int, policy: dict[str, Any], data: dict[str, Any]
     if _pause_digest(plan) != data.get("h") or not plan:
         raise BudgetAdminError("Список активных кампаний изменился. Откройте свежий предварительный расчёт.")
     submission = "stop-all:" + hashlib.sha256(token.encode()).hexdigest()[:32]
+    from services.growth_budget_reservations import BudgetAdmissionBlocked, record_emergency_pause_batch
+
+    def authorize_confirmation() -> None:
+        _require_pause_status(actor)
+        if not int(time()) < data["e"] <= int(time()) + _TTL:
+            raise BudgetAdminError("Подтверждение устарело. Откройте свежий расчёт.")
+
+    try:
+        created_plan = record_emergency_pause_batch(actor=actor, expected_version=policy["version"], plan=plan,
+            plan_digest=data["h"], submission_id=submission, authorize=authorize_confirmation)
+    except BudgetAdmissionBlocked as exc:
+        raise BudgetAdminError(str(exc)) from None
+    except (sqlite3.Error, OSError):
+        raise BudgetAdminError("Запись плана не подтверждена. Откройте статус остановки, не повторяйте автоматически.") from None
+    if not created_plan:
+        # A retry cannot reissue even a missing local request. The durable plan
+        # and canonical journal are the only evidence after a lost reply.
+        status = read_stop_status(actor, submission_id=submission)
+        return {"pause_requests": [(row["campaign_id"], row["request_id"], row["request_status"])
+                                    for row in status["rows"] if row["request_id"] is not None],
+                "pause_remaining": [row["campaign_id"] for row in status["rows"] if row["request_id"] is None]}
     created: list[tuple[int, int, str]] = []
     for row in plan:
         try:
             # Canonical per-campaign owner rechecks actor, current provider target,
             # exact preview and policy. This is only a local request, not execution.
+            _require_pause_status(actor)
             if _policy(read_snapshot(actor))["version"] != policy["version"]:
                 raise BudgetAdminError("Аварийная политика изменилась.")
             request = create_campaign_change(action="campaign_pause", campaign_id=row["campaign_id"],
@@ -282,6 +304,7 @@ def format_confirmation_result(result: dict[str, Any]) -> str:
     if result["pause_remaining"]:
         lines.append("Не подтверждена запись заявок для: " + ", ".join(f"#{cid}" for cid in result["pause_remaining"]) + ". Проверьте журнал, не повторяйте автоматически.")
     lines.append("Показы не остановлены этим действием. Откройте журнал заявок для отдельного согласования и исполнения.")
+    lines.append("После перезапуска откройте «Статус остановки» (VK/MAX: /adbudget stopstatus).")
     return "\n".join(lines)
 
 
@@ -378,3 +401,45 @@ def confirm(actor: int, route: str, token: str) -> dict[str, Any]:
             or (action != "set" and observed.get("emergency_stop") is not (action == "stop"))):
         raise BudgetAdminError("Результат сохранения не подтверждён. Откройте состояние политики; не повторяйте операцию автоматически.")
     return result
+
+
+
+def _require_pause_status(actor: int) -> None:
+    from services.growth_apply_gateway import require_campaign_operator
+    require_access(actor, action="pauseall")
+    require_campaign_operator(actor, "campaign_pause")
+
+
+def read_stop_status(actor: int, page: int = 0, *, submission_id: str | None = None) -> dict[str, Any]:
+    from services.growth_budget_reservations import BudgetAdmissionBlocked, read_emergency_pause_status
+    try:
+        return read_emergency_pause_status(actor=actor, page=page, submission_id=submission_id,
+                                           authorize=lambda: _require_pause_status(actor))
+    except BudgetAdmissionBlocked as exc:
+        raise BudgetAdminError(str(exc)) from None
+    except PermissionError:
+        raise
+    except (sqlite3.Error, OSError):
+        raise BudgetAdminError("Не удалось подтвердить локальный журнал остановки. Не повторяйте заявки автоматически.") from None
+
+
+def format_stop_status(result: dict[str, Any]) -> str:
+    labels = {"REQUEST_NOT_CONFIRMED": "запись заявки не подтверждена", "REQUEST_CONFLICT": "конфликт записей",
+              "REVIEW_PENDING": "ожидает согласования", "REVIEW_APPROVED": "согласована, исполнения нет",
+              "REJECTED": "отклонена", "EXPIRED": "истекла", "EXECUTION_CLAIMED": "исполнение начато, исход неизвестен",
+              "EXECUTION_BLOCKED": "исполнение заблокировано", "EXECUTION_UNKNOWN": "исход исполнения неизвестен",
+              "EVIDENCE_UNVERIFIED": "доказательство результата не подтверждено",
+              "VERIFIED_SUSPENDED_HISTORICAL": "зафиксировано SUSPENDED при предыдущей проверке"}
+    lines = ["Статус остановки · локальный журнал Директа",
+             f"Блокировка новых расходов: {'включена' if result['emergency_stop'] else 'выключена'}; версия {result['current_policy_version']}."]
+    if result["confirmed_at"] is None:
+        lines.append("Подтверждённых планов на этой странице нет.")
+    else:
+        lines.append(f"План {result['page'] + 1} из {result['count']}; версия {result['plan_version']}; подтверждён {result['confirmed_at']}.")
+        for row in result["rows"]:
+            request = f" · заявка #{row['request_id']}" if row["request_id"] is not None else ""
+            observed = f" · {row['verified_at']}" if row["verified_at"] is not None else ""
+            lines.append(f"• #{row['campaign_id']}{request} · {labels[row['state']]}{observed}")
+    lines.append("Это только сохранённые результаты, не текущие состояния кампаний. Отсутствие заявки или неизвестный исход требует сверки; повторно ничего не создаётся.")
+    lines.append("Другие площадки и кампании вне подтверждённого списка не сверены.")
+    return "\n".join(lines)

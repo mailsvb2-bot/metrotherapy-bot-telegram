@@ -2018,8 +2018,32 @@ def _exercise_vk_funding_local_plan() -> None:
                 assert "pg-vk-fixture-token" not in raw and "pg-vk-fixture-secret" not in raw and account not in raw
                 row=conn.execute("SELECT credited_at,evidence_digest,external_transaction_digest FROM growth_funding_requests WHERE request_id=?",(plan["request_id"],)).fetchone()
                 assert all(row[key] is None for key in ("credited_at","evidence_digest","external_transaction_digest"))
+        # Reopen the exact existing base-report read as owner on the same
+        # PostgreSQL canonical observation lock. Synthetic GET only; the
+        # resulting aggregate cannot be credited or admitted as gross spend.
+        report_id=11
+        totals={"shows":100,"clicks":2,"spent":"7.00"}
+        report={"count":1,"offset":0,"items":[{"id":report_id,"user_id":int(account),"total":{"base":totals}}],
+                "total":{"base":totals}}
+        with patch.dict(os.environ,config), patch("services.growth_provider_readiness._require_provider_report",return_value=True), \
+             patch.object(vk.requests,"get",side_effect=[response(user),response({"count":1,"offset":0,"items":[{"id":report_id}]}),response(report)]) as get, \
+             patch.object(oauth.requests,"post",side_effect=AssertionError("no monetary or refresh call")) as post:
+            snapshot=balance.probe_vk_report(101)
+            assert snapshot["report_observation"]=="OBSERVATION_SAVED"
+            assert snapshot["statistics"]["spend_verified"] is False
+            assert get.call_count==3 and post.call_count==0
+        with patch.dict(os.environ,config), patch("services.growth_provider_readiness._require_provider_report",return_value=True), \
+             patch.object(vk.requests,"get",side_effect=AssertionError("no historical provider read")), \
+             patch.object(oauth.requests,"post",side_effect=AssertionError("no historical provider write")):
+            saved=balance.read_vk_report_observations(101)
+            assert saved["state"]=="HISTORICAL_OBSERVATIONS" and saved["rows"][0]["reported_spend_minor"]==700
+            assert saved["rows"][0]["reported_average_daily_minor"]==100 and not saved["spend_verified"]
+            with db() as conn:
+                raw=conn.execute("SELECT value FROM engine_state WHERE key=?",(balance._report_key(account),)).fetchone()[0]
+                assert "pg-vk-fixture-token" not in raw and "pg-vk-fixture-secret" not in raw and account not in raw
     assert current_budget_policy()==policy
     print("POSTGRES_CI_VK_FUNDING_LOCAL_PLANNING_OK")
+    print("POSTGRES_CI_VK_BASE_REPORT_HISTORY_OK")
 
 
 def _exercise_nested_postgres_scope() -> None:

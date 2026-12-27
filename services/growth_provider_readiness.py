@@ -14,7 +14,8 @@ from services.visual_creative_capability import visual_creative_configuration_sn
 
 def connection_probe(text: str) -> str | None:
     return {"/adconnect": "", "/adconnect direct": "yandex_direct", "/adconnect metrika": "yandex_metrika",
-            "/adconnect vk": "vk_ads", "/adconnect vk report": "vk_report"}.get(text)
+            "/adconnect vk": "vk_ads", "/adconnect vk report": "vk_report",
+            "/adconnect vk history": "vk_history"}.get(text)
 
 
 def _owner(staff_id: int) -> None:
@@ -41,7 +42,7 @@ def _oauth_config() -> dict[str, Any]:
 
 def build_provider_readiness_snapshot(staff_id: int, probe: str = "") -> dict[str, Any]:
     _owner(staff_id)
-    if probe not in {"", "yandex_direct", "yandex_metrika", "vk_ads", "vk_report"}:
+    if probe not in {"", "yandex_direct", "yandex_metrika", "vk_ads", "vk_report", "vk_history"}:
         raise ValueError("unknown_probe")
     oauth = _oauth_config()
     account = os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip()
@@ -108,12 +109,23 @@ def build_provider_readiness_snapshot(staff_id: int, probe: str = "") -> dict[st
     _owner(staff_id)
     if account != os.getenv("GROWTH_YANDEX_CLIENT_LOGIN", "").strip() or metrika != metrika_configuration():
         raise PermissionError("Конфигурация изменилась.")
-    vk = probe_vk_readonly(lambda: _owner(staff_id), include_report=probe == "vk_report") if probe in {"vk_ads", "vk_report"} else configuration_status()
+    vk_history = None
+    if probe == "vk_report":
+        from services.growth_vk_balance import probe_vk_report
+        vk = probe_vk_report(staff_id)
+    elif probe == "vk_ads":
+        vk = probe_vk_readonly(lambda: _owner(staff_id))
+    else:
+        vk = configuration_status()
+        if probe == "vk_history":
+            from services.growth_vk_balance import read_vk_report_observations
+            vk_history = read_vk_report_observations(staff_id)
     _owner(staff_id)
     visual = visual_creative_configuration_snapshot()
     return {"oauth": oauth, "direct": direct, "metrika": counter,
             "vk": {key: vk[key] for key in ("enabled", "state", "credentials_configured", "contract_verified",
-                                                 "account_identity_verified", "inventory_verified", "campaigns", "balance", "statistics")},
+                                                 "account_identity_verified", "inventory_verified", "campaigns", "balance", "statistics", "report_observation")},
+            "vk_report_history": vk_history,
             "visual": {key: visual[key] for key in (
                 "visual_creative_enabled", "visual_creative_studio_enabled", "visual_creative_gateway_configured",
                 "visual_creative_gateway_secure_transport", "visual_creative_gateway_token_configured",
@@ -131,7 +143,7 @@ def format_provider_readiness(snapshot: dict[str, Any]) -> str:
              f"{m['goals']['verified']} подтверждены, {m['goals']['missing']} отсутствуют, {m['goals']['conflict']} конфликтов")
     balance = v.get("balance")
     balance_text = "Баланс VK: не подтверждён."
-    if balance is not None:
+    if balance is not None and type(balance.get("amount_minor")) is int and type(balance.get("held_minor")) is int:
         from services.growth_autopilot_core import money_rub_from_minor
         balance_text = (f"Номинальный баланс VK: {money_rub_from_minor(balance['amount_minor'])}; "
                         f"удержано: {money_rub_from_minor(balance['held_minor'])}. Не разрешение на расходы.")
@@ -141,9 +153,20 @@ def format_provider_readiness(snapshot: dict[str, Any]) -> str:
         if stats["state"] == "PROVIDER_REPORTED_TOTALS":
             from services.growth_autopilot_core import money_rub_from_minor
             stats_text = (f"VK за {stats['since']} — {stats['until']}: показы {stats['impressions']}, клики {stats['clicks']}, "
-                          f"списания по базовому отчёту {money_rub_from_minor(stats['reported_spend_minor'])}. НДС, комиссии и полный расход не подтверждены.\n")
+                          f"списания по базовому отчёту {money_rub_from_minor(stats['reported_spend_minor'])}. НДС, комиссии и полный расход не подтверждены.\n"
+                          f"Расчётное среднее по 7 завершённым дням базового отчёта (до копейки вниз): {money_rub_from_minor(stats['reported_spend_minor'] // 7)}/день. "
+                          "Расход за 24 часа, 30 дней и прогноз исчерпания средств не подтверждены.\n")
         else:
             stats_text = f"VK за {stats['since']} — {stats['until']}: нет полного подтверждённого отчёта, расход не принят за ноль.\n"
+    if stats is not None:
+        observation = v.get("report_observation")
+        if observation == "OBSERVATION_SAVED":
+            stats_text += "Снимок сохранён локально: /adconnect vk history.\n"
+        elif observation == "ACCOUNT_ID_CHANGED":
+            stats_text += "История недоступна: обнаружено расхождение идентичности кабинета или снимка.\n"
+        else:
+            stats_text += "Новый исторический снимок не сохранён.\n"
+    history_text = _format_vk_history(snapshot.get("vk_report_history"))
     return (
         "🔌 Подключения рекламного контура\n\n"
         f"OAuth Яндекс: {o['state']}; срок известен: {yes(o['expiry_verified'])}; "
@@ -153,7 +176,7 @@ def format_provider_readiness(snapshot: dict[str, Any]) -> str:
         f"VK Реклама: {v['state']}; кабинет подтверждён: {yes(v['account_identity_verified'])}; "
         f"кампаний: {v['campaigns'] if v['inventory_verified'] else 'не подтверждены'}; "
         f"полный контракт управления: {yes(v['contract_verified'])}.\n"
-        f"{balance_text}\n{stats_text}"
+        f"{balance_text}\n{stats_text}{history_text}"
         f"Creative Studio: {yes(visual['visual_creative_studio_enabled'])}; шлюз настроен: "
         f"{yes(visual['visual_creative_gateway_configured'])}; HTTPS: "
         f"{yes(visual['visual_creative_gateway_secure_transport'])}; бюджетная блокировка: "
@@ -161,3 +184,28 @@ def format_provider_readiness(snapshot: dict[str, Any]) -> str:
         "Проверка только чтения. Балансы и право на пополнение не подтверждены. "
         "Платежи, генерация и изменение кампаний не выполняются."
     )
+
+
+def _format_vk_history(history: dict[str, Any] | None) -> str:
+    if history is None:
+        return ""
+    from services.growth_autopilot_core import money_rub_from_minor
+    lines = ["История локальных снимков VK (без обращения к площадке)."]
+    state = history["state"]
+    if state == "HISTORICAL_OBSERVATIONS":
+        for row in history["rows"]:
+            lines.append(f"{row['observed_at'][:16]} UTC · {row['since']} — {row['until']} · "
+                         f"кампаний в снимке {row['campaign_count']}, показы {row['impressions']}, клики {row['clicks']} · "
+                         f"базовый отчёт {money_rub_from_minor(row['reported_spend_minor'])}, "
+                         f"расчётное среднее {money_rub_from_minor(row['reported_average_daily_minor'])}/день.")
+            if row["same_scope_revision"]:
+                lines.append("Площадка изменила базовый отчёт за тот же период и набор кампаний; нужна сверка.")
+    elif state == "NO_OBSERVATIONS":
+        lines.append("Сохранённых полных подтверждённых снимков нет.")
+    elif state == "ACCOUNT_ID_CHANGED":
+        lines.append("История недоступна: расхождение кабинета или повреждение снимка.")
+    else:
+        lines.append("История недоступна: нет актуального подтверждения конфигурации или хранилища.")
+    lines.append("Это история агрегированных наблюдений, не история платежей. НДС, комиссии и полный расход неизвестны. "
+                 "24 часа, 30 дней и прогноз остатка не подтверждены. Разные периоды или наборы кампаний не сравниваются.")
+    return "\n".join(lines)+"\n"

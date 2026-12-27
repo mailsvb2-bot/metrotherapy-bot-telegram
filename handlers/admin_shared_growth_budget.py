@@ -42,6 +42,7 @@ def _menu() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Эффективность рекламы", callback_data="admin:growth:autopilot:report:week")],
         [_button("⏸ Блокировать новые расходы", "stop"), _button("Снять блокировку", "unblock")],
         [_button("Заявки на остановку всех активных кампаний", "pauseall")],
+        [_button("Статус остановки", "stopstatus:0")],
         [InlineKeyboardButton(text="Отдельная заявка на остановку", callback_data="admin:growth:autopilot:pause:list:0")],
     )
 
@@ -71,6 +72,16 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx) -> bool:
             snapshot = await asyncio.to_thread(budget.read_snapshot, ctx.uid)
             await _close(state)
             await safe_edit_report(cb, budget.format_snapshot(snapshot, view=action), reply_markup=_menu())
+        elif action == "stopstatus" and value in {"0", "1", "2", "3"}:
+            result = await asyncio.to_thread(budget.read_stop_status, ctx.uid, int(value))
+            await _close(state)
+            nav = []
+            if result["page"] > 0:
+                nav.append(_button("⬅️ Новее", f"stopstatus:{result['page']-1}"))
+            if result["page"]+1 < result["count"]:
+                nav.append(_button("Старее ➡️", f"stopstatus:{result['page']+1}"))
+            markup = _keyboard(nav) if nav else _keyboard()
+            await safe_edit_report(cb, budget.format_stop_status(result), reply_markup=markup)
         elif action in {"edit", "cap"} and not value:
             await asyncio.to_thread(budget.require_access, ctx.uid, action="set")
             if await state.get_state() not in (None, _STATE.state):
