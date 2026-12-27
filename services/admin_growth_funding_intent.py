@@ -38,6 +38,22 @@ def funding_direct_review_parameters(text: str) -> tuple[str, int, int] | None:
     return (match.group(1), int(match.group(2)), page) if page < 2000 else None
 
 
+def funding_creative_review_parameters(text: str) -> tuple[str, int, int] | None:
+    match = re.fullmatch(r"/adfunding creative-review (today|week|month|all) (24|168)(?: ([0-9]{1,4}))?", text)
+    if not match:
+        return None
+    page = int(match.group(3) or "0")
+    return (match.group(1), int(match.group(2)), page) if page < 2000 else None
+
+
+def funding_experiment_parameters(text: str) -> tuple[str,str,int,int] | None:
+    match=re.fullmatch(r"/adfunding experiment (mtexp_[a-f0-9]{20}) (today|week|month|all) (24|168)(?: ([0-9]{1,4}))?",text)
+    if not match:
+        return None
+    page=int(match.group(4) or "0")
+    return (match.group(1),match.group(2),int(match.group(3)),page) if page<2000 else None
+
+
 def funding_autopilot_period(text: str) -> str | None:
     return {"/adfunding autopilot": "week", "/adfunding autopilot week": "week",
             "/adfunding autopilot month": "month"}.get(text)

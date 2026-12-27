@@ -5,7 +5,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from core.time_utils import normalize_utc_iso
 from services.db import db
@@ -19,6 +19,9 @@ from services.growth_conversion_hub_core import (
     stable_json,
 )
 from services.migrations._helpers import table_exists
+
+if TYPE_CHECKING:
+    from services.growth_unit_economics import VerifiedReceiptMoney
 
 log = logging.getLogger(__name__)
 
@@ -420,7 +423,8 @@ def _stars_invoice_attribution(conn: Any, *, user_id: int, invoice_reference: st
     )
 
 
-def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of: datetime) -> tuple[bool, datetime | None]:
+def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of: datetime,
+                                money: list[VerifiedReceiptMoney] | None = None) -> tuple[bool, datetime | None]:
     """Read back a measured purchase from the existing fulfilled-payment owner.
 
     The opaque Stars charge reference is matched locally; raw charge/invoice
@@ -431,7 +435,7 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of:
 
     from services.growth_conversion_event_bridge_core import canonical_evidence_time
 
-    from services.growth_unit_economics import _base_rows, _classified, _capture_is_verified
+    from services.growth_unit_economics import _base_rows, _classified, _capture_is_verified, _net_capture, VerifiedReceiptMoney
 
     platform = projection["source_platform"]
     user_id = int(projection["user_id"])
@@ -498,7 +502,10 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of:
         return False, None  # impossible receipt chronology cannot claim a purchase
     valid = (proof.get("measurement_receipt") == projection["measurement_receipt"]
              and normalize_attribution(proof) == parse_event_meta(projection["attribution_json"]))
-    return valid, completed if valid and issued is not None else None
+    when = completed if valid and issued is not None else None
+    if when is not None and money is not None:
+        money.append(VerifiedReceiptMoney(fact["currency"], fact["amount"], _net_capture(fact, as_of), when))
+    return valid, when
 
 
 def record_payment_conversion_dry_run_safe(

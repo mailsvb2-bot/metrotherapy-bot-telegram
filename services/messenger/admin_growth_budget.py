@@ -39,7 +39,7 @@ def _private_actor(platform: str, payload: dict[str, Any], extracted: dict[str, 
     return str(sender)
 
 
-def _staff_actor(platform: str, external: str) -> int | None:
+def _staff_actor(platform: str, external: str, *, admin_only: bool = True) -> int | None:
     from services.admin import is_platform_admin
 
     with db() as conn:
@@ -52,35 +52,42 @@ def _staff_actor(platform: str, external: str) -> int | None:
     if len(row) != 1:
         return None
     actor = int(row[0][0])
-    return actor if is_platform_admin(actor) else None
+    return actor if not admin_only or is_platform_admin(actor) else None
 
 
 def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters
 
+    from services.admin_creative_planning import is_local_creative_command, execute_local_creative_command
+    creative_command = is_local_creative_command(text)
     funding_intent = is_intent_command(text)
     autopilot_period = funding_autopilot_period(text)
     direct_review = funding_direct_review_parameters(text)
+    creative_review = funding_creative_review_parameters(text)
+    experiment_review = funding_experiment_parameters(text)
     hub_period = funding_conversion_hub_period(text)
     ad_probe = None
     if text.startswith("/adconnect"):
         from services.growth_provider_readiness import connection_probe
 
         ad_probe = connection_probe(text)
-    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period)
+    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or bool(creative_review) or bool(experiment_review)
                       or text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
                       or ad_probe is not None or funding_intent)
-    if not (budget_command or shared_command):
+    if not (budget_command or shared_command or creative_command):
         return None
     external = _private_actor(platform, payload, extracted, text)
     if external is None:
         return None
-    actor = _staff_actor(platform, external)
+    actor = _staff_actor(platform, external, admin_only=not creative_command)
     if actor is None:
         return None
+    if creative_command:
+        result = execute_local_creative_command(actor, text)
+        return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
     if funding_intent:
         if text.split(maxsplit=2)[1] in {"notify", "budget-notify"}:
             result = execute_intent(actor, platform, text, native_source_id(platform, payload, external), private_recipient=external)
@@ -95,6 +102,12 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             if hub_period:
                 from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
                 result = build_owner_conversion_hub_report(hub_period, staff_id=actor)
+            elif experiment_review:
+                from services.growth_conversion_runtime_report import build_studio_experiment_report
+                result = build_studio_experiment_report(staff_id=actor, parameters=experiment_review)
+            elif creative_review:
+                from services.growth_conversion_runtime_report import build_native_creative_review
+                result = build_native_creative_review(staff_id=actor, parameters=creative_review)
             elif direct_review:
                 from services.growth_conversion_runtime_report import build_native_direct_review
                 result = build_native_direct_review(staff_id=actor, parameters=direct_review)

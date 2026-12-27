@@ -59,7 +59,7 @@ async def users(message: Message):
 @router.message(Command("adfunding"))
 async def ad_funding_cmd(message: Message) -> None:
     """The same private funding intent owner as VK/MAX."""
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters
     from services.admin_growth_funding_ui import read_funding_view, format_funding_view
     from services.growth_funding_requests import FundingRequestBlocked
 
@@ -69,11 +69,25 @@ async def ad_funding_cmd(message: Message) -> None:
     text = message.text or ""
     autopilot_period = funding_autopilot_period(text)
     direct_review = funding_direct_review_parameters(text)
+    creative_review = funding_creative_review_parameters(text)
+    experiment_review = funding_experiment_parameters(text)
     hub_period = funding_conversion_hub_period(text)
     if hub_period:
         from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
         try:
             result = await asyncio.to_thread(build_owner_conversion_hub_report, hub_period, staff_id=uid)
+        except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif experiment_review:
+        from services.growth_conversion_runtime_report import build_studio_experiment_report
+        try:
+            result = await asyncio.to_thread(build_studio_experiment_report, staff_id=uid, parameters=experiment_review)
+        except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif creative_review:
+        from services.growth_conversion_runtime_report import build_native_creative_review
+        try:
+            result = await asyncio.to_thread(build_native_creative_review, staff_id=uid, parameters=creative_review)
         except (ValueError, PermissionError, OSError):
             result = "Данные недоступны, никаких изменений."
     elif direct_review:

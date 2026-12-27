@@ -26,6 +26,7 @@ from services.admin import (
     staff_roles,
 )
 from services.admin_permissions import GROWTH_AD_CREATIVE_PERMISSION, VISUAL_CREATIVE_PERMISSION
+from services.admin_creative_planning import local_concept_payload as _local_concept_payload
 from services.growth_apply_gateway import (
     GrowthApplyGatewayUnavailable, create_campaign_change, list_creative_attachment_campaigns,
     preview_image_attachment, preview_video_attachment, require_campaign_operator,
@@ -33,7 +34,6 @@ from services.growth_apply_gateway import (
 from services.growth_yandex_campaigns import DIRECT_VIDEO_SEARCH_NOTE, CampaignUnconfirmed, bounded_int
 from services.metrotherapy_creative_studio import (
     MetrotherapyStudioVariant,
-    build_campaign_creative_brief,
     build_metrotherapy_studio_variants,
     submit_metrotherapy_studio_variant,
 )
@@ -55,13 +55,8 @@ from services.visual_creative_render_gateway import download_render_asset
 router = Router()
 log = logging.getLogger(__name__)
 
-_VISUAL_CREATIVE_ROLES = frozenset({"admin", "marketing"})
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
-_STUDIO_LABELS = {
-    "night_city": "Ночной город и отражения",
-    "nature_breath": "Природа, воздух и пространство",
-    "warm_human": "Тёплая человеческая сцена",
-}
+
 
 
 def _uid(message: Message) -> int | None:
@@ -80,12 +75,9 @@ def _command_payload(message: Message) -> str:
 def _can_access_creative_workspace(user_id: int) -> bool:
     """Local planning uses the same staff role and scoped permission, not a provider flag."""
 
-    uid = int(user_id)
-    if is_superadmin(uid):
-        return True
-    if not (staff_roles(uid) & _VISUAL_CREATIVE_ROLES):
-        return False
-    return can_use_scoped_admin_permission(uid, VISUAL_CREATIVE_PERMISSION)
+    from services.admin_creative_planning import can_access_creative_workspace
+    return can_access_creative_workspace(user_id, is_owner=is_superadmin,
+                                         roles=staff_roles, scoped=can_use_scoped_admin_permission)
 
 
 def _can_use_visual_creatives(user_id: int) -> bool:
@@ -134,6 +126,7 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
              "Подготовка без внешней генерации доступна: три направления для изображения или видео, "
              "актуальная цена из тарифов, текст, форматы и требования к макету.",
              "Своя идея: /creative_concepts image <идея> или /creative_concepts video <идея>.",
+             "После выбора ID варианта /creative_link создаёт только локальную ссылку собственной публикации.",
              "Цена в идее: [[price:practice_start_7:rub]] либо [[price:practice_start_7:xtr]].",
              "Это текстовые задания дизайнеру, а не готовые изображения или видео. "
              "Своё изображение JPEG/PNG можно проверить локально. "
@@ -172,51 +165,9 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
     return True
 
 
-def _local_concept_payload(raw: str) -> tuple[str, str]:
-    text = " ".join(raw.split())
-    first, _, rest = text.partition(" ")
-    if first.lower() in {"image", "video"}:
-        return first.lower(), rest
-    return "image", text
-
-
 def _local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...]) -> str:
-    if len(variants) != 3 or any(v.safety_score < 70 or v.safety_issues for v in variants):
-        raise ValueError("unsafe_metrotherapy_creative_variant")
-    campaign = build_campaign_creative_brief(variants)
-    first = variants[0]
-    composition = first.composition
-    brand = composition["brand"]
-    if not isinstance(brand, dict):
-        raise ValueError("invalid_metrotherapy_brand")
-    kind = "видео" if first.kind == "video" else "изображения"
-    lines = [
-        f"Creative Studio подготовил 3 направления для {kind} без платной AI-генерации:",
-        "", f"Заголовок: {escape(str(composition['headline']))}",
-        f"Текст: {escape(str(composition['body']))}", f"Призыв: {escape(str(composition['cta']))}",
-        "Форматы: " + ", ".join(first.formats),
-        f"Коммерческая гипотеза: {campaign['hypothesis']}",
-        "Цель: первая подтверждённая покупка. Контрольный вариант: №1; рекламная площадка пока не выбрана.",
-        f"Окно наблюдения: {campaign['minimum_observation_hours']} ч; минимум {campaign['minimum_receipts_per_variant']} переходов на вариант.",
-        "Бюджет генерации в этом задании: 0 ₽. Распределение аудитории и запуск не подтверждены.",
-        f"Исходный формат: {first.brief.aspect_ratio}" +
-        (f", длительность {first.brief.duration_seconds} с" if first.kind == "video" else ""),
-        "Цвета: " + " / ".join(str(brand[key]) for key in ("primary_color", "accent_color", "text_color")),
-        "", "Варианты для ручной подготовки:",
-    ]
-    for index, variant in enumerate(variants, start=1):
-        label = _STUDIO_LABELS.get(str(variant.angle_id), str(variant.angle_id))
-        layout = "свободная зона снизу" if variant.composition.get("layout") == "minimal_bottom" else "нижняя карточка с текстом"
-        lines.append(f"{index}. {label} — {layout}.")
-    lines.extend((
-        "", "Не использовать медицинские процедуры, диагнозы, обещания излечения, страх или принуждение.",
-        "Цена в тексте соответствует каталогу сейчас. Перед публикацией проверьте актуальные тарифы.",
-        "Материалы не сгенерированы, не отправлены в рекламный кабинет и не оплачены.",
-    ))
-    status = visual_creative_configuration_snapshot()
-    if status.get("visual_creative_ready") and status.get("visual_creative_studio_enabled") and not status.get("visual_creative_budget_blocked"):
-        lines.append(f"Если внешняя генерация разрешена: /creative_pack {first.kind} 1 <та же идея>.")
-    return "\n".join(lines)
+    from services.admin_creative_planning import format_local_concept_report
+    return format_local_concept_report(variants, status=visual_creative_configuration_snapshot())
 
 
 def _build_local_concept_report(kind: str, concept: str) -> str:
@@ -649,6 +600,15 @@ async def creative_concepts(message: Message) -> None:
         await message.answer("Каталог цен временно недоступен. Повторите позже.")
         return
     await message.answer(text)
+
+@router.message(Command("creative_link"))
+async def creative_link(message: Message) -> None:
+    uid = _uid(message)
+    if uid is None or message.chat.type != "private":
+        return
+    from services.admin_creative_planning import execute_local_creative_command
+    result = await asyncio.to_thread(execute_local_creative_command, uid, str(message.text or ""), html_mode=True)
+    await message.answer(result)
 
 @router.message(Command("creative_pack"))
 async def creative_pack(message: Message, state: FSMContext | None = None) -> None:

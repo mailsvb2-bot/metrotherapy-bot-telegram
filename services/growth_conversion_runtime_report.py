@@ -182,14 +182,14 @@ def build_local_creative_review(period: str, *, staff_id: int, page: int = 0, ho
     return result
 
 
-def build_native_direct_review(*, staff_id: int, parameters: tuple[str, int, int]) -> str:
-    """The same authorized direct review for private native text commands."""
+def _build_native_creative_review(*, staff_id: int, parameters: tuple[str, int, int], entry_kind: str) -> str:
+    """Same authorized first-party cohort review for private text commands."""
     import sqlite3
 
     period, horizon, page = parameters
     try:
         text, has_next = build_local_creative_review(period, staff_id=staff_id, page=page,
-                                                    horizon_hours=horizon, entry_kind="direct")
+                                                    horizon_hours=horizon, entry_kind=entry_kind)
     except PermissionError:
         raise
     except sqlite3.Error:
@@ -198,12 +198,21 @@ def build_native_direct_review(*, staff_id: int, parameters: tuple[str, int, int
         return "Данные недоступны, никаких изменений."
     except RuntimeError:
         return "Данные недоступны, никаких изменений."
+    command = "direct-review" if entry_kind == "direct" else "creative-review"
     if page:
-        text += f"\nНазад: /adfunding direct-review {period} {horizon} {page-1}"
+        text += f"\nНазад: /adfunding {command} {period} {horizon} {page-1}"
     if has_next:
-        text += f"\nДалее: /adfunding direct-review {period} {horizon} {page+1}"
-    text += "\nCSV — в существующем Conversion Hub Telegram (Прямые входы без сайта)."
+        text += f"\nДалее: /adfunding {command} {period} {horizon} {page+1}"
+    text += "\nCSV — в существующем Conversion Hub Telegram (" + ("Прямые входы без сайта" if entry_kind == "direct" else "Равное окно выбора") + ")."
     return text
+
+
+def build_native_direct_review(*, staff_id: int, parameters: tuple[str, int, int]) -> str:
+    return _build_native_creative_review(staff_id=staff_id, parameters=parameters, entry_kind="direct")
+
+
+def build_native_creative_review(*, staff_id: int, parameters: tuple[str, int, int]) -> str:
+    return _build_native_creative_review(staff_id=staff_id, parameters=parameters, entry_kind="chooser")
 
 
 def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
@@ -253,3 +262,43 @@ def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
         "Запись целей и выгрузка конверсий: blocked. Ни одна индивидуальная конверсия не подтверждена.",
     ]
     return "\n".join(lines)
+
+
+def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,int,int]) -> str:
+    """Exact local experiment read through the existing report and cohort owners."""
+    import sqlite3
+    from datetime import datetime
+    from services.admin import is_platform_admin
+    from services.admin_ad_links import _require_link_actor, read_studio_experiment_inventory
+    from services.admin_creative_planning import require_workspace
+    from services.funnel_analytics import direct_entry_breakdown
+    from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period, _period_start, _utc_now
+    from services.growth_creative_diagnostics import format_studio_experiment_comparison
+
+    experiment_id,period,horizon,page=parameters
+    if period!=normalize_period(period) or horizon not in (24,168) or type(page) is not int or not 0<=page<2000:
+        raise ValueError("Некорректный диапазон эксперимента.")
+    def authorize() -> bool:
+        if not is_platform_admin(staff_id):
+            raise PermissionError("Нет доступа к денежному отчёту эксперимента.")
+        require_workspace(staff_id)
+        _require_link_actor(staff_id)
+        return _require_provider_report(staff_id)
+    owner=authorize()
+    try:
+        scope,inventory=read_studio_experiment_inventory(experiment_id)
+        now=_utc_now()
+        start=_period_start(period)
+        chooser=_verified_acquisition_snapshot(period,start_utc=datetime.fromisoformat(start) if start else None,
+                    end_utc=now,horizon_hours=horizon,studio_scope=scope,as_of_utc=now)
+        direct=direct_entry_breakdown(start,now.isoformat(),now=now,studio_scope=scope)
+        if read_studio_experiment_inventory(experiment_id)!=(scope,inventory):
+            raise ValueError("Регистрации изменились. Откройте свежий отчёт.")
+    except PermissionError:
+        raise
+    except (sqlite3.Error,OSError):
+        return "Данные недоступны, никаких изменений."
+    if authorize()!=owner:
+        raise PermissionError("Права изменились во время проверки.")
+    return format_studio_experiment_comparison(inventory,chooser,direct["maturity" if horizon==24 else "maturity_168h"]
+                    if "maturity" in direct else {"complete":False},experiment_id=experiment_id,period=period,horizon_hours=horizon,page=page)

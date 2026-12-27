@@ -6,7 +6,8 @@ import os
 import re
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 from urllib.parse import quote_plus
 
 from services.commercial_funnel_contract import AD_PROVIDERS, AD_PLACEMENTS, DESTINATION_MESSENGERS
@@ -34,6 +35,102 @@ _DIMENSION_FIELDS = frozenset({"utm_medium", "utm_content", "utm_term", "campaig
 _DIMENSION_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 
 
+class AdLinkRegistrationUnavailable(RuntimeError):
+    """Expected local schema incompatibility, not an arbitrary runtime fault."""
+
+
+STUDIO_LINK_SOURCES = {"organic": "unknown", "telegram_post": "telegram", "vk_post": "vk",
+                       "max_post": "max", "email": "external", "partner": "external"}
+_STUDIO_EXPERIMENT = re.compile(r"mtexp_[a-f0-9]{20}")
+_STUDIO_VARIANT = re.compile(r"mtv_[a-f0-9]{20}")
+_STUDIO_INVENTORY_LIMIT = 120
+
+
+def studio_link_request_digest(experiment_id: str, variant_id: str, source: str, destination: str) -> str:
+    if (not _STUDIO_EXPERIMENT.fullmatch(experiment_id) or not _STUDIO_VARIANT.fullmatch(variant_id)
+            or source not in STUDIO_LINK_SOURCES or destination not in (*DESTINATION_MESSENGERS, "site")):
+        raise ValueError("Invalid Studio link identity")
+    return hashlib.sha256(f"metro-studio-link:v1:{experiment_id}:{variant_id}:{source}:{destination}".encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class StudioExperimentScope:
+    experiment_id: str
+    payloads: tuple[str, ...]
+
+    def patterns(self) -> tuple[str, ...]:
+        if (not _STUDIO_EXPERIMENT.fullmatch(self.experiment_id) or len(self.payloads) > _STUDIO_INVENTORY_LIMIT
+                or len(set(self.payloads)) != len(self.payloads) or any(not _SHORT_PAYLOAD_RE.fullmatch(p) for p in self.payloads)):
+            raise ValueError("Invalid Studio receipt scope")
+        # Candidates by exact registered short payload or claimed experiment,
+        # not fuzzy creative/campaign labels. Recheck JSON identity in owners.
+        return tuple('%' + '"' + item.replace("_", "!_") + '"' + '%' for item in (self.experiment_id, *self.payloads))
+
+    def includes(self, meta: dict[str, Any]) -> bool:
+        return meta.get("payload") in self.payloads or meta.get("experiment_id") == self.experiment_id
+
+
+def read_studio_experiment_inventory(experiment_id: str) -> tuple[StudioExperimentScope, list[dict[str, Any]]]:
+    """Read only exact local Studio registrations, not plausible matching labels."""
+    if not _STUDIO_EXPERIMENT.fullmatch(experiment_id):
+        raise ValueError("Некорректный ID эксперимента.")
+    pattern = StudioExperimentScope(experiment_id, ()).patterns()[0]
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM admin_ad_links WHERE campaign=? OR dimensions_json LIKE ? ESCAPE '!' "
+                            "ORDER BY id LIMIT 121", (experiment_id, pattern)).fetchall()
+    if len(rows) > _STUDIO_INVENTORY_LIMIT:
+        raise ValueError("Слишком много регистраций эксперимента. Данные не полны.")
+    output = []
+    seen = set()
+    for raw in rows:
+        row = dict(raw)
+        try:
+            dims = _decode_registered_dimensions(row.get("dimensions_json"))
+        except (ValueError, TypeError):
+            if row.get("campaign") == experiment_id:
+                raise ValueError("Регистрации эксперимента противоречат друг другу.") from None
+            continue
+        if dims.get("experiment_id") != experiment_id:
+            # Legacy/organic same campaign label is not an experiment.
+            continue
+        source = row.get("source")
+        if not isinstance(source,str):
+            raise ValueError("Регистрация эксперимента не подтверждена.")
+        variant = dims.get("variant_id", "")
+        destination = dims.get("destination_messenger", "site")
+        payload = row.get("start_payload")
+        expected_dims = {"experiment_id": experiment_id, "variant_id": variant,
+                         "ad_placement": STUDIO_LINK_SOURCES.get(source)}
+        if destination != "site":
+            expected_dims["destination_messenger"] = destination
+        try:
+            identity = studio_link_request_digest(experiment_id, variant, source, destination)
+        except (ValueError, TypeError):
+            raise ValueError("Регистрация эксперимента не подтверждена.") from None
+        if (dims != expected_dims or row.get("campaign") != experiment_id or row.get("creative") != variant
+                or row.get("request_digest") != identity or row.get("ad_spend") or row.get("provider_scope")
+                or type(row.get("id")) is not int or row["id"] <= 0 or payload != f"ad_{row['id']}"
+                or not _SHORT_PAYLOAD_RE.fullmatch(payload) or identity in seen):
+            raise ValueError("Регистрация эксперимента не подтверждена.")
+        seen.add(identity)
+        output.append({"registered_link_id": str(row["id"]), "payload": payload, "experiment_id": experiment_id,
+                       "variant_id": variant, "source": source, "placement": dims["ad_placement"], "destination": destination})
+    return StudioExperimentScope(experiment_id, tuple(item["payload"] for item in output)), output
+
+
+def _unique_dimension_pairs(pairs: list[tuple[str,Any]]) -> dict[str,Any]:
+    result={}
+    for key,value in pairs:
+        if key in result:
+            raise ValueError("Duplicate registered dimension")
+        result[key]=value
+    return result
+
+
+def _decode_registered_dimensions(raw: Any) -> dict[str,str]:
+    return _registered_dimensions(json.loads(str(raw or "{}"),object_pairs_hook=_unique_dimension_pairs))
+
+
 def _registered_dimensions(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise ValueError("Invalid registered ad dimensions")
@@ -55,7 +152,7 @@ def _registered_dimensions(raw: Any) -> dict[str, str]:
 
 def _dimensions_from_row(item: dict[str, Any]) -> dict[str, str]:
     try:
-        dimensions = _registered_dimensions(json.loads(str(item.get("dimensions_json") or "{}")))
+        dimensions = _decode_registered_dimensions(item.get("dimensions_json"))
     except (ValueError, TypeError):
         # Legacy or corrupted dimensions are not silently advertised as proof.
         dimensions = {}
@@ -226,7 +323,7 @@ def resolve_ad_link_payload(payload: str, *, conn: Any | None = None) -> dict[st
 
 def create_ad_link(source: str, *, campaign: str | None = None, creative: str | None = None,
                    ad_spend: str = "", dimensions: dict[str, str | int] | None = None,
-                   request_digest: str = "") -> dict[str, Any]:
+                   request_digest: str = "", authorize: Callable[[], None] | None = None) -> dict[str, Any]:
     registered = _registered_dimensions({} if dimensions is None else dimensions)
     if request_digest and not re.fullmatch(r"[0-9a-f]{64}", request_digest):
         raise ValueError("Invalid link request identity")
@@ -246,6 +343,8 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
     created_at = now.isoformat()
 
     with db() as conn:
+        if authorize is not None:
+            authorize()
         # Historical databases without the dimensions migration still allow
         # legacy link creation, but may never silently discard supplied IDs.
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(admin_ad_links)").fetchall()}
@@ -255,16 +354,18 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
             fields += ", dimensions_json"
             values += (json.dumps(registered, sort_keys=True),)
         elif registered:
-            raise RuntimeError("Registered ad dimensions migration required")
+            raise AdLinkRegistrationUnavailable("Registered ad dimensions migration required")
         created = True
         if request_digest:
             if "request_digest" not in columns:
-                raise RuntimeError("Link request identity migration required")
+                raise AdLinkRegistrationUnavailable("Link request identity migration required")
             fields += ", request_digest"
             values += (request_digest,)
             inserted = conn.execute(f"INSERT INTO admin_ad_links({fields}) VALUES({','.join('?' for _ in values)}) ON CONFLICT DO NOTHING", values)
             row = _rowdict(conn.execute("SELECT * FROM admin_ad_links WHERE request_digest=?", (request_digest,)).fetchone())
-            if not row or row.get("source") != src or _registered_dimensions(json.loads(row.get("dimensions_json") or "{}")) != registered:
+            if (not row or row.get("source") != src or _decode_registered_dimensions(row.get("dimensions_json")) != registered
+                    or (campaign is not None and row.get("campaign") != campaign_token)
+                    or (creative is not None and row.get("creative") != creative_token)):
                 raise ValueError("Conflicting link request identity")
             link_id = int(row["id"])
             created = inserted.rowcount == 1
@@ -282,6 +383,8 @@ def create_ad_link(source: str, *, campaign: str | None = None, creative: str | 
             payload = _short_start_payload(link_id)
             url = build_start_url(payload)
             conn.execute("UPDATE admin_ad_links SET start_payload=?, url=? WHERE id=?", (payload, url, link_id))
+        if authorize is not None:
+            authorize()
 
     return _attach_tracking_url({
         "id": link_id,

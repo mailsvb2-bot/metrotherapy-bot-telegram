@@ -3,7 +3,11 @@ from __future__ import annotations
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from services.admin_ad_links import StudioExperimentScope
+    from services.growth_unit_economics import VerifiedReceiptMoney
 
 from services.db import db
 from services.growth_autopilot_core import (
@@ -184,7 +188,9 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
 def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                                  tracking_payload: str | None = None,
                                  attribution: dict[str, str] | None = None,
-                                 horizon_hours: int | None = None) -> dict[str, Any]:
+                                 horizon_hours: int | None = None,
+                                 studio_scope: StudioExperimentScope | None = None,
+                                 as_of_utc: datetime | None = None) -> dict[str, Any]:
     """Exact bounded acquisition receipts from the existing event and conversion owners.
 
     A campaign label is not a link identity.  Only the registered short
@@ -197,9 +203,11 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
 
     if horizon_hours is not None and horizon_hours not in (24, 168):
         raise ValueError("Некорректное окно наблюдения.")
+    if studio_scope is not None and (horizon_hours not in (24,168) or tracking_payload is not None):
+        raise ValueError("Некорректный диапазон эксперимента.")
 
     quoted_payload = '%"' + tracking_payload.replace("!", "!!").replace("_", "!_").replace("%", "!%") + '"%' if tracking_payload else ""
-    params = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
+    params: tuple[str,...] = ("growth-measurement:%", start or "", end or "", end or "", tracking_payload or "", quoted_payload)
     # A chooser/start pair is a different denominator from direct starts;
     # after either entry, exactly the same event/payment owner proves outcomes.
     sql = """
@@ -217,12 +225,39 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                   AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_id
         FROM choices c ORDER BY c.id DESC
     """
-    as_of = _utc_now()
+    if studio_scope is not None:
+        patterns = studio_scope.patterns()
+        # Bounded candidate selection by exact registered short payload or
+        # claimed experiment. All dimensions are checked below.
+        choice_candidates = " OR ".join("e.meta LIKE ? ESCAPE '!'" for _ in patterns)
+        start_candidates = " OR ".join("ss.meta LIKE ? ESCAPE '!'" for _ in patterns)
+        clause = (" AND ((" + choice_candidates + ") OR EXISTS(SELECT 1 FROM events ss "
+                  "WHERE ss.correlation_id=e.correlation_id AND ss.name='funnel_start_command' "
+                  "AND ss.source IN ('telegram','vk','max') AND ss.user_id>0 AND (" + start_candidates + "))) ")
+        sql = sql.replace("ORDER BY id DESC LIMIT 2001", clause + "ORDER BY id DESC LIMIT 2001")
+        params = (*params, *patterns, *patterns)
+    as_of = as_of_utc or _utc_now()
+    if as_of.utcoffset() != timedelta(0):
+        raise ValueError("Некорректное время отчёта.")
     try:
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
             complete = len(rows) <= 2000
             selected = rows[:2000]
+            if studio_scope is not None:
+                scoped=[]
+                for row in selected:
+                    if studio_scope.includes(parse_event_meta(row.get("meta"))):
+                        scoped.append(row)
+                    elif row["starts"]==1 and row.get("start_id") is not None:
+                        # A corrupted choice cannot hide an exact selected
+                        # start. Let the usual receipt/registration proof veto.
+                        start_row=conn.execute("SELECT meta FROM events WHERE id=?",(row["start_id"],)).fetchone()
+                        if start_row is not None and studio_scope.includes(parse_event_meta(start_row["meta"])):
+                            scoped.append(row)
+                    elif row["starts"]>1:
+                        complete=False
+                selected=scoped
             if tracking_payload is not None:
                 exact = []
                 for row in selected:
@@ -244,10 +279,12 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 # registration for every choice, including abandoned entries.
                 meta = parse_event_meta(row.get("meta"))
                 registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
-                if (not registered or not meta.get("registered_link_id")
+                if ((studio_scope is not None and (meta.get("payload") not in studio_scope.payloads
+                        or meta.get("experiment_id") != studio_scope.experiment_id))
+                        or not registered or not meta.get("registered_link_id")
                         or any(meta.get(key) != registered.get(key) for key in (
                             "registered_link_id", "source", "campaign", "creative", "campaign_id",
-                            "creative_id", "ad_provider", "ad_placement",
+                            "creative_id", "ad_provider", "ad_placement", "experiment_id", "variant_id",
                         )) or registered.get("destination_messenger") not in (None, "", meta.get("messenger"))):
                     complete = False
                     row["registration_invalid"] = True
@@ -272,14 +309,20 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 if row["withdrawn"]:
                     # Money remains in the financial report, not this ad link.
                     continue
-                outcomes, pending, valid = measured_entry_progress(conn, entry, as_of=as_of, require_start_projection=False)
+                if studio_scope is not None:
+                    money: list[VerifiedReceiptMoney] = []
+                    outcomes, pending, valid = measured_entry_progress(conn, entry, as_of=as_of, require_start_projection=False, money=money)
+                    row["verified_money"] = money
+                else:
+                    outcomes, pending, valid = measured_entry_progress(conn, entry, as_of=as_of, require_start_projection=False)
                 row["bridge_pending"] = pending
                 if not valid:
                     complete = False
                 for field in outcome_fields:
                     row[field] = field in outcomes
                     row[field+"_at"] = outcomes.get(field)
-        return build_verified_acquisition_cohorts(selected, complete=complete, now=as_of, link=link, horizon_hours=horizon_hours)
+        return build_verified_acquisition_cohorts(selected, complete=complete, now=as_of, link=link, horizon_hours=horizon_hours,
+                                                    include_money=studio_scope is not None)
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=as_of, horizon_hours=horizon_hours)
@@ -287,12 +330,14 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
 
 def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,
                                    end_utc: datetime | None = None, link: dict[str, Any] | None = None,
-                                   horizon_hours: int | None = None) -> dict[str, Any]:
+                                   horizon_hours: int | None = None,
+                                   studio_scope: StudioExperimentScope | None = None,
+                                   as_of_utc: datetime | None = None) -> dict[str, Any]:
     return _verified_acquisition_window(
         start=start_utc.isoformat() if start_utc else _period_start(period),
         end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
         attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
-        horizon_hours=horizon_hours,
+        horizon_hours=horizon_hours, studio_scope=studio_scope, as_of_utc=as_of_utc,
     )
 
 

@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from services.db import db, tx
 from services.growth_conversion_event_bridge_core import (
@@ -16,6 +16,9 @@ from services.growth_conversion_event_bridge_core import (
 )
 from services.growth_conversion_hub import enqueue_conversion_dry_run_tx
 from services.migrations._helpers import table_exists
+
+if TYPE_CHECKING:
+    from services.growth_unit_economics import VerifiedReceiptMoney
 
 log = logging.getLogger(__name__)
 
@@ -161,11 +164,13 @@ def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
             and all(entry.get(key) and entry[key] == choice.get(key)
                     for key in ("source", "campaign", "creative", "payload", "measurement_scope"))
             and all(entry.get(key) == choice.get(key) for key in
-                    ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id")))
+                    ("ad_provider", "ad_placement", "destination_messenger", "campaign_id", "creative_id", "registered_link_id",
+                     "experiment_id", "variant_id")))
 
 
 def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime,
-                            require_start_projection: bool = True) -> tuple[dict[str, datetime | None], bool, bool]:
+                            require_start_projection: bool = True,
+                            money: list[VerifiedReceiptMoney] | None = None) -> tuple[dict[str, datetime | None], bool, bool]:
     """Read the exact receipt's event and payment projections, not label counts.
 
     Only bridge-supported events before the next start/withdrawal are in scope.
@@ -221,6 +226,8 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime
     outcomes: dict[str, datetime | None] = {}
     created = canonical_evidence_time(entry["created_at"])
     seen = set()
+    money_seen = set()
+    verified_money: list[VerifiedReceiptMoney] = []
     for raw in projections:
         projection = dict(raw)
         external_id = projection["external_event_id"]
@@ -231,8 +238,15 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime
         )
         when = None
         if projection["conversion_type"] in {"payment_success", "gift_paid"}:
+            identity = (projection["source_platform"], external_id)
+            if identity in money_seen:
+                valid = False
             if valid:
-                valid, when = verified_payment_projection(conn, projection, as_of=as_of)
+                money_seen.add(identity)
+                if money is None:
+                    valid, when = verified_payment_projection(conn, projection, as_of=as_of)
+                else:
+                    valid, when = verified_payment_projection(conn, projection, as_of=as_of, money=verified_money)
         elif external_id in expected:
             mapped, attribution, processed, when = expected[external_id]
             valid = valid and processed and all(projection[key] == mapped[key] for key in (
@@ -258,8 +272,11 @@ def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime
                     outcomes[name] = min(prior, when) if prior is not None and when is not None else None
         else:
             valid_evidence = False
-    return outcomes, pending, (valid_evidence and (not require_start_projection or f"events:{entry['id']}" in expected)
-                               and seen == {key for key, value in expected.items() if value[2]})
+    complete = (valid_evidence and (not require_start_projection or f"events:{entry['id']}" in expected)
+                and seen == {key for key, value in expected.items() if value[2]})
+    if money is not None and complete and not pending and created is not None:
+        money.extend(fact for fact in verified_money if created <= fact.completed_at <= as_of)
+    return outcomes, pending, complete
 
 
 def _save_state(
