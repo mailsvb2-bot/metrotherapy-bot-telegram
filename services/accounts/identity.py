@@ -70,6 +70,51 @@ def _identity_row(platform: str, external_user_id: str):
         return _identity_row_in_conn(conn, platform, external_user_id)
 
 
+class AccountIdentitySnapshotUnavailable(RuntimeError):
+    """The canonical identity read did not return its snapshot row."""
+
+
+@dataclass(frozen=True)
+class AccountIdentityBinding:
+    account_id: int | None
+    status: str | None
+    verified_at: str | None
+    legacy_status: str | None
+
+
+def read_account_identity_binding(
+    platform: str, external_user_id: str, *, legacy_user_id: int | None = None,
+) -> AccountIdentityBinding:
+    """Read the exact current mapping and optional legacy account in one snapshot.
+
+    Unlike resolve_account_for_identity, this never creates, relinks, or touches
+    an account. A missing mapped account is distinguishable from no mapping.
+    """
+    norm = parse_platform(platform)
+    ext = str(external_user_id or "").strip()
+    if norm is None or not ext:
+        raise ValueError("invalid account identity")
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT i.account_id, a.status, i.verified_at,
+                   (SELECT status FROM accounts WHERE account_id=?) AS legacy_status
+            FROM (SELECT 1) AS snapshot
+            LEFT JOIN account_channel_identities i ON i.platform=? AND i.external_user_id=?
+            LEFT JOIN accounts a ON a.account_id=i.account_id
+            """.strip(),
+            (legacy_user_id, norm, ext),
+        ).fetchone()
+    if row is None:
+        raise AccountIdentitySnapshotUnavailable("account_identity_snapshot_unavailable")
+    return AccountIdentityBinding(
+        account_id=int(row["account_id"]) if row["account_id"] is not None else None,
+        status=str(row["status"]) if row["status"] is not None else None,
+        verified_at=str(row["verified_at"]) if row["verified_at"] is not None else None,
+        legacy_status=str(row["legacy_status"]) if row["legacy_status"] is not None else None,
+    )
+
+
 def _platform_scoped_account_id(platform: str, external_user_id: str) -> int:
     """Return a stable platform-scoped id for a non-Telegram identity.
 

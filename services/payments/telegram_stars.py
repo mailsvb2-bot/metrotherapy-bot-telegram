@@ -14,6 +14,7 @@ from typing import Any
 from aiogram.types import LabeledPrice, Message, User
 
 from core.time_utils import utc_now
+from services.accounts import identity as account_identity
 from services.db import db, tx
 from services.events import log_event
 from services.gift_claims import (
@@ -40,6 +41,35 @@ _PAYLOAD_PREFIX = "xtr:v1"
 
 class StarsPaymentError(RuntimeError):
     pass
+
+
+class StarsLinkedAccountUnavailable(StarsPaymentError):
+    """The legacy invoice cannot safely express this payer/account binding."""
+
+
+STARS_LINKED_ACCOUNT_UNAVAILABLE_TEXT = (
+    "Оплата Telegram Stars для этого связанного профиля временно недоступна. "
+    "Новый платёж не будет принят. Обратитесь в /paysupport."
+)
+
+
+def require_stars_legacy_checkout_account(payer_user_id: int) -> None:
+    """Prevent v1/v2 invoices from crediting a detached messenger-id wallet.
+
+    Never remap already charged historical receipts. While the legacy invoice
+    payload carries one id only, a linked different account cannot be admitted.
+    """
+    payer_id = int(payer_user_id)
+    try:
+        binding = account_identity.read_account_identity_binding("telegram", str(payer_id), legacy_user_id=payer_id)
+    except (sqlite3.Error, OSError, account_identity.AccountIdentitySnapshotUnavailable) as exc:
+        raise StarsPaymentError("stars_identity_lookup_failed") from exc
+    if binding.account_id is None:
+        if binding.legacy_status is None or binding.legacy_status == "active":
+            return
+    elif binding.account_id == payer_id and binding.status == "active":
+        return
+    raise StarsLinkedAccountUnavailable("stars_linked_account_unavailable")
 
 
 def private_stars_invoice_buyer(message: Message, *, payer_user: User | None = None) -> int:
@@ -218,6 +248,8 @@ def validate_stars_order(
         raise ValueError("stars_amount_mismatch")
     if pre_checkout and telegram_stars_price(order.package_id) != order.amount_xtr:
         raise ValueError("stars_invoice_price_stale")
+    if pre_checkout:
+        require_stars_legacy_checkout_account(int(user_id))
     gift_problem = _gift_claim_problem(order, pre_checkout=pre_checkout)
     if gift_problem:
         raise ValueError(gift_problem)
@@ -239,7 +271,10 @@ def validate_stars_pre_checkout(
             total_amount=total_amount,
             pre_checkout=True,
         )
-    except ValueError as exc:
+    except StarsLinkedAccountUnavailable as exc:
+        log.warning("Telegram Stars pre-checkout rejected: user_id=%s reason=%s", user_id, exc)
+        return STARS_LINKED_ACCOUNT_UNAVAILABLE_TEXT
+    except (StarsPaymentError, ValueError) as exc:
         log.warning("Telegram Stars pre-checkout rejected: user_id=%s reason=%s", user_id, exc)
         return "Не удалось проверить покупку. Обновите список пакетов и попробуйте снова."
     return None
@@ -255,6 +290,7 @@ async def send_stars_invoice(
     if not telegram_stars_enabled():
         raise StarsPaymentError("stars_payments_disabled")
     buyer_user_id = private_stars_invoice_buyer(message, payer_user=payer_user)
+    require_stars_legacy_checkout_account(buyer_user_id)
     package: PracticePackage = package_by_id(package_id)
     if not package.public:
         raise StarsPaymentError("stars_package_not_public")
