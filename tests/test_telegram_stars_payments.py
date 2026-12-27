@@ -462,3 +462,211 @@ async def test_stars_direct_message_compatibility_rejects_bot_sender_and_foreign
             await stars_invoice_transport.send_stars_invoice(message, package_id="practice_start_7", as_gift=True)
     with db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM gift_claims").fetchone()[0] == 0
+
+
+@pytest.fixture
+def local_stars_checkout_transport(monkeypatch):
+    from datetime import datetime, timezone
+
+    from aiogram.types import CallbackQuery, Chat, Message, PreCheckoutQuery, User as TelegramUser
+    from services.payments import stars_invoice_transport
+
+    monkeypatch.setenv("TELEGRAM_STARS_ENABLED", "1")
+    monkeypatch.setenv("TELEGRAM_STARS_PRICING_MODE", "explicit")
+    monkeypatch.setenv("TELEGRAM_STARS_UNIQUE_INVOICES_ENABLED", "1")
+    invoices, answers, pre_answers = [], [], []
+
+    class LocalBot:
+        async def create_invoice_link(self, **kwargs):
+            invoices.append(kwargs)
+            return "https://t.me/$hermetic-linked-stars-invoice"
+
+    async def fake_answer(self, text, **kwargs):
+        answers.append((self.chat.id, text, kwargs))
+
+    async def fake_pre_answer(self, **kwargs):
+        pre_answers.append((self.id, kwargs))
+
+    async def safe_ack(_cb, *_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(Message, "answer", fake_answer)
+    monkeypatch.setattr(PreCheckoutQuery, "answer", fake_pre_answer)
+    monkeypatch.setattr(payment_handler, "safe_answer_callback", safe_ack)
+    monkeypatch.setattr(stars_invoice_transport, "_message_bot", lambda _message: LocalBot())
+
+    async def checkout(payer_id, *, as_gift=False):
+        payer = TelegramUser(id=payer_id, is_bot=False, first_name="Synthetic buyer")
+        keyboard = Message(
+            message_id=11, date=datetime.now(timezone.utc), chat=Chat(id=payer_id, type="private"),
+            from_user=TelegramUser(id=78199004, is_bot=True, first_name="Synthetic bot"),
+            text="Пакет практик",
+        )
+        cb = CallbackQuery(
+            id="linked-buy", from_user=payer, chat_instance="local", message=keyboard,
+            data=("stars:gift:" if as_gift else "stars:buy:") + "practice_start_7",
+        )
+        await payment_handler._send_stars_from_callback(cb, as_gift=as_gift)
+
+    async def precheckout(payer_id, payload, event_id):
+        payer = TelegramUser(id=payer_id, is_bot=False, first_name="Synthetic buyer")
+        pre = PreCheckoutQuery(
+            id=event_id, from_user=payer, currency="XTR",
+            total_amount=parse_stars_payload(payload).amount_xtr, invoice_payload=payload,
+        )
+        await payment_handler._pre_checkout(pre)
+
+    return SimpleNamespace(
+        checkout=checkout, precheckout=precheckout, invoices=invoices,
+        answers=answers, pre_answers=pre_answers,
+    )
+
+
+def _link_stars_payer_to_max_account(payer_id):
+    from services.messenger.bridge import issue_bridge_token
+    from services.messenger.entrypoints import register_user_entry
+
+    max_id = str(payer_id + 100)
+    canonical_id = register_user_entry(int(max_id), platform="max", external_user_id=max_id).user_id
+    token = issue_bridge_token(
+        canonical_id, target_platform="telegram", created_from_platform="max",
+        created_from_external_user_id=max_id,
+    )
+    entry = register_user_entry(
+        payer_id, platform="telegram", external_user_id=str(payer_id), start_payload="bridge_" + token,
+    )
+    assert entry.linked_via_bridge and entry.user_id == canonical_id != payer_id
+    return canonical_id
+
+
+def _stars_identity_snapshot(payer_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT account_id,verified_at,link_source,last_seen_at FROM account_channel_identities "
+            "WHERE platform='telegram' AND external_user_id=?", (str(payer_id),),
+        ).fetchone()
+    return tuple(row[index] for index in range(4))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_gift", [False, True])
+async def test_linked_stars_callback_cannot_create_detached_invoice(local_stars_checkout_transport, as_gift):
+    payer_id = 781101
+    canonical_id = _link_stars_payer_to_max_account(payer_id)
+    before = _stars_identity_snapshot(payer_id)
+    # register_user_entry mirrors the verified bridge into the legacy channel
+    # table and its canonical row records legacy_mirror as the latest source.
+    assert before[0] == canonical_id and before[1] and before[2] == "legacy_mirror"
+    transport = local_stars_checkout_transport
+
+    await transport.checkout(payer_id, as_gift=as_gift)
+
+    assert not transport.invoices
+    assert len(transport.answers) == 1
+    assert transport.answers[0][0] == payer_id and "/paysupport" in transport.answers[0][1]
+    assert _stars_identity_snapshot(payer_id) == before
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gift_claims").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payment_token_grants").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM accounts WHERE account_id=?", (payer_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE name='telegram_stars_invoice_created'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_gift", [False, True])
+async def test_stars_pending_invoice_rechecks_link_before_precheckout(local_stars_checkout_transport, as_gift):
+    payer_id = 781102
+    transport = local_stars_checkout_transport
+    # A legitimate legacy invoice can be offered before the Telegram identity
+    # is linked. The provider has not charged the user at precheckout time.
+    await transport.checkout(payer_id, as_gift=as_gift)
+    assert len(transport.invoices) == 1
+    payload = transport.invoices[0]["payload"]
+    await transport.precheckout(payer_id, payload, "before-link")
+    assert transport.pre_answers[-1][1]["ok"] is True
+
+    canonical_id = _link_stars_payer_to_max_account(payer_id)
+    before = _stars_identity_snapshot(payer_id)
+    assert before[0] == canonical_id
+    await transport.precheckout(payer_id, payload, "after-link")
+    assert transport.pre_answers[-1][0] == "after-link"
+    assert transport.pre_answers[-1][1]["ok"] is False
+    assert "/paysupport" in transport.pre_answers[-1][1]["error_message"]
+    assert _stars_identity_snapshot(payer_id) == before
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payment_token_grants").fetchone()[0] == 0
+        if as_gift:
+            row = conn.execute("SELECT buyer_user_id,status FROM gift_claims").fetchone()
+            assert (int(row["buyer_user_id"]), row["status"]) == (payer_id, "created")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [False, True])
+async def test_stars_legacy_without_mapping_distinguishes_nonactive_account(local_stars_checkout_transport, merged):
+    from services.accounts.identity import ensure_account
+
+    payer_id = 781103
+    transport = local_stars_checkout_transport
+    if merged:
+        ensure_account(payer_id, status="merged")
+    with db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM account_channel_identities WHERE platform='telegram' AND external_user_id=?",
+            (str(payer_id),),
+        ).fetchone()[0] == 0
+
+    await transport.checkout(payer_id)
+    if merged:
+        assert not transport.invoices and "/paysupport" in transport.answers[-1][1]
+        pending_payload = build_stars_payload(buyer_user_id=payer_id, package_id="practice_start_7")
+        await transport.precheckout(payer_id, pending_payload, "merged-raw")
+        assert transport.pre_answers[-1][1]["ok"] is False
+    else:
+        assert len(transport.invoices) == 1
+        await transport.precheckout(payer_id, transport.invoices[0]["payload"], "genuine-legacy")
+        assert transport.pre_answers[-1][1]["ok"] is True
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payment_token_grants").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["db", "io", "snapshot", "programming"])
+async def test_stars_identity_lookup_failure_cannot_create_or_approve_invoice(
+    monkeypatch, local_stars_checkout_transport, failure,
+):
+    from services.accounts import identity as account_identity
+
+    failure_types = {
+        "db": sqlite3.OperationalError,
+        "io": OSError,
+        "snapshot": account_identity.AccountIdentitySnapshotUnavailable,
+        "programming": RuntimeError,
+    }
+
+    def unavailable(*_args, **_kwargs):
+        raise failure_types[failure]("synthetic identity lookup unavailable")
+
+    monkeypatch.setattr(account_identity, "read_account_identity_binding", unavailable)
+    payer_id = 781104
+    transport = local_stars_checkout_transport
+    pending_payload = build_stars_payload(buyer_user_id=payer_id, package_id="practice_start_7")
+    if failure == "programming":
+        # Do not mask an unexpected invariant/programming fault as ordinary
+        # availability. No invoice or positive provider ACK can escape either.
+        with pytest.raises(RuntimeError, match="synthetic identity lookup unavailable"):
+            await transport.checkout(payer_id, as_gift=True)
+        with pytest.raises(RuntimeError, match="synthetic identity lookup unavailable"):
+            await transport.precheckout(payer_id, pending_payload, "lookup-unavailable")
+        assert not transport.answers and not transport.pre_answers
+    else:
+        await transport.checkout(payer_id, as_gift=True)
+        assert "Не удалось создать счёт" in transport.answers[-1][1]
+        await transport.precheckout(payer_id, pending_payload, "lookup-unavailable")
+        assert transport.pre_answers[-1][1]["ok"] is False
+    assert not transport.invoices
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gift_claims").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0

@@ -29,6 +29,8 @@ from services.payments.hooks import successful_payment as legacy_successful_paym
 from services.payments.subscription import cmd_subscribe, sub_menu
 from services.payments.telegram_stars import (
     STARS_CURRENCY,
+    STARS_LINKED_ACCOUNT_UNAVAILABLE_TEXT,
+    StarsLinkedAccountUnavailable,
     StarsPaymentError,
     private_stars_invoice_buyer,
     record_successful_stars_payment,
@@ -312,6 +314,11 @@ async def _send_stars_from_callback(cb: CallbackQuery, *, as_gift: bool) -> None
         private_stars_invoice_buyer(message, payer_user=payer_user)
         await send_stars_invoice(message, package_id=package_id, as_gift=as_gift,
                                  payer_user=payer_user)
+    except StarsLinkedAccountUnavailable:
+        await message.answer(
+            STARS_LINKED_ACCOUNT_UNAVAILABLE_TEXT,
+            reply_markup=kb_back("sub:menu" if not as_gift else "gift:menu"),
+        )
     except (StarsPaymentError, ValueError):
         log.exception("Telegram Stars invoice creation failed")
         await message.answer(

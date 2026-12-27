@@ -129,6 +129,7 @@ async def send_stars_invoice(
         build_stars_payload,
         parse_stars_payload,
         private_stars_invoice_buyer,
+        require_stars_legacy_checkout_account,
         reserve_invoice_measurement,
         stars_invoice_measurement_enabled,
     )
@@ -136,6 +137,7 @@ async def send_stars_invoice(
     if not telegram_stars_enabled():
         raise StarsPaymentError("stars_payments_disabled")
     buyer_user_id = private_stars_invoice_buyer(message, payer_user=payer_user)
+    require_stars_legacy_checkout_account(buyer_user_id)
     package: PracticePackage = package_by_id(package_id)
     if not package.public:
         raise StarsPaymentError("stars_package_not_public")
