@@ -248,6 +248,74 @@ def withdraw_local_measurement(user_id: int, *, platform: str) -> None:
             raise MeasurementWithdrawalError("measurement_receipt_unavailable") from exc
 
 
+_EXTERNAL_REFUSAL_EVENT = "growth_external_conversion_refused"
+_EXTERNAL_REFUSAL_PAYLOAD = {"purpose": "external_ad_conversion", "decision": "refused", "version": 1}
+
+
+def external_conversion_privacy_action(text: str) -> str | None:
+    normalized = " ".join(str(text or "").casefold().replace("ё", "е").split())
+    if normalized in {"/conversionprivacy", "conversionprivacy"}:
+        return "status"
+    if normalized in {"/conversionoff", "conversionoff"}:
+        return "refuse"
+    return None
+
+
+def external_conversion_preference_in_conn(conn: Any, user_id: int) -> str:
+    """The local consent owner records refusal only; it cannot grant external consent."""
+    import json
+
+    rows = conn.execute("SELECT meta,source FROM events WHERE user_id=? AND name=? ORDER BY id LIMIT 2",
+                        (user_id, _EXTERNAL_REFUSAL_EVENT)).fetchall()
+    if not rows:
+        return "default_denied"
+    if len(rows) != 1 or rows[0][1] not in _PLATFORM_ORDER:
+        return "unverified_denied"
+    try:
+        def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("duplicate refusal field")
+                value[key] = item
+            return value
+        payload = json.loads(rows[0][0], object_pairs_hook=unique_pairs)
+    except (ValueError, TypeError, RecursionError):
+        return "unverified_denied"
+    return "refused" if payload == _EXTERNAL_REFUSAL_PAYLOAD and type(payload.get("version")) is int else "unverified_denied"
+
+
+def external_conversion_privacy_reply(user_id: int, *, platform: str, action: str) -> str:
+    """An explicit refusal is independent of local attribution, audio and payments."""
+    from services.db import db, tx
+
+    if type(user_id) is not int or user_id <= 0 or platform not in _PLATFORM_ORDER or action not in {"status", "refuse"}:
+        raise MeasurementWithdrawalError("invalid_external_conversion_actor")
+    with db() as conn, tx(conn):
+        if action == "refuse":
+            # Same canonical account lock used by local consent redemption and withdrawal.
+            account = conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=? AND status='active'", (user_id,))
+            if account.rowcount != 1:
+                raise MeasurementWithdrawalError("external_conversion_account_unverified")
+        state = external_conversion_preference_in_conn(conn, user_id)
+        if action == "refuse" and state == "default_denied":
+            try:
+                log_runtime_event(user_id, event_type=_EXTERNAL_REFUSAL_EVENT, source=platform,
+                                  payload=_EXTERNAL_REFUSAL_PAYLOAD, conn=conn, strict=True)
+            except RuntimeError as exc:
+                raise MeasurementWithdrawalError("external_conversion_refusal_unavailable") from exc
+            state = external_conversion_preference_in_conn(conn, user_id)
+        if action == "refuse" and state != "refused":
+            raise MeasurementWithdrawalError("external_conversion_refusal_unverified")
+    status = {"refused": "Ваш отдельный отказ сохранён.",
+              "default_denied": "Разрешение на передачу не предоставлено.",
+              "unverified_denied": "Состояние отказа не подтверждено; передача всё равно заблокирована."}[state]
+    return ("Внешняя отправка рекламных конверсий заблокирована. " + status +
+            " Мы не передаём рекламным площадкам Ваши покупки, данные о состоянии или идентификаторы. "
+            "Это не меняет оплаченный доступ и не включает/отключает локальный рекламный учёт. "
+            "Локальный учёт можно отключить отдельно: /measurementoff. Сохранить отказ от внешней отправки: /conversionoff.")
+
+
 def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_epoch: int | None = None) -> bool:
     """Consume once and attach the canonical user's entry event atomically."""
     import json

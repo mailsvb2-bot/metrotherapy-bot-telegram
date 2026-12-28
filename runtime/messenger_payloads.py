@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from services.messenger.menu_contract import normalize_menu_command
-from services.growth_click_tracking import is_direct_ad_consent, is_direct_ad_entry, is_measurement_withdrawal_command
+from services.growth_click_tracking import is_direct_ad_consent, is_direct_ad_entry, is_measurement_withdrawal_command, external_conversion_privacy_action
 
 
 def _format_score(score: int) -> str:
@@ -307,6 +307,10 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     # The VK 5.199 message schema supplies independent ref/ref_source
     # fields. Do not replace the first real command (e.g. pay or demo) with
     # attribution metadata; the ingress redeems it after identity resolution.
+    if external_conversion_privacy_action(text):
+        actor = message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id")
+        if safe_int(actor) != safe_user_id or safe_int(message.get("peer_id")) != safe_user_id or external_conversion_privacy_action(message.get("text") or "") != external_conversion_privacy_action(text):
+            return None
     if (is_measurement_withdrawal_command(text) or is_direct_ad_consent(text.removeprefix("/start "))
             or is_direct_ad_entry(text.removeprefix("/start "))):
         actor = message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id")
@@ -377,6 +381,12 @@ def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     # resolving the linked canonical user. MAX often sends only button text.
     if text not in {"1", "2"}:
         text = normalise_messenger_text(text, allow_plain_score=bool(command_text) or _has_pending_score_context(int(user_id)))
+    if external_conversion_privacy_action(text):
+        recipient = message.get("recipient") or {}
+        raw_text = message.get("text") or body.get("text") or ""
+        if (safe_int(sender.get("user_id") or sender.get("id")) != user_id or not isinstance(recipient, dict)
+                or recipient.get("chat_type") != "dialog" or external_conversion_privacy_action(raw_text) != external_conversion_privacy_action(text)):
+            return None
     if (is_measurement_withdrawal_command(text) or is_direct_ad_consent(text.removeprefix("/start "))
             or is_direct_ad_entry(text.removeprefix("/start "))):
         actor = safe_int(sender.get("user_id") or sender.get("id"))

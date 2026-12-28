@@ -443,3 +443,213 @@ def format_stop_status(result: dict[str, Any]) -> str:
     lines.append("Это только сохранённые результаты, не текущие состояния кампаний. Отсутствие заявки или неизвестный исход требует сверки; повторно ничего не создаётся.")
     lines.append("Другие площадки и кампании вне подтверждённого списка не сверены.")
     return "\n".join(lines)
+
+# Native private UI only; request, approval, execution and reconciliation are
+# still owned by GrowthApply. Existing budget preview HMAC is used solely to
+# bind explicit user confirmation to fresh evidence and the native route.
+_SAFE_CAMPAIGN_COMMANDS = frozenset({"campaign-preview", "campaign-submit", "campaign-review",
+    "campaign-confirm", "campaign-execute", "campaign-go", "campaign-status", "campaign-recheck"})
+
+
+def is_safe_campaign_command(text: str) -> bool:
+    parts = text.split(maxsplit=2)
+    return len(parts) >= 2 and parts[0] == "/adbudget" and parts[1] in _SAFE_CAMPAIGN_COMMANDS
+
+
+def _safe_campaign_authorize(actor: int, action: str) -> None:
+    from services.admin import is_platform_admin
+    from services.growth_apply_gateway import require_campaign_operator
+    from services.growth_autopilot import _require_provider_report
+
+    if not is_platform_admin(actor):
+        raise PermissionError("Нет права на рекламное действие.")
+    _require_provider_report(actor)
+    require_campaign_operator(actor, action)
+
+
+def _safe_campaign_token(actor: int, route: str, op: str, **fields: Any) -> str:
+    from secrets import token_hex
+
+    return _encode({"a": actor, "r": route, "op": op, "e": int(time()) + 120,
+                    "nonce": token_hex(8), **fields})
+
+
+def _safe_campaign_decode(actor: int, route: str, op: str, token: str) -> dict[str, Any]:
+    value = _decode(token)
+    if (value.get("a") != actor or value.get("r") != route or value.get("op") != op
+            or type(value.get("e")) is not int or not int(time()) < value["e"] <= int(time()) + 120):
+        raise BudgetAdminError("Подтверждение отсутствует, относится к другому чату или устарело.")
+    return value
+
+
+def _safe_campaign_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _safe_campaign_request(actor: int, rid: int) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    from services.db import db
+    from services.growth_apply_gateway import _campaign_adapter, safe_reduction_request_payload
+    from services.growth_yandex_campaigns import CampaignBlocked, bounded_int
+
+    with db() as conn:
+        raw = conn.execute("SELECT * FROM growth_apply_requests WHERE id=?", (rid,)).fetchone()
+        execution = conn.execute("SELECT * FROM growth_apply_executions WHERE request_id=?", (rid,)).fetchone()
+    if raw is None:
+        raise BudgetAdminError("Заявка не найдена.")
+    request = dict(raw)
+    payload = safe_reduction_request_payload(request)
+    _safe_campaign_authorize(actor, request["action_type"])
+    adapter = _campaign_adapter()
+    if adapter.account != payload["account"]:
+        raise CampaignBlocked("Кабинет заявки изменился.")
+    adapter.require_target(bounded_int(request["target_ref"]))
+    state = dict(execution) if execution is not None else {}
+    if state and state.get("target_key") != f"yandex_direct:{adapter.account}:{request['target_ref']}":
+        raise CampaignBlocked("Кампания исполнения не совпадает с заявкой.")
+    _safe_campaign_authorize(actor, request["action_type"])
+    return request, payload, state
+
+
+def _safe_campaign_status(request: dict[str, Any], payload: dict[str, Any], execution: dict[str, Any]) -> str:
+    rid = request["id"]
+    lines = [f"Заявка #{rid} · Директ · кабинет {payload['account']} · кампания #{request['target_ref']}",
+             f"Действие: {'остановка' if request['action_type'] == 'campaign_pause' else 'снижение на остановленной кампании'}; согласование: {request['status']}."]
+    if request["action_type"] == "budget_change":
+        lines.append(f"Недельный лимит (коп.): {payload['previous_weekly_minor']} → {payload['weekly_budget_minor']}.")
+    status = execution.get("status")
+    if not status:
+        lines.append("Внешнее исполнение не подтверждено.")
+        if request["status"] == "pending_review":
+            lines.append(f"Другому сотруднику: /adbudget campaign-review {rid}")
+        elif request["status"] == "approved":
+            lines.append(f"Отдельное исполнение: /adbudget campaign-execute {rid}")
+    elif status == "verified":
+        proof = _pause_evidence(execution.get("evidence_json"))
+        if (proof is not None and type(proof.get("campaign_id")) is int
+                and str(proof["campaign_id"]) == request["target_ref"] and proof.get("state") == "SUSPENDED"
+                and bool(execution.get("finished_at"))
+                and (type(proof.get("changed")) is bool or proof.get("observed_only") is True)
+                and (request["action_type"] == "campaign_pause" or proof.get("weekly_budget_minor") == payload["weekly_budget_minor"])):
+            lines.append("Историческое подтверждение чтением: SUSPENDED. Текущее состояние не проверено.")
+        else:
+            lines.append("Запись исполнения есть, но точное доказательство не подтверждено.")
+    elif status == "unknown":
+        lines.append(f"Результат не подтверждён; повтор запрещён. Только чтение: /adbudget campaign-recheck {rid}")
+    elif status == "blocked":
+        lines.append("Изменение заблокировано, повтор этой заявки запрещён.")
+    else:
+        lines.append("Исполнение не завершено или неизвестно. Не повторять.")
+    return "\n".join(lines)
+
+
+def _pause_evidence(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or len(raw) > 16000:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def execute_safe_campaign_command(actor: int, route: str, text: str) -> str:
+    """Private route adapter; no new storage owner or provider transport."""
+    from services import growth_apply_gateway as gateway, growth_apply_review as review
+    from services.growth_yandex_campaigns import CampaignUnconfirmed, bounded_int
+
+    if route not in _ROUTES or not is_safe_campaign_command(text):
+        raise BudgetAdminError("Неизвестная команда.")
+    _, op, *args = text.split()
+    try:
+        if op == "campaign-preview" and len(args) in (2, 3):
+            mode, raw_id = args[:2]
+            action = {"pause": "campaign_pause", "decrease": "budget_change"}.get(mode)
+            if action is None or (mode == "pause") != (len(args) == 2):
+                raise BudgetAdminError("Только pause ID или decrease ID СУММА.")
+            cid = bounded_int(raw_id)
+            _safe_campaign_authorize(actor, action)
+            candidate = gateway.preview_campaign_control(actor=actor, action=action, campaign_id=cid)
+            amount = parse_amount(args[2]) if mode == "decrease" else 0
+            before = candidate.get("weekly_budget_minor", 0)
+            if mode == "decrease" and not 0 < amount < before:
+                raise BudgetAdminError("Разрешено только снижение текущего недельного лимита.")
+            token = _safe_campaign_token(actor, route, op, c=cid, m=mode, n=amount, h=_safe_campaign_digest(candidate))
+            summary = f"Директ · кабинет {candidate['account']} · кампания #{cid}."
+            if mode == "decrease":
+                summary += f"\nНедельный лимит: {_rub(before)} → {_rub(amount)}; кампания остановлена."
+            return summary + "\nТолько создание заявки, не исполнение. Нужно согласование другим сотрудником.\n/adbudget campaign-submit " + token
+        if op == "campaign-submit" and len(args) == 1:
+            value = _safe_campaign_decode(actor, route, "campaign-preview", args[0])
+            action = {"pause": "campaign_pause", "decrease": "budget_change"}.get(value.get("m"))
+            if action is None:
+                raise BudgetAdminError("Недопустимая заявка.")
+            _safe_campaign_authorize(actor, action)
+            cid = bounded_int(value.get("c"))
+            candidate = gateway.preview_campaign_control(actor=actor, action=action, campaign_id=cid)
+            if _safe_campaign_digest(candidate) != value.get("h"):
+                raise BudgetAdminError("Кампания или кабинет изменились. Откройте свежий расчёт.")
+            amount, before = value.get("n"), candidate.get("weekly_budget_minor", 0)
+            if (action == "budget_change" and not (type(amount) is int and 0 < amount < before)) or (action == "campaign_pause" and amount != 0):
+                raise BudgetAdminError("Недопустимое изменение бюджета.")
+            _safe_campaign_authorize(actor, action)
+            row = gateway.create_campaign_change(action=action, campaign_id=cid, actor=actor,
+                submission_id="native-safe:" + hashlib.sha256(args[0].encode()).hexdigest()[:32],
+                reviewed_control=candidate, previous_weekly_minor=before, weekly_budget_minor=amount)
+            return _safe_campaign_status(*_safe_campaign_request(actor, int(row["id"])))
+        if op in {"campaign-review", "campaign-execute", "campaign-status", "campaign-recheck"} and len(args) == 1:
+            rid = bounded_int(args[0])
+            request, payload, execution = _safe_campaign_request(actor, rid)
+            if op == "campaign-status":
+                return _safe_campaign_status(request, payload, execution)
+            if op == "campaign-review":
+                if request["requested_by"] == actor:
+                    raise BudgetAdminError("Самосогласование запрещено; нужен другой сотрудник с действующим правом согласования.")
+                gateway.require_campaign_operator(int(request["requested_by"]), request["action_type"])
+                candidate = gateway.preview_campaign_control(actor=actor, action=request["action_type"], campaign_id=int(request["target_ref"]))
+                if request["action_type"] == "budget_change" and candidate.get("weekly_budget_minor") != payload["previous_weekly_minor"]:
+                    raise BudgetAdminError("Лимит изменился. Нужна новая заявка.")
+                prepared = review.prepare_review_confirmation(request_id=rid, decision="approve", admin_id=actor, owner_private=True)
+                token = _safe_campaign_token(actor, route, op, i=rid, t=prepared["token"], h=_safe_campaign_digest(request),
+                                             c=_safe_campaign_digest(candidate))
+                return _safe_campaign_status(request, payload, execution) + "\nПодтвердите только согласование, не исполнение:\n/adbudget campaign-confirm " + token
+            if op == "campaign-execute":
+                view = gateway.preview_campaign_execution(request_id=rid, actor=actor)
+                candidate = gateway.preview_campaign_control(actor=actor, action=request["action_type"], campaign_id=int(request["target_ref"]))
+                if request["action_type"] == "budget_change" and candidate.get("weekly_budget_minor") != payload["previous_weekly_minor"]:
+                    raise BudgetAdminError("Лимит изменился. Нужна новая заявка.")
+                token = _safe_campaign_token(actor, route, op, i=rid, h=_safe_campaign_digest([request, view, candidate]))
+                return _safe_campaign_status(request, payload, execution) + "\nОтдельное подтверждение изменения в Директе (без запуска или повышения):\n/adbudget campaign-go " + token
+            gateway.reconcile_campaign_change(request_id=rid, actor=actor)
+            return _safe_campaign_status(*_safe_campaign_request(actor, rid))
+        if op in {"campaign-confirm", "campaign-go"} and len(args) == 1:
+            value = _safe_campaign_decode(actor, route, "campaign-review" if op == "campaign-confirm" else "campaign-execute", args[0])
+            rid = bounded_int(value.get("i"))
+            request, payload, execution = _safe_campaign_request(actor, rid)
+            if op == "campaign-confirm":
+                if _safe_campaign_digest(request) != value.get("h"):
+                    raise BudgetAdminError("Заявка изменилась или уже согласована.")
+                candidate = gateway.preview_campaign_control(actor=actor, action=request["action_type"], campaign_id=int(request["target_ref"]))
+                if _safe_campaign_digest(candidate) != value.get("c"):
+                    raise BudgetAdminError("Кампания изменилась. Откройте свежую проверку.")
+                review.consume_review_confirmation(token=value["t"], admin_id=actor, owner_private=True, native_reduction=(route, rid, value["h"]))
+            else:
+                view = gateway.preview_campaign_execution(request_id=rid, actor=actor)
+                candidate = gateway.preview_campaign_control(actor=actor, action=request["action_type"], campaign_id=int(request["target_ref"]))
+                if _safe_campaign_digest([request, view, candidate]) != value.get("h"):
+                    raise BudgetAdminError("Заявка или состояние кампании изменились. Нужен свежий расчёт.")
+                _safe_campaign_authorize(actor, request["action_type"])
+                gateway.execute_campaign_change(request_id=rid, actor=actor)
+            return _safe_campaign_status(*_safe_campaign_request(actor, rid))
+        raise BudgetAdminError("Формат: /adbudget campaign-preview pause ID или decrease ID СУММА; далее следуйте подсказкам.")
+    except PermissionError:
+        return "Нет права на это рекламное действие."
+    except BudgetAdminError as exc:
+        return str(exc)
+    except ValueError:
+        return "Операция недоступна или устарела. Проверьте права, подтверждение, сумму и журнал; не повторяйте исполнение автоматически."
+    except CampaignUnconfirmed:
+        return "Ответ Директа не подтверждён. Проверьте журнал заявки, не повторяйте внешнее изменение."
+    except review.GrowthApplyReviewUnavailable:
+        return "Хранилище согласований недоступно. Проверьте состояние заявки, не повторяйте подтверждение автоматически."
+    except (gateway.GrowthApplyGatewayUnavailable, sqlite3.Error, OSError):
+        return "Результат не подтверждён. Проверьте журнал заявки, не повторяйте внешнее изменение."

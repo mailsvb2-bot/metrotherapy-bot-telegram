@@ -155,6 +155,31 @@ async def test_exact_studio_receipts_purchases_refunds_and_admin_three_channels(
     for channel,uid in (("vk",ACTOR+101),("max",ACTOR+102)):
         text=_native_ingress(channel,uid,command,"experiment-report-"+channel)
         assert text==expected and _native(channel,uid,command,group=True) is None
+    # The previously isolated experiment report now reaches existing digest-bound
+    # GrowthAutopilot cards through each real private native admin adapter.
+    inbox_command=f"/adfunding experiment-actions {experiment} all 24 0"
+    inbox=build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0),action_view=True)
+    assert "studio_observe_more" in inbox and "GUARDED_AUTO недоступен" in inbox
+    assert "studio_cost_verification_required" not in inbox
+    cards=re.findall(r"/adfunding experiment-action mtexp_[a-f0-9]{20} all 24 ga:h[a-f0-9]{16}",inbox)
+    assert cards and len(set(cards))==len(cards)
+    # Full private Telegram handler plus VK/MAX persistent ingress/outbox, no provider calls.
+    for i,command in enumerate((inbox_command,cards[0])):
+        message=_message(command)
+        await admin.ad_funding_cmd(message)
+        actual="\n".join(call.args[0] for call in message.answer.await_args_list)
+        if i==0:
+            assert actual==inbox
+        else:
+            assert "autopilot_can_apply_now=False" in actual and "Точный расход неизвестен" in actual
+            assert variants[0] in actual or variants[1] in actual or variants[2] in actual
+        for channel,uid in (("vk",ACTOR+101),("max",ACTOR+102)):
+            assert _native_ingress(channel,uid,command,f"experiment-autopilot-{channel}-{i}")==actual
+            assert _native(channel,uid,command,group=True) is None
+    assert _native("vk",ACTOR+999,inbox_command) is None
+    group_message=_message(inbox_command,group=True)
+    await admin.ad_funding_cmd(group_message)
+    assert not group_message.answer.await_count
     with db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0]==0
         assert conn.execute("SELECT COUNT(*) FROM growth_apply_requests").fetchone()[0]==0
@@ -166,6 +191,8 @@ async def test_exact_studio_receipts_purchases_refunds_and_admin_three_channels(
         conn.execute("UPDATE events SET meta=? WHERE id=?",(json.dumps(meta),row["id"]))
     broken=_review(experiment)
     assert "Доказательства неполны" in broken and "123.00 ₽" not in broken
+    blocked=build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0),action_view=True)
+    assert "Доказательства неполны" in blocked and "ga:h" not in blocked
     with db() as conn,tx(conn):
         conn.execute("UPDATE events SET meta=? WHERE id=?",(original,row["id"]))
     # Consent withdrawal removes ad linkage, not the canonical money/refund ledger.
@@ -192,6 +219,11 @@ def test_studio_scope_unknown_refund_wrong_registration_and_read_permission(crea
         conn.execute("UPDATE payments SET processing_status='refund_action_required' WHERE provider_charge_id='experiment-ambiguous-refund'")
     report=_review(experiment)
     assert "валовые 123.00 ₽; чистые не подтверждено" in report
+    inbox=build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0),action_view=True)
+    assert "studio_refund_review" in inbox and "studio_cost_verification_required" not in inbox
+    command=f"/adfunding experiment-actions {experiment} all 24 0"
+    _,native=_native("max",ACTOR+102,command)
+    assert "studio_refund_review" in "\n".join(reply.text for reply in native)
     registered_id=links[0]["link_id"]
     with db() as conn,tx(conn):
         stored=conn.execute("SELECT request_digest FROM admin_ad_links WHERE id=?",(registered_id,)).fetchone()[0]
@@ -208,6 +240,8 @@ def test_studio_scope_unknown_refund_wrong_registration_and_read_permission(crea
         build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0))
     _,denied=_native("max",ACTOR+102,f"/adfunding experiment {experiment} all 24 0")
     assert "123.00 ₽" not in denied[0].text
+    _,denied=_native("max",ACTOR+102,command)
+    assert "studio_refund_review" not in denied[0].text and "Нет права" in denied[0].text
 
 
 def test_studio_comparison_requires_exact_same_segment_mature_sample(creative_owner,monkeypatch):
@@ -234,6 +268,44 @@ def test_studio_comparison_requires_exact_same_segment_mature_sample(creative_ow
     assert "Нет причинного победителя" in text
     assert "валовые 123.00 ₽; чистые 123.00 ₽" in text
     assert "в наблюдаемой выборке нет подтверждённых покупок" in text
+    parameters=(experiment,"all",24,0)
+    inbox=build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True)
+    assert "studio_cost_verification_required" in inbox and "studio_observe_more" not in inbox
+    card_id=re.search(r"ga:h[a-f0-9]{16}",inbox).group(0)
+    preview=build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True,card_id=card_id)
+    assert "studio_cost_verification_required" in preview and "autopilot_can_apply_now=False" in preview
+    assert "Точный расход неизвестен" in preview and "оптимизация заблокирована" in preview.lower()
+    assert all(variant in preview for variant in variants[:2]) and all(f"#{link['link_id']}" in preview for link in links)
+    assert preview==build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True,card_id=card_id)
+    # An independently authorized admin cannot use another admin's exact digest.
+    from services.roles import grant_role
+    from services.admin_permissions import set_perm
+    from services.admin_creative_planning import VISUAL_CREATIVE_PERMISSION
+    foreign_actor=ACTOR+8000
+    grant_role(foreign_actor,"admin")
+    for permission in (VISUAL_CREATIVE_PERMISSION,"admin:adlinks","admin:growth:autopilot"):
+        set_perm(foreign_actor,permission,True)
+    assert "studio_cost_verification_required" in build_studio_experiment_report(staff_id=foreign_actor,parameters=parameters,action_view=True)
+    assert "устарела" in build_studio_experiment_report(staff_id=foreign_actor,parameters=parameters,action_view=True,card_id=card_id)
+    from services.admin_growth_funding_intent import funding_experiment_action_parameters
+    for token in ("ga:1", "ga:1:studio_cost_verification_required", "0", "ga:h"+"b"*17):
+        assert funding_experiment_action_parameters(f"/adfunding experiment-action {experiment} all 24 {token}") is None
+        with pytest.raises(ValueError):
+            build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True,card_id=token)
+    assert funding_experiment_action_parameters(f"/adfunding experiment-actions {experiment} all 24 2000") is None
+    assert funding_experiment_action_parameters(f"/adfunding experiment-actions {experiment} all 24 {card_id}") is None
+    with pytest.raises(ValueError):
+        build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,1),action_view=True)
+    # Foreign evidence scope: exact same button cannot open a different horizon or experiment.
+    for foreign in ((experiment,"all",168,0),("mtexp_"+"0"*20,"all",24,0)):
+        assert "устарела" in build_studio_experiment_report(staff_id=ACTOR,parameters=foreign,action_view=True,card_id=card_id)
+    growth.withdraw_local_measurement(first_buyer,platform="telegram")
+    assert "устарела" in build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True,card_id=card_id)
+    fresh=build_studio_experiment_report(staff_id=ACTOR,parameters=parameters,action_view=True)
+    assert "studio_observe_more" in fresh and "studio_cost_verification_required" not in fresh
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_apply_requests").fetchone()[0]==0
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0]==0
     # A registration with ambiguous duplicate JSON keys cannot be accepted
     # just because the last key matches the selected exact variant.
     with db() as conn,tx(conn):

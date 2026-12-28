@@ -12,53 +12,69 @@ from services.subscription import has_access
 log = logging.getLogger(__name__)
 
 
-def subscription_user_ids(slot: str) -> list[int]:
+def _source_rows(conn, query: str, user_id: int | None, *, joined: bool = False):
+    # The optional exact point predicate shares the bulk source's criteria;
+    # most scheduler candidates continue to use a single unfiltered bulk query.
+    if user_id is None:
+        return conn.execute(query).fetchall()
+    suffix = " AND u.user_id=?" if joined else " AND user_id=?"
+    return conn.execute(query + suffix, (int(user_id),)).fetchall()
+
+
+def subscription_user_ids(slot: str, *, user_id: int | None = None) -> list[int]:
     if slot not in {"morning", "evening"}:
         return []
     try:
         with db() as conn:
             if slot == "morning":
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT user_id FROM subscriptions
                     WHERE COALESCE(status,'active')='active'
                       AND COALESCE(total_morning,0) > 0
                       AND COALESCE(used_morning,0) < COALESCE(total_morning,0)
-                    """
-                ).fetchall()
+                    """.strip()
             else:
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT user_id FROM subscriptions
                     WHERE COALESCE(status,'active')='active'
                       AND COALESCE(total_evening,0) > 0
                       AND COALESCE(used_evening,0) < COALESCE(total_evening,0)
-                    """
-                ).fetchall()
+                    """.strip()
+            rows = _source_rows(conn, query, user_id)
         return [int(row[0]) for row in rows]
     except sqlite3.Error:
         log.exception("subscription entitlement query failed")
         return []
 
 
-def practice_wallet_user_ids() -> list[int]:
+def practice_wallet_user_ids(*, user_id: int | None = None) -> list[int]:
     if not token_economy_enabled() or enforcement_mode() == "off":
         return []
     try:
         with db() as conn:
-            rows = conn.execute(
-                """
+            rows = _source_rows(conn, """
                 SELECT user_id FROM practice_wallets
                 WHERE COALESCE(available_tokens,0) > 0
-                """
-            ).fetchall()
+                """.strip(), user_id)
         return [int(row[0]) for row in rows]
     except sqlite3.Error:
         log.exception("practice token entitlement query failed")
         return []
 
 
-def configured_user_ids(slot: str) -> list[int]:
+def has_current_auto_entitlement(user_id: int, slot: str) -> bool:
+    """Strict point recheck of the same paid source chosen by bulk discovery."""
+    uid = int(user_id)
+    if slot not in {"morning", "evening"} or is_synthetic_user_id(uid):
+        return False
+    if token_economy_enabled() and enforcement_mode() != "off":
+        return (uid in practice_wallet_user_ids(user_id=uid)
+                and uid in token_scheduled_user_ids(slot, user_id=uid))
+    return (uid in subscription_user_ids(slot, user_id=uid)
+            and uid in configured_user_ids(slot, user_id=uid))
+
+
+def configured_user_ids(slot: str, *, user_id: int | None = None) -> list[int]:
     """Users who explicitly configured the requested automatic-delivery slot.
 
     A global MORNING_TIME/EVENING_TIME default is an operator fallback, not user
@@ -71,28 +87,25 @@ def configured_user_ids(slot: str) -> list[int]:
     try:
         with db() as conn:
             if slot == "morning":
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT user_id
                     FROM users
                     WHERE NULLIF(TRIM(COALESCE(work_time,'')), '') IS NOT NULL
-                    """
-                ).fetchall()
+                    """.strip()
             else:
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT user_id
                     FROM users
                     WHERE NULLIF(TRIM(COALESCE(home_time,'')), '') IS NOT NULL
-                    """
-                ).fetchall()
+                    """.strip()
+            rows = _source_rows(conn, query, user_id)
         return [int(row[0]) for row in rows]
     except sqlite3.Error:
         log.exception("explicit auto-audio schedule query failed")
         return []
 
 
-def token_scheduled_user_ids(slot: str) -> list[int]:
+def token_scheduled_user_ids(slot: str, *, user_id: int | None = None) -> list[int]:
     """Users whose explicit time and token delivery mode allow this slot.
 
     single_daily is deterministic: an explicitly configured morning slot wins;
@@ -105,19 +118,16 @@ def token_scheduled_user_ids(slot: str) -> list[int]:
     try:
         with db() as conn:
             if slot == "morning":
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT u.user_id
                     FROM users AS u
                     LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
                     WHERE NULLIF(TRIM(COALESCE(u.work_time,'')), '') IS NOT NULL
                       AND COALESCE(NULLIF(TRIM(p.delivery_mode),''),'single_daily')
                           IN ('single_daily','morning_only','both')
-                    """
-                ).fetchall()
+                    """.strip()
             else:
-                rows = conn.execute(
-                    """
+                query = """
                     SELECT u.user_id
                     FROM users AS u
                     LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id
@@ -130,8 +140,8 @@ def token_scheduled_user_ids(slot: str) -> list[int]:
                             AND NULLIF(TRIM(COALESCE(u.work_time,'')), '') IS NULL
                          )
                       )
-                    """
-                ).fetchall()
+                    """.strip()
+            rows = _source_rows(conn, query, user_id, joined=True)
         return [int(row[0]) for row in rows]
     except sqlite3.Error:
         log.exception("token auto-audio schedule query failed")

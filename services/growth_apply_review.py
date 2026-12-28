@@ -216,7 +216,8 @@ def prepare_review_confirmation(
     }
 
 
-def consume_review_confirmation(*, token: str, admin_id: int, owner_private: bool = False) -> dict[str, Any]:
+def consume_review_confirmation(*, token: str, admin_id: int, owner_private: bool = False,
+                                native_reduction: tuple[str, int, str] | None = None) -> dict[str, Any]:
     reviewer_id = _require_reviewer(admin_id)
     token_hash = _token_hash(token)
     now = _utc_now()
@@ -238,6 +239,17 @@ def consume_review_confirmation(*, token: str, admin_id: int, owner_private: boo
             if str(confirmation.get("status") or "") != "pending":
                 raise ValueError("review_confirmation_not_pending")
             request = _load_request(conn, int(confirmation["request_id"]))
+            if native_reduction is not None:
+                from services.growth_apply_gateway import safe_reduction_request_payload, require_campaign_operator
+
+                route, expected_id, expected_digest = native_reduction
+                if (route not in {"telegram", "vk", "max"} or owner_private is not True
+                        or confirmation["request_id"] != expected_id or confirmation.get("decision") != "approve"
+                        or request.get("requested_by") == reviewer_id
+                        or hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() != expected_digest):
+                    raise GrowthApplyReviewDenied("native_reduction_confirmation_scope_mismatch")
+                safe_reduction_request_payload(request)
+                require_campaign_operator(int(request["requested_by"]), str(request["action_type"]))
             if (request.get("action_type") == "metrika_goal_create" and request.get("requested_by") == reviewer_id
                     and confirmation.get("decision") == "approve" and owner_private is not True):
                 raise GrowthApplyReviewDenied("metrika_owner_private_confirmation_required")
@@ -274,8 +286,10 @@ def consume_review_confirmation(*, token: str, admin_id: int, owner_private: boo
         request_id=int(confirmation.get("request_id") or 0),
         decision=decision,
         decided_by=reviewer_id,
-        reason=f"telegram_two_step_{decision}",
+        reason=(f"native_{native_reduction[0]}_two_step_{decision}" if native_reduction is not None
+                else f"telegram_two_step_{decision}"),
         confirmation_token_hash=token_hash,
+        **({"native_request_digest": native_reduction[2]} if native_reduction is not None else {}),
     )
     return {
         "decision": decision,

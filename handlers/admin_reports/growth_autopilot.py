@@ -667,8 +667,7 @@ async def _show_direct_report(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
 
 _MODERATION_HISTORY = "admin:growth:autopilot:mod:"
 _MODERATION_READ = "admin:growth:autopilot:mr:"
-_MODERATION_LABELS = {"MODERATION": "На модерации", "ACCEPTED": "Принято", "REJECTED": "Отклонено"}
-_SERVING_LABELS = {"ON": "включено", "OFF": "выключено", "SUSPENDED": "остановлено"}
+
 
 
 def _moderation_page_button(text: str, suffix: str) -> InlineKeyboardButton:
@@ -678,7 +677,7 @@ def _moderation_page_button(text: str, suffix: str) -> InlineKeyboardButton:
 async def _show_moderation_history(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
     from services.growth_apply_gateway import moderation_history_campaigns, moderation_history_page, observe_reviewed_moderation
     from services.growth_yandex_campaigns import CampaignBlocked, CampaignUnconfirmed, bounded_int
-    from services.growth_autopilot_core import money_rub_from_minor
+    from services.admin_growth_materials import format_moderation_history, format_moderation_observation
 
     if not _private_callback(cb) or getattr(getattr(cb, "from_user", None), "id", None) != ctx.uid:
         await safe_answer_callback(cb, "История модерации доступна только в личном чате с ботом.", show_alert=True)
@@ -697,25 +696,9 @@ async def _show_moderation_history(cb: CallbackQuery, ctx: AdminCtx, data: str) 
             request_id = bounded_int(data.removeprefix(_MODERATION_READ))
             view = await asyncio.to_thread(observe_reviewed_moderation, staff_id=ctx.uid, request_id=request_id)
             cid = view["campaign_id"]
-            lines = [f"📋 Кампания #{cid} · заявка #{request_id} · объявление #{view['ad_id']}",
-                     f"Первоначальный ответ: {_MODERATION_LABELS[view['initial']]}",
-                     f"Сейчас: {_MODERATION_LABELS[view['moderation']]}",
-                     f"Кампания: {_SERVING_LABELS[view['campaign_state']]}; объявление: {_SERVING_LABELS[view['ad_state']]}",
-                     f"Недельный лимит стратегии: {money_rub_from_minor(view['weekly_budget_minor'])} без НДС."]
-            if view["weekly_budget_changed"]:
-                lines.append("Лимит отличается от исходной заявки. Это не доказательство несогласованного изменения; проверьте историю бюджета.")
-            if "video_moderation_confirmed" in view:
-                lines.append("Видеодополнение подтверждено." if view["video_moderation_confirmed"] else "Приём видеодополнения не подтверждён.")
-            if view["moderation"] == "REJECTED":
-                lines.append("Проверьте причины отклонения в Директе, исправьте материал и подготовьте новую заявку. Повторной отправки не было.")
-            elif view["moderation"] == "MODERATION":
-                lines.append("Дождитесь решения Директа и обновите проверку, не отправляйте объявление повторно.")
-            else:
-                lines.append("Принятие объявления не доказывает фактические показы или расходы.")
-            lines.extend([f"Проверено (UTC): {view['observed_at']}", "Статус относится к совпадающей версии материалов на момент проверки, не обязательно к той же операции модерации.", "Наблюдение записано в историю. Исходная заявка и квитанция не изменены. В Директ отправлялись только запросы чтения."])
+            text = format_moderation_observation(view)
             rows.insert(0, [InlineKeyboardButton(text="Обновить проверку", callback_data=f"{_MODERATION_READ}{request_id}")])
             rows.insert(1, [_moderation_page_button("К истории кампании", f"{cid}:0")])
-            text = "\n".join(lines)
         else:
             parts = data.removeprefix(_MODERATION_HISTORY).split(":")
             if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal() or len(parts[1]) > 18:
@@ -735,19 +718,11 @@ async def _show_moderation_history(cb: CallbackQuery, ctx: AdminCtx, data: str) 
             else:
                 cid = bounded_int(parts[0])
                 history, next_cursor = await asyncio.to_thread(moderation_history_page, staff_id=ctx.uid, campaign_id=cid, before_id=cursor)
-                lines = [f"📋 Кампания #{cid} · подтверждённые заявки на модерацию", "Сохранённые ответы, не текущие статусы. Для новой проверки откройте заявку."]
+                text = format_moderation_history(cid, history)
                 for item in history:
                     rid = item["request_id"]
-                    if not item["complete"]:
-                        lines.append(f"#{rid}: доказательство неполное, проверка недоступна.")
-                        continue
-                    last = item["last"]
-                    lines.append(f"#{rid}, объявление #{item['ad_id']}: первоначально {_MODERATION_LABELS[item['initial']]}.")
-                    if last:
-                        lines.append(f"Последняя запись: {_MODERATION_LABELS[last['moderation']]} · {last['observed_at']} UTC.")
-                    rows.insert(-2, [InlineKeyboardButton(text=f"Проверить в Директе #{rid}", callback_data=f"{_MODERATION_READ}{rid}")])
-                if not history:
-                    lines.append("Подтверждённых заявок на этой странице нет. Это не означает, что в кабинете нет объявлений.")
+                    if item["complete"]:
+                        rows.insert(-2, [InlineKeyboardButton(text=f"Проверить в Директе #{rid}", callback_data=f"{_MODERATION_READ}{rid}")])
                 navigation = []
                 if cursor:
                     navigation.append(_moderation_page_button("К началу", f"{cid}:0"))
@@ -755,7 +730,6 @@ async def _show_moderation_history(cb: CallbackQuery, ctx: AdminCtx, data: str) 
                     navigation.append(_moderation_page_button("Далее →", f"{cid}:{next_cursor}"))
                 if navigation:
                     rows.insert(-2, navigation)
-                text = "\n".join(lines)
     except (CampaignBlocked, CampaignUnconfirmed, PermissionError) as exc:
         text = f"{exc}\nНичего не отправлялось на модерацию повторно."
     except (OSError, sqlite3.Error):
@@ -772,6 +746,7 @@ _TARIFF_REVIEW_BACK = "admin:growth:autopilot:campaigns"
 
 async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bool:
     from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, campaign_tariff_review
+    from services.admin_growth_materials import format_tariff_review
 
     if not _private_callback(cb):
         await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
@@ -791,22 +766,7 @@ async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         await safe_edit(cb, "Проверка записей о ценах недоступна. Актуальность рекламы не подтверждена.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return True
-    lines = ["🏷 Проверка цен в рекламе", "",
-             "Только история подтверждённых действий. Не проверяет текущие показы в кабинете.",
-             "Старые материалы могут быть уже заменены. Сверьте их перед новыми показами.", ""]
-    for row in results:
-        label = f"Кампания #{row['campaign_id']}: "
-        if row["stale_copy"] or row["stale_image"] or row.get("stale_video"):
-            video = f", видео: {row['stale_video']}" if row.get("stale_video") else ""
-            label += (f"⚠️ нужна сверка (текст: {row['stale_copy']}, изображение: {row['stale_image']}{video}).")
-        elif row["recorded"]:
-            label += "в сохранённых проверках цены актуальны."
-        else:
-            label += "связь с тарифом не подтверждена."
-        lines.append(label)
-    if not results:
-        lines.append("Нет кампаний на этой странице.")
-    lines.extend(["", "При старой цене: проверьте кампанию, при необходимости остановите показы и подготовьте новый черновик."])
+    text = format_tariff_review(results)
     nav = []
     if offset:
         nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"{_TARIFF_REVIEW}:{offset - 8}"))
@@ -816,7 +776,7 @@ async def _show_tariff_review(cb: CallbackQuery, ctx: AdminCtx, data: str) -> bo
         buttons.insert(0, nav)
     if ctx.is_superadmin or GROWTH_AD_PAUSE_PERMISSION in (ctx.allowed_perms or set()):
         buttons.insert(0, [_pause_campaign_button()])
-    await safe_edit(cb, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_edit(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     return True
 
 

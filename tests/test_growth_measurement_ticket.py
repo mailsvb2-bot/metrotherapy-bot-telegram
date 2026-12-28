@@ -115,6 +115,11 @@ def test_verified_yookassa_payment_uses_only_precheckout_consent_not_latest_or_p
     # measured start after checkout must not capture this completed payment.
     now = datetime.now(timezone.utc).replace(microsecond=0)
     with db() as conn:
+        # Keep the exact choice causally before its shifted start; moving only
+        # the start would manufacture a reversed, untrustworthy receipt.
+        first_receipt = "growth-measurement:" + growth._ticket_hash(consent)
+        assert conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='messenger_choice'",
+                            ((now-timedelta(seconds=11)).isoformat(),first_receipt)).rowcount == 1
         conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
                      ((now-timedelta(seconds=10)).isoformat(),buyer))
         conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
@@ -342,9 +347,15 @@ def test_measurement_never_outlives_selected_channel_and_acquisition_window():
     assert growth.redeem_measurement_ticket(account, platform="telegram", token=receipt)
     log_runtime_event(account, event_type="sub_menu_open", source="vk")
     log_runtime_event(account, event_type="sub_menu_open", source="telegram")
+    started_at = datetime.now(timezone.utc).replace(microsecond=0)-timedelta(days=31)
     with db() as conn:
+        # Expire the original acquisition pair, not a forged receipt whose
+        # start precedes its own consent choice.
+        correlation_id = "growth-measurement:" + growth._ticket_hash(receipt)
+        assert conn.execute("UPDATE events SET created_at=? WHERE correlation_id=? AND name='messenger_choice'",
+                            ((started_at-timedelta(seconds=1)).isoformat(),correlation_id)).rowcount == 1
         conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND name='funnel_start_command'",
-                     ((datetime.now(timezone.utc)-timedelta(days=31)).isoformat(),account))
+                     (started_at.isoformat(),account))
     run_event_conversion_bridge_once(batch_size=500)
     with db() as conn:
         rows=conn.execute("SELECT conversion_type,measurement_scope,attribution_json,dispatch_allowed FROM growth_conversion_outbox WHERE user_id=? ORDER BY id", (account,)).fetchall()

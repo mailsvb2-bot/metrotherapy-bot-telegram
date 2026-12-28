@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -332,48 +331,30 @@ def _rate_chain(points: list[tuple[str, int]]) -> list[dict[str, Any]]:
     return rates
 
 
-def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict:
-    """Anonymous consented choices are distinct receipts, never user counts."""
-    where = [f"name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})",
-             "name IN ('ad_click_redirect','messenger_choice','funnel_start_command')",
-             "correlation_id LIKE ?"]
-    params: list[Any] = ["growth-measurement:%"]
-    if start_utc:
-        where.append("created_at>=?")
-        params.append(start_utc)
-    if end_utc:
-        where.append("created_at<?")
-        params.append(end_utc)
-    with db() as conn:
-        rows = conn.execute("SELECT user_id,name,meta,source,correlation_id FROM events WHERE "
-                            + " AND ".join(where), tuple(params)).fetchall()
-    counts = {platform: {"choices": 0, "starts": 0} for platform in ("telegram", "vk", "max")}
-    # This is a choice-date cohort: starts count only when a matching
-    # receipt/route choice occurred in the same reporting window.
-    choices: set[tuple[str, str]] = set()
-    starts: set[tuple[str, str]] = set()
-    for row in rows:
-        try:
-            meta = json.loads(row["meta"])
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(meta, dict) or meta.get("measurement_scope") != "first_party_link_v2":
-            continue
-        platform = meta.get("messenger") or meta.get("platform")
-        if platform not in counts:
-            continue
-        receipt = str(row["correlation_id"])
-        if not re.fullmatch(r"growth-measurement:[0-9a-f]{64}", receipt):
-            continue
-        if row["name"] == "messenger_choice" and row["source"] == "growth_redirect" and int(row["user_id"]) == 0:
-            choices.add((platform, receipt))
-        elif row["name"] == "funnel_start_command" and row["source"] == platform and int(row["user_id"]) > 0:
-            starts.add((platform, receipt))
-    for platform, receipt in choices:
-        counts[platform]["choices"] += 1
-        if (platform, receipt) in starts:
-            counts[platform]["starts"] += 1
-    return counts
+def measured_entry_snapshot(start_utc: str | None = None, end_utc: str | None = None, *,
+                            as_of: datetime | None = None) -> dict[str, Any]:
+    """Read the existing exact chooser owner, not a second raw event counter."""
+    from services.growth_autopilot import verified_chooser_entry_snapshot
+
+    snapshot = verified_chooser_entry_snapshot(start_utc, end_utc, as_of=as_of)
+    counts = {platform: {"choices": 0, "starts": 0, "withdrawn": 0} for platform in ("telegram", "vk", "max")}
+    for item in snapshot["items"]:
+        for field in counts[item["platform"]]:
+            counts[item["platform"]][field] += item[field]
+    return {"complete": snapshot["complete"], "platforms": counts}
+
+
+def measured_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None) -> dict[str, Any]:
+    """Compatibility for callers needing exact historical counts only.
+
+    Missing or conflicting receipt evidence must never look like zero.
+    """
+    snapshot = measured_entry_snapshot(start_utc, end_utc)
+    if not snapshot["complete"]:
+        raise ValueError("Подтверждённый учёт выбора мессенджера неполон.")
+    return {platform: {key: row[key] for key in ("choices", "starts")}
+            for platform, row in snapshot["platforms"].items()}
+
 
 
 def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = None, *,
@@ -563,11 +544,15 @@ def conversion_report(
     end_utc: str | None = None,
     *,
     steps: list[str] | None = None,
+    as_of: datetime | None = None,
 ) -> dict[str, Any]:
     """Read-only commercial conversion report over canonical telemetry/money state."""
 
     from services.demo_analytics import ordered_demo_evidence
 
+    snapshot_at = as_of or datetime.now(timezone.utc)
+    if snapshot_at.utcoffset() != timedelta(0):
+        raise ValueError("Некорректное время отчёта.")
     selected_steps = list(steps or DEFAULT_STEPS)
     counts = _counts(selected_steps, start_utc, end_utc)
     strict = _strict_money_counts(start_utc, end_utc)
@@ -595,8 +580,8 @@ def conversion_report(
         "chain": legacy_chain,
         "money_chain": money_chain,
         "ordered_demo_evidence": ordered_demo_evidence(start_utc, end_utc),
-        "measured_entry": measured_entry_breakdown(start_utc, end_utc),
-        "direct_entry": direct_entry_breakdown(start_utc, end_utc),
+        "measured_entry": measured_entry_snapshot(start_utc, end_utc, as_of=snapshot_at),
+        "direct_entry": direct_entry_breakdown(start_utc, end_utc, now=snapshot_at),
         "paid_users": strict["paid_total"],
         "strict_paid_users": strict["paid"],
         "start_utc": start_utc,
@@ -656,9 +641,14 @@ def format_conversion_report(report: dict[str, Any], *, title: str = "за 30 д
                       f"• Второе: {evidence['second_delivered']} / {evidence['second_confirmed']}",
                       "Доставкой считается также отправленная ссылка доступа. Подтверждение не доказывает воспроизведение."])
     if "measured_entry" in report:
-        lines.extend(["", "Согласованные рекламные переходы (выбор / вход по той же квитанции):"])
-        for platform, evidence in report["measured_entry"].items():
-            lines.append(f"• {platform.upper()}: {evidence['choices']} / {evidence['starts']}")
+        evidence = report["measured_entry"]
+        lines.extend(["", "Согласованные рекламные переходы через выбор мессенджера:"])
+        if not isinstance(evidence, dict) or evidence.get("complete") is not True:
+            lines.append("Доказательства неполны или превышен лимит проверки. Числа не подтверждены; это не ноль переходов.")
+        else:
+            for platform, row in evidence["platforms"].items():
+                lines.append(f"• {platform.upper()}: выбор {row['choices']} / вход {row['starts']}; отказ после входа {row['withdrawn']}.")
+            lines.append("Когорта по дате выбора; время событий с точностью до секунды. Отказы сохранены как история, не основание для оптимизации.")
         lines.append("Пассивные просмотры лендинга не измеряются.")
     if "direct_entry" in report:
         lines.extend(["", format_direct_entry_breakdown(report["direct_entry"])])
@@ -669,6 +659,38 @@ def format_conversion_report(report: dict[str, Any], *, title: str = "за 30 д
         ]
     )
     return "\n".join(lines)
+
+
+
+def _require_funnel_report(staff_id: int) -> None:
+    from services.admin import is_superadmin, staff_roles
+    from services.admin_permissions import admin_callback_allowed, get_allowed_perms
+
+    owner = is_superadmin(staff_id)
+    if not admin_callback_allowed(callback_data="admin:conversion", roles=staff_roles(staff_id),
+                                  is_superadmin=owner, allowed_perms=None if owner else get_allowed_perms(staff_id)):
+        raise PermissionError("Нет права на отчёт конверсии.")
+
+
+def build_owner_funnel_report(period: str, *, staff_id: int) -> str:
+    """Private native report through the same commercial conversion owner."""
+    _require_funnel_report(staff_id)
+    # The event ledger stores UTC seconds. Preserve the actual exclusive
+    # read boundary instead of hiding entries committed in this same second;
+    # neither timestamp precision nor a cross-query DB snapshot is implied.
+    now = datetime.now(timezone.utc)
+    if period == "today":
+        start = now.replace(hour=0,minute=0,second=0,microsecond=0)
+    elif period in ("week","month"):
+        start = now-timedelta(days=7 if period=="week" else 30)
+    elif period == "all":
+        start = None
+    else:
+        raise ValueError("Некорректный период.")
+    result = conversion_report(start.isoformat() if start else None, now.isoformat(), as_of=now)
+    _require_funnel_report(staff_id)
+    title = {"today":"с начала дня UTC","week":"за последние 7 дней","month":"за последние 30 дней","all":"за весь период"}[period]
+    return format_conversion_report(result,title=title)+"\n\n/adfunding funnel today · week · month · all"
 
 
 def _daypart_ru(hour: int) -> str:

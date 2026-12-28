@@ -190,17 +190,20 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                                  attribution: dict[str, str] | None = None,
                                  horizon_hours: int | None = None,
                                  studio_scope: StudioExperimentScope | None = None,
-                                 as_of_utc: datetime | None = None) -> dict[str, Any]:
+                                 as_of_utc: datetime | None = None,
+                                 entry_only: bool = False) -> dict[str, Any]:
     """Exact bounded acquisition receipts from the existing event and conversion owners.
 
     A campaign label is not a link identity.  Only the registered short
     payload stored in the consent receipt may identify an individual link.
     """
     from services.admin_ad_links import resolve_ad_link_payload
-    from services.growth_conversion_event_bridge import _unique_entry_choice, measured_entry_progress
-    from services.growth_conversion_event_bridge_core import parse_event_meta, trusted_start_attribution
+    from services.growth_conversion_event_bridge import _single_receipt_choice, _unique_entry_choice, measured_entry_progress
+    from services.growth_conversion_event_bridge_core import canonical_evidence_time, parse_event_meta, trusted_start_attribution
     from services.growth_conversion_hub import _measurement_declined_since
 
+    if entry_only and (studio_scope is not None or horizon_hours is not None or tracking_payload is not None):
+        raise ValueError("Entry-only report cannot classify commercial outcomes.")
     if horizon_hours is not None and horizon_hours not in (24, 168):
         raise ValueError("Некорректное окно наблюдения.")
     if studio_scope is not None and (horizon_hours not in (24,168) or tracking_payload is not None):
@@ -218,11 +221,10 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
              AND (?='' OR e.meta LIKE ? ESCAPE '!')
            ORDER BY id DESC LIMIT 2001
         )
-        SELECT c.correlation_id,c.meta,c.created_at,
-           (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  AND s.source IN ('telegram','vk','max') AND s.user_id>0) AS starts,
+        SELECT c.id AS choice_id,c.correlation_id,c.meta,c.created_at,
+           (SELECT COUNT(*) FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command') AS starts,
            (SELECT s.id FROM events s WHERE s.correlation_id=c.correlation_id AND s.name='funnel_start_command'
-                  AND s.source IN ('telegram','vk','max') AND s.user_id>0 AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_id
+                  AND s.id>c.id ORDER BY s.id LIMIT 1) AS start_id
         FROM choices c ORDER BY c.id DESC
     """
     if studio_scope is not None:
@@ -243,6 +245,8 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
         with db() as conn:
             rows = _rows(conn.execute(sql, params).fetchall())
             complete = len(rows) <= 2000
+            if entry_only and not complete:
+                return build_verified_acquisition_cohorts([], complete=False, now=as_of)
             selected = rows[:2000]
             if studio_scope is not None:
                 scoped=[]
@@ -278,6 +282,15 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 # was not restricted to one messenger. Resolve the actual
                 # registration for every choice, including abandoned entries.
                 meta = parse_event_meta(row.get("meta"))
+                unique = _single_receipt_choice(conn, row["correlation_id"])
+                choice_at = canonical_evidence_time(row["created_at"])
+                if (unique.get("id") != row["choice_id"] or unique.get("name") != "messenger_choice"
+                        or unique.get("source") != "growth_redirect" or unique.get("user_id") != 0
+                        or unique.get("meta") != row["meta"] or unique.get("created_at") != row["created_at"]
+                        or choice_at is None or choice_at > as_of):
+                    complete = False
+                    row["receipt_invalid"] = True
+                    continue
                 registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
                 if ((studio_scope is not None and (meta.get("payload") not in studio_scope.payloads
                         or meta.get("experiment_id") != studio_scope.experiment_id))
@@ -292,13 +305,17 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 row.update(dict.fromkeys(outcome_fields, False))
                 row.update({field+"_at": None for field in outcome_fields})
                 if row["starts"] != 1:
+                    if row["starts"] > 1:
+                        complete = False
                     continue
                 raw = conn.execute("SELECT id,user_id,source,meta,correlation_id,created_at FROM events WHERE id=?",
                                    (row["start_id"],)).fetchone()
                 entry = dict(raw) if raw else {}
                 proof = trusted_start_attribution(entry.get("meta"), source=entry.get("source"),
                                                   correlation_id=entry.get("correlation_id"))
+                start_at = canonical_evidence_time(entry.get("created_at"))
                 if (not entry or not proof.get("measurement_receipt") or proof.get("entry_kind") == "direct_bot"
+                        or start_at is None or start_at < choice_at or start_at > as_of
                         or not _unique_entry_choice(conn, entry)):
                     complete = False
                     row["starts"] = 2
@@ -306,8 +323,9 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
                 row["start_at"] = entry["created_at"]
                 row["withdrawn"] = _measurement_declined_since(conn, user_id=entry["user_id"], platform=entry["source"],
                                                                after_event_id=entry["id"])
-                if row["withdrawn"]:
-                    # Money remains in the financial report, not this ad link.
+                if row["withdrawn"] or entry_only:
+                    # Entry proof is independent of payment projection. Money
+                    # after withdrawal remains financial, not link attribution.
                     continue
                 if studio_scope is not None:
                     money: list[VerifiedReceiptMoney] = []
@@ -326,6 +344,12 @@ def _verified_acquisition_window(*, start: str | None, end: str | None = None,
     except (sqlite3.Error, OSError, TypeError):
         log.debug("verified acquisition receipts unavailable", exc_info=True)
         return build_verified_acquisition_cohorts([], complete=False, now=as_of, horizon_hours=horizon_hours)
+
+
+def verified_chooser_entry_snapshot(start: str | None = None, end: str | None = None, *,
+                                    as_of: datetime | None = None) -> dict[str, Any]:
+    """Canonical choice-date entry projection, without querying payment/bridge outcomes."""
+    return _verified_acquisition_window(start=start, end=end, entry_only=True, as_of_utc=as_of)
 
 
 def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = None,

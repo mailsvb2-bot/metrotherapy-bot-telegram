@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from services.growth_conversion_event_bridge import event_conversion_bridge_snapshot
-from services.growth_conversion_hub import build_conversion_hub_report
+from services.growth_conversion_hub import build_conversion_hub_report, format_external_conversion_readiness
 
 
 def _safe_int(value: Any) -> int:
@@ -35,13 +35,14 @@ def format_event_bridge_status(snapshot: dict[str, Any]) -> str:
 
 def build_growth_conversion_runtime_report(period: str = "today") -> str:
     base = build_conversion_hub_report(period)
+    readiness_audit = format_external_conversion_readiness(period)
     bridge = format_event_bridge_status(event_conversion_bridge_snapshot())
     from services.growth_yandex_metrika import metrika_configuration
 
     config = metrika_configuration()
     readiness = "настроено, OAuth не проверен" if config["enabled"] and config["token_present"] and config["counter_id"] else "чтение не настроено"
     bridge += f"\n— Яндекс Метрика: {readiness}; запись и отправка заблокированы."
-    return base + "\n\n" + bridge + "\n\n" + (
+    return base + "\n\n" + bridge + "\n\n" + readiness_audit + "\n\n" + (
         "📥 Локальная сверка — CSV по кампаниям и мессенджерам; "
         "только подтверждённые переходы старше 24 часов без отзыва согласия. "
         "Оплата означает валовой оплаченный переход, не чистую выручку. "
@@ -264,7 +265,8 @@ def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
     return "\n".join(lines)
 
 
-def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,int,int]) -> str:
+def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,int,int],
+                                   action_view: bool = False, card_id: str | None = None) -> str:
     """Exact local experiment read through the existing report and cohort owners."""
     import sqlite3
     from datetime import datetime
@@ -273,7 +275,7 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
     from services.admin_creative_planning import require_workspace
     from services.funnel_analytics import direct_entry_breakdown
     from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period, _period_start, _utc_now
-    from services.growth_creative_diagnostics import format_studio_experiment_comparison
+    from services.growth_creative_diagnostics import format_studio_experiment_comparison, studio_experiment_entries
 
     experiment_id,period,horizon,page=parameters
     if period!=normalize_period(period) or horizon not in (24,168) or type(page) is not int or not 0<=page<2000:
@@ -300,5 +302,43 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
         return "Данные недоступны, никаких изменений."
     if authorize()!=owner:
         raise PermissionError("Права изменились во время проверки.")
-    return format_studio_experiment_comparison(inventory,chooser,direct["maturity" if horizon==24 else "maturity_168h"]
-                    if "maturity" in direct else {"complete":False},experiment_id=experiment_id,period=period,horizon_hours=horizon,page=page)
+    maturity = direct.get("maturity" if horizon == 24 else "maturity_168h", {"complete": False})
+    if not action_view:
+        text = format_studio_experiment_comparison(inventory, chooser, maturity, experiment_id=experiment_id,
+                                                   period=period, horizon_hours=horizon, page=page)
+        return text + f"\nРучная проверка автопилота: /adfunding experiment-actions {experiment_id} {period} {horizon} 0"
+    from services.growth_autopilot_core import (build_growth_action_cards, find_growth_action_card,
+        format_growth_action_card, format_growth_action_inbox, studio_experiment_recommendations)
+    entries = studio_experiment_entries(inventory, chooser, maturity, experiment_id=experiment_id, horizon_hours=horizon)
+    disabled = ("Режимы: ANALYTICS — локальное чтение; RECOMMEND — ручная проверка по запросу. "
+                "Переключаемый OFF и постоянный RECOMMEND не реализованы; GUARDED_AUTO недоступен. "
+                "Запуск, изменение бюджета, отправка данных и запись решения заблокированы.")
+    if entries is None:
+        return "Доказательства неполны. Рекомендации и оптимизация заблокированы.\n" + disabled
+    cards = build_growth_action_cards(studio_experiment_recommendations(entries, experiment_id=experiment_id,
+                                                                       period=period, horizon_hours=horizon, owner_id=staff_id))
+    try:
+        latest_inventory = read_studio_experiment_inventory(experiment_id)
+    except (sqlite3.Error, OSError):
+        return "Доказательства недоступны. Рекомендации и оптимизация заблокированы.\n" + disabled
+    if latest_inventory != (scope, inventory) or authorize() != owner:
+        raise PermissionError("Права или регистрации изменились во время проверки.")
+    if card_id is not None:
+        import re
+        if not re.fullmatch(r"ga:h[a-f0-9]{16}", card_id):
+            raise ValueError("Недопустимый ID карточки.")
+        card = find_growth_action_card(cards, card_id)
+        if card is None:
+            return "Карточка устарела или относится к другому эксперименту, окну или владельцу. Откройте свежий список.\n" + disabled
+        return format_growth_action_card(card, period=period) + "\n" + disabled
+    size = 5
+    current = cards[page*size:(page+1)*size]
+    if not current and page:
+        raise ValueError("Страница изменилась. Откройте свежий список.")
+    text = format_growth_action_inbox(current, period=period)
+    commands = [f"/adfunding experiment-action {experiment_id} {period} {horizon} {card['view_id']}" for card in current]
+    if page:
+        commands.append(f"/adfunding experiment-actions {experiment_id} {period} {horizon} {page-1}")
+    if (page+1)*size < len(cards):
+        commands.append(f"/adfunding experiment-actions {experiment_id} {period} {horizon} {page+1}")
+    return "\n".join((text, *commands, disabled))

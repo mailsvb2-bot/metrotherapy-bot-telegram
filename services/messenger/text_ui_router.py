@@ -24,7 +24,7 @@ from services.demo_scheduling import discard_native_demo_schedule_input
 from services.privacy_controls import erase_user_behavioral_data
 from services.growth_click_tracking import (
     MEASUREMENT_WITHDRAWAL_FAILED, MEASUREMENT_WITHDRAWAL_TEXT, MeasurementWithdrawalError,
-    is_measurement_withdrawal_command, withdraw_local_measurement,
+    is_measurement_withdrawal_command, withdraw_local_measurement, external_conversion_privacy_action, external_conversion_privacy_reply,
 )
 
 
@@ -38,6 +38,9 @@ def _privacy_action(text: str) -> tuple[str, bool] | None:
         return "privacy", False
     if is_measurement_withdrawal_command(normalized):
         return "measurement_off", False
+    external_action = external_conversion_privacy_action(normalized)
+    if external_action is not None:
+        return "external_conversion", external_action == "refuse"
     export_aliases = (
         "mydata",
         "/mydata",
@@ -72,7 +75,8 @@ def _privacy_info_reply() -> MessengerReply:
             f"Политика: {PRIVACY_POLICY_URL}\n\n"
             "Получить сжатую копию данных: mydata — затем mydata CONFIRM\n"
             "Удалить поведенческую историю: deletemydata\n"
-            "Отключить локальный рекламный учёт: /measurementoff\n\n"
+            "Отключить локальный рекламный учёт: /measurementoff\n"
+            "Внешние рекламные конверсии: /conversionprivacy; отдельный отказ /conversionoff\n\n"
             "Экспорт и удаление требуют отдельного подтверждения словом CONFIRM. "
             "Платежные, возвратные и обязательные технические записи сохраняются "
             "для исполнения оплаченного доступа, предотвращения повторных операций и требований учета."
@@ -364,6 +368,12 @@ def handle_incoming_text(
         )
         if action_name == "privacy":
             return canonical_user_id, [_privacy_info_reply()]
+        if action_name == "external_conversion":
+            try:
+                reply = external_conversion_privacy_reply(canonical_user_id, platform=platform, action="refuse" if confirmed else "status")
+            except (sqlite3.Error, OSError, MeasurementWithdrawalError):
+                reply = "Не удалось подтвердить настройку. Внешняя отправка по-прежнему заблокирована. Повторите /conversionprivacy позже."
+            return canonical_user_id, [MessengerReply(text=reply)]
         if action_name == "measurement_off":
             try:
                 withdraw_local_measurement(canonical_user_id, platform=platform)

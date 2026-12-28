@@ -22,7 +22,9 @@ else:
 from core.runtime_env import env_int
 from runtime.messenger_senders import MaxBotSender, TelegramBotSender, VkBotSender
 from services.audio_anchor import pick_for_slot
-from services.auto_audio_entitlement import eligible_user_ids, has_entitlement, slot_time_for_user
+from services.auto_audio_entitlement import (
+    eligible_user_ids, has_current_auto_entitlement, has_entitlement, slot_time_for_user,
+)
 from services.auto_audio_recovery import acquire_delivery_lock
 from services.db import db, mark_delivery_once, unmark_delivery, was_delivered
 from services.delivery_preferences import DeliveryPolicyDecision, build_delivery_policy_decision
@@ -175,6 +177,45 @@ def _collect_due_candidates(now_utc: datetime) -> list[DueCandidate]:
     return out
 
 
+def _private_delivery_target(uid: int, channel: str) -> str | None:
+    plan = build_delivery_plan(int(uid), preferred_platform=channel, fallback=channel)
+    external = plan.external_user_id
+    if plan.platform != channel or not external:
+        return None
+    if channel == "telegram" and (
+        not external.isascii() or not external.isdecimal() or int(external) <= 0
+    ):
+        return None
+    return external
+
+
+def _candidate_is_current(item: DueCandidate, selected_at: datetime) -> bool:
+    """The bulk candidate is a hint, not authorization for a later PRE send."""
+    uid, slot = int(item["uid"]), item["slot"]
+    before = item["policy"]
+    current = datetime.now(timezone.utc)
+    try:
+        # A queued candidate must not reinterpret a different local day, slot
+        # time, or route. Let the next bulk tick select the new policy instead.
+        hm = _slot_time_for_user(uid, slot)
+        if hm != item["hm"] or not hm:
+            return False
+        policy = build_delivery_policy_decision(uid, slot, now_utc=current)
+        if (policy.blocked_by_quiet_hours or policy.timezone != before.timezone
+                or policy.preferred_channel != before.preferred_channel
+                or policy.resolved_channel != before.resolved_channel):
+            return False
+        tz = ZoneInfo(policy.timezone)
+        local_now = current.astimezone(tz)
+        if local_now.date() != selected_at.astimezone(tz).date() or not _is_due_local_day(local_now, hm):
+            return False
+        return (has_current_auto_entitlement(uid, slot)
+                and _private_delivery_target(uid, policy.resolved_channel) is not None)
+    except (sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:  # validator: allow-wide-except
+        log.warning("auto_audio candidate recheck failed error_type=%s", type(exc).__name__)
+        return False
+
+
 async def _send_pre_prompt(
     bot: Bot,
     uid: int,
@@ -188,21 +229,22 @@ async def _send_pre_prompt(
         "Просто ответьте одним числом, например: 3 или -2.\n"
         "После этого я сразу пришлю ваш аудиотранс."
     )
+    external = _private_delivery_target(uid, channel)
+    if external is None:
+        raise RuntimeError(f"No current private route for channel={channel}")
     if channel == "telegram":
         from keyboards.inline import kb_mood_scale
-
         await bot.send_message(
-            uid,
+            int(external),
             "📍 Перед прослушиванием: оцените своё состояние сейчас (−10 … +10):\n\n"
             "Нажмите оценку — и я сразу пришлю Вам аудиотранс.",
             reply_markup=kb_mood_scale(session_id, stage="pre"),
         )
         return
-    plan = build_delivery_plan(int(uid), preferred_platform=channel, fallback=channel)
     sender = senders.get(channel)
-    if sender is None or not plan.external_user_id:
-        raise RuntimeError(f"No sender/external id for channel={channel}")
-    await sender.send_text(plan.external_user_id, prompt)
+    if sender is None:
+        raise RuntimeError(f"No sender for channel={channel}")
+    await sender.send_text(external, prompt)
 
 
 async def _unmark_pre_score_lock(uid: int, kind: str, scheduled_at: str) -> None:
@@ -334,6 +376,12 @@ async def _process_due_candidate(
         )
         return
 
+    if not await asyncio.to_thread(_candidate_is_current, item, now_utc):
+        await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
+        _log_event_rate_limited(uid, "auto_audio_candidate_stale",
+                                {"slot": slot, "reason": "candidate_changed"}, slot=slot)
+        return
+
     pending_any = await asyncio.to_thread(find_pending_paid_session, uid)
     if pending_any is not None and int(pending_any.anchor_id or 0) != int(anchor.anchor):
         await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
@@ -393,10 +441,14 @@ async def _process_due_candidate(
         )
 
     prompt_delivered = False
+    stale_before_send = False
     try:
         if pending is not None:
             session_id = int(pending["id"])
         else:
+            if not await asyncio.to_thread(_candidate_is_current, item, now_utc):
+                stale_before_send = True
+                return
             session_id = await asyncio.to_thread(
                 create_session,
                 uid,
@@ -407,6 +459,12 @@ async def _process_due_candidate(
                 scheduled_at=scheduled_at,
                 anchor_id=anchor.anchor,
             )
+        # A settings/entitlement write may have committed while establishing
+        # the pending session. Keep that session for the next eligible resume;
+        # do not send or mark a stale PRE attempt.
+        if not await asyncio.to_thread(_candidate_is_current, item, now_utc):
+            stale_before_send = True
+            return
         await _send_pre_prompt(
             bot,
             uid,
@@ -481,8 +539,11 @@ async def _process_due_candidate(
         # the one-second scheduler would immediately hammer Telegram/provider
         # again. A successful prompt can release the lock immediately because the
         # final PRE marker is already authoritative.
-        if prompt_delivered:
+        if prompt_delivered or stale_before_send:
             await _unmark_pre_score_lock(uid, kind, scheduled_at)
+        if stale_before_send:
+            _log_event_rate_limited(uid, "auto_audio_candidate_stale",
+                                    {"slot": slot, "reason": "candidate_changed"}, slot=slot)
         await asyncio.to_thread(unmark_delivery, uid, "journey", "pre_prompt_lock", "active")
 
 

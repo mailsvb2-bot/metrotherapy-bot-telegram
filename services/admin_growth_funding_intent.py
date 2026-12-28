@@ -25,6 +25,11 @@ _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
+def funding_funnel_period(text: str) -> str | None:
+    match = re.fullmatch(r"/adfunding funnel(?: (today|week|month|all))?", text)
+    return (match.group(1) or "week") if match else None
+
+
 def funding_conversion_hub_period(text: str) -> str | None:
     match = re.fullmatch(r"/adfunding conversion-hub(?: (today|week|month|all))?", text)
     return (match.group(1) or "week") if match else None
@@ -52,6 +57,21 @@ def funding_experiment_parameters(text: str) -> tuple[str,str,int,int] | None:
         return None
     page=int(match.group(4) or "0")
     return (match.group(1),match.group(2),int(match.group(3)),page) if page<2000 else None
+
+
+def funding_experiment_action_parameters(text: str) -> tuple[tuple[str, str, int, int], str | None] | None:
+    match = re.fullmatch(r"/adfunding (experiment-actions|experiment-action) (mtexp_[a-f0-9]{20}) (today|week|month|all) (24|168)(?: ([0-9]{1,4}|ga:h[a-f0-9]{16}))?", text)
+    if not match:
+        return None
+    action, experiment, period, horizon, token = match.groups()
+    if action == "experiment-action":
+        if token is None or not token.startswith("ga:h"):
+            return None
+        return (experiment, period, int(horizon), 0), token
+    if token is not None and not token.isdigit():
+        return None
+    page = int(token or "0")
+    return ((experiment, period, int(horizon), page), None) if page < 2000 else None
 
 
 def funding_autopilot_period(text: str) -> str | None:
