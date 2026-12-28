@@ -83,18 +83,18 @@ def test_settings_text_deduplicates_linked_channels(monkeypatch: pytest.MonkeyPa
 def test_share_payment_gift_and_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         ui,
-        "build_messenger_targets",
+        "build_entry_targets",
         lambda _uid: [
             {"title": "Telegram", "url": "https://t.example"},
             {"title": "Сайт", "url": "https://site.example"},
         ],
     )
-    share = ui._share_text(3)
-    assert "Дополнительные ссылки" in share
+    share = ui._share_text("ref_3")
+    assert "персональную ссылку" in share
     assert "https://t.example" in share
 
-    monkeypatch.setattr(ui, "build_messenger_targets", lambda _uid: [])
-    assert "Дополнительные ссылки" not in ui._share_text(3)
+    monkeypatch.setattr(ui, "build_entry_targets", lambda _payload: [])
+    assert "без бонуса за приглашение" in ui._share_text("ref_3")
 
     calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(ui, "normalize_platform", lambda value: f"norm:{value}")

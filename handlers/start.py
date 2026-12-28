@@ -94,6 +94,11 @@ def _register_user_entry_safe(message: Message, payload: str) -> int | None:
     if user is None:
         return
     user_id = user.id
+    if payload.startswith("ref_"):
+        chat = getattr(message, "chat", None)
+        if (getattr(user, "is_bot", None) is not False or getattr(chat, "type", None) != "private"
+                or getattr(chat, "id", None) != user_id):
+            payload = ""  # the public menu remains functional, but no referral credit in a group
     safe_extra = {"user_id": user_id, **_payload_log_meta(payload)}
     try:
         registered = register_user_entry(

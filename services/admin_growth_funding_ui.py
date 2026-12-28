@@ -173,7 +173,8 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
         "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED": "Локальные факты и получатель подтверждены; безопасный транспорт не готов.",
         "UNAVAILABLE": "Проверка готовности недоступна.",
     }
-    state = states.get(preference.get("episode_state"))
+    episode_state = preference.get("episode_state")
+    state = states.get(episode_state) if isinstance(episode_state, str) else None
     if state and not (enabled and preference.get("episode_state") == "LOCAL_EVIDENCE_READY_TRANSPORT_BLOCKED"
                       and preference.get("dispatch_state") not in (None, "NOT_ENQUEUED")):
         lines.append(state)
@@ -184,14 +185,16 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
         "ACCEPTANCE_RECONCILIATION_UNPROVEN": "Подтверждение принятия сообщения площадкой не проверено.",
     }
     lines.extend(blockers[key] for key in preference.get("transport_blockers", []) if key in blockers)
-    outcome = {
+    dispatch_state = preference.get("dispatch_state")
+    outcomes = {
         "QUEUED": ("Предупреждение ожидает единственной попытки отправки." if enabled else
                    "Предупреждение было поставлено в очередь; режим выключен, отправка не разрешена."),
         "ATTEMPTING": "Единственная попытка начата; приём площадкой ещё не подтверждён.",
         "ACCEPTED": "Площадка приняла сообщение; прочтение не подтверждено.",
         "UNKNOWN": "Результат отправки неизвестен; автоматический повтор запрещён.",
         "BLOCKED": "Отправка остановлена до обращения к площадке.",
-    }.get(preference.get("dispatch_state"))
+    }
+    outcome = outcomes.get(dispatch_state) if isinstance(dispatch_state, str) else None
     if outcome:
         lines.append(outcome)
     if preference["available"]:
@@ -203,12 +206,72 @@ def format_notification_preference(preference: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_HISTORY_REASON_LABELS = {
+    "validated_local_only": "Создан локальный запрос по подтверждённым возможностям; не выставлен счёт.",
+    "confirmation_rotated": "Обновлено одноразовое подтверждение запроса.",
+    "official_cabinet_handoff_confirmed": "Подтверждён только переход в официальный кабинет.",
+    "verification_requested_not_payment_proof": "Запрошена сверка; это не подтверждение платежа.",
+    "handoff_expired_payment_unknown": "Срок перехода истёк; зачисление неизвестно, нужна сверка.",
+    "exact_provider_proof_unavailable": "Точного доказательства зачисления нет; нужна сверка.",
+    "exact_provider_transaction_verified": "Ранее зафиксировано точное доказательство зачисления от провайдера.",
+    "local_request_cancelled": "Отменён локальный запрос, не внешний платёж.",
+    "planning_preview_local_only": "Записана локальная планируемая сумма, не запрос провайдера.",
+    "planning_preview_rotated": "Обновлено подтверждение локального плана.",
+    "planning_generic_cabinet_handoff": "Подтверждён только переход в общий кабинет, не платёжная ссылка.",
+    "local_plan_cancelled_not_payment": "Отменена запись плана, не внешний платёж.",
+    "local_plan_expired": "Истёк срок локального плана, зачисление не проверялось.",
+    "confirmation_expired": "Истёк срок локального подтверждения.",
+}
+
+
+def format_funding_history_page(snapshot: dict[str, Any]) -> str:
+    lines = ["История запросов пополнения", "Все Ваши локальные записи, включая завершённые и истёкшие.",
+             "Это история конкретных кабинетов, не текущие балансы и не подтверждение новых платежей."]
+    if not snapshot["items"]:
+        lines.append("На этой странице записей нет.")
+    for row in snapshot["items"]:
+        if row.get("complete") is not True:
+            lines.append("История не подтверждена.")
+        else:
+            kind = "локальный план" if row["request_kind"] == "planning_only" else "локальный запрос"
+            lines.append(f"{row['created_at']} · {row['provider']} · {kind} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
+        lines.append(f"/adfunding timeline {row['request_id']}")
+    if snapshot["next_cursor"] is not None:
+        lines.append(f"Следующая страница: /adfunding history {snapshot['next_cursor']}")
+    return "\n".join(lines)
+
+
+def format_funding_timeline(snapshot: dict[str, Any]) -> str:
+    if snapshot.get("complete") is not True:
+        return "История не подтверждена. Сведения о текущем статусе и зачислении недоступны."
+    row = snapshot["request"]
+    lines = ["История конкретного запроса", f"Запрос {row['request_id']}",
+             f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']}",
+             f"Текущая локальная версия: {row['version']} · {row['status']}."]
+    if row["request_kind"] == "planning_only":
+        lines.append("Это локальный план; он не подтверждает платёж, допустимость суммы или зачисление.")
+    elif row["status"] == "credited":
+        lines.append("Подтверждение зачисления ранее зафиксировано точным доказательством; это не новая проверка провайдера.")
+    else:
+        lines.append("Зачисление не подтверждено; если уже был переход в кабинет, не оплачивайте повторно без сверки.")
+    for item in snapshot["items"]:
+        lines.append(f"v{item['version']} · {item['observed_at']} · {item['status']} — {_HISTORY_REASON_LABELS[item['reason']]}")
+    if snapshot["next_version"] is not None:
+        lines.append(f"Следующая страница: /adfunding timeline {row['request_id']} {snapshot['next_version']}")
+    lines.append("Лимит расходов не изменён. История не создаёт платежи и не выполняет запросы к площадке.")
+    return "\n".join(lines)
+
+
 def format_funding_attention(snapshot: dict[str, Any]) -> str:
     lines = [f"Незавершённые запросы пополнения: {snapshot['count']} (зачисление пока не подтверждено).",
              "Не оплачивайте повторно до проверки в официальном кабинете. Баланс сам по себе не доказывает зачисление."]
     for row in snapshot["items"]:
-        lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
+        if row.get("complete") is False:
+            lines.append("История не подтверждена; зачисление неизвестно.")
+        else:
+            lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
         lines.append(f"/adfunding status {row['request_id']}")
+        lines.append(f"/adfunding timeline {row['request_id']}")
     if not snapshot["items"]:
         lines.append("На этой странице незавершённых запросов нет.")
     if snapshot["next_cursor"] is not None:
@@ -271,15 +334,19 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
               "Доступно: /adfunding balance — проверка баланса Директа; /adfunding vk — номинальный баланс VK; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
-              "История запросов:"]
+              "История запросов (последние 10): все записи — /adfunding history."]
     attention = snapshot.get("attention")
     if attention and attention["count"]:
         lines.insert(-1, f"Незавершённых запросов: {attention['count']}. Все, включая старые: /adfunding attention.")
     if not snapshot["history"]:
         lines.append("Нет записей.")
     for row in snapshot["history"]:
-        lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
-        if row.get("request_kind") == "planning_only":
-            lines.append("Локальная сумма; платёж не подтверждён.")
+        if row.get("complete") is False:
+            lines.append("История не подтверждена, статус и зачисление неизвестны.")
+        else:
+            lines.append(f"{row['provider']} · {row['amount_minor']} минимальных единиц {row['currency']} · {row['status']}")
+            if row.get("request_kind") == "planning_only":
+                lines.append("Локальная сумма; платёж не подтверждён.")
         lines.append(f"/adfunding status {row['request_id']}")
+        lines.append(f"/adfunding timeline {row['request_id']}")
     return "\n".join(lines)

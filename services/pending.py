@@ -98,6 +98,8 @@ def peek_pending(user_id: int) -> Pending | None:
 def consume_pending(
     user_id: int,
     expected_kinds: str | Collection[str] | None = None,
+    *,
+    expected_pending: Pending | None = None,
 ) -> Pending | None:
     """Atomically remove and return a live state when its kind is expected.
 
@@ -114,6 +116,8 @@ def consume_pending(
             if pending is None:
                 return None
             if expected is not None and pending.kind not in expected:
+                return None
+            if expected_pending is not None and pending is not expected_pending:
                 return None
             _PENDING.pop(uid, None)
             return pending

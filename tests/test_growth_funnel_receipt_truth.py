@@ -89,6 +89,11 @@ async def test_registered_chooser_exact_all_native_late_entry_and_withdrawal(cre
     _,future_choice,_=_receipt("vk",810411,start=False)
     _change_time(future_choice,"messenger_choice",(now+timedelta(seconds=1)).isoformat())
 
+    # The direct cohort is confirmed only after its local bridge projection.
+    # Do not let the positive report scenario rely on partial numbers.
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+    run_event_conversion_bridge_once(batch_size=500)
+
     cutoff=now+timedelta(milliseconds=500)
     class OwnerClock(datetime):
         @classmethod
@@ -197,3 +202,65 @@ def test_entry_bound_is_incomplete_not_zero(creative_owner):  # noqa: F811
     evidence=funnel.measured_entry_snapshot()
     assert not evidence["complete"]
     assert "это не ноль" in funnel.format_conversion_report({"measured_entry":evidence})
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["conflict", "pending", "bounded", "registration_mismatch"])
+async def test_direct_owner_report_never_presents_unconfirmed_numbers(case, creative_owner, monkeypatch):  # noqa: F811
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+
+    set_perm(ACTOR, "admin:conversion", True)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    good_link = create_ad_link("organic", campaign="owner-good", creative="one")
+    _direct_receipt(good_link, "max", 810450, now-timedelta(hours=192))
+    run_event_conversion_bridge_once(batch_size=500)
+    bad_link = create_ad_link("organic", campaign="owner-review", creative="one")
+    uid = _direct_receipt(bad_link, "telegram", 810451, now-timedelta(hours=192))
+
+    if case != "pending":
+        run_event_conversion_bridge_once(batch_size=500)
+    with db() as conn:
+        receipt = conn.execute("SELECT correlation_id,meta FROM events WHERE user_id=? AND name='growth_direct_consent'", (uid,)).fetchone()
+        if case == "bounded":
+            source = conn.execute("SELECT user_id,name,event,created_at,meta,source,correlation_id FROM events WHERE user_id=? AND name='funnel_start_command' AND correlation_id=?", (uid, receipt[0])).fetchone()
+            for _ in range(2000):
+                conn.execute("INSERT INTO events(user_id,name,event,created_at,meta,source,correlation_id) VALUES(?,?,?,?,?,?,?)", tuple(source[key] for key in ("user_id", "name", "event", "created_at", "meta", "source", "correlation_id")))
+        elif case == "registration_mismatch":
+            conn.execute("UPDATE admin_ad_links SET campaign='different' WHERE id=?", (bad_link["id"],))
+    if case == "conflict":
+        log_runtime_event(0, event_type="messenger_choice", source="growth_redirect",
+                          correlation_id=receipt[0], payload=json.loads(receipt[1]), strict=True)
+
+    direct = funnel.direct_entry_breakdown(now=now)
+    monkeypatch.setattr("requests.post", lambda *a, **k: pytest.fail("provider call"))
+    monkeypatch.setattr("requests.get", lambda *a, **k: pytest.fail("provider call"))
+    if case == "registration_mismatch":
+        assert direct["complete"] is True
+        assert direct["platforms"]["max"]["starts"] == 1
+        assert not direct["maturity"]["complete"] and not direct["maturity_168h"]["complete"]
+    else:
+        assert direct["complete"] is False
+        if case != "bounded":
+            assert direct["platforms"]["max"]["starts"] == 1
+        if case == "conflict":
+            assert direct["evidence_conflicts"] > 0
+        elif case == "pending":
+            assert direct["bridge_pending"] > 0
+        else:
+            assert direct["reason"] == "bounded_evidence_limit"
+    for channel in ("telegram", "vk", "max"):
+        text = await _report(channel)
+        section = text.split("Прямой вход в боты", 1)[1]
+        if case == "registration_mismatch":
+            assert "MAX: входы 1" in section and "TELEGRAM: входы 1" in section
+            assert "первые 24 ч: окно неполно" in section
+            assert "первые 168 ч: окно неполно" in section
+            assert "зрелых" not in section and "ещё созревают" not in section
+        else:
+            assert "числа прямых входов не подтверждены" in section
+            assert "Это не ноль переходов" in section
+            assert "MAX: входы" not in section and "TELEGRAM: входы" not in section and "VK: входы" not in section
+            assert "зрелых" not in section and "ещё созревают" not in section
+            if case == "bounded":
+                assert "Превышен безопасный предел" in section
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0] == 0

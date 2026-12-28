@@ -31,6 +31,7 @@ from services.db.runtime import CONFIG
 from services.messenger.bridge import consume_bridge_token_and_link, issue_bridge_token
 from services.messenger import delivery_outbox
 from services.migrations.postgres_account_width_v1 import ACCOUNT_REFERENCES
+from services.migrations.postgres_referral_identity_width_v1 import REFERRAL_REFERENCES
 from services.payments.reconciliation import ReconciliationResult, record_yookassa_webhook
 from services.payments.retry_queue import (
     claim_due_payment_retries,
@@ -216,7 +217,7 @@ async def _exercise_vk_callback(user_id: int, *, rejected_attachment: str | None
 def _exercise_wide_messenger_account() -> None:
     # Fresh and upgraded Postgres must both accept IDs beyond signed int32.
     with db() as conn:
-        for table, columns in ACCOUNT_REFERENCES.items():
+        for table, columns in {**ACCOUNT_REFERENCES, **REFERRAL_REFERENCES}.items():
             rows = conn.execute(
                 """SELECT column_name, data_type FROM information_schema.columns
                 WHERE table_schema=current_schema() AND table_name=?""".strip(),
@@ -251,6 +252,29 @@ def _exercise_wide_messenger_account() -> None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED MAX did not read the completed VK practice")
     if consume_bridge_token_and_link(token, platform="max", external_user_id=max_user) is not None:
         raise SystemExit("POSTGRES_CI_SMOKE_FAILED wide account bridge consumed twice")
+
+    # A linked canonical sender must refer all three new recipients without
+    # truncation or duplicate credit. Reader accepts V2 with issuance off.
+    from services.messenger.entrypoints import register_user_entry
+    from services.referrals import get_referrer, read_referral_actor, referral_payload_for_actor
+
+    actor = read_referral_actor("max", max_user)
+    assert actor is not None and actor.account_id == account_id
+    with patch.dict(os.environ, {"REFERRAL_CANONICAL_LINKS_ENABLED": "0"}):
+        assert referral_payload_for_actor(actor) == f"ref_{account_id}"
+        for index, platform in enumerate(("telegram", "vk", "max")):
+            external = user_id + 1_100_000_000 + index
+            entry = register_user_entry(external, platform=platform, external_user_id=str(external),
+                                        start_payload=f"ref_v2_{account_id}")
+            assert entry.referral_applied and get_referrer(entry.user_id) == account_id
+            repeat = register_user_entry(external, platform=platform, external_user_id=str(external),
+                                         start_payload=f"ref_v2_{first_listener}")
+            assert not repeat.referral_applied and get_referrer(entry.user_id) == account_id
+    with db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM referrals WHERE referrer_id=? AND reward_given=0", (account_id,),
+        ).fetchone()[0] == 3
+    print("POSTGRES_CI_WIDE_REFERRAL_OWNER_OK")
 
 
 def _growth_money() -> dict[str, Any]:

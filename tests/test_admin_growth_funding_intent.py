@@ -191,6 +191,7 @@ async def test_native_funding_report_reaches_real_provider_payload_not_listener_
 @pytest.mark.asyncio
 async def test_funding_pages_preserve_exact_text_and_commands_on_three_channels(owner, monkeypatch):
     from services import admin_growth_funding_ui
+    register_user_entry(ACTOR, platform="telegram", external_user_id=str(ACTOR))
     result = "💳 Баланс рекламы\n" + "я" * 3850 + "\n" + "/adfunding status 12ab3456-abcd-abcd-abcd-123456789012\n" + "🙂" * 2000
     monkeypatch.setattr(admin_growth_funding_ui, "format_funding_view", lambda *_args, **_kw: result)
     answer = AsyncMock()
@@ -235,6 +236,7 @@ def test_private_native_funding_attention_only_returns_exact_owner_handoffs(owne
 
 @pytest.mark.asyncio
 async def test_real_telegram_funding_attention_returns_local_handoff_without_provider_call(owner,monkeypatch):
+    register_user_entry(ACTOR,platform="telegram",external_user_id=str(ACTOR))
     answer=AsyncMock(); monkeypatch.setattr(Message,"answer",answer)
     def msg(text,mid=17,private=True):
         return Message(message_id=mid,date=datetime.now(timezone.utc),chat=Chat(id=ACTOR,type="private" if private else "group"),from_user=User(id=ACTOR,is_bot=False,first_name="staff"),text=text)

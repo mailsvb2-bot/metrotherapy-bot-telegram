@@ -11,8 +11,11 @@ def _strip(v: str | None) -> str:
     return (v or '').strip()
 
 
-def build_referral_payload(referrer_user_id: int) -> str:
-    return f'ref_{int(referrer_user_id)}'
+def build_referral_payload(referrer_user_id: int, *, version: int = 1) -> str:
+    if version not in (1, 2):
+        raise ValueError("invalid referral link version")
+    prefix = "ref_v2_" if version == 2 else "ref_"
+    return f'{prefix}{int(referrer_user_id)}'
 
 
 def build_site_payload(source: str = 'site') -> str:
@@ -83,12 +86,22 @@ def build_entry_targets(payload: str = 'site') -> list[dict[str, str]]:
     return _entry_targets(payload)
 
 
+def format_uncredited_invitation_targets() -> str:
+    """Ordinary bot entry remains available without referral or ad measurement."""
+    targets = build_entry_targets("acq_none")
+    if not targets:
+        return "Обычная ссылка проекта: https://metrotherapy.ru (без бонуса за приглашение)."
+    return "Обычные ссылки без бонуса за приглашение:\n" + "\n".join(
+        f"• {item['title']}: {item['url']}" for item in targets
+    )
+
+
 def build_site_entry_targets(source: str = 'site') -> list[dict[str, str]]:
     return _entry_targets(build_site_payload(source))
 
 
-def build_messenger_targets(referrer_user_id: int) -> list[dict[str, str]]:
-    return _entry_targets(build_referral_payload(referrer_user_id))
+def build_messenger_targets(referrer_user_id: int, *, version: int = 1) -> list[dict[str, str]]:
+    return _entry_targets(build_referral_payload(referrer_user_id, version=version))
 
 
 def build_switch_targets(bridge_token: str) -> list[dict[str, str]]:
@@ -122,8 +135,9 @@ def build_share_targets(
     *,
     text: str,
     title: str = 'Метротерапия',
+    version: int = 1,
 ) -> list[dict[str, str]]:
-    targets = build_messenger_targets(referrer_user_id)
+    targets = build_messenger_targets(referrer_user_id, version=version)
     return [
         {
             **item,

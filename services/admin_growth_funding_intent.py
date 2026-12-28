@@ -20,7 +20,7 @@ _ROUTES = {"telegram", "vk", "max"}
 _HELP = ("Формат: /adfunding request direct 500,00 RUB или /adfunding request vk 50000 RUB minor. "
          "Для валют без подтверждённого формата используйте целое число в минимальных единицах с minor. "
          "Оплата только на официальной площадке; бюджет не меняется.")
-_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm", "attention"}
+_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm", "attention", "history", "timeline"}
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -84,6 +84,12 @@ def is_intent_command(text: str) -> bool:
     return len(parts) >= 2 and parts[0] == "/adfunding" and parts[1] in _COMMANDS
 
 
+def is_owner_funding_read(text: str) -> bool:
+    parts = text.split(maxsplit=2)
+    return (text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
+            or len(parts) >= 2 and parts[0] == "/adfunding" and parts[1] in {"status", "attention", "history", "timeline"})
+
+
 def _amount(value: str, currency: str, unit: str) -> int:
     if unit == "minor":
         if not re.fullmatch(r"[0-9]{1,14}", value):
@@ -137,7 +143,7 @@ def _result(row: dict[str, Any]) -> str:
     status = row["status"]
     identifier = row["request_id"]
     text = (f"Запрос {identifier}\nСумма: {row['amount_minor']} минимальных единиц {row['currency']}.\n"
-            f"Статус: {status}.\nЛимит расходов не изменён.")
+            f"Статус: {status}.\nЛимит расходов не изменён.\n/adfunding timeline {identifier}")
     token = row.get("confirmation_token")
     if row.get("request_kind") == "planning_only":
         text += "\nЭто только локальный план суммы. Площадка не подтвердила допустимость суммы, счёт или платёж; зачисление не проверено."
@@ -180,6 +186,22 @@ def execute_intent(actor_id: int, route: str, text: str, source_id: str = "", *,
                 return "Откройте /adfunding budget-notify; нужен актуальный кабинет и версия."
             return format_preference(change_preference(actor_id, enabled=parts[2] == "on", expected_version=int(parts[3]),
                 account_tag=parts[4], platform=route, private_recipient=private_recipient, source_id=source_id))
+        if op == "history":
+            from services.admin_growth_funding_ui import format_funding_history_page
+            if len(parts) == 2 or (len(parts) == 3 and _UUID.fullmatch(parts[2])):
+                return format_funding_history_page(funding.read_funding_history_page(
+                    actor_id=actor_id, cursor=parts[2] if len(parts) == 3 else None))
+            return "Откройте /adfunding history или используйте следующую страницу из ответа."
+        if op == "timeline":
+            from services.admin_growth_funding_ui import format_funding_timeline
+            if (len(parts) in (3, 4) and _UUID.fullmatch(parts[2])
+                    and (len(parts) == 3 or re.fullmatch(r"[1-9][0-9]{0,18}", parts[3]))):
+                before = int(parts[3]) if len(parts) == 4 else None
+                if before is not None and before >= 2**63:
+                    raise ValueError(_HELP)
+                return format_funding_timeline(funding.read_funding_timeline(
+                    actor_id=actor_id, request_id=parts[2], before_version=before))
+            return "Откройте /adfunding history и выберите историю конкретного запроса."
         if op == "attention":
             from services.admin_growth_funding_ui import format_funding_attention
             if len(parts) == 2 or (len(parts) == 3 and _UUID.fullmatch(parts[2])):

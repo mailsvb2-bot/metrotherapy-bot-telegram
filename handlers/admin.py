@@ -19,6 +19,25 @@ def _message_user_id(message: Message) -> int | None:
     return user.id if user is not None else None
 
 
+def _active_funding_telegram_actor(message: Message, uid: int) -> bool:
+    from sqlite3 import Error as DatabaseError
+    from services.accounts.identity import AccountIdentitySnapshotUnavailable, read_account_identity_binding
+
+    if (getattr(message.from_user, "is_bot", None) is not False
+            or message.chat.type != "private" or message.chat.id != uid or uid <= 0):
+        return False
+    try:
+        binding = read_account_identity_binding("telegram", str(uid))
+        # Funding staff principals already use the original Telegram account
+        # ID (also required by the VK/MAX staff bridge). Never fall back to a
+        # detached or conflicting numeric role.
+        return binding.account_id == uid and binding.status == "active" and is_platform_admin(uid)
+    except AccountIdentitySnapshotUnavailable:
+        return False  # no authoritative identity snapshot
+    except (DatabaseError, OSError, ValueError):
+        return False  # unavailable or malformed identity/admin read
+
+
 def _users_count() -> int:
     with db() as conn:
         return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
@@ -59,7 +78,7 @@ async def users(message: Message):
 @router.message(Command("adfunding"))
 async def ad_funding_cmd(message: Message) -> None:
     """The same private funding intent owner as VK/MAX."""
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
     from services.admin_growth_funding_ui import read_funding_view, format_funding_view
     from services.growth_funding_requests import FundingRequestBlocked
 
@@ -67,6 +86,9 @@ async def ad_funding_cmd(message: Message) -> None:
     if uid is None or message.chat.type != "private":
         return
     text = message.text or ""
+    owner_funding_read = is_owner_funding_read(text)
+    if owner_funding_read and not await asyncio.to_thread(_active_funding_telegram_actor, message, uid):
+        return
     funnel_period = funding_funnel_period(text)
     if funnel_period:
         if message.chat.id != uid:
@@ -148,6 +170,15 @@ async def ad_funding_cmd(message: Message) -> None:
         return
     from core.telegram_text import telegram_report_pages
     for page in telegram_report_pages(result):
+        if owner_funding_read:
+            if not await asyncio.to_thread(_active_funding_telegram_actor, message, uid):
+                return
+            from services.growth_funding_requests import _actor as require_funding_owner
+            try:
+                await asyncio.to_thread(require_funding_owner, uid)
+            except PermissionError:
+                await message.answer("Нет права на это действие.")
+                return
         await message.answer(page)
 
 
