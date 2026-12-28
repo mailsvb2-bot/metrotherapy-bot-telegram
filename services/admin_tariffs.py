@@ -91,11 +91,11 @@ def build_tariff_dynamics_images(plans: list[dict]) -> list[tuple[str, bytes]]:
         try:
             if "paid_at" in columns:
                 rows = conn.execute(
-                    "SELECT payload, created_at, paid_at FROM payments ORDER BY id DESC LIMIT 50000"
+                    "SELECT payload, created_at, paid_at FROM payments WHERE user_id IS NOT NULL ORDER BY id DESC LIMIT 50000"
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT payload, created_at FROM payments ORDER BY id DESC LIMIT 50000"
+                    "SELECT payload, created_at FROM payments WHERE user_id IS NOT NULL ORDER BY id DESC LIMIT 50000"
                 ).fetchall()
         except (sqlite3.Error, OSError):
             log.exception("Не удалось прочитать платежи для динамики тарифов")

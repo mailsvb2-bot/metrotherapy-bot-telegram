@@ -59,7 +59,7 @@ def _tariff_dynamics_sync() -> tuple[list[Any], list[Any]]:
         try:
             payments_daily = conn.execute(
                 "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n "
-                "FROM payments WHERE provider_status IN ('succeeded','paid','success') "
+                "FROM payments WHERE user_id IS NOT NULL AND provider_status IN ('succeeded','paid','success') "
                 "GROUP BY substr(created_at, 1, 10) ORDER BY day ASC"
             ).fetchall()
         except sqlite3.Error:

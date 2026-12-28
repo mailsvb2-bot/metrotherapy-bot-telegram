@@ -233,7 +233,7 @@ def money_csv(period: str = "today", *, limit: int = 500) -> str:
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
             LEFT JOIN subscriptions s ON s.user_id = p.user_id
-            WHERE COALESCE(p.created_at, '') >= ?
+            WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()
@@ -246,6 +246,7 @@ def money_csv(period: str = "today", *, limit: int = 500) -> str:
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
             LEFT JOIN subscriptions s ON s.user_id = p.user_id
+            WHERE p.user_id IS NOT NULL
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()

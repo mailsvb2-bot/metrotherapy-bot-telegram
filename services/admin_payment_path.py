@@ -288,26 +288,27 @@ def payment_path_report(period: str = "today", *, limit: int = 10) -> dict[str, 
     if start:
         total_sql = (
             "SELECT COUNT(1) AS n "
-            "FROM payments p WHERE COALESCE(p.created_at, '') >= ?"
+            "FROM payments p WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?"
         )
         payments_sql = """
             SELECT p.id, p.user_id, p.amount, p.currency, p.created_at, p.provider_status,
                    u.username, u.first_name, u.joined_at
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
-            WHERE COALESCE(p.created_at, '') >= ?
+            WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()
         total_params: tuple[Any, ...] = (start,)
         payments_params: tuple[Any, ...] = (start, int(limit))
     else:
-        total_sql = "SELECT COUNT(1) AS n FROM payments p"
+        total_sql = "SELECT COUNT(1) AS n FROM payments p WHERE p.user_id IS NOT NULL"
         payments_sql = """
             SELECT p.id, p.user_id, p.amount, p.currency, p.created_at, p.provider_status,
                    u.username, u.first_name, u.joined_at
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
+            WHERE p.user_id IS NOT NULL
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()

@@ -472,7 +472,9 @@ def _record_received_payment_fact(
     row = _payment_row(charge_id)
     if not row:
         raise StarsPaymentError("stars_payment_fact_missing")
-    if int(row.get("user_id") or 0) != int(user_id):
+    if row.get("user_id") is None:
+        raise StarsPaymentError("stars_unbound_receipt_requires_linked_reader")
+    if int(row["user_id"]) != int(user_id):
         raise StarsPaymentError("stars_payment_user_conflict")
     if str(row.get("payload") or "") != payload:
         raise StarsPaymentError("stars_payment_payload_conflict")
