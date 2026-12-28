@@ -230,6 +230,34 @@ def create_apply_request(
     return data
 
 
+def safe_reduction_request_payload(request: dict[str, Any]) -> dict[str, Any]:
+    """Only exact canonical Direct pause or strictly decreasing budget requests."""
+    from services.growth_yandex_campaigns import CampaignBlocked
+
+    action, ref = request.get("action_type"), request.get("target_ref")
+    try:
+        payload = json.loads(request["payload_json"])
+    except (ValueError, KeyError, TypeError):
+        raise CampaignBlocked("Не подтверждены данные заявки.") from None
+    if (action not in {"campaign_pause", "budget_change"} or request.get("target_platform") != "yandex_direct"
+            or not isinstance(ref, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", ref)
+            or not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_weekly_v2"
+            or not isinstance(payload.get("account"), str) or not payload["account"]
+            or type(request.get("requested_by")) is not int or request["requested_by"] <= 0
+            or payload.get("risk") != "high" or not isinstance(payload.get("submission"), str)
+            or not payload["submission"].startswith(f"{request['requested_by']}:")
+            or request.get("request_key") != action_request_key(action_type=action, target_platform="yandex_direct",
+                                                               target_ref=ref, payload=payload)):
+        raise CampaignBlocked("Разрешена только точная заявка Директа на остановку или снижение.")
+    if action == "budget_change":
+        before, after = payload.get("previous_weekly_minor"), payload.get("weekly_budget_minor")
+        if type(before) is not int or type(after) is not int or not 0 < after < before <= 10**12:
+            raise CampaignBlocked("В этом контуре разрешено только снижение бюджета.")
+    elif any(key in payload for key in ("previous_weekly_minor", "weekly_budget_minor", "delta_minor", "delta_pct")):
+        raise CampaignBlocked("Заявка на остановку не должна менять бюджет.")
+    return payload
+
+
 def decide_apply_request(
     *,
     request_id: int,
@@ -237,6 +265,7 @@ def decide_apply_request(
     decided_by: int,
     reason: str,
     confirmation_token_hash: str | None = None,
+    native_request_digest: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     expired = False
@@ -305,6 +334,22 @@ def decide_apply_request(
                     reason = "telegram_metrika_owner_two_step_approve"
                 elif reason == "telegram_metrika_owner_two_step_approve":
                     raise ValueError("metrika_owner_confirmation_required")
+                elif reason in {"native_vk_two_step_approve", "native_max_two_step_approve", "native_telegram_two_step_approve"}:
+                    from services.growth_apply_review import can_review_growth_apply
+
+                    safe_reduction_request_payload(data)
+                    require_campaign_operator(int(data["requested_by"]), str(data["action_type"]))
+                    if (not can_review_growth_apply(decided_by) or int(data["requested_by"]) == decided_by
+                            or sha256(json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() != native_request_digest):
+                        raise ValueError("native_reduction_request_changed")
+                    receipt = _rowdict(conn.execute(
+                        "SELECT * FROM growth_apply_confirmations WHERE token_hash=?", (confirmation_token_hash or "",),
+                    ).fetchone())
+                    if (decision != "approve" or not receipt or receipt.get("request_id") != request_id
+                            or receipt.get("admin_id") != decided_by or receipt.get("decision") != "approve"
+                            or receipt.get("status") != "consumed" or not receipt.get("consumed_at")
+                            or not datetime.fromisoformat(receipt["created_at"]) <= datetime.fromisoformat(receipt["consumed_at"]) <= now < datetime.fromisoformat(receipt["expires_at"])):
+                        raise ValueError("native_reduction_confirmation_required")
                 evaluation = evaluate_apply_policy(
                     action_type=str(data.get("action_type") or ""),
                     payload=payload if isinstance(payload, dict) else {},
@@ -1659,7 +1704,8 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     if (
         not _env_bool("GROWTH_AD_EXECUTION_ENABLED", False)
         or request.get("status") != "approved"
-        or request.get("decision_reason") != "telegram_two_step_approve"
+        or request.get("decision_reason") not in {"telegram_two_step_approve", "native_vk_two_step_approve",
+                                                     "native_max_two_step_approve", "native_telegram_two_step_approve"}
         or request.get("target_platform") != "yandex_direct"
         or not request.get("expires_at")
         or datetime.fromisoformat(request["expires_at"]) <= _utc_now()
@@ -1672,6 +1718,13 @@ def _authorized_campaign_execution(request: dict[str, Any], actor: int):
     payload = json.loads(request["payload_json"])
     if not isinstance(payload, dict) or payload.get("intent") != "direct_campaign_weekly_v2":
         raise CampaignBlocked("Старая заявка не привязана к рекламному кабинету.")
+    if str(request.get("decision_reason")).startswith("native_"):
+        safe_reduction_request_payload(request)
+    if action == "campaign_pause" or (action == "budget_change" and
+            type(payload.get("previous_weekly_minor")) is int and type(payload.get("weekly_budget_minor")) is int
+            and payload["weekly_budget_minor"] < payload["previous_weekly_minor"]):
+        # Revoking the requester after a review must stop a not-yet-dispatched write.
+        require_campaign_operator(requester, action)
     if action == "campaign_launch" and payload.get("moderation_review") != "bound_v1":
         raise CampaignBlocked("Старая заявка не содержит согласованного снимка объявления.")
     # Revalidate the actual budget rather than trusting deltas from a record.

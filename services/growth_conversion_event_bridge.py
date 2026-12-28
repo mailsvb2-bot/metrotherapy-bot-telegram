@@ -131,34 +131,45 @@ def _latest_start_attribution(
     )
 
 
+def _single_receipt_choice(conn: Any, receipt: str) -> dict[str, Any]:
+    """One globally unique choice across both entry lanes, even before a start."""
+    rows = conn.execute(
+        "SELECT id,name,source,user_id,meta,created_at FROM events WHERE correlation_id=? "
+        "AND name IN ('messenger_choice','growth_direct_consent') ORDER BY id LIMIT 2", (receipt,),
+    ).fetchall()
+    return dict(rows[0]) if len(rows) == 1 else {}
+
+
 def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
     """A syntactically valid start marker alone is not proof of acquisition."""
     receipt = row["correlation_id"]
     entry = parse_event_meta(row["meta"])
     direct = entry.get("entry_kind") == "direct_bot"
-    # A receipt is globally one lane, never both a chooser and direct start.
-    if conn.execute("SELECT 1 FROM events WHERE correlation_id=? AND name=? LIMIT 1",
-                    (receipt, "messenger_choice" if direct else "growth_direct_consent")).fetchone():
+    choice_row = _single_receipt_choice(conn, receipt)
+    if not choice_row:
         return False
     if direct:
-        choices = conn.execute(
-            "SELECT id,meta FROM events WHERE correlation_id=? AND name='growth_direct_consent' "
-            "AND source=? AND user_id=? ORDER BY id LIMIT 2",
-            (receipt, row["source"], row["user_id"]),
-        ).fetchall()
-    else:
-        choices = conn.execute(
-            "SELECT id,meta FROM events WHERE correlation_id=? AND name='messenger_choice' "
-            "AND source='growth_redirect' AND user_id=0 ORDER BY id LIMIT 2", (receipt,),
-        ).fetchall()
-    starts = conn.execute(
-        "SELECT id FROM events WHERE correlation_id=? AND name='funnel_start_command' "
-        "AND source IN ('telegram','vk','max') AND user_id>0 ORDER BY id LIMIT 2", (receipt,),
-    ).fetchall()
-    if (len(choices) != 1 or len(starts) != 1 or int(starts[0][0]) != int(row["id"])
-            or int(choices[0][0]) >= int(row["id"])):
+        if (choice_row["name"] != "growth_direct_consent" or choice_row["source"] != row["source"]
+                or choice_row["user_id"] != row["user_id"]):
+            return False
+    elif (choice_row["name"] != "messenger_choice" or choice_row["source"] != "growth_redirect"
+          or choice_row["user_id"] != 0):
         return False
-    choice = parse_event_meta(choices[0][1])
+    starts = conn.execute(
+        "SELECT id,user_id,source,meta,created_at FROM events WHERE correlation_id=? AND name='funnel_start_command' "
+        "ORDER BY id LIMIT 2", (receipt,),
+    ).fetchall()
+    if len(starts) != 1:
+        return False
+    current = dict(starts[0])
+    choice_at = canonical_evidence_time(choice_row["created_at"])
+    start_at = canonical_evidence_time(current["created_at"])
+    if (any(current[key] != row[key] for key in ("id","user_id","source","meta"))
+            or current["source"] not in ("telegram","vk","max") or current["user_id"] <= 0
+            or int(choice_row["id"]) >= int(current["id"])
+            or choice_at is None or start_at is None or start_at < choice_at):
+        return False
+    choice = parse_event_meta(choice_row["meta"])
     return (choice.get("messenger") == row["source"] == entry.get("platform")
             and entry.get("entry_kind") == choice.get("entry_kind")
             and all(entry.get(key) and entry[key] == choice.get(key)

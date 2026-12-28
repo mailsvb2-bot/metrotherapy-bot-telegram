@@ -392,6 +392,45 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     return recs
 
 
+def studio_experiment_group(entry: dict[str, Any]) -> tuple[str, ...]:
+    link = entry["link"]
+    return entry["lane"], link["source"], link["placement"], link["destination"], entry["platform"]
+
+
+def studio_experiment_recommendations(entries: list[dict[str, Any]], *, experiment_id: str,
+                                      period: str, horizon_hours: int, owner_id: int) -> list[dict[str, Any]]:
+    """Read-only evidence triage; absent exact provider cost can never authorize optimization."""
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for entry in entries:
+        groups.setdefault(studio_experiment_group(entry), []).append(entry)
+    results = []
+    for segment, group in sorted(groups.items()):
+        variants = {entry["link"]["variant_id"] for entry in group if entry["starts"] >= 20}
+        incomplete_net = any(not row["net_complete"] for entry in group for row in entry["money"].values())
+        immature = any(entry["pending"] or entry["starts"] < 20 for entry in group) or len(variants) < 2
+        fingerprint = hashlib.sha256(json.dumps({"experiment": experiment_id, "period": period,
+            "horizon": horizon_hours, "owner": owner_id, "segment": segment, "entries": group},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if incomplete_net:
+            kind, title = "studio_refund_review", "Сверить неподтверждённые возвраты"
+            action = "Дождаться подтверждённого возврата в существующем платёжном контуре. Оптимизация заблокирована."
+        elif immature:
+            kind, title = "studio_observe_more", "Дождаться зрелых сопоставимых наблюдений"
+            action = "Наблюдать без изменения рекламы. Нужно не менее 20 зрелых входов каждого из минимум двух точных вариантов и отсутствие незрелых входов."
+        else:
+            kind, title = "studio_cost_verification_required", "Сверить точные расходы эксперимента"
+            action = "Подтвердить расходы по этому точному сегменту, включая применимые комиссии. До этого оптимизация заблокирована; не выбирать победителя и не менять бюджет."
+        results.append(recommendation(priority="yellow" if incomplete_net else "white", kind=kind,
+            title=title + " · " + " / ".join(segment), evidence=[f"Эксперимент: {experiment_id}; период {period}; окно {horizon_hours} ч",
+                "Точный сегмент: " + " / ".join(segment),
+                f"Зрелых вариантов ≥20 входов: {len(variants)}; незрелых входов/выборов: {sum(item['pending'] for item in group)}",
+                "Вариант / ссылка / зрелые входы / оплаченные: " + "; ".join(
+                    f"{item['link']['variant_id']} / #{item['link']['registered_link_id']} / {item['starts']} / {item['paid']}" for item in group),
+                "Точный расход неизвестен; CAC/ROAS/прибыль и причинный эффект не подтверждены.",
+                "Снимок доказательств: " + fingerprint], action=action, confidence="medium" if not immature and not incomplete_net else "low"))
+    return results
+
+
 def _slug(value: Any, fallback: str) -> str:
     raw = str(value or "").strip().lower()
     safe = re.sub(r"[^a-z0-9_:-]+", "_", raw).strip("_")

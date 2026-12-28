@@ -121,16 +121,19 @@ def get_delivery_preferences(user_id: int) -> DeliveryPreferences:
 
 
 def _upsert(user_id: int, **fields: object) -> None:
-    current = get_delivery_preferences(int(user_id))
-    payload = {
-        'timezone': current.timezone,
-        'quiet_hours_enabled': 1 if current.quiet_hours_enabled else 0,
-        'quiet_start': current.quiet_start,
-        'quiet_end': current.quiet_end,
-        'morning_channel': current.morning_channel,
-        'evening_channel': current.evening_channel,
-        'updated_at': _iso_now(),
+    # Only the settings named by the caller are changed. A read/modify/write of
+    # every column can overwrite another messenger's committed settings.
+    payload: dict[str, object] = {
+        'timezone': None,
+        'quiet_hours_enabled': 0,
+        'quiet_start': None,
+        'quiet_end': None,
+        'morning_channel': None,
+        'evening_channel': None,
     }
+    names = tuple(payload)
+    if not fields or not fields.keys() <= payload.keys():
+        raise ValueError('invalid delivery preference fields')
     payload.update(fields)
     with db() as conn:
         with tx(conn):
@@ -141,24 +144,16 @@ def _upsert(user_id: int, **fields: object) -> None:
                     morning_channel, evening_channel, updated_at
                 ) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(user_id) DO UPDATE SET
-                    timezone=excluded.timezone,
-                    quiet_hours_enabled=excluded.quiet_hours_enabled,
-                    quiet_start=excluded.quiet_start,
-                    quiet_end=excluded.quiet_end,
-                    morning_channel=excluded.morning_channel,
-                    evening_channel=excluded.evening_channel,
+                    timezone=CASE WHEN ?=1 THEN excluded.timezone ELSE user_delivery_preferences.timezone END,
+                    quiet_hours_enabled=CASE WHEN ?=1 THEN excluded.quiet_hours_enabled ELSE user_delivery_preferences.quiet_hours_enabled END,
+                    quiet_start=CASE WHEN ?=1 THEN excluded.quiet_start ELSE user_delivery_preferences.quiet_start END,
+                    quiet_end=CASE WHEN ?=1 THEN excluded.quiet_end ELSE user_delivery_preferences.quiet_end END,
+                    morning_channel=CASE WHEN ?=1 THEN excluded.morning_channel ELSE user_delivery_preferences.morning_channel END,
+                    evening_channel=CASE WHEN ?=1 THEN excluded.evening_channel ELSE user_delivery_preferences.evening_channel END,
                     updated_at=excluded.updated_at
                 '''.strip(),
-                (
-                    int(user_id),
-                    payload['timezone'],
-                    int(payload['quiet_hours_enabled']),
-                    payload['quiet_start'],
-                    payload['quiet_end'],
-                    payload['morning_channel'],
-                    payload['evening_channel'],
-                    payload['updated_at'],
-                ),
+                (int(user_id), *(payload[name] for name in names), _iso_now(),
+                 *(int(name in fields) for name in names)),
             )
 
 
@@ -232,11 +227,9 @@ def get_slot_channel_preference(user_id: int, slot: str) -> str | None:
     raise ValueError('invalid slot')
 
 
-def is_quiet_hours_now(user_id: int, *, now_utc: datetime | None = None) -> bool:
-    prefs = get_delivery_preferences(int(user_id))
+def _quiet_hours_at(prefs: DeliveryPreferences, current_utc: datetime) -> bool:
     if not prefs.quiet_hours_enabled or not prefs.quiet_start or not prefs.quiet_end:
         return False
-    current_utc = now_utc or utc_now()
     tz_name = _resolved_timezone(prefs.timezone)
     local_dt = current_utc.astimezone(_safe_zoneinfo(tz_name))
     now_hm = local_dt.strftime('%H:%M')
@@ -249,12 +242,14 @@ def is_quiet_hours_now(user_id: int, *, now_utc: datetime | None = None) -> bool
     return now_hm >= start or now_hm < end
 
 
-def next_allowed_send_at(user_id: int, *, now_utc: datetime | None = None) -> datetime | None:
-    prefs = get_delivery_preferences(int(user_id))
+def is_quiet_hours_now(user_id: int, *, now_utc: datetime | None = None) -> bool:
+    return _quiet_hours_at(get_delivery_preferences(int(user_id)), now_utc or utc_now())
+
+
+def _next_allowed_at(prefs: DeliveryPreferences, current_utc: datetime) -> datetime | None:
     if not prefs.quiet_hours_enabled or not prefs.quiet_start or not prefs.quiet_end:
         return None
-    current_utc = now_utc or utc_now()
-    if not is_quiet_hours_now(int(user_id), now_utc=current_utc):
+    if not _quiet_hours_at(prefs, current_utc):
         return None
     tz_name = _resolved_timezone(prefs.timezone)
     local_dt = current_utc.astimezone(_safe_zoneinfo(tz_name))
@@ -265,10 +260,11 @@ def next_allowed_send_at(user_id: int, *, now_utc: datetime | None = None) -> da
     return target.astimezone(current_utc.tzinfo or _safe_zoneinfo('UTC'))
 
 
-def resolve_slot_channel(user_id: int, slot: str, *, fallback: str | None = None) -> str:
-    preferred = get_slot_channel_preference(int(user_id), slot)
-    available = _get_available_platforms(int(user_id))
-    common = _normalize_platform(fallback) if fallback else _get_common_preferred_platform(int(user_id))
+def next_allowed_send_at(user_id: int, *, now_utc: datetime | None = None) -> datetime | None:
+    return _next_allowed_at(get_delivery_preferences(int(user_id)), now_utc or utc_now())
+
+
+def _resolve_available_channel(preferred: str | None, common: str, available: list[str]) -> str:
     if preferred and preferred in available:
         return preferred
     if common in available:
@@ -278,12 +274,26 @@ def resolve_slot_channel(user_id: int, slot: str, *, fallback: str | None = None
     return common
 
 
+def resolve_slot_channel(user_id: int, slot: str, *, fallback: str | None = None) -> str:
+    preferred = get_slot_channel_preference(int(user_id), slot)
+    available = _get_available_platforms(int(user_id))
+    common = _normalize_platform(fallback) if fallback else _get_common_preferred_platform(int(user_id))
+    return _resolve_available_channel(preferred, common, available)
+
+
 def build_delivery_policy_decision(user_id: int, slot: str, *, now_utc: datetime | None = None) -> DeliveryPolicyDecision:
+    # Channel preference, timezone and quiet window come from one row snapshot.
+    # Otherwise concurrent settings writes can produce a policy that never existed.
     prefs = get_delivery_preferences(int(user_id))
+    if slot not in {'morning', 'evening'}:
+        raise ValueError('invalid slot')
     tz_name = _resolved_timezone(prefs.timezone)
-    preferred = get_slot_channel_preference(int(user_id), slot) or _get_common_preferred_platform(int(user_id))
-    resolved = resolve_slot_channel(int(user_id), slot)
-    blocked = is_quiet_hours_now(int(user_id), now_utc=now_utc)
+    configured = prefs.morning_channel if slot == 'morning' else prefs.evening_channel
+    common = _get_common_preferred_platform(int(user_id))
+    preferred = configured or common
+    resolved = _resolve_available_channel(configured, common, _get_available_platforms(int(user_id)))
+    current_utc = now_utc or utc_now()
+    blocked = _quiet_hours_at(prefs, current_utc)
     return DeliveryPolicyDecision(
         user_id=int(user_id),
         slot=slot,
@@ -292,7 +302,7 @@ def build_delivery_policy_decision(user_id: int, slot: str, *, now_utc: datetime
         resolved_channel=resolved,
         fallback_used=_normalize_platform(preferred) != resolved,
         blocked_by_quiet_hours=blocked,
-        next_allowed_at=next_allowed_send_at(int(user_id), now_utc=now_utc) if blocked else None,
+        next_allowed_at=_next_allowed_at(prefs, current_utc) if blocked else None,
     )
 
 

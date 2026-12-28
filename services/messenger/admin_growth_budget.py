@@ -59,32 +59,56 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
 
     from services.admin_creative_planning import is_local_creative_command, execute_local_creative_command
+    from services.admin_growth_materials import is_materials_command, execute_materials_command
+    materials_command = is_materials_command(text)
     creative_command = is_local_creative_command(text)
     funding_intent = is_intent_command(text)
     autopilot_period = funding_autopilot_period(text)
     direct_review = funding_direct_review_parameters(text)
     creative_review = funding_creative_review_parameters(text)
     experiment_review = funding_experiment_parameters(text)
+    experiment_action = funding_experiment_action_parameters(text)
     hub_period = funding_conversion_hub_period(text)
+    funnel_period = funding_funnel_period(text)
     ad_probe = None
     if text.startswith("/adconnect"):
         from services.growth_provider_readiness import connection_probe
 
         ad_probe = connection_probe(text)
-    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or bool(creative_review) or bool(experiment_review)
+    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or bool(creative_review) or bool(experiment_review) or bool(experiment_action)
                       or text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
                       or ad_probe is not None or funding_intent)
-    if not (budget_command or shared_command or creative_command):
+    if not (budget_command or shared_command or creative_command or materials_command or funnel_period):
         return None
     external = _private_actor(platform, payload, extracted, text)
     if external is None:
         return None
-    actor = _staff_actor(platform, external, admin_only=not creative_command)
+    actor = _staff_actor(platform, external, admin_only=not (creative_command or materials_command or funnel_period))
     if actor is None:
         return None
+    if funnel_period:
+        from services.funnel_analytics import build_owner_funnel_report
+        from sqlite3 import Error as DatabaseError
+
+        try:
+            result = build_owner_funnel_report(funnel_period,staff_id=actor)
+        except PermissionError:
+            result = "Нет права на отчёт конверсии."
+        except (ValueError, OSError, DatabaseError):
+            result = "Доказательства воронки недоступны. Это не ноль переходов."
+        if _staff_actor(platform, external, admin_only=False) != actor:
+            return None
+        return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
+    if materials_command:
+        result = execute_materials_command(actor, text)
+        # Do not disclose a long-read report to an identity detached while
+        # the canonical owner was checking the provider/cabinet.
+        if _staff_actor(platform, external, admin_only=False) != actor:
+            return None
+        return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
     if creative_command:
         result = execute_local_creative_command(actor, text)
         return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
@@ -102,6 +126,10 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             if hub_period:
                 from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
                 result = build_owner_conversion_hub_report(hub_period, staff_id=actor)
+            elif experiment_action:
+                from services.growth_conversion_runtime_report import build_studio_experiment_report
+                parameters, card_id = experiment_action
+                result = build_studio_experiment_report(staff_id=actor, parameters=parameters, action_view=True, card_id=card_id)
             elif experiment_review:
                 from services.growth_conversion_runtime_report import build_studio_experiment_report
                 result = build_studio_experiment_report(staff_id=actor, parameters=experiment_review)
@@ -128,6 +156,9 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if text.startswith("/adfunding"):
             return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
         return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
+    if budget.is_safe_campaign_command(text):
+        result = budget.execute_safe_campaign_command(actor, platform, text)
+        return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
     args = text.split(maxsplit=2)
     op = args[1] if len(args) > 1 else "menu"
     value = args[2] if len(args) > 2 else ""
@@ -135,7 +166,7 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         if op in {"menu", "expenses", "allocations", "history"} and not value:
             result = budget.format_snapshot(budget.read_snapshot(actor), view=op)
             result += ("\n\nКоманды: /adbudget set 5000,50 · /adbudget expenses · /adbudget allocations"
-                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget stopstatus · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect")
+                       " · /adbudget history · /adbudget stop · /adbudget pauseall · /adbudget stopstatus · /adbudget campaign-preview pause ID · /adbudget unblock · /adbudget cap day 1000 · /adfunding · /adconnect · /admaterials · /adfunding funnel")
         elif op == "stopstatus" and value in {"", "1", "2", "3", "4"}:
             result = budget.format_stop_status(budget.read_stop_status(actor, int(value or "1")-1))
             result += "\n\nСтраницы сохранённых планов: /adbudget stopstatus 1 … 4."

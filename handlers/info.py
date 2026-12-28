@@ -15,6 +15,7 @@ from services.privacy_controls import erase_user_behavioral_data
 from services.accounts.identity import AccountIdentityConflict, resolve_account_for_identity
 from services.growth_click_tracking import (
     MEASUREMENT_WITHDRAWAL_FAILED, MEASUREMENT_WITHDRAWAL_TEXT, MeasurementWithdrawalError, withdraw_local_measurement,
+    external_conversion_privacy_action, external_conversion_privacy_reply,
 )
 from services.privacy_export_links import issue_privacy_export_url, privacy_export_ttl_minutes
 
@@ -80,7 +81,8 @@ async def cb_policy(cb: CallbackQuery):
         f"🔐 Политика конфиденциальности:\n{POLICY_URL}\n\n"
         "Получить копию своих данных: /mydata — затем /mydata CONFIRM\n"
         "Удалить поведенческие данные: /deletemydata\n"
-        "Отключить локальный рекламный учёт: /measurementoff",
+        "Отключить локальный рекламный учёт: /measurementoff\n"
+        "Внешние рекламные конверсии: /conversionprivacy — сохранить отдельный отказ: /conversionoff",
         reply_markup=kb_back_main(),
     )
 
@@ -112,6 +114,30 @@ async def cmd_measurement_off(message: Message) -> None:
         await message.answer(MEASUREMENT_WITHDRAWAL_FAILED)
         return
     await message.answer(MEASUREMENT_WITHDRAWAL_TEXT)
+
+
+@router.message(Command("conversionprivacy", "conversionoff"))
+async def cmd_external_conversion_privacy(message: Message) -> None:
+    user_id = _message_user_id(message)
+    action = external_conversion_privacy_action(message.text or "")
+    if user_id is None or not _is_private_chat(message) or getattr(message.chat, "id", None) != user_id:
+        return
+    if action is None:
+        await message.answer("Отправьте /conversionprivacy или /conversionoff без дополнительных слов.")
+        return
+    def reply() -> str:
+        try:
+            account = resolve_account_for_identity("telegram", str(user_id), proposed_user_id=user_id)
+        except AccountIdentityConflict as exc:
+            raise MeasurementWithdrawalError("external_conversion_actor_conflict") from exc
+        if account is None:
+            raise MeasurementWithdrawalError("external_conversion_actor_not_resolved")
+        return external_conversion_privacy_reply(account, platform="telegram", action=action)
+    try:
+        text = await asyncio.to_thread(reply)
+    except (sqlite3.Error, OSError, MeasurementWithdrawalError):
+        text = "Не удалось подтвердить настройку. Внешняя отправка по-прежнему заблокирована. Повторите /conversionprivacy позже."
+    await message.answer(text)
 
 
 async def _answer_export_failure(message: Message) -> None:

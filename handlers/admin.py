@@ -59,23 +59,51 @@ async def users(message: Message):
 @router.message(Command("adfunding"))
 async def ad_funding_cmd(message: Message) -> None:
     """The same private funding intent owner as VK/MAX."""
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
     from services.admin_growth_funding_ui import read_funding_view, format_funding_view
     from services.growth_funding_requests import FundingRequestBlocked
 
     uid = _message_user_id(message)
-    if uid is None or message.chat.type != "private" or not await asyncio.to_thread(is_platform_admin, uid):
+    if uid is None or message.chat.type != "private":
         return
     text = message.text or ""
+    funnel_period = funding_funnel_period(text)
+    if funnel_period:
+        if message.chat.id != uid:
+            return
+        from services.funnel_analytics import build_owner_funnel_report
+        from core.telegram_text import telegram_report_pages
+        from sqlite3 import Error as DatabaseError
+
+        try:
+            result = await asyncio.to_thread(build_owner_funnel_report, funnel_period, staff_id=uid)
+        except PermissionError:
+            result = "Нет права на отчёт конверсии."
+        except (ValueError, OSError, DatabaseError):
+            result = "Доказательства воронки недоступны. Это не ноль переходов."
+        for page in telegram_report_pages(result):
+            await message.answer(page)
+        return
+    if not await asyncio.to_thread(is_platform_admin, uid):
+        return
     autopilot_period = funding_autopilot_period(text)
     direct_review = funding_direct_review_parameters(text)
     creative_review = funding_creative_review_parameters(text)
     experiment_review = funding_experiment_parameters(text)
+    experiment_action = funding_experiment_action_parameters(text)
     hub_period = funding_conversion_hub_period(text)
     if hub_period:
         from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
         try:
             result = await asyncio.to_thread(build_owner_conversion_hub_report, hub_period, staff_id=uid)
+        except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif experiment_action:
+        from services.growth_conversion_runtime_report import build_studio_experiment_report
+        try:
+            parameters, card_id = experiment_action
+            result = await asyncio.to_thread(build_studio_experiment_report, staff_id=uid, parameters=parameters,
+                                             action_view=True, card_id=card_id)
         except (ValueError, PermissionError, OSError):
             result = "Данные недоступны, никаких изменений."
     elif experiment_review:
@@ -142,6 +170,38 @@ async def ad_connect_cmd(message: Message) -> None:
         result = "Данные недоступны, никаких изменений."
     from core.telegram_text import telegram_report_pages
     for page in telegram_report_pages(result + "\n\n/adconnect direct · /adconnect metrika · /adconnect vk · /adconnect vk report · /adconnect vk history"):
+        await message.answer(page)
+
+
+@router.message(Command("admaterials"))
+async def ad_materials_cmd(message: Message) -> None:
+    from services.admin_growth_materials import execute_materials_command
+    from core.telegram_text import telegram_report_pages
+
+    uid = _message_user_id(message)
+    if uid is None or message.chat.type != "private" or message.chat.id != uid:
+        return
+    result = await asyncio.to_thread(execute_materials_command, uid, message.text or "")
+    for page in telegram_report_pages(result):
+        await message.answer(page)
+
+
+@router.message(Command("adbudget"))
+async def ad_safe_campaign_cmd(message: Message) -> None:
+    """Same private exact reduction commands as linked VK/MAX staff."""
+    from services.admin_growth_budget_ui import execute_safe_campaign_command, is_safe_campaign_command
+    from core.telegram_text import telegram_report_pages
+
+    uid = _message_user_id(message)
+    text = message.text or ""
+    if (uid is None or message.chat.type != "private" or message.chat.id != uid
+            or not await asyncio.to_thread(is_platform_admin, uid)):
+        return
+    if not is_safe_campaign_command(text):
+        await message.answer("Откройте общий бюджет в админ-панели. Для отдельной остановки: /adbudget campaign-preview pause ID.")
+        return
+    result = await asyncio.to_thread(execute_safe_campaign_command, uid, "telegram", text)
+    for page in telegram_report_pages(result):
         await message.answer(page)
 
 

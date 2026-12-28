@@ -654,6 +654,120 @@ def conversion_hub_snapshot(period: str = "today") -> dict[str, Any]:
     }
 
 
+def _external_purchase_evidence(conn: Any, row: dict[str, Any], *, as_of: datetime) -> tuple[str, str, str]:
+    """Use existing exact registered receipt and fulfilled-payment owners; no exported identifiers."""
+    from services.admin_ad_links import resolve_ad_link_payload
+    from services.growth_conversion_event_bridge import _unique_entry_choice
+    from services.growth_click_tracking import external_conversion_preference_in_conn
+    from services.growth_unit_economics import VerifiedReceiptMoney
+
+    receipt, uid = row.get("measurement_receipt"), row.get("user_id")
+    if (row.get("mode") != "dry_run" or row.get("status") != "planned" or row.get("dispatch_allowed") != 0
+            or row.get("target_provider") != "none" or type(uid) is not int or uid <= 0):
+        return "unverified", "unknown", "unknown"
+    if not receipt:
+        return "unbound", "unknown", "unknown"
+    if (row.get("measurement_scope") != "first_party_link_v2" or not isinstance(receipt, str)
+            or not re.fullmatch(r"growth-measurement:[a-f0-9]{64}", receipt)):
+        return "unverified", "unknown", "unknown"
+    starts = conn.execute("SELECT id,user_id,source,meta,correlation_id,created_at FROM events WHERE user_id=? "
+                          "AND correlation_id=? AND name='funnel_start_command' LIMIT 2", (uid, receipt)).fetchall()
+    if len(starts) != 1:
+        return "unverified", "unknown", "unknown"
+    entry = dict(starts[0])
+    platform = entry["source"]
+    proof = trusted_start_attribution(entry["meta"], source=platform, correlation_id=receipt)
+    if not proof.get("measurement_receipt") or not _unique_entry_choice(conn, entry):
+        return "unverified", "unknown", "unknown"
+    meta = parse_event_meta(entry["meta"])
+    registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
+    if (not registered or not meta.get("registered_link_id") or any(meta.get(key) != registered.get(key) for key in (
+        "registered_link_id", "source", "campaign", "creative", "campaign_id", "creative_id", "ad_provider",
+        "ad_placement", "experiment_id", "variant_id")) or registered.get("destination_messenger") not in (None, "", platform)):
+        return "unverified", "unknown", "unknown"
+    if _measurement_declined_since(conn, user_id=uid, platform=platform, after_event_id=entry["id"]):
+        return "local_withdrawn", "unknown", "unknown"
+    # The canonical buyer/payment proof, fulfillment, refund reconciliation and
+    # actual completion timestamp all come from the existing money projection.
+    money: list[VerifiedReceiptMoney] = []
+    valid, completed = verified_payment_projection(conn, row, as_of=as_of, money=money)
+    if not valid or completed is None or len(money) != 1:
+        return "unverified_purchase", "unknown", "unknown"
+    if money[0].net_minor is None:
+        return "refund_review", "unknown", "unknown"
+    if money[0].net_minor != money[0].gross_minor:
+        return "reversed_or_partial", "unknown", "unknown"
+    lane = "direct" if proof.get("entry_kind") == "direct_bot" else "chooser"
+    return "verified_local_only", f"{lane}:{platform}", external_conversion_preference_in_conn(conn, uid)
+
+
+def external_conversion_readiness(period: str = "week") -> dict[str, Any]:
+    """Read-only bounded audit of actual local purchase preparations, not an export queue."""
+    from collections import Counter
+
+    normalized = normalize_period(period)
+    if period != normalized:
+        raise ValueError("Некорректный период отчёта.")
+    now = _utc_now()
+    start = _period_start(normalized)
+    # No identifiers are retained in the result. All provider deliveries remain
+    # prohibited regardless of evidence, refusal, environment or connection flags.
+    base: dict[str, Any] = {"complete": False, "period": normalized, "delivery": "blocked", "dispatch_allowed": False,
+                            "eligible": 0, "submitted": 0, "confirmed": 0, "counts": {}, "lanes": {}, "preferences": {}}
+    with db() as conn:
+        ensure_schema(conn)
+        where = "WHERE conversion_type IN ('payment_success','gift_paid')"
+        args: tuple[Any, ...] = ()
+        if start is not None:
+            where += " AND REPLACE(SUBSTR(COALESCE(created_at,''),1,19),' ','T')>=?"
+            args = (start[:19],)
+        rows = [dict(raw) for raw in conn.execute(
+            f"SELECT conversion_type,source_platform,source_event,external_event_id,user_id,amount_minor,currency,"
+            f"mode,status,dispatch_allowed,target_provider,measurement_scope,measurement_receipt,attribution_json "
+            f"FROM growth_conversion_outbox {where} ORDER BY id DESC LIMIT 201", args).fetchall()]  # nosec B608 - fixed clauses
+        if len(rows) > 200:
+            return {**base, "reason": "scope_exceeds_200"}
+        identities = Counter((row.get("source_platform"), row.get("external_event_id")) for row in rows)
+        counts: Counter[str] = Counter()
+        lanes: Counter[str] = Counter()
+        preferences: Counter[str] = Counter()
+        for row in rows:
+            if identities[(row.get("source_platform"), row.get("external_event_id"))] != 1:
+                counts["duplicate_identity"] += 1
+                continue
+            status, lane, preference = _external_purchase_evidence(conn, row, as_of=now)
+            counts[status] += 1
+            if status == "verified_local_only":
+                lanes[lane] += 1
+                preferences[preference] += 1
+    return {**base, "complete": True, "counts": dict(counts), "lanes": dict(lanes), "preferences": dict(preferences)}
+
+
+def format_external_conversion_readiness(period: str) -> str:
+    header = "Готовность внешних конверсий · только внутренняя диагностика"
+    footer = ("Отправка заблокирована: нет отдельно разрешённого контракта, проверенной привязки покупателя к рекламному идентификатору и подтверждённой цели назначения. "
+              "Яндекс Метрика / Директ / VK: отправка не разрешена. Локальное согласие не является согласием на внешнюю отправку. "
+              "Статусы рекламных площадок для отдельных покупок не подтверждены. Идентификаторы и суммы не выводятся. Команда пользователя: /conversionprivacy, отдельный отказ /conversionoff.")
+    try:
+        snapshot = external_conversion_readiness(period)
+    except (sqlite3.Error, OSError):
+        return f"{header}\nДоказательства недоступны, не считать нулём.\n{footer}"
+    except (ValueError, RuntimeError):
+        return f"{header}\nДоказательства неполны, не считать нулём.\n{footer}"
+    if not snapshot["complete"]:
+        return f"{header}\nПериод превышает 200 подготовленных покупок; выберите более короткий период. Полнота не подтверждена.\n{footer}"
+    counts, lanes, prefs = snapshot["counts"], snapshot["lanes"], snapshot["preferences"]
+    lines = [header, f"Период подготовки (UTC): {period}; рассмотрено локальных строк: {sum(counts.values())}.",
+        f"Подтверждённые покупки с действующей локальной привязкой без изменения суммы: {counts.get('verified_local_only',0)}.",
+        f"Без привязки: {counts.get('unbound',0)}; отзыв локального учёта: {counts.get('local_withdrawn',0)}; неоднозначные доказательства: {counts.get('unverified',0)+counts.get('unverified_purchase',0)+counts.get('duplicate_identity',0)}.",
+        f"Сверка возврата: {counts.get('refund_review',0)}; полный или частичный возврат: {counts.get('reversed_or_partial',0)}.",
+        "Подтверждённые локальные покупки без изменения суммы, прямой вход / выбор сайта:",
+        *[f"— {platform.upper()}: {lanes.get('direct:'+platform,0)} / {lanes.get('chooser:'+platform,0)}" for platform in ("telegram","vk","max")],
+        f"Среди подтверждённых локальных строк: отдельный сохранённый отказ {prefs.get('refused',0)}; разрешение не предоставлено: {prefs.get('default_denied',0)}; состояние отказа не подтверждено: {prefs.get('unverified_denied',0)}.",
+        footer]
+    return "\n".join(lines)
+
+
 def _degraded_report(period: str, exc: BaseException) -> str:
     log.warning("Conversion Hub report degraded: %s", type(exc).__name__)
     return "\n".join([

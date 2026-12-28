@@ -13,12 +13,13 @@ from services.funnel_analytics import conversion_report, format_conversion_repor
 async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     """Render the last 30 days of the commercial funnel as a money-first report."""
 
-    end_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    end_utc = datetime.now(timezone.utc)
     start_utc = end_utc - timedelta(days=30)
     report = await asyncio.to_thread(
         conversion_report,
         start_utc.isoformat(),
         end_utc.isoformat(),
+        as_of=end_utc,
     )
     text = format_conversion_report(report, title="за последние 30 дней")
     await safe_edit(cb, text, reply_markup=ctx.staff_kb)

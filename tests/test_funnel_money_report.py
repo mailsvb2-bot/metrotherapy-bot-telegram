@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -363,9 +363,10 @@ async def test_admin_conversion_handler_uses_last_30_days_and_renders_text(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_report(start_utc: str, end_utc: str) -> dict[str, Any]:
+    def fake_report(start_utc: str, end_utc: str, *, as_of: datetime) -> dict[str, Any]:
         captured["start"] = start_utc
         captured["end"] = end_utc
+        captured["as_of"] = as_of
         return {"money_chain": []}
 
     def fake_format(report: dict[str, Any], *, title: str) -> str:
@@ -377,6 +378,15 @@ async def test_admin_conversion_handler_uses_last_30_days_and_renders_text(
         captured["text"] = text
         captured["reply_markup"] = reply_markup
 
+    fixed = datetime(2026, 12, 28, 4, 20, 1, 500000, tzinfo=timezone.utc)
+
+    class OwnerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is timezone.utc
+            return fixed
+
+    monkeypatch.setattr(conversion_handler, "datetime", OwnerClock)
     monkeypatch.setattr(conversion_handler, "conversion_report", fake_report)
     monkeypatch.setattr(conversion_handler, "format_conversion_report", fake_format)
     monkeypatch.setattr(conversion_handler, "safe_edit", fake_safe_edit)
@@ -391,7 +401,8 @@ async def test_admin_conversion_handler_uses_last_30_days_and_renders_text(
 
     start = datetime.fromisoformat(captured["start"])
     end = datetime.fromisoformat(captured["end"])
-    assert (end - start).days == 30
+    assert end - start == timedelta(days=30)
+    assert captured["as_of"] == end == fixed
     assert captured["title"] == "за последние 30 дней"
     assert captured["text"] == "rendered funnel"
     assert captured["reply_markup"] is keyboard

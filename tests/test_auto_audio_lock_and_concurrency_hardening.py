@@ -12,6 +12,9 @@ from services import auto_audio
 def _isolate_global_pre_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(auto_audio, "find_pending_paid_session", lambda *_args: None)
     monkeypatch.setattr(auto_audio, "unmark_delivery", lambda *_args: None)
+    # These are narrow mocked lock/transport tests. The live policy fence is
+    # exercised with real seeded SQLite/PostgreSQL in the fresh-policy journey.
+    monkeypatch.setattr(auto_audio, "_candidate_is_current", lambda *_args: True)
 
 
 def _candidate(uid: int = 1) -> auto_audio.DueCandidate:

@@ -113,6 +113,7 @@ SCENARIO_TESTS = (
     "tests/test_messenger_delivery_health.py",
     "tests/test_messenger_delivery_pool.py",
     "tests/test_auto_delivery_channels.py",
+    "tests/test_auto_audio_fresh_policy_journey.py",
     "tests/test_messenger_text_ui_delivery_channels.py",
     # User data export/erasure, public commands and schema-completeness contracts.
     "tests/test_privacy_controls.py",
