@@ -17,7 +17,8 @@ from services.delivery_preferences import (
 
 from services.messenger.bridge import issue_bridge_token
 from services.messenger.entrypoints import register_user_entry
-from services.messenger.links import build_messenger_targets, build_switch_targets
+from services.messenger.links import build_entry_targets, build_switch_targets, format_uncredited_invitation_targets
+from services.referrals import read_referral_actor, referral_payload_for_actor
 from services.messenger.platforms import normalize_platform, platform_title
 from services.messenger.menu_contract import normalize_menu_command
 from services.messenger.package_payment_ui import gift_package_text, gift_recipient_prompt_text, package_payment_text
@@ -95,29 +96,22 @@ def _settings_text(user_id: int) -> str:
     )
 
 
-def _share_text(user_id: int) -> str:
-    targets = build_messenger_targets(int(user_id))
+def _share_text(payload: str | None) -> str:
+    targets = build_entry_targets(payload) if payload else []
+    if not targets:
+        return ("↗️ Поделиться Метротерапией\n\n"
+                "Персональная ссылка для приглашения сейчас недоступна.\n"
+                + format_uncredited_invitation_targets())
 
     lines = [
         "↗️ Поделиться Метротерапией",
         "",
-        "В VK нельзя надёжно открыть системный выбор друзей прямо из кнопки бота.",
-        "Поэтому я подготовил готовый текст: его можно скопировать и отправить человеку в VK, Telegram или любом другом мессенджере.",
-        "",
-        "Текст для пересылки:",
+        "Скопируйте текст и персональную ссылку нужного мессенджера:",
         "",
         "🌿 Попробуй Метротерапию — короткие аудиопрактики для спокойствия, сна и восстановления.",
-        "Начать можно здесь: https://vk.com/im?sel=-238191212",
-        "",
-        "Кнопки ниже открывают VK-бота, Telegram и сайт.",
     ]
-
-    if targets:
-        lines.append("")
-        lines.append("Дополнительные ссылки:")
-        for item in targets:
-            lines.append(f"• {item['title']}: {item['url']}")
-
+    for item in targets:
+        lines.append(f"• {item['title']}: {item['url']}")
     return "\n".join(lines)
 
 
@@ -942,7 +936,9 @@ def handle_incoming_text(
         kind = "work" if action == "demo_work" else "home"
         return canonical_user_id, [_start_vk_pre_audio_session(canonical_user_id, kind=kind)]
     if action == "share":
-        return canonical_user_id, [MessengerReply(text=_share_text(canonical_user_id))]
+        actor = read_referral_actor(norm_platform, str(external_user_id or ""))
+        payload = referral_payload_for_actor(actor) if actor is not None and actor.account_id == canonical_user_id else None
+        return canonical_user_id, [MessengerReply(text=_share_text(payload))]
     if action == "switch":
         return canonical_user_id, [MessengerReply(text=_switch_text(canonical_user_id))]
     if action == "repeat_audio":

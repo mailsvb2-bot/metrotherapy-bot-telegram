@@ -193,7 +193,8 @@ def sweep_expired_funding_requests(*, limit: int = 100) -> dict[str, int]:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("invalid funding expiry batch size")
     eligible = tuple(sorted(_UNRESOLVED - {"reconciliation_required"}))
-    placeholders = ",".join("?" for _ in eligible)
+    if len(eligible) != 5:
+        raise ValueError("funding expiry status contract changed")
     totals = {"expired": 0, "reconciliation_required": 0}
     with db() as conn, tx(conn):
         now = _now()
@@ -202,9 +203,9 @@ def sweep_expired_funding_requests(*, limit: int = 100) -> dict[str, int]:
         # does not use a time from before it owned the transactional lock.
         now = _now()
         stamp = now.isoformat()
-        rows = conn.execute(f"""SELECT * FROM growth_funding_requests
+        rows = conn.execute("""SELECT * FROM growth_funding_requests
             WHERE (status IN ('created','validated') AND (expires_at<=? OR confirmation_expires_at<=?))
-               OR (status IN ({placeholders}) AND expires_at<=?)
+               OR (status IN (?,?,?,?,?) AND expires_at<=?)
             ORDER BY expires_at,request_id LIMIT ?""", (stamp, stamp, *eligible, stamp, limit)).fetchall()
         for raw in rows:
             row = dict(raw)
@@ -382,29 +383,45 @@ def confirm_funding_request(*, actor_id: int, request_id: str, confirmation_toke
 
 def read_funding_request(*, actor_id: int, request_id: str) -> dict[str, Any]:
     _actor(actor_id)
-    now = _now()
     with db() as conn, tx(conn):
-        _lock(conn, now)
-        row = _expiry(conn, _snapshot(conn, request_id, actor_id), now)
+        _lock(conn, _now())
+        row = _snapshot(conn, request_id, actor_id)
+        now = _now()
+        if _history_projection(conn, row, now) is None:
+            raise FundingRequestBlocked("История запроса не подтверждена.")
         if row.get("request_kind") == "planning_only":
+            # Use the same provider-specific observation owner and lock order
+            # as preparation and confirmation. Time may advance while waiting.
+            from services.growth_funding_account import lock_funding_account_observation
+            lock_funding_account_observation(conn, row["provider"], now)
+            now = _now()
+            row = _expiry(conn, row, now)
+            _actor(actor_id)
             if row["status"] == "created" and row["confirmed_at"] is not None:
-                from services.growth_yandex_balance import _observation_lock
-                _observation_lock(conn, now)
                 try:
-                    binding, _ = _planning_binding(actor_id, row["provider"], row["advertising_account_id"], row["currency"], _now(), conn)
+                    binding, _ = _planning_binding(actor_id, row["provider"], row["advertising_account_id"],
+                                                   row["currency"], now, conn)
                     _actor(actor_id)
-                    return _public(row, fresh_handoff=(binding == row["capability_digest"]))
+                    row = _expiry(conn, row, _now())
+                    return _status_readback(conn, row, fresh_handoff=(binding == row["capability_digest"]))
                 except FundingRequestBlocked:
                     pass
-            return _public(row)
-    if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
-        try:
-            capability, _, _ = _capability(row["provider"], row["advertising_account_id"], row["amount_minor"], row["currency"], now)
-            _actor(actor_id)
-            return _public(row, fresh_handoff=(capability == row["capability_digest"]))
-        except FundingRequestBlocked:
-            pass
-    return _public(row)
+            return _status_readback(conn, row)
+        row = _expiry(conn, row, now)
+        _actor(actor_id)
+        if row["status"] in {"manual_provider_payment_required", "awaiting_payment"}:
+            try:
+                # The current capability owner is local and fail-closed. No
+                # provider transaction query, invoice or payment is performed.
+                capability, _, _ = _capability(row["provider"], row["advertising_account_id"],
+                                                 row["amount_minor"], row["currency"], _now())
+                _actor(actor_id)
+                row = _expiry(conn, row, _now())
+                return _status_readback(conn, row, fresh_handoff=(capability == row["capability_digest"]))
+            except FundingRequestBlocked:
+                pass
+        _actor(actor_id)
+        return _status_readback(conn, row)
 
 
 def list_funding_requests(*, actor_id: int, limit: int = 20) -> list[dict[str, Any]]:
@@ -416,7 +433,9 @@ def list_funding_requests(*, actor_id: int, limit: int = 20) -> list[dict[str, A
         _lock(conn, now)
         rows = conn.execute("SELECT * FROM growth_funding_requests WHERE requested_by=? "
                             "ORDER BY created_at DESC,request_id DESC LIMIT ?", (actor_id, limit)).fetchall()
-        return [_public(_expiry(conn, dict(row), now)) for row in rows]
+        items = [_historical_readback(conn, dict(row), now) for row in rows]
+        _actor(actor_id)
+        return items
 
 
 def read_funding_attention(*, actor_id: int, cursor: str | None = None, limit: int = 5) -> dict[str, Any]:
@@ -444,10 +463,227 @@ def read_funding_attention(*, actor_id: int, cursor: str | None = None, limit: i
             ORDER BY created_at,request_id LIMIT ?""",  # nosec B608 - fixed status set
             (*scope, int(after is not None), after["created_at"] if after else "",
              after["created_at"] if after else "", after["request_id"] if after else "", limit+1)).fetchall()
-        items = [_public(_expiry(conn, dict(row), now)) for row in rows[:limit]]
+        items = [_historical_readback(conn, dict(row), now) for row in rows[:limit]]
         _actor(actor_id)
         return {"count": int(total), "items": items,
                 "next_cursor": items[-1]["request_id"] if len(rows) > limit else None}
+
+
+# Only existing owner-produced reasons can become an administrative claim.
+_HISTORY_REASONS = {
+    "validated_local_only": ("provider_validated", "validated"),
+    "confirmation_rotated": ("provider_validated", "validated"),
+    "official_cabinet_handoff_confirmed": ("provider_validated", "manual_provider_payment_required"),
+    "verification_requested_not_payment_proof": ("provider_validated", "verification_pending"),
+    "handoff_expired_payment_unknown": ("provider_validated", "reconciliation_required"),
+    "exact_provider_proof_unavailable": ("provider_validated", "reconciliation_required"),
+    "exact_provider_transaction_verified": ("provider_validated", "credited"),
+    "local_request_cancelled": ("provider_validated", "cancelled"),
+    "planning_preview_local_only": ("planning_only", "planning_local_only"),
+    "planning_preview_rotated": ("planning_only", "planning_local_only"),
+    "planning_generic_cabinet_handoff": ("planning_only", "planning_handoff_local_only"),
+    "local_plan_cancelled_not_payment": ("planning_only", "cancelled"),
+    "local_plan_expired": ("planning_only", "expired"),
+    "confirmation_expired": (None, "expired"),
+}
+
+
+_HISTORY_TRANSITIONS = {
+    "planning_only": (("planning_local_only", "planning_local_only"),
+        ("planning_local_only", "planning_handoff_local_only"), ("planning_local_only", "cancelled"),
+        ("planning_local_only", "expired"), ("planning_handoff_local_only", "cancelled"),
+        ("planning_handoff_local_only", "expired")),
+    "provider_validated": (("validated", "validated"), ("validated", "cancelled"), ("validated", "expired"),
+        ("validated", "manual_provider_payment_required"), ("manual_provider_payment_required", "verification_pending"),
+        ("manual_provider_payment_required", "reconciliation_required"), ("verification_pending", "credited"),
+        ("verification_pending", "reconciliation_required"), ("reconciliation_required", "credited")),
+}
+
+
+def _history_time(raw: Any) -> datetime | None:
+    try:
+        value = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if _utc(value) else None
+
+
+def _history_entry(raw: Any, *, kind: str, created: datetime, now: datetime) -> dict[str, Any] | None:
+    row = dict(raw)
+    stamp = _history_time(row.get("observed_at"))
+    reason_code = row.get("reason")
+    reason = _HISTORY_REASONS.get(reason_code) if isinstance(reason_code, str) else None
+    if (type(row.get("version")) is not int or row["version"] <= 0 or stamp is None
+            or not created <= stamp <= now or reason is None
+            or reason[0] not in {None, kind} or reason[1] != row.get("status")):
+        return None
+    return {key: row[key] for key in ("version", "status", "observed_at", "reason")}
+
+
+def _history_projection(conn: Any, row: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    """Validate the current exact local record against its owned transition chain.
+
+    Count/min/max and the reason/status allowlist are checked before paging;
+    no foreign reason, arbitrary text, token, external transaction, or cabinet
+    identifier is projected into the private history UI.
+    """
+    kind = row.get("request_kind")
+    created = _history_time(row.get("created_at"))
+    expires = _history_time(row.get("expires_at"))
+    if (kind not in {"planning_only", "provider_validated"} or created is None or expires is None
+            or not created <= now or expires <= created or row.get("provider") not in _PROVIDERS
+            or type(row.get("amount_minor")) is not int or not 0 < row["amount_minor"] < 2**63
+            or not isinstance(row.get("currency"), str) or not _CURRENCY.fullmatch(row["currency"])
+            or type(row.get("version")) is not int or not 0 < row["version"] < 2**63-1):
+        return None
+    confirmation_expiry = _history_time(row.get("confirmation_expires_at"))
+    if row.get("confirmation_expires_at") is not None and (confirmation_expiry is None or confirmation_expiry < created):
+        return None
+    allowed = [(reason, status) for reason, (required, status) in _HISTORY_REASONS.items() if required in {None, kind}]
+    predicate = " OR ".join("(reason=? AND status=?)" for _ in allowed)
+    scope = (row["request_id"], row["requested_by"])
+    counts = conn.execute(f"""
+        SELECT COUNT(*) AS n,MIN(version) AS first_version,MAX(version) AS last_version,
+               SUM(CASE WHEN actor_id<>? OR NOT ({predicate}) THEN 1 ELSE 0 END) AS conflicts
+        FROM growth_funding_request_history WHERE request_id=?
+        """, (row["requested_by"], *(value for pair in allowed for value in pair), row["request_id"])).fetchone()  # nosec B608 - fixed owner reason/status pairs
+    if (int(counts["n"]) != row["version"] or counts["first_version"] != 1
+            or counts["last_version"] != row["version"] or counts["conflicts"] != 0):
+        return None
+    transitions = _HISTORY_TRANSITIONS[kind]
+    transition_sql = " OR ".join("(p.status=? AND h.status=?)" for _ in transitions)
+    first = "planning_local_only" if kind == "planning_only" else "validated"
+    if conn.execute(f"""SELECT 1 FROM growth_funding_request_history h
+        LEFT JOIN growth_funding_request_history p ON p.request_id=h.request_id AND p.version=h.version-1
+        WHERE h.request_id=? AND ((h.version=1 AND h.status<>?) OR
+             (h.version>1 AND (p.version IS NULL OR p.observed_at>h.observed_at OR NOT ({transition_sql}))))
+        LIMIT 1""", (row["request_id"], first, *(value for pair in transitions for value in pair))).fetchone() is not None:  # nosec B608 - fixed owner state pairs
+        return None
+    head = conn.execute("""SELECT version,status,observed_at,reason FROM growth_funding_request_history
+        WHERE request_id=? AND actor_id=? ORDER BY version DESC LIMIT 1""", scope).fetchone()
+    last = _history_entry(head, kind=kind, created=created, now=now) if head is not None else None
+    if last is None or last["version"] != row["version"] or last["status"] != _display_status(row):
+        return None
+    handoff = conn.execute("""SELECT observed_at FROM growth_funding_request_history WHERE request_id=? AND actor_id=?
+        AND status IN ('manual_provider_payment_required','planning_handoff_local_only') LIMIT 2""", scope).fetchall()
+    confirmed = _history_time(row.get("confirmed_at"))
+    if (row.get("confirmed_at") is None and handoff or row.get("confirmed_at") is not None and
+            (confirmed is None or len(handoff) != 1 or handoff[0]["observed_at"] != row["confirmed_at"])):
+        return None
+    if last["status"] == "credited":
+        credited = _history_time(row.get("credited_at"))
+        if (kind != "provider_validated" or last["reason"] != "exact_provider_transaction_verified"
+                or confirmed is None or credited is None or not created <= confirmed <= credited <= now
+                or credited > datetime.fromisoformat(last["observed_at"])
+                or any(not isinstance(row.get(key), str) or not _HEX.fullmatch(row[key])
+                       for key in ("external_transaction_digest", "evidence_digest"))):
+            return None
+    elif any(row.get(key) is not None for key in ("external_transaction_digest", "evidence_digest", "credited_at")):
+        return None
+    return {"request_id": row["request_id"], "provider": row["provider"], "amount_minor": row["amount_minor"],
+            "currency": row["currency"], "request_kind": kind, "created_at": row["created_at"],
+            "status": last["status"], "version": row["version"]}
+
+
+def _status_readback(conn: Any, row: dict[str, Any], *, fresh_handoff: bool = False) -> dict[str, Any]:
+    now = _now()
+    if _history_projection(conn, row, now) is None:
+        raise FundingRequestBlocked("История запроса не подтверждена.")
+    row = _expiry(conn, row, now)
+    if _history_projection(conn, row, now) is None:
+        raise FundingRequestBlocked("История запроса не подтверждена.")
+    _actor(row["requested_by"])
+    return _public(row, fresh_handoff=fresh_handoff)
+
+
+def _historical_readback(conn: Any, row: dict[str, Any], now: datetime) -> dict[str, Any]:
+    if _history_projection(conn, row, now) is None:
+        return {"complete": False, "request_id": row["request_id"]}
+    row = _expiry(conn, row, now)
+    if _history_projection(conn, row, now) is None:
+        return {"complete": False, "request_id": row["request_id"]}
+    return _public(row)
+
+
+def read_funding_history_page(*, actor_id: int, cursor: str | None = None, limit: int = 5) -> dict[str, Any]:
+    """All owner records, including expired and resolved ones, newest first."""
+    _actor(actor_id)
+    if type(limit) is not int or not 1 <= limit <= 20 or (cursor is not None and
+            (not isinstance(cursor, str) or not _ID.fullmatch(cursor))):
+        raise FundingRequestBlocked("Некорректная страница истории.")
+    with db() as conn, tx(conn):
+        _lock(conn, _now())
+        now = _now()
+        after = _snapshot(conn, cursor, actor_id) if cursor is not None else None
+        if after is not None:
+            cursor_time = _history_time(after["created_at"])
+            if cursor_time is None or cursor_time > now:
+                raise FundingRequestBlocked("Некорректная страница истории.")
+        rows = conn.execute("""SELECT * FROM growth_funding_requests WHERE requested_by=?
+            AND (?=0 OR created_at<? OR (created_at=? AND request_id<?))
+            ORDER BY created_at DESC,request_id DESC LIMIT ?""",
+            (actor_id, int(after is not None), after["created_at"] if after else "",
+             after["created_at"] if after else "", after["request_id"] if after else "", limit+1)).fetchall()
+        items = []
+        for raw in rows[:limit]:
+            row = dict(raw)
+            projection = _history_projection(conn, row, now)
+            if projection is not None:
+                row = _expiry(conn, row, now)
+                projection = _history_projection(conn, row, now)
+            items.append({"complete": True, **projection} if projection is not None else
+                         {"complete": False, "request_id": row["request_id"]})
+        _actor(actor_id)
+        return {"items": items, "next_cursor": items[-1]["request_id"] if len(rows) > limit else None}
+
+
+def read_funding_timeline(*, actor_id: int, request_id: str, before_version: int | None = None,
+                          limit: int = 8) -> dict[str, Any]:
+    """A bounded exact owned transition-history page, not another payment check."""
+    _actor(actor_id)
+    if type(limit) is not int or not 1 <= limit <= 20 or (before_version is not None and
+            (type(before_version) is not int or before_version <= 1)):
+        raise FundingRequestBlocked("Некорректная страница запроса.")
+    incomplete = {"complete": False, "request_id": request_id, "items": [], "next_version": None}
+    with db() as conn, tx(conn):
+        _lock(conn, _now())
+        now = _now()
+        row = _snapshot(conn, request_id, actor_id)
+        projection = _history_projection(conn, row, now)
+        if projection is not None:
+            row = _expiry(conn, row, now)
+            projection = _history_projection(conn, row, now)
+        if projection is None:
+            _actor(actor_id)
+            return incomplete
+        if before_version is not None and before_version > row["version"]:
+            raise FundingRequestBlocked("Страница запроса изменилась.")
+        bound = before_version if before_version is not None else row["version"] + 1
+        raw_rows = conn.execute("""SELECT version,status,observed_at,reason FROM growth_funding_request_history
+            WHERE request_id=? AND actor_id=? AND version<? ORDER BY version DESC LIMIT ?""",
+            (request_id, actor_id, bound, limit+1)).fetchall()
+        created = _history_time(row["created_at"])
+        assert created is not None
+        items = []
+        last_at = now
+        for index, raw in enumerate(raw_rows):
+            item = _history_entry(raw, kind=row["request_kind"], created=created, now=now)
+            stamp = _history_time(item["observed_at"]) if item is not None else None
+            if (item is None or stamp is None or stamp > last_at or item["version"] != bound-1-index):
+                _actor(actor_id)
+                return incomplete
+            last_at = stamp
+            items.append(item)
+        if not items:
+            _actor(actor_id)
+            return incomplete
+        if len(items) > limit:
+            items = items[:limit]
+            next_version = items[-1]["version"]
+        else:
+            next_version = None
+        _actor(actor_id)
+        return {"complete": True, "request": projection, "items": items, "next_version": next_version}
 
 
 def read_funding_request_history(*, actor_id: int, request_id: str) -> list[dict[str, Any]]:
@@ -459,6 +695,7 @@ def read_funding_request_history(*, actor_id: int, request_id: str) -> list[dict
         rows = conn.execute("SELECT version,status,observed_at,reason FROM growth_funding_request_history "
                             "WHERE request_id=? AND actor_id=? ORDER BY version DESC LIMIT 100",
                             (request_id, actor_id)).fetchall()
+        _actor(actor_id)
         return [dict(row) for row in rows]
 
 

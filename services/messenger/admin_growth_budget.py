@@ -39,7 +39,7 @@ def _private_actor(platform: str, payload: dict[str, Any], extracted: dict[str, 
     return str(sender)
 
 
-def _staff_actor(platform: str, external: str, *, admin_only: bool = True) -> int | None:
+def _staff_actor(platform: str, external: str, *, admin_only: bool = True, require_active: bool = False) -> int | None:
     from services.admin import is_platform_admin
 
     with db() as conn:
@@ -47,7 +47,9 @@ def _staff_actor(platform: str, external: str, *, admin_only: bool = True) -> in
             """SELECT i.account_id FROM account_channel_identities i JOIN account_channel_identities t
                ON t.account_id=i.account_id AND t.platform='telegram'
                WHERE i.platform=? AND i.external_user_id=? AND COALESCE(i.verified_at,'')<>''
-               AND t.external_user_id=CAST(i.account_id AS TEXT) LIMIT 2""", (platform, external),
+               AND t.external_user_id=CAST(i.account_id AS TEXT)
+               AND (?=0 OR EXISTS(SELECT 1 FROM accounts a WHERE a.account_id=i.account_id AND a.status='active'))
+               LIMIT 2""", (platform, external, int(require_active)),
         ).fetchall()
     if len(row) != 1:
         return None
@@ -55,11 +57,22 @@ def _staff_actor(platform: str, external: str, *, admin_only: bool = True) -> in
     return actor if not admin_only or is_platform_admin(actor) else None
 
 
+def _funding_read_response(platform: str, external: str, actor: int, result: str) -> str | None:
+    if _staff_actor(platform, external, require_active=True) != actor:
+        return None
+    from services.growth_funding_requests import _actor as require_funding_owner
+    try:
+        require_funding_owner(actor)
+    except PermissionError:
+        return "Нет права на это действие."
+    return result
+
+
 def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extracted: dict[str, Any],
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
 
     from services.admin_creative_planning import is_local_creative_command, execute_local_creative_command
     from services.admin_growth_materials import is_materials_command, execute_materials_command
@@ -86,7 +99,9 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     external = _private_actor(platform, payload, extracted, text)
     if external is None:
         return None
-    actor = _staff_actor(platform, external, admin_only=not (creative_command or materials_command or funnel_period))
+    owner_funding_read = is_owner_funding_read(text)
+    actor = (_staff_actor(platform, external, require_active=True) if owner_funding_read else
+             _staff_actor(platform, external, admin_only=not (creative_command or materials_command or funnel_period)))
     if actor is None:
         return None
     if funnel_period:
@@ -117,6 +132,13 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             result = execute_intent(actor, platform, text, native_source_id(platform, payload, external), private_recipient=external)
         else:
             result = execute_intent(actor, platform, text, native_source_id(platform, payload, external))
+        # A long private owner read cannot escape an account detachment, role
+        # change, or inactive identity before the response is constructed.
+        if owner_funding_read:
+            checked = _funding_read_response(platform, external, actor, result)
+            if checked is None:
+                return None
+            result = checked
         return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
     if shared_command:
         from services.growth_funding_requests import FundingRequestBlocked
@@ -153,6 +175,11 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             result = "Нет права на это действие."
         except (FundingRequestBlocked, ValueError, OSError):
             result = "Данные недоступны, никаких изменений."
+        if owner_funding_read:
+            checked = _funding_read_response(platform, external, actor, result)
+            if checked is None:
+                return None
+            result = checked
         if text.startswith("/adfunding"):
             return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
         return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]

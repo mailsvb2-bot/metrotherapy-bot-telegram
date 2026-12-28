@@ -512,12 +512,15 @@ def direct_entry_breakdown(start_utc: str | None = None, end_utc: str | None = N
 
 def format_direct_entry_breakdown(report: dict[str, Any]) -> str:
     lines = ["Прямой вход в боты (согласованный локальный учёт, без сайта):"]
-    if not report.get("complete"):
-        lines.append("Доказательства пока неполны; результаты не для оптимизации.")
+    if report.get("complete") is not True:
+        lines.append("Доказательства пока неполны; числа прямых входов не подтверждены. Это не ноль переходов; результаты не для оптимизации.")
+        if report.get("reason") == "bounded_evidence_limit":
+            lines.append("Превышен безопасный предел проверки доказательств.")
         if report.get("bridge_pending"):
             lines.append(f"Ожидают обработки: {report['bridge_pending']}.")
         if report.get("evidence_conflicts"):
             lines.append(f"Не подтверждены локальные доказательства: {report['evidence_conflicts']}.")
+        return "\n".join(lines)
     for platform, row in report.get("platforms", {}).items():
         lines.append(f"• {platform.upper()}: входы {row['starts']}, демо подтверждено {row['demo_ack']}, тариф {row['tariff_open']}, оплата {row['paid']}")
     for group in report.get("groups", [])[:5]:
@@ -527,10 +530,10 @@ def format_direct_entry_breakdown(report: dict[str, Any]) -> str:
         if not window:
             continue
         hours = window["horizon_hours"]
-        lines.append(f"Прямые входы, первые {hours} ч: зрелых {window['mature_starts']}; ещё созревают {window['pending_starts']}.")
-        if not window["complete"]:
-            lines.append("Окно неполно, выводы отключены.")
+        if window.get("complete") is not True:
+            lines.append(f"Прямые входы, первые {hours} ч: окно неполно, числа не подтверждены, выводы отключены.")
             continue
+        lines.append(f"Прямые входы, первые {hours} ч: зрелых {window['mature_starts']}; ещё созревают {window['pending_starts']}.")
         for item in window["items"][:3]:
             lines.append(f"• #{item['registered_link_id']} / {item['platform'].upper()}: входы {item['mature_starts']}, демо {item['mature_demo_ack']}, тариф {item['mature_tariff_open']}, оплата {item['mature_paid']}.")
     lines.append("Окна наблюдения отдельно, их числа не складываются. Расход и CAC прямых когорт не подтверждены.")

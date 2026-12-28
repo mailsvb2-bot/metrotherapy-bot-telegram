@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from services.accounts.identity import resolve_account_for_identity
 from services.store import store
@@ -16,6 +17,7 @@ class StartPayload:
     raw: str
     kind: str
     value: str | None = None
+    referral_version: int = 1
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,9 @@ def parse_start_payload(raw_payload: str | None) -> StartPayload:
     payload = (raw_payload or "").strip()
     if not payload:
         return StartPayload(raw="", kind="plain", value=None)
+    if payload.startswith("ref_v2_"):
+        value = payload.removeprefix("ref_v2_").strip()
+        return StartPayload(raw=payload, kind="referral", value=value or None, referral_version=2)
     if payload.startswith("ref_"):
         value = payload.replace("ref_", "", 1).strip()
         return StartPayload(raw=payload, kind="referral", value=value or None)
@@ -118,9 +123,11 @@ def register_user_entry(
     record_channel_touch(int(canonical_user_id), norm)
 
     referral_applied = False
-    if parsed.kind == "referral" and parsed.value and parsed.value.isdigit():
+    if parsed.kind == "referral" and parsed.value and re.fullmatch(r"[1-9][0-9]{0,18}", parsed.value):
         referrer_id = int(parsed.value)
-        referral_applied = set_referral(referrer_id, int(canonical_user_id))
+        referral_applied = set_referral(referrer_id, int(canonical_user_id), platform=norm,
+                                        external_user_id=str(external_user_id or ""),
+                                        canonical_version=parsed.referral_version)
         if referral_applied:
             log_event(int(canonical_user_id), "ref_joined", {"referrer": referrer_id, "platform": norm})
     if linked_via_bridge:

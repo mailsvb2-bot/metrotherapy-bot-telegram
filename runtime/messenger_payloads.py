@@ -317,10 +317,14 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
         if safe_int(actor) != safe_user_id or (message.get("peer_id") is not None
                                                and safe_int(message["peer_id"]) != safe_user_id):
             return None
+    if text.removeprefix("/start ").startswith("ref_"):
+        if (safe_int(message.get("from_id") or message.get("user_id")) != safe_user_id
+                or safe_int(message.get("peer_id")) != safe_user_id):
+            return None
     ref = str(message.get("ref") or "")
-    referral_ref = ref if (message.get("ref_source") == "metrotherapy" and re.fullmatch(r"ref_[1-9][0-9]{0,18}", ref)
+    referral_ref = ref if (message.get("ref_source") == "metrotherapy" and re.fullmatch(r"ref_(?:v2_)?[1-9][0-9]{0,18}", ref)
                            and safe_int(message.get("from_id") or message.get("user_id")) == safe_user_id
-                           and (message.get("peer_id") is None or safe_int(message["peer_id"]) == safe_user_id)) else ""
+                           and safe_int(message.get("peer_id")) == safe_user_id) else ""
     measurement_ref = ref if message.get("ref_source") == "metrotherapy" and (
         ref == "acq_none" or re.fullmatch(r"acq_[A-Za-z0-9_-]{32}", ref) or is_direct_ad_entry(ref)
     ) else ""
@@ -391,6 +395,15 @@ def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
             or is_direct_ad_entry(text.removeprefix("/start "))):
         actor = safe_int(sender.get("user_id") or sender.get("id"))
         if actor != user_id:
+            return None
+    if text.removeprefix("/start ").startswith("ref_"):
+        recipient = message.get("recipient") or {}
+        # A provider bot_started user is the entry identity; an ordinary
+        # message needs an explicit private dialog, never fallback chat_id.
+        started = (payload.get("update_type") == "bot_started"
+                   and safe_int(user.get("user_id") or user.get("id")) == user_id)
+        dialog = isinstance(recipient, dict) and recipient.get("chat_type") == "dialog"
+        if safe_int(sender.get("user_id") or sender.get("id")) != user_id or not (started or dialog):
             return None
     return {
         "user_id": int(user_id),

@@ -101,19 +101,32 @@ async def test_share_delivers_to_at_most_one_even_on_provider_failure(error):
 
 @pytest.mark.asyncio
 async def test_share_pending_cancel_empty_and_successful_finalization(monkeypatch):
-    uid=71214; msg=SimpleNamespace(from_user=SimpleNamespace(id=uid,full_name='Synthetic'),users_shared=None,answer=AsyncMock(),bot=SimpleNamespace(send_message=AsyncMock()))
+    from services.messenger.entrypoints import register_user_entry
+    from services.referrals import read_referral_actor
+
+    uid=71214
+    monkeypatch.setenv("REFERRAL_CANONICAL_LINKS_ENABLED", "0")
+    from config.settings import settings
+    monkeypatch.setattr(settings, "TELEGRAM_BOT_USERNAME", "metrotherapybot")
+    register_user_entry(uid, platform="telegram", external_user_id=str(uid))
+    link=f"https://t.me/metrotherapybot?start=ref_{uid}"
+    actor=read_referral_actor("telegram", str(uid))
+    msg=SimpleNamespace(from_user=SimpleNamespace(id=uid,full_name='Synthetic',is_bot=False),
+                        chat=SimpleNamespace(type="private",id=uid),users_shared=SimpleNamespace(request_id=1,users=[]),
+                        answer=AsyncMock(),bot=SimpleNamespace(send_message=AsyncMock()))
     monkeypatch.setattr(share,'kb_main_async',AsyncMock(return_value=None)); log=Mock(); monkeypatch.setattr(share,'log_event',log)
     await share.users_shared(msg); msg.answer.assert_not_awaited()
-    share.set_pending(uid,'share',{'link':'https://example.invalid','text':'{link}','from_name':'Synthetic'})
+    share.set_pending(uid,'share',{'link':'https://example.invalid','text':'{link}','from_name':'Synthetic',
+                                 "actor":actor,"payload":f"ref_{uid}","request_id":1})
     await share.users_shared(msg)
     assert 'Не удалось получить' in msg.answer.await_args_list[0].args[0]
     assert share.peek_pending(uid) is None
     await share.cancel(msg); before=msg.answer.await_count
-    share.set_pending(uid,'share',{'link':'https://example.invalid','text':'test'})
+    share.set_pending(uid,'share',{'link':'https://example.invalid','text':'test',"actor":actor})
     await share.cancel(msg); assert msg.answer.await_count==before+2
-    await share._finalize_share_delivery(msg,uid,[71215],'synthetic','https://example.invalid')
+    await share._finalize_share_delivery(msg,actor,f'ref_{uid}',[71215],'synthetic',link)
     msg.bot.send_message.assert_awaited_once_with(71215,'synthetic')
     assert 'Рекомендация отправлена' in msg.answer.await_args.args[0]
     msg.bot.send_message.side_effect=asyncio.TimeoutError()
-    await share._finalize_share_delivery(msg,uid,[71215],'synthetic','https://example.invalid')
+    await share._finalize_share_delivery(msg,actor,f'ref_{uid}',[71215],'synthetic',link)
     assert 'Отправьте ссылку вручную' in msg.answer.await_args.args[0]
