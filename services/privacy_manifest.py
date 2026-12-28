@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 Disposition = Literal["erase", "retain", "anonymize"]
-MANIFEST_VERSION = "2026-12-25.v9"
+MANIFEST_VERSION = "2026-12-28.v10"
 
 OWNERSHIP_COLUMN_CANDIDATES = frozenset(
     {
@@ -145,7 +145,7 @@ _BEHAVIORAL: tuple[tuple[str, tuple[str, ...], str], ...] = (
 
 _RETAINED: tuple[tuple[str, tuple[str, ...], str, bool], ...] = (
     ("subscriptions", ("user_id",), "legacy purchased-access fact", True),
-    ("payments", ("user_id",), "payment, refund, dispute and accounting fact", True),
+    ("payments", ("user_id",), "payment, refund, dispute and accounting fact; charge-scoped provider payer retained", True),
     ("payment_events", ("user_id",), "provider payment idempotency fact", True),
     (
         "payment_reconciliation_retry",
@@ -178,7 +178,7 @@ _RETAINED: tuple[tuple[str, tuple[str, ...], str, bool], ...] = (
     (
         "telegram_stars_refunds",
         ("payment_user_id", "beneficiary_user_id", "requested_by"),
-        "provider refund state and audit",
+        "provider refund state and audit; requester is audit only, not payment owner",
         True,
     ),
     ("yookassa_refunds", ("user_id",), "provider refund state and audit", True),

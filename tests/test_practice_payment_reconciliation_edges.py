@@ -48,7 +48,7 @@ def test_practice_package_webhook_unknown_package_is_problem():
     ) == "unknown_package_id_for_practice_grant"
 
 
-def test_successful_repeat_webhook_replaces_stale_problem_and_grants_premium(monkeypatch):
+def test_contradictory_succeeded_amount_never_reinterprets_captured_provider_fact(monkeypatch):
     monkeypatch.setenv("STRESS_VIDEO_COURSE_URL", "https://example.test/course")
     payment_id = "pay-stale-problem-1"
     bad_payload = {
@@ -84,13 +84,39 @@ def test_successful_repeat_webhook_replaces_stale_problem_and_grants_premium(mon
     assert pending_delivery() == []
     assert consultation_requests_summary() == []
 
+    with db() as conn:
+        original = dict(conn.execute("SELECT * FROM payments WHERE provider_charge_id=?", (payment_id,)).fetchone())
     second = record_yookassa_webhook(good_payload)
-    assert second.problem == ""
-    assert second.inserted is False
+    assert not second.ok and second.problem == "payment_scope_conflict" and not second.inserted
+    with db() as conn:
+        assert dict(conn.execute("SELECT * FROM payments WHERE provider_charge_id=?", (payment_id,)).fetchone()) == original
+        assert original["amount"] == 1290000 and original["problem"] == "amount_mismatch_for_practice_grant"
+        assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='yookassa' AND provider_payment_id=?", (payment_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM premium_entitlements WHERE user_id=707").fetchone()[0] == 0
+    assert pending_delivery() == [] and consultation_requests_summary() == []
+
+
+def test_exact_same_amount_repeat_repairs_transient_local_problem_and_grants_premium(monkeypatch):
+    from services.payments import reconciliation
+    monkeypatch.setenv("STRESS_VIDEO_COURSE_URL", "https://example.test/course")
+    payment_id = "pay-transient-problem-1"
+    good_payload = {"event":"payment.succeeded", "object":{
+        "id":payment_id, "status":"succeeded", "amount":{"value":"24870.00", "currency":"RUB"},
+        "metadata":{"user_id":"707", "kind":"tokens", "package_id":"practice_personal_month"},
+    }}
+    with monkeypatch.context() as m:
+        def transient_failure(**_kwargs):
+            raise RuntimeError("synthetic local grant failure")
+        m.setattr(reconciliation, "grant_tokens_for_payment", transient_failure)
+        first = record_yookassa_webhook(good_payload)
+        assert first.problem == "practice_grant_failed:RuntimeError" and first.inserted
+    assert pending_delivery() == [] and consultation_requests_summary() == []
+    second = record_yookassa_webhook(good_payload)
+    assert second.problem == "" and not second.inserted and second.side_effects_done
 
     with db() as conn:
         payment = conn.execute(
-            "SELECT problem FROM payments WHERE provider_charge_id=?",
+            "SELECT problem,amount,currency FROM payments WHERE provider_charge_id=?",
             (payment_id,),
         ).fetchone()
         wallet = conn.execute(
@@ -102,7 +128,7 @@ def test_successful_repeat_webhook_replaces_stale_problem_and_grants_premium(mon
             (707,),
         ).fetchall()
 
-    assert payment["problem"] == ""
+    assert payment["problem"] == "" and payment["amount"] == 2487000 and payment["currency"] == "RUB"
     assert wallet["available_tokens"] == 60
     assert [row["entitlement_type"] for row in entitlements] == [CONSULTATION_ENTITLEMENT, VIDEO_ENTITLEMENT]
     deliveries = pending_delivery()

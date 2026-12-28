@@ -28,7 +28,8 @@ def future_nullable_payment_snapshot(monkeypatch):
                 provider_charge_id TEXT, payload TEXT, amount INTEGER, currency TEXT, created_at TEXT,
                 provider_status TEXT, provider_event_id TEXT, provider_raw TEXT, reconciled_at TEXT,
                 problem TEXT, processing_status TEXT, processing_error TEXT, granted_at_utc TEXT,
-                side_effects_done_at_utc TEXT, decision_id TEXT, correlation_id TEXT
+                side_effects_done_at_utc TEXT, decision_id TEXT, correlation_id TEXT,
+                telegram_payer_external_id BIGINT, stars_fulfillment_admitted_at_utc TEXT
             );
             CREATE TABLE telegram_stars_refunds(
                 telegram_charge_id TEXT PRIMARY KEY, payment_user_id INTEGER, beneficiary_user_id INTEGER,
@@ -46,11 +47,11 @@ def future_nullable_payment_snapshot(monkeypatch):
         # unbound refund. Encoded private payload must never appear in reports.
         conn.executemany(
             "INSERT INTO payments(user_id,telegram_charge_id,payload,amount,currency,created_at,provider_status,"
-            "processing_status,problem) VALUES(?,?,?,?,?,?,?,?,?)",
+            "processing_status,problem,telegram_payer_external_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
             [
-                (74101,"bound-charge","xtr:v1:bound",1500,"XTR",today,"succeeded","action_required","review"),
-                (None,"unbound-charge","private-gift-token",99999,"XTR",today,"succeeded","action_required","review"),
-                (None,"unbound-refunded","private-raw-payer",88888,"XTR",today,"refunded","refunded",""),
+                (74101,"bound-charge","xtr:v1:bound",1500,"XTR",today,"succeeded","action_required","review",None),
+                (None,"unbound-charge","private-gift-token",99999,"XTR",today,"succeeded","action_required","review",74102),
+                (None,"unbound-refunded","private-raw-payer",88888,"XTR",today,"refunded","refunded","",74103),
             ],
         )
         conn.execute("INSERT INTO users VALUES(74101,'bound','Bound',?)", (today,))
@@ -116,20 +117,30 @@ def test_unbound_receipt_has_separate_operator_queue_without_raw_payload(future_
     assert "unbound-refunded" not in rendered
 
 
-def test_old_stars_reader_and_refund_do_not_convert_null_owner_to_zero_or_mutate(
+def test_stars_reader_and_legacy_refund_do_not_convert_null_owner_to_zero_or_mutate(
     future_nullable_payment_snapshot,
 ):
     conn = future_nullable_payment_snapshot
-    with pytest.raises(telegram_stars.StarsPaymentError, match="unbound_receipt_requires_linked_reader"):
+    with pytest.raises(telegram_stars.StarsPaymentError, match="stars_payment_payer_invalid"):
         telegram_stars._record_received_payment_fact(
             user_id=0,charge_id="unbound-charge",provider_charge_id="",payload="private-gift-token",
             amount=99999,currency="XTR",
         )
+    with pytest.raises(telegram_stars.StarsPaymentError, match="stars_payment_payer_conflict"):
+        telegram_stars._record_received_payment_fact(
+            user_id=74103,charge_id="unbound-charge",provider_charge_id="",payload="private-gift-token",
+            amount=99999,currency="XTR",
+        )
+    result = telegram_stars._record_received_payment_fact(
+        user_id=74102,charge_id="unbound-charge",provider_charge_id="",payload="private-gift-token",
+        amount=99999,currency="XTR",
+    )
+    assert result == "prepared"
     for operation in (lambda: telegram_stars_refunds.preview_stars_refund("unbound-charge"),
                       lambda: telegram_stars_refunds.cancel_prepared_stars_refund("unbound-charge",error="synthetic"),
-                      lambda: telegram_stars_refunds.mark_stars_refund_provider_succeeded("unbound-charge"),
+                      lambda: telegram_stars_refunds.mark_stars_refund_provider_succeeded("unbound-charge", attempt=1),
                       lambda: telegram_stars_refunds.complete_stars_refund("unbound-charge")):
-        with pytest.raises(telegram_stars_refunds.StarsRefundError, match="unbound_receipt_requires_linked_reader"):
+        with pytest.raises(telegram_stars_refunds.StarsRefundError, match="stars_refund_provider_payer_conflict"):
             operation()
     row = conn.execute("SELECT user_id,processing_status FROM payments WHERE telegram_charge_id='unbound-charge'").fetchone()
     assert tuple(row) == (None,"action_required")

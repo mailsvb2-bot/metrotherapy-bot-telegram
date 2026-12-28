@@ -43,6 +43,7 @@ from services.payments.telegram_stars import (
 from services.payments.telegram_stars_refunds import (
     cancel_prepared_stars_refund,
     complete_stars_refund,
+    claim_stars_refund_attempt,
     mark_stars_refund_provider_succeeded,
     prepare_stars_refund,
     preview_stars_refund,
@@ -334,7 +335,8 @@ def _exercise_concurrent_refunded_payment_replay() -> None:
     prepare_stars_refund(charge_id, requested_by=user_id)
     # This is synthetic provider evidence on the disposable CI database,
     # never an actual refund call.
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     barrier = Barrier(4)
 
     def run(index: int) -> str:

@@ -230,8 +230,9 @@ def grant_tokens_for_payment(
     package_id: str,
     source: str = "webhook",
     payment_guard: Callable[[Any], None] | None = None,
+    canonical_owner: bool = False,
 ) -> tuple[bool, PracticeWallet, int | None]:
-    uid = canonical_practice_user_id(int(user_id))
+    uid = int(user_id) if canonical_owner else canonical_practice_user_id(int(user_id))
     package = get_package(package_id)
     key = f"payment_grant:{provider}:{provider_payment_id}"
 
@@ -251,6 +252,10 @@ def grant_tokens_for_payment(
         with tx(conn):
             if payment_guard is not None:
                 payment_guard(conn)
+            if canonical_owner:
+                active = conn.execute("UPDATE accounts SET status=status WHERE account_id=? AND status='active'", (uid,))
+                if int(active.rowcount) != 1:
+                    raise RuntimeError("payment_canonical_wallet_owner_unavailable")
             ensure_wallet(conn, uid)
             existing = conn.execute(
                 """

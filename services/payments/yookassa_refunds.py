@@ -5,7 +5,7 @@ from typing import Any
 
 from core.time_utils import utc_now_iso
 from services.db import db, tx
-from services.payments.reconciliation import ReconciliationResult
+from services.payments.reconciliation import YooKassaPaymentScopeConflict, read_yookassa_payment_row_in_conn, ReconciliationResult
 from services.practice_tokens import get_wallet_in_conn, insert_ledger
 
 _PROVIDER = "yookassa"
@@ -91,7 +91,9 @@ def _mark_action_required(
         """
         UPDATE payments
         SET processing_status='refund_action_required', problem=?, processing_error=?, reconciled_at=?
-        WHERE provider_charge_id=? OR telegram_charge_id=?
+        WHERE (provider_charge_id=? OR telegram_charge_id=?) AND user_id IS NOT NULL
+          AND telegram_payer_external_id IS NULL AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR'
+          AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'
         """.strip(),
         (str(problem)[:500], str(problem)[:500], now, payment_id, f"yookassa:{payment_id}"),
     )
@@ -120,24 +122,33 @@ def _mark_partial(
         """
         UPDATE payments
         SET processing_status='refund_partial_recorded', problem=?, processing_error='', reconciled_at=?
-        WHERE provider_charge_id=? OR telegram_charge_id=?
+        WHERE (provider_charge_id=? OR telegram_charge_id=?) AND user_id IS NOT NULL
+          AND telegram_payer_external_id IS NULL AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR'
+          AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'
         """.strip(),
         (problem, now, payment_id, f"yookassa:{payment_id}"),
     )
     return problem
 
 
+def _delivery_pattern(payment_id: str) -> str:
+    escaped = payment_id.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"premium_delivery:yookassa:{escaped}:%"
+
+
 def _premium_problem(conn: Any, payment_id: str) -> str:
     sent = conn.execute(
         """
-        SELECT COUNT(*) AS n
+        SELECT status
         FROM premium_delivery_outbox
-        WHERE idempotency_key LIKE ? AND status='sent'
+        WHERE idempotency_key LIKE ? ESCAPE '!' AND status IN ('sent','sending','delivery_unknown')
+        ORDER BY CASE WHEN status='sent' THEN 0 ELSE 1 END LIMIT 1
         """.strip(),
-        (f"premium_delivery:yookassa:{payment_id}:%",),
+        (_delivery_pattern(payment_id),),
     ).fetchone()
-    if sent and int(sent["n"] if hasattr(sent, "keys") else sent[0]) > 0:
-        return "premium_content_already_delivered"
+    if sent:
+        status = sent["status"] if hasattr(sent, "keys") else sent[0]
+        return "premium_content_already_delivered" if status == "sent" else "premium_delivery_unconfirmed"
 
     active_consultation = conn.execute(
         """
@@ -155,18 +166,8 @@ def _premium_problem(conn: Any, payment_id: str) -> str:
     return ""
 
 
-def _payment_row(conn: Any, payment_id: str) -> dict[str, Any]:
-    return _dict(
-        conn.execute(
-            """
-            SELECT id, user_id, amount, currency, provider_status, processing_status, problem
-            FROM payments
-            WHERE provider_charge_id=? OR telegram_charge_id=?
-            LIMIT 1
-            """.strip(),
-            (payment_id, f"yookassa:{payment_id}"),
-        ).fetchone()
-    )
+def _payment_row(conn: Any, payment_id: str, *, lock: bool = False) -> dict[str, Any]:
+    return _dict(read_yookassa_payment_row_in_conn(conn, payment_id, lock=lock))
 
 
 def _gift_row(conn: Any, payment_id: str) -> dict[str, Any]:
@@ -263,7 +264,9 @@ def _finalize_unclaimed_gift(
         UPDATE payments
         SET provider_status='refunded', processing_status='refunded', problem='',
             processing_error='', reconciled_at=?
-        WHERE provider_charge_id=? OR telegram_charge_id=?
+        WHERE (provider_charge_id=? OR telegram_charge_id=?) AND user_id IS NOT NULL
+          AND telegram_payer_external_id IS NULL AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR'
+          AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'
         """.strip(),
         (now, payment_id, f"yookassa:{payment_id}"),
     )
@@ -303,7 +306,9 @@ def _finalize_direct_access(
             UPDATE payments
             SET provider_status='refunded', processing_status='refunded', problem='',
                 processing_error='', reconciled_at=?
-            WHERE provider_charge_id=? OR telegram_charge_id=?
+            WHERE (provider_charge_id=? OR telegram_charge_id=?) AND user_id IS NOT NULL
+          AND telegram_payer_external_id IS NULL AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR'
+          AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'
             """.strip(),
             (now, payment_id, f"yookassa:{payment_id}"),
         )
@@ -494,9 +499,9 @@ def _finalize_direct_access(
         """
         UPDATE premium_delivery_outbox
         SET status='cancelled', updated_at=CURRENT_TIMESTAMP
-        WHERE idempotency_key LIKE ? AND status IN ('pending','retry','failed','dead','refund_pending')
+        WHERE idempotency_key LIKE ? ESCAPE '!' AND status IN ('pending','retry','failed','dead','refund_pending')
         """.strip(),
-        (f"premium_delivery:yookassa:{payment_id}:%",),
+        (_delivery_pattern(payment_id),),
     )
     conn.execute(
         """
@@ -511,7 +516,9 @@ def _finalize_direct_access(
         UPDATE payments
         SET provider_status='refunded', processing_status='refunded', problem='',
             processing_error='', reconciled_at=?
-        WHERE provider_charge_id=? OR telegram_charge_id=?
+        WHERE (provider_charge_id=? OR telegram_charge_id=?) AND user_id IS NOT NULL
+          AND telegram_payer_external_id IS NULL AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR'
+          AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'
         """.strip(),
         (now, payment_id, f"yookassa:{payment_id}"),
     )
@@ -582,7 +589,13 @@ def record_yookassa_refund(payload: dict[str, Any]) -> ReconciliationResult:
     provider_raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000]
     with db() as conn:
         with tx(conn):
-            payment = _payment_row(conn, payment_id)
+            try:
+                payment = _payment_row(conn, payment_id, lock=True)
+            except YooKassaPaymentScopeConflict:
+                return _result(
+                    payment_id=payment_id, inserted=False, processing_status="refund_action_required",
+                    problem="refund_payment_scope_conflict",
+                )
             if not payment:
                 inserted_cursor = conn.execute(
                     """

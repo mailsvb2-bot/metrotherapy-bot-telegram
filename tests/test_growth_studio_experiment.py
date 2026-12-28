@@ -81,7 +81,7 @@ async def test_exact_studio_receipts_purchases_refunds_and_admin_three_channels(
     from aiohttp.test_utils import TestClient,TestServer
     from urllib.parse import parse_qs,urlparse
     from runtime import messenger_webhooks
-    from services.payments.telegram_stars_refunds import prepare_stars_refund,mark_stars_refund_provider_succeeded,complete_stars_refund
+    from services.payments.telegram_stars_refunds import prepare_stars_refund,claim_stars_refund_attempt,mark_stars_refund_provider_succeeded,complete_stars_refund
     from services.payments.yookassa_refunds import record_yookassa_refund
 
     monkeypatch.setenv("TELEGRAM_STARS_UNIQUE_INVOICES_ENABLED","1")
@@ -95,8 +95,9 @@ async def test_exact_studio_receipts_purchases_refunds_and_admin_three_channels(
     tg=_direct_receipt(links[0],"telegram",ACTOR+1000,start)
     first=_stars_purchase(tg,"experiment-stars-refunded",start,2,monkeypatch)
     second=_stars_purchase(tg,"experiment-stars-later",start,26,monkeypatch)
-    prepare_stars_refund("experiment-stars-refunded",requested_by=ACTOR)
-    mark_stars_refund_provider_succeeded("experiment-stars-refunded")
+    prepared = prepare_stars_refund("experiment-stars-refunded",requested_by=ACTOR)
+    claimed = claim_stars_refund_attempt("experiment-stars-refunded", attempt=prepared.attempt)
+    mark_stars_refund_provider_succeeded("experiment-stars-refunded", attempt=claimed.attempt)
     complete_stars_refund("experiment-stars-refunded")
     _direct_receipt(links[1],"vk",ACTOR+1001,start)
     _direct_receipt(links[3],"max",ACTOR+1002,report_now-timedelta(hours=5))

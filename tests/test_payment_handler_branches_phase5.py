@@ -17,7 +17,8 @@ class FakeMessage:
         text: str | None = None,
         successful_payment: Any = None,
     ) -> None:
-        self.from_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False) if user_id is not None else None
+        self.chat = SimpleNamespace(id=user_id, type="private")
         self.text = text
         self.successful_payment = successful_payment
         self.answers: list[tuple[str, dict[str, Any]]] = []
@@ -30,7 +31,7 @@ class FakeCallback:
     def __init__(self, data: str | None, message: Any) -> None:
         self.data = data
         self.message = message
-        self.from_user = SimpleNamespace(id=7)
+        self.from_user = SimpleNamespace(id=7, is_bot=False)
         self.answers: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
 
@@ -38,7 +39,7 @@ class FakePreCheckout:
     def __init__(self, exc: BaseException | None = None) -> None:
         self.currency = "XTR"
         self.invoice_payload = "payload"
-        self.from_user = SimpleNamespace(id=7)
+        self.from_user = SimpleNamespace(id=7, is_bot=False)
         self.total_amount = 50
         self.exc = exc
 

@@ -86,6 +86,7 @@ class PaymentLedgerState:
 class PaymentFactWriteResult:
     inserted: bool
     preserved_refund: PaymentLedgerState | None = None
+    scope_conflict: bool = False
 
 
 def _problem_join(*items: str) -> str:
@@ -218,6 +219,7 @@ def _mark_paid_gift_if_needed(
             provider="yookassa",
             provider_payment_id=payment_id,
             source_platform=_metadata_platform(metadata),
+            payment_guard=lambda conn: _require_yookassa_grant(conn, payment_id=payment_id, user_id=int(user_id)),
         )
     except (RuntimeError, ValueError) as exc:
         log.exception("Gift paid mark failed for YooKassa payment_id=%s", payment_id)
@@ -274,6 +276,7 @@ def _grant_practices_if_needed(
             user_id=int(user_id),
             package_id=package_id,
             source="yookassa_webhook",
+            payment_guard=lambda conn: _require_yookassa_grant(conn, payment_id=payment_id, user_id=int(user_id)),
         )
         premium = grant_premium_entitlements_for_payment(
             provider="yookassa",
@@ -282,6 +285,7 @@ def _grant_practices_if_needed(
             package_id=package_id,
             source="yookassa_webhook",
             fallback_platform=_metadata_platform(metadata),
+            payment_guard=lambda conn: _require_yookassa_grant(conn, payment_id=payment_id, user_id=int(user_id)),
         )
     except (RuntimeError, ValueError) as exc:
         log.exception("Practice token or premium grant failed for YooKassa payment_id=%s", payment_id)
@@ -297,6 +301,48 @@ def _grant_practices_if_needed(
         premium.consultation_request_created,
     )
     return ""
+
+
+
+class YooKassaPaymentScopeConflict(RuntimeError):
+    pass
+
+
+def read_yookassa_payment_row_in_conn(conn: Any, payment_id: str, *, lock: bool = False) -> Any:
+    """Existing provider fact only; never reinterpret an XTR/unbound charge.
+
+    Legacy non-XTR provider payments remain readable. A provider charge can
+    coincide with a different provider's identifier; only the exact scoped
+    YooKassa row is eligible and an ambiguous scope fails closed.
+    """
+    query = (
+        "SELECT * FROM payments WHERE (provider_charge_id=? OR telegram_charge_id=?) "
+        "AND user_id IS NOT NULL AND telegram_payer_external_id IS NULL "
+        "AND UPPER(TRIM(COALESCE(currency,'')))<>'XTR' "
+        "AND SUBSTR(LOWER(TRIM(COALESCE(payload,''))),1,4)<>'xtr:'"
+    )
+    params = (payment_id, f"yookassa:{payment_id}")
+    rows = conn.execute(query, params).fetchall()
+    if len(rows) > 1:
+        raise YooKassaPaymentScopeConflict("yookassa_payment_scope_conflict")
+    if not rows:
+        return None
+    row = rows[0]
+    if not lock:
+        return row
+    conn.execute("UPDATE payments SET processing_status=processing_status WHERE id=?", (row["id"],))
+    current = conn.execute(query, params).fetchall()
+    if len(current) != 1 or current[0]["id"] != row["id"]:
+        raise YooKassaPaymentScopeConflict("yookassa_payment_scope_conflict")
+    return current[0]
+
+
+
+def _require_yookassa_grant(conn: Any, *, payment_id: str, user_id: int) -> None:
+    row = read_yookassa_payment_row_in_conn(conn, payment_id, lock=True)
+    if (row is None or row["user_id"] != user_id or row["provider_status"] != "succeeded"
+            or _refund_state(row["provider_status"], row["processing_status"])):
+        raise YooKassaPaymentScopeConflict("yookassa_payment_fulfillment_unavailable")
 
 
 def _record_payment_fact(
@@ -327,16 +373,13 @@ def _record_payment_fact(
 
     with db() as conn:
         with tx(conn):
-            row = conn.execute(
-                """
-                SELECT id, provider_status, processing_status, problem, processing_error
-                FROM payments
-                WHERE provider_charge_id=? OR telegram_charge_id=?
-                LIMIT 1
-                """.strip(),
-                (payment_id, synthetic_charge_id),
-            ).fetchone()
+            try:
+                row = read_yookassa_payment_row_in_conn(conn, payment_id, lock=True)
+            except YooKassaPaymentScopeConflict:
+                return PaymentFactWriteResult(inserted=False, scope_conflict=True)
             if row:
+                if row["user_id"] != user_id or int(row["amount"] or 0) != amount_minor or (row["currency"] or "RUB") != currency:
+                    return PaymentFactWriteResult(inserted=False, scope_conflict=True)
                 existing = PaymentLedgerState(
                     provider_status=str(_row_value(row, "provider_status", 1) or ""),
                     processing_status=str(_row_value(row, "processing_status", 2) or ""),
@@ -348,14 +391,13 @@ def _record_payment_fact(
                         """
                         UPDATE payments
                         SET provider_event_id=?, provider_raw=?, reconciled_at=?
-                        WHERE provider_charge_id=? OR telegram_charge_id=?
+                        WHERE id=?
                         """.strip(),
                         (
                             provider_event_id,
                             raw,
                             reconciled_at,
-                            payment_id,
-                            synthetic_charge_id,
+                            row["id"],
                         ),
                     )
                     return PaymentFactWriteResult(inserted=False, preserved_refund=existing)
@@ -368,7 +410,7 @@ def _record_payment_fact(
                         granted_at_utc=COALESCE(granted_at_utc, ?),
                         side_effects_done_at_utc=COALESCE(side_effects_done_at_utc, ?),
                         processing_error=?
-                    WHERE provider_charge_id=? OR telegram_charge_id=?
+                    WHERE id=?
                     """.strip(),
                     (
                         status,
@@ -380,12 +422,15 @@ def _record_payment_fact(
                         granted_at_utc,
                         side_effects_done_at_utc,
                         processing_error,
-                        payment_id,
-                        synthetic_charge_id,
+                        row["id"],
                     ),
                 )
                 return PaymentFactWriteResult(inserted=False)
 
+            if currency == "XTR" or conn.execute(
+                "SELECT 1 FROM payments WHERE telegram_charge_id=?", (synthetic_charge_id,),
+            ).fetchone():
+                return PaymentFactWriteResult(inserted=False, scope_conflict=True)
             conn.execute(
                 """
                 INSERT INTO payments(
@@ -453,17 +498,11 @@ def _reconcile_refunds_waiting_for_payment(payment_id: str) -> PaymentLedgerStat
         if isinstance(payload, dict):
             record_yookassa_refund(payload)
 
-    synthetic_charge_id = f"yookassa:{payment_id}"
     with db() as conn:
-        row = conn.execute(
-            """
-            SELECT provider_status, processing_status, problem, processing_error
-            FROM payments
-            WHERE provider_charge_id=? OR telegram_charge_id=?
-            LIMIT 1
-            """.strip(),
-            (payment_id, synthetic_charge_id),
-        ).fetchone()
+        try:
+            row = read_yookassa_payment_row_in_conn(conn, payment_id)
+        except YooKassaPaymentScopeConflict:
+            return PaymentLedgerState("succeeded", "refund_action_required", "payment_scope_conflict", "payment_scope_conflict")
     if not row:
         return None
     state = PaymentLedgerState(
@@ -540,6 +579,11 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
         processing_status=processing_status,
         processing_error=preliminary_problem,
     )
+    if fact_write.scope_conflict:
+        return ReconciliationResult(
+            ok=False, provider="yookassa", provider_payment_id=payment_id, status=status,
+            event=event, inserted=False, problem="payment_scope_conflict", processing_status="action_required",
+        )
     if fact_write.preserved_refund is not None:
         return _preserved_refund_result(
             payment_id=payment_id,
@@ -586,7 +630,7 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
         or side_effects_done_at is not None
         or granted_at is not None
     ):
-        _record_payment_fact(
+        final_fact = _record_payment_fact(
             payment_id=payment_id,
             synthetic_charge_id=synthetic_charge_id,
             user_id=int(user_id),
@@ -603,6 +647,13 @@ def record_yookassa_webhook(payload: dict[str, Any]) -> ReconciliationResult:
             side_effects_done_at_utc=side_effects_done_at,
             processing_error=problem,
         )
+        if final_fact.preserved_refund is not None:
+            return _preserved_refund_result(payment_id=payment_id,event=event,incoming_status=status,state=final_fact.preserved_refund)
+        if final_fact.scope_conflict:
+            return ReconciliationResult(
+                ok=False, provider="yookassa", provider_payment_id=payment_id, status=status,
+                event=event, inserted=inserted, problem="payment_scope_conflict", processing_status="action_required",
+            )
 
     log.info(
         "YooKassa webhook reconciled: payment_id=%s status=%s event=%s user_id=%s processing_status=%s problem=%s",

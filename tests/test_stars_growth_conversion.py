@@ -12,8 +12,10 @@ from services.gift_claims import create_gift_checkout_token
 from services.payments import telegram_stars as stars
 from services.payments.telegram_stars_refunds import (
     complete_stars_refund,
+    claim_stars_refund_attempt,
     mark_stars_refund_provider_succeeded,
     prepare_stars_refund,
+    preview_stars_refund,
 )
 from services.practice_package_prices import telegram_stars_price
 from services.practice_tokens import get_wallet
@@ -117,7 +119,8 @@ def test_unfulfilled_refund_is_not_a_paid_conversion_and_completed_refund_is_his
             stars.record_successful_stars_payment(**payment)
     assert _rows() == []
     prepare_stars_refund(payment["telegram_charge_id"], requested_by=900001)
-    mark_stars_refund_provider_succeeded(payment["telegram_charge_id"])
+    provider_claim = claim_stars_refund_attempt(payment["telegram_charge_id"], attempt=preview_stars_refund(payment["telegram_charge_id"]).attempt)
+    mark_stars_refund_provider_succeeded(payment["telegram_charge_id"], attempt=provider_claim.attempt)
     complete_stars_refund(payment["telegram_charge_id"])
     assert stars.record_successful_stars_payment(**payment).refund_status == "completed"
     assert _rows() == []
@@ -125,7 +128,8 @@ def test_unfulfilled_refund_is_not_a_paid_conversion_and_completed_refund_is_his
     fulfilled = _payment(charge_id="fulfilled-then-refunded")
     assert stars.record_successful_stars_payment(**fulfilled).completed
     prepare_stars_refund(fulfilled["telegram_charge_id"], requested_by=900001)
-    mark_stars_refund_provider_succeeded(fulfilled["telegram_charge_id"])
+    provider_claim = claim_stars_refund_attempt(fulfilled["telegram_charge_id"], attempt=preview_stars_refund(fulfilled["telegram_charge_id"]).attempt)
+    mark_stars_refund_provider_succeeded(fulfilled["telegram_charge_id"], attempt=provider_claim.attempt)
     complete_stars_refund(fulfilled["telegram_charge_id"])
     assert stars.record_successful_stars_payment(**fulfilled).refund_status == "completed"
     assert len(_rows()) == 1  # one historical fulfilled purchase, not net sales
@@ -187,11 +191,11 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
     )
     await payments._pre_checkout(precheckout)
     precheckout.answer.assert_awaited_once_with(ok=True, error_message=None)
-    precheckout.from_user = SimpleNamespace(id=buyer+1)
+    precheckout.from_user = SimpleNamespace(id=buyer+1,is_bot=False)
     await payments._pre_checkout(precheckout)
     assert precheckout.answer.call_args.kwargs["ok"] is False
     paid = SimpleNamespace(
-        from_user=message.from_user, answer=AsyncMock(),
+        from_user=message.from_user, chat=SimpleNamespace(id=buyer,type="private"), answer=AsyncMock(),
         successful_payment=SimpleNamespace(
             invoice_payload=invoices[0], currency="XTR", total_amount=amount,
             telegram_payment_charge_id="synthetic-xtr-first", provider_payment_charge_id="",
@@ -376,3 +380,40 @@ def test_stars_invoice_ambiguous_measurement_never_blocks_or_misattributes_payme
     assert get_wallet(buyer).available_tokens == 7
     row, = _rows()
     assert row["measurement_scope"] == "" and row["attribution_json"] == "{}" and row["dispatch_allowed"] == 0
+
+
+def test_linked_payment_canonical_receipt_never_reads_marketing_reservation(monkeypatch):
+    from datetime import datetime, timezone
+
+    from test_stars_linked_v3_admission_and_recovery import CANON, CHARGE, RAW, _link, _pay
+
+    _link()
+    assert _pay().completed
+    assert get_wallet(CANON).available_tokens == 7
+    assert get_wallet(RAW).available_tokens == 0
+    assert _rows() == []
+
+    # A stale or corrupted first-party projection cannot reinterpret the
+    # fulfilled, canonical linked receipt as an advertising consent fact.
+    projection = {
+        "source_platform": "telegram_stars",
+        "source_event": "succeeded",
+        "user_id": CANON,
+        "external_event_id": "xtr:" + hashlib.sha256(CHARGE.encode()).hexdigest(),
+        "conversion_type": "payment_success",
+        "amount_minor": telegram_stars_price("practice_start_7"),
+        "currency": "XTR",
+        "measurement_receipt": "synthetic-stale-receipt",
+        "attribution_json": "{}",
+    }
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("linked receipt must not enter the marketing reservation owner")
+
+    monkeypatch.setattr(hub, "_stars_invoice_attribution", forbidden)
+    with db() as conn:
+        money = []
+        assert hub.verified_payment_projection(
+            conn, projection, as_of=datetime.now(timezone.utc), money=money,
+        ) == (False, None)
+        assert money == []

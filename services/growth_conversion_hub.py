@@ -491,6 +491,9 @@ def verified_payment_projection(conn: Any, projection: dict[str, Any], *, as_of:
         if (order.buyer_user_id != user_id or order.amount_xtr != fact["amount"]
                 or order.is_gift != gift):
             return False, None
+        if order.telegram_payer_external_id is not None:
+            # Canonical linked accounting is not consent for campaign attribution.
+            return False, None
         proof = _stars_invoice_attribution(conn, user_id=user_id, invoice_reference=order.invoice_reference)
         reservations = conn.execute(
             "SELECT created_at FROM events WHERE user_id=? AND name='stars_invoice_measurement' "

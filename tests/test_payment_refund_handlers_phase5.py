@@ -10,7 +10,8 @@ from handlers import payments
 
 class FakeMessage:
     def __init__(self, user_id: int | None = 7, *, text: str | None = None, bot: Any = None) -> None:
-        self.from_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False) if user_id is not None else None
+        self.chat = SimpleNamespace(id=user_id, type="private")
         self.text = text
         self.bot = bot
         self.answers: list[tuple[str, dict[str, Any]]] = []
@@ -31,6 +32,7 @@ def plan(**kwargs: Any) -> payments.StarsRefundPlan:
         "package_id": "pkg",
         "tokens": 7,
         "status": "new",
+        "attempt": 1,
         "refundable": True,
     }
     values.update(kwargs)
@@ -60,15 +62,15 @@ def test_already_refunded_detection() -> None:
 @pytest.mark.asyncio
 async def test_refund_storage_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(payments.asyncio, "to_thread", direct_to_thread)
-    monkeypatch.setattr(payments, "cancel_prepared_stars_refund", lambda charge_id, error: None)
-    assert await payments._cancel_refund_hold("c", "e") is True
+    monkeypatch.setattr(payments, "cancel_prepared_stars_refund", lambda charge_id, *, error, attempt: None)
+    assert await payments._cancel_refund_hold("c", "e", attempt=1) is True
 
     monkeypatch.setattr(
         payments,
         "cancel_prepared_stars_refund",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(payments.StarsRefundError("bad")),
     )
-    assert await payments._cancel_refund_hold("c", "e") is False
+    assert await payments._cancel_refund_hold("c", "e", attempt=1) is False
 
     message = FakeMessage()
     monkeypatch.setattr(payments, "preview_stars_refund", lambda charge: plan(telegram_charge_id=charge))
@@ -154,16 +156,24 @@ async def test_provider_refund_success_false_and_ambiguous(monkeypatch: pytest.M
                 raise self.exc
             return self.result
 
-    marks: list[str] = []
-    monkeypatch.setattr(payments, "mark_stars_refund_provider_succeeded", lambda charge: marks.append(charge))
+    marks: list[tuple[str, int]] = []
+    claims: list[tuple[str, int]] = []
+    ambiguous_marks: list[tuple[str, int]] = []
+    monkeypatch.setattr(payments, "claim_stars_refund_attempt",
+                        lambda charge, *, attempt: claims.append((charge, attempt)) or plan(status="provider_inflight", attempt=attempt))
+    monkeypatch.setattr(payments, "mark_stars_refund_provider_succeeded",
+                        lambda charge, *, attempt: marks.append((charge, attempt)))
+    monkeypatch.setattr(payments, "mark_stars_refund_provider_unknown",
+                        lambda charge, *, attempt, error: ambiguous_marks.append((charge, attempt)))
     success = FakeMessage(bot=Bot(True))
     assert await payments._run_provider_refund(success, plan())
-    assert marks == ["charge-1"]
+    assert marks == [("charge-1", 1)] and claims == [("charge-1", 1)]
 
     monkeypatch.setattr(payments, "cancel_prepared_stars_refund", lambda *_args, **_kwargs: None)
     false_result = FakeMessage(bot=Bot(False))
     assert not await payments._run_provider_refund(false_result, plan())
-    assert "Telegram не подтвердил" in false_result.answers[-1][0]
+    assert "не вернул однозначный" in false_result.answers[-1][0]
+    assert ambiguous_marks == [("charge-1", 1)]
 
     class BadRequest(Exception):
         pass
@@ -187,7 +197,7 @@ async def test_provider_refund_success_false_and_ambiguous(monkeypatch: pytest.M
     monkeypatch.setattr(
         payments,
         "mark_stars_refund_provider_succeeded",
-        lambda _charge: (_ for _ in ()).throw(payments.StarsRefundError("db")),
+        lambda _charge, *, attempt: (_ for _ in ()).throw(payments.StarsRefundError("db")),
     )
     local_failure = FakeMessage(bot=Bot(True))
     assert not await payments._run_provider_refund(local_failure, plan())
@@ -201,7 +211,7 @@ async def test_provider_refund_failure_restore_messages(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(payments, "_cancel_refund_hold", restored)
     message = FakeMessage()
-    assert not await payments._provider_refund_failure(message, "c", "e", "lead")
+    assert not await payments._provider_refund_failure(message, "c", "e", "lead", attempt=1)
     assert "восстановлены" in message.answers[-1][0]
 
     async def not_restored(*_args: Any, **_kwargs: Any) -> bool:
@@ -209,12 +219,15 @@ async def test_provider_refund_failure_restore_messages(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(payments, "_cancel_refund_hold", not_restored)
     manual = FakeMessage()
-    assert not await payments._provider_refund_failure(manual, "c", "e", "lead")
+    assert not await payments._provider_refund_failure(manual, "c", "e", "lead", attempt=1)
     assert "ручная проверка" in manual.answers[-1][0]
 
     ambiguous = FakeMessage()
-    assert not await payments._provider_refund_ambiguous(ambiguous, "c", RuntimeError("x"))
-    assert "Повтор безопасен" in ambiguous.answers[-1][0]
+    marked = []
+    monkeypatch.setattr(payments, "mark_stars_refund_provider_unknown", lambda charge, *, attempt, error: marked.append((charge, attempt)))
+    assert not await payments._provider_refund_ambiguous(ambiguous, "c", RuntimeError("x"), attempt=1)
+    assert "повторный вызов заблокирован" in ambiguous.answers[-1][0]
+    assert marked == [("c", 1)]
 
 
 @pytest.mark.asyncio

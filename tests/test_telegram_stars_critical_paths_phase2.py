@@ -247,88 +247,85 @@ def test_payment_row_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
         assert stars._payment_row("charge") == expected
 
 
-@pytest.mark.parametrize(
-    ("row", "reason"),
-    [
-        ({}, "fact_missing"),
-        ({"user_id": 8, "payload": "p", "amount": 50, "currency": "XTR"}, "user_conflict"),
-        ({"user_id": 7, "payload": "other", "amount": 50, "currency": "XTR"}, "payload_conflict"),
-        ({"user_id": 7, "payload": "p", "amount": 51, "currency": "XTR"}, "amount_conflict"),
-        ({"user_id": 7, "payload": "p", "amount": 50, "currency": "RUB"}, "currency_conflict"),
-    ],
-)
-def test_record_received_payment_conflicts(
-    monkeypatch: pytest.MonkeyPatch, row: dict[str, Any], reason: str
-) -> None:
-    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
-    conn = Conn([None, None, state if row else None])
-    monkeypatch.setattr(stars, "db", lambda: DbContext(conn))
-    monkeypatch.setattr(stars, "tx", no_tx)
-    monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
-    monkeypatch.setattr(stars, "_payment_row", lambda _charge: row)
+_CONFLICT_ROWS = [
+    ({}, "fact_missing"),
+    ({"user_id": 8, "payload": "xtr:v1:p:7:pkg:50", "amount": 50, "currency": "XTR"}, "user_conflict"),
+    ({"user_id": 7, "payload": "other", "amount": 50, "currency": "XTR"}, "payload_conflict"),
+    ({"user_id": 7, "payload": "xtr:v1:p:7:pkg:50", "amount": 51, "currency": "XTR"}, "amount_conflict"),
+    ({"user_id": 7, "payload": "xtr:v1:p:7:pkg:50", "amount": 50, "currency": "RUB"}, "currency_conflict"),
+]
+
+
+def _seed_conflicting_payment(row):
+    from services.db import db
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO payments(user_id,telegram_charge_id,provider_charge_id,payload,amount,currency,provider_status,processing_status) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (row["user_id"], "charge", "provider", row["payload"], row["amount"], row["currency"], "succeeded", "grant_pending"),
+        )
+
+
+@pytest.mark.parametrize(("row", "reason"), _CONFLICT_ROWS)
+def test_record_received_payment_conflicts(monkeypatch, row, reason):
+    from services.db import db
+    patch_packages(monkeypatch)
+    if not row:
+        # The canonical transition must reject a missing receipt before any grant.
+        with db() as conn:
+            with pytest.raises(stars.StarsPaymentError, match=reason):
+                stars.lock_stars_payment_transition(conn, "charge")
+        return
+    _seed_conflicting_payment(row)
     with pytest.raises(stars.StarsPaymentError, match=reason):
         stars._record_received_payment_fact(
-            user_id=7,
-            charge_id="charge",
-            provider_charge_id="provider",
-            payload="p",
-            amount=50,
-            currency="xtr",
+            user_id=7, charge_id="charge", provider_charge_id="provider",
+            payload="xtr:v1:p:7:pkg:50", amount=50, currency="XTR",
         )
+    with db() as conn:
+        assert dict(conn.execute("SELECT user_id,payload,amount,currency FROM payments WHERE telegram_charge_id='charge'").fetchone()) == row
 
 
-def test_record_received_validated_done_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
-    conn = Conn([None, None, state, None, state, None, None, state, None, None, state, None])
-    monkeypatch.setattr(stars, "db", lambda: DbContext(conn))
-    monkeypatch.setattr(stars, "tx", no_tx)
-    monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
-    valid = {"user_id": 7, "payload": "p", "amount": 50, "currency": "XTR"}
-    monkeypatch.setattr(stars, "_payment_row", lambda _charge: valid)
+def test_record_received_validated_done_and_error(monkeypatch):
+    from services.db import db
+    patch_packages(monkeypatch)
+    payload = "xtr:v1:p:7:pkg:50"
+    order = stars.StarsOrder(7, "pkg", 50)
+    assert stars._record_received_payment_fact(
+        user_id=7, charge_id="charge", provider_charge_id="", payload=payload, amount=50, currency="XTR"
+    ) == ""
+    assert stars._record_validated_payment_fact(
+        order=order, charge_id="charge", provider_charge_id="provider", payload=payload, amount=50,
+    ) == ""
+    assert stars._mark_payment_error("charge", ValueError("safe_code")) == ""
+    with db() as conn:
+        row=conn.execute("SELECT processing_error,problem FROM payments WHERE telegram_charge_id='charge'").fetchone()
+        assert tuple(row) == ("ValueError:safe_code", "ValueError:safe_code")
+    assert stars._mark_payment_done("charge", order=order)
+    assert not stars._mark_payment_done("charge", order=order)
+    stars._mark_payment_error("charge", ValueError("late_error"))
+    with db() as conn:
+        saved=conn.execute("SELECT processing_status,side_effects_done_at_utc,processing_error,problem,provider_charge_id FROM payments WHERE telegram_charge_id='charge'").fetchone()
+        assert saved["processing_status"] == "side_effects_done" and saved["side_effects_done_at_utc"]
+        assert not saved["processing_error"] and not saved["problem"] and saved["provider_charge_id"] == "provider"
+        assert conn.execute("SELECT COUNT(*) FROM payments WHERE telegram_charge_id='charge'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=7 AND name='telegram_stars_paid'").fetchone()[0] == 1
 
-    stars._record_received_payment_fact(
-        user_id=7, charge_id="charge", provider_charge_id="", payload="p", amount=50, currency="xtr"
-    )
-    stars._record_validated_payment_fact(
-        order=stars.StarsOrder(7, "pkg", 50),
-        charge_id="charge",
-        provider_charge_id="provider",
-        payload="p",
-        amount=50,
-    )
-    stars._mark_payment_done("charge")
-    stars._mark_payment_error("charge", ValueError("safe_code"))
-    assert any("INSERT OR IGNORE INTO payments" in query for query, _ in conn.calls)
-    assert any("side_effects_done" in query for query, _ in conn.calls)
-    assert conn.calls[-1][1] == ("ValueError:safe_code", "ValueError:safe_code", "charge")
 
-
-@pytest.mark.parametrize(
-    ("row", "reason"),
-    [
-        ({}, "fact_missing"),
-        ({"user_id": 8, "payload": "p", "amount": 50, "currency": "XTR"}, "user_conflict"),
-        ({"user_id": 7, "payload": "other", "amount": 50, "currency": "XTR"}, "payload_conflict"),
-        ({"user_id": 7, "payload": "p", "amount": 51, "currency": "XTR"}, "amount_conflict"),
-        ({"user_id": 7, "payload": "p", "amount": 50, "currency": "RUB"}, "currency_conflict"),
-    ],
-)
-def test_record_validated_payment_conflicts(
-    monkeypatch: pytest.MonkeyPatch, row: dict[str, Any], reason: str
-) -> None:
-    state = {"provider_status": "succeeded", "processing_status": "grant_pending", "refund_status": None}
-    monkeypatch.setattr(stars, "db", lambda: DbContext(Conn([None, state if row else None])))
-    monkeypatch.setattr(stars, "tx", no_tx)
-    monkeypatch.setattr(stars, "_utc_iso", lambda: "NOW")
-    monkeypatch.setattr(stars, "_payment_row", lambda _charge: row)
+@pytest.mark.parametrize(("row", "reason"), _CONFLICT_ROWS)
+def test_record_validated_payment_conflicts(monkeypatch, row, reason):
+    from services.db import db
+    patch_packages(monkeypatch)
+    if row:
+        _seed_conflicting_payment(row)
     with pytest.raises(stars.StarsPaymentError, match=reason):
         stars._record_validated_payment_fact(
-            order=stars.StarsOrder(7, "pkg", 50),
-            charge_id="charge",
-            provider_charge_id="provider",
-            payload="p",
-            amount=50,
+            order=stars.StarsOrder(7, "pkg", 50), charge_id="charge",
+            provider_charge_id="provider", payload="xtr:v1:p:7:pkg:50", amount=50,
         )
+    if row:
+        with db() as conn:
+            assert dict(conn.execute("SELECT user_id,payload,amount,currency FROM payments WHERE telegram_charge_id='charge'").fetchone()) == row
 
 
 def patch_success_pipeline(monkeypatch: pytest.MonkeyPatch, *, gift: bool = False) -> None:
@@ -375,7 +372,7 @@ def test_record_successful_stars_payment_paths(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(stars, "mark_gift_paid", lambda **kwargs: gift_calls.append(kwargs))
     done: list[str] = []
     events: list[Any] = []
-    monkeypatch.setattr(stars, "_mark_payment_done", lambda charge: done.append(charge))
+    monkeypatch.setattr(stars, "_mark_payment_done", lambda charge, *, order: done.append(charge) is None)
     monkeypatch.setattr(stars, "log_event", lambda *args: events.append(args))
     result = stars.record_successful_stars_payment(
         user_id=7, payload="p", total_amount=50, currency="XTR", telegram_charge_id="gift-charge"

@@ -54,9 +54,11 @@ from services.migrations.practice_token_lots_v4 import apply as _apply_practice_
 from services.migrations.practice_reward_grants_v1 import apply as _apply_practice_reward_grants_v1
 from services.migrations.practice_journey_consistency_v3 import apply as _apply_practice_journey_consistency_v3
 from services.migrations.premium_entitlements_v1 import apply as _apply_premium_entitlements_v1
+from services.migrations.premium_delivery_claim_v2 import apply as _apply_premium_delivery_claim_v2
 from services.migrations.gift_claims_v1 import apply as _apply_gift_claims_v1
 from services.migrations.gift_claims_recipient_hint_v2 import apply as _apply_gift_claims_recipient_hint_v2
 from services.migrations.telegram_stars_refunds_v1 import apply as _apply_telegram_stars_refunds_v1
+from services.migrations.stars_unbound_receipts_v1 import apply as _apply_stars_unbound_receipts_v1
 from services.migrations.yookassa_checkout_quotes_v1 import apply as _apply_yookassa_checkout_quotes_v1
 from services.migrations.practice_package_prices_v1 import apply as _apply_practice_package_prices_v1
 from services.migrations.yookassa_refunds_v1 import apply as _apply_yookassa_refunds_v1
@@ -132,3 +134,6 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_messenger_funding_warning_delivery_v1(conn)
     _apply_growth_budget_notifications_v1(conn)
     _apply_price(conn)
+    # Reader-first ownership contract; no linked invoice emission is enabled.
+    _apply_stars_unbound_receipts_v1(conn)
+    _apply_premium_delivery_claim_v2(conn)

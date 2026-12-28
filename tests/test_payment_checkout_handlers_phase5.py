@@ -31,7 +31,7 @@ class FakePreCheckout:
     def __init__(self, *, currency: str = "XTR", answer_exc: BaseException | None = None) -> None:
         self.currency = currency
         self.invoice_payload = "payload"
-        self.from_user = SimpleNamespace(id=7)
+        self.from_user = SimpleNamespace(id=7, is_bot=False)
         self.total_amount = 50
         self.answer_exc = answer_exc
         self.answers: list[dict[str, Any]] = []

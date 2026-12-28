@@ -28,6 +28,7 @@ from services.payments.gift import (
 from services.payments.hooks import successful_payment as legacy_successful_payment
 from services.payments.subscription import cmd_subscribe, sub_menu
 from services.payments.telegram_stars import (
+    MAX_TELEGRAM_PAYER,
     STARS_CURRENCY,
     STARS_LINKED_ACCOUNT_UNAVAILABLE_TEXT,
     StarsLinkedAccountUnavailable,
@@ -41,8 +42,10 @@ from services.payments.telegram_stars_refunds import (
     StarsRefundError,
     StarsRefundPlan,
     cancel_prepared_stars_refund,
+    claim_stars_refund_attempt,
     complete_stars_refund,
     mark_stars_refund_provider_succeeded,
+    mark_stars_refund_provider_unknown,
     prepare_stars_refund,
     preview_stars_refund,
     refund_plan_text,
@@ -77,9 +80,9 @@ def _already_refunded_error(exc: BaseException) -> bool:
     return "already refunded" in text or "payment was refunded" in text
 
 
-async def _cancel_refund_hold(charge_id: str, error: str) -> bool:
+async def _cancel_refund_hold(charge_id: str, error: str, *, attempt: int) -> bool:
     try:
-        await asyncio.to_thread(cancel_prepared_stars_refund, charge_id, error=error)
+        await asyncio.to_thread(cancel_prepared_stars_refund, charge_id, error=error, attempt=attempt)
         return True
     except (StarsRefundError, sqlite3.Error):
         log.exception("Telegram Stars refund hold release failed: charge_id=%s", charge_id)
@@ -111,18 +114,22 @@ async def _prepare_refund_plan(message: Message, charge_id: str, admin_id: int) 
         return None
 
 
-async def _provider_refund_failure(message: Message, charge_id: str, error: str, lead: str) -> bool:
-    restored = await _cancel_refund_hold(charge_id, error)
+async def _provider_refund_failure(message: Message, charge_id: str, error: str, lead: str, *, attempt: int) -> bool:
+    restored = await _cancel_refund_hold(charge_id, error, attempt=attempt)
     tail = "Удержанные практики восстановлены." if restored else "Нужна ручная проверка удержания практик."
     await message.answer(f"{lead} {tail}")
     return False
 
 
-async def _provider_refund_ambiguous(message: Message, charge_id: str, exc: BaseException) -> bool:
+async def _provider_refund_ambiguous(message: Message, charge_id: str, exc: BaseException, *, attempt: int) -> bool:
     log.exception("Telegram Stars refund result is ambiguous: charge_id=%s", charge_id)
+    try:
+        await asyncio.to_thread(mark_stars_refund_provider_unknown, charge_id, attempt=attempt, error=type(exc).__name__)
+    except (StarsRefundError, sqlite3.Error):
+        log.exception("Stars refund unknown outcome could not be recorded: charge_id=%s", charge_id)
     await message.answer(
         "Telegram не вернул однозначный результат возврата. Доступ остаётся временно удержанным: "
-        "запустите эту же команду ещё раз. Повтор безопасен и завершит или подтвердит возврат."
+        "повторный вызов заблокирован до проверки результата в Telegram."
     )
     return False
 
@@ -132,33 +139,36 @@ async def _run_provider_refund(message: Message, prepared: StarsRefundPlan) -> b
         return True
     charge_id = prepared.telegram_charge_id
     try:
-        provider_ok = bool(await message.bot.refund_star_payment(
-            user_id=prepared.payment_user_id,
+        claimed = await asyncio.to_thread(claim_stars_refund_attempt, charge_id, attempt=prepared.attempt)
+        payer = claimed.provider_payer_user_id
+    except (StarsRefundError, sqlite3.Error):
+        await message.answer("Возврат уже начат или не подтверждён; повторный вызов заблокирован.")
+        return False
+    try:
+        provider_ok = await message.bot.refund_star_payment(
+            user_id=payer,
             telegram_payment_charge_id=charge_id,
-        ))
+        )
     except TelegramBadRequest as exc:
         if not _already_refunded_error(exc):
             log.exception("Telegram Stars refund rejected by Telegram: charge_id=%s", charge_id)
-            return await _provider_refund_failure(message, charge_id, str(exc), "Telegram отклонил возврат.")
+            return await _provider_refund_failure(
+                message, charge_id, type(exc).__name__, "Telegram отклонил возврат.", attempt=claimed.attempt,
+            )
         provider_ok = True
-    except (TelegramAPIError, asyncio.TimeoutError) as exc:
-        return await _provider_refund_ambiguous(message, charge_id, exc)
+    except (TelegramAPIError, asyncio.TimeoutError, OSError, RuntimeError) as exc:  # validator: allow-wide-except - outcome after admitted provider call may be ambiguous
+        return await _provider_refund_ambiguous(message, charge_id, exc, attempt=claimed.attempt)
 
-    if not provider_ok:
-        return await _provider_refund_failure(
-            message,
-            charge_id,
-            "refundStarPayment returned false",
-            "Telegram не подтвердил возврат.",
-        )
+    if provider_ok is not True:
+        return await _provider_refund_ambiguous(message, charge_id, RuntimeError("unconfirmed_provider_result"), attempt=claimed.attempt)
     try:
-        await asyncio.to_thread(mark_stars_refund_provider_succeeded, charge_id)
+        await asyncio.to_thread(mark_stars_refund_provider_succeeded, charge_id, attempt=claimed.attempt)
         return True
     except (StarsRefundError, sqlite3.Error):
         log.exception("Telegram refund succeeded but local provider state failed: charge_id=%s", charge_id)
         await message.answer(
             "⚠️ Telegram подтвердил возврат, но локальная финализация не завершилась. "
-            "Не повторяйте новый возврат; запустите эту же команду ещё раз."
+            "Повторный вызов заблокирован; требуется сверка по этому платежу."
         )
         return False
 
@@ -196,8 +206,10 @@ async def _refund_plan_allows_execution(
 
 @router.message(Command("refundstars"))
 async def cmd_refund_stars(message: Message) -> None:
-    admin_id = _message_user_id(message)
-    if admin_id is None or not is_platform_admin(admin_id):
+    admin_id = _human_stars_actor(message.from_user)
+    chat = getattr(message, "chat", None)
+    if (admin_id is None or getattr(chat, "type", None) != "private"
+            or getattr(chat, "id", None) != admin_id or not is_platform_admin(admin_id)):
         return
 
     command = _refund_command_args(message.text)
@@ -225,13 +237,15 @@ async def cmd_refund_stars(message: Message) -> None:
     if completed is None:
         return
 
-    await asyncio.to_thread(
-        log_event,
-        completed.payment_user_id,
-        "telegram_stars_refunded",
-        {"charge_id": charge_id, "package_id": completed.package_id, "by": admin_id},
-    )
-    await message.answer(refund_plan_text(completed) + "\n\n✅ Stars возвращены, доступ отозван.")
+    if completed.payment_user_id is not None:
+        await asyncio.to_thread(
+            log_event,
+            completed.payment_user_id,
+            "telegram_stars_refunded",
+            {"charge_id": charge_id, "package_id": completed.package_id, "by": admin_id},
+        )
+    result_text = "Stars возвращены, доступ отозван." if completed.payment_user_id is not None else "Stars возвращены; доступ не начислялся."
+    await message.answer(refund_plan_text(completed) + "\n\n✅ " + result_text)
 
 
 def _callback_message(cb: CallbackQuery) -> Message | None:
@@ -509,17 +523,28 @@ async def _pre_checkout(pre: PreCheckoutQuery):
         except (TelegramAPIError, asyncio.TimeoutError):
             log.exception("Legacy Telegram pre-checkout rejection failed")
         return
-    error = await asyncio.to_thread(
-        validate_stars_pre_checkout,
-        payload=pre.invoice_payload,
-        user_id=int(pre.from_user.id),
-        currency=pre.currency,
-        total_amount=pre.total_amount,
-    )
+    payer = _human_stars_actor(pre.from_user)
+    if payer is None:
+        error = "Не удалось подтвердить профиль покупателя."
+    else:
+        error = await asyncio.to_thread(
+            validate_stars_pre_checkout,
+            payload=pre.invoice_payload,
+            user_id=payer,
+            currency=pre.currency,
+            total_amount=pre.total_amount,
+        )
     try:
         await pre.answer(ok=error is None, error_message=error)
     except (TelegramAPIError, asyncio.TimeoutError):
         log.exception("Telegram Stars pre-checkout answer failed")
+
+
+def _human_stars_actor(user) -> int | None:
+    actor = getattr(user, "id", None)
+    if getattr(user, "is_bot", None) is not False or type(actor) is not int or not 0 < actor <= MAX_TELEGRAM_PAYER:
+        return None
+    return actor
 
 
 @router.message(F.successful_payment)
@@ -528,30 +553,31 @@ async def _successful_payment(message: Message):
     if payment is None or str(payment.currency or "").upper() != STARS_CURRENCY:
         await legacy_successful_payment(message)
         return
-    user = message.from_user
-    if user is None:
+    payer = _human_stars_actor(message.from_user)
+    if payer is None:
+        # Never invent a provider payer from a payload or bot/group author.
+        log.warning("Stars receipt has no authenticated human payer")
         return
+    chat = getattr(message, "chat", None)
+    private = getattr(chat, "type", None) == "private" and getattr(chat, "id", None) == payer
     try:
         result = await asyncio.to_thread(
             record_successful_stars_payment,
-            user_id=int(user.id),
-            payload=str(payment.invoice_payload or ""),
-            total_amount=int(payment.total_amount or 0),
-            currency=str(payment.currency or ""),
-            telegram_charge_id=str(payment.telegram_payment_charge_id or ""),
-            provider_charge_id=str(payment.provider_payment_charge_id or ""),
+            user_id=payer,
+            payload=payment.invoice_payload,
+            total_amount=payment.total_amount,
+            currency=payment.currency,
+            telegram_charge_id=payment.telegram_payment_charge_id,
+            provider_charge_id=payment.provider_payment_charge_id,
+            private_chat=private,
         )
-    except StarsPaymentError:
-        await _answer_stars_manual_recovery(message)
+    except (sqlite3.Error, ValueError, RuntimeError, OSError):  # validator: allow-wide-except - captured charge must fail closed into private recovery
+        if private:
+            await _answer_stars_manual_recovery(message)
         return
-    except sqlite3.Error:
-        await _answer_stars_manual_recovery(message)
-        return
-    except (ValueError, RuntimeError):
-        await _answer_stars_manual_recovery(message)
-        return
-    except OSError:
-        await _answer_stars_manual_recovery(message)
+    if not private:
+        # Even a historical exact duplicate cannot disclose a gift link or
+        # wallet state into a foreign/group chat.
         return
 
     refund_status = getattr(result, "refund_status", "")

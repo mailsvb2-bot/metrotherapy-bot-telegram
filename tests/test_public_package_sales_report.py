@@ -161,7 +161,7 @@ def test_bounded_report_fails_instead_of_showing_truncated_totals(monkeypatch):
 def test_gift_is_counted_once_and_removed_after_confirmed_refund():
     from services.gift_claims import create_gift_checkout_token
     from services.payments.telegram_stars_refunds import (
-        complete_stars_refund, mark_stars_refund_provider_succeeded, prepare_stars_refund,
+        claim_stars_refund_attempt, complete_stars_refund, mark_stars_refund_provider_succeeded, prepare_stars_refund, preview_stars_refund,
     )
 
     grant_role(ADMIN, "admin")
@@ -172,7 +172,8 @@ def test_gift_is_counted_once_and_removed_after_confirmed_refund():
     assert "XTR: 1 выполненных покупок · 1500 Stars" in text
     assert token not in text and "gift-charge" not in text
     prepare_stars_refund("gift-charge", requested_by=ADMIN)
-    mark_stars_refund_provider_succeeded("gift-charge")
+    provider_claim = claim_stars_refund_attempt("gift-charge", attempt=preview_stars_refund("gift-charge").attempt)
+    mark_stars_refund_provider_succeeded("gift-charge", attempt=provider_claim.attempt)
     assert complete_stars_refund("gift-charge").status == "completed"
     assert _stars("gift-charge", payload, 1500).refund_status == "completed"
     text = build_public_package_sales_report(PACKAGE, days=30, staff_id=ADMIN)

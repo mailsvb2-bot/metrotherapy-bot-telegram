@@ -202,6 +202,35 @@ def _acquire_gift_claim(*, token: str, recipient_user_id: int) -> GiftClaimResul
             return data
 
 
+
+def _linked_stars_gift_requires_canonical_route(gift: dict[str, Any]) -> bool:
+    if gift.get("provider") != "telegram_stars":
+        return False
+    charge = str(gift.get("provider_payment_id") or "")
+    with db() as conn:
+        payment = conn.execute(
+            "SELECT user_id,payload,telegram_payer_external_id,stars_fulfillment_admitted_at_utc,"
+            "side_effects_done_at_utc,provider_status,processing_status FROM payments WHERE telegram_charge_id=?",
+            (charge,),
+        ).fetchone()
+    if payment is None:
+        return False  # historical gift facts without a payment row are unchanged
+    raw = payment["telegram_payer_external_id"]
+    payload = str(payment["payload"] or "")
+    if raw is None and not payload.lstrip().startswith("xtr:v3:"):
+        return False
+    from services.payments.telegram_stars import parse_stars_payload
+
+    order = parse_stars_payload(payload)
+    if (raw is None or payment["user_id"] is None or order.telegram_payer_external_id != raw
+            or order.buyer_user_id != payment["user_id"] or order.buyer_user_id != gift["buyer_user_id"]
+            or order.gift_token != gift["gift_token"] or order.package_id != gift["package_id"]
+            or not payment["stars_fulfillment_admitted_at_utc"] or not payment["side_effects_done_at_utc"]
+            or payment["provider_status"] != "succeeded" or payment["processing_status"] != "side_effects_done"):
+        raise RuntimeError("linked_stars_gift_payment_not_settled")
+    return True
+
+
 def claim_gift_token(*, gift_token: str, recipient_user_id: int, platform: str) -> GiftClaimResult:
     token = normalize_gift_token(gift_token)
     if not is_gift_token(token):
@@ -214,20 +243,24 @@ def claim_gift_token(*, gift_token: str, recipient_user_id: int, platform: str) 
     package_id = str(acquired.get("package_id") or "").strip()
     try:
         package = package_by_id(package_id)
+        linked_route = _linked_stars_gift_requires_canonical_route(acquired)
         inserted, wallet, _ledger_id = grant_tokens_for_payment(
             provider="gift_claim",
             provider_payment_id=token,
             user_id=int(recipient_user_id),
             package_id=package.package_id,
             source="gift_claim",
+            canonical_owner=linked_route,
         )
         premium = grant_premium_entitlements_for_payment(
             provider="gift_claim",
             provider_payment_id=token,
-            user_id=int(recipient_user_id),
+            user_id=int(wallet.user_id),
             package_id=package.package_id,
             source="gift_claim",
             fallback_platform=platform,
+            canonical_owner=True,
+            canonical_route_required=linked_route,
         )
     except (RuntimeError, ValueError) as exc:
         # Keep the claim pinned to this recipient. A retry by the same profile is

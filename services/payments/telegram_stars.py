@@ -16,6 +16,7 @@ from aiogram.types import LabeledPrice, Message, User
 from core.time_utils import utc_now
 from services.accounts import identity as account_identity
 from services.db import db, tx
+from services.engine_state import mark_payment_runtime_floor_in_conn
 from services.events import log_event
 from services.gift_claims import (
     create_gift_checkout_token,
@@ -23,6 +24,7 @@ from services.gift_claims import (
     mark_gift_paid,
     normalize_gift_token,
 )
+from services.payments.stars_linked_payload import MAX_TELEGRAM_PAYER, parse_linked_stars_payload
 from services.practice_package_prices import telegram_stars_price
 from services.practice_token_contract import (
     PracticePackage,
@@ -83,7 +85,7 @@ def private_stars_invoice_buyer(message: Message, *, payer_user: User | None = N
     if actor is None or getattr(actor, "is_bot", None) is not False:
         raise StarsPaymentError("stars_buyer_missing")
     buyer = getattr(actor, "id", None)
-    if type(buyer) is not int or buyer <= 0:
+    if type(buyer) is not int or not 0 < buyer <= MAX_TELEGRAM_PAYER:
         raise StarsPaymentError("stars_buyer_missing")
     chat = getattr(message, "chat", None)
     if getattr(chat, "type", None) != "private" or getattr(chat, "id", None) != buyer:
@@ -98,6 +100,11 @@ class StarsOrder:
     amount_xtr: int
     gift_token: str = ""
     invoice_reference: str = ""
+    telegram_payer_external_id: int | None = None
+
+    @property
+    def payer_user_id(self) -> int:
+        return self.telegram_payer_external_id if self.telegram_payer_external_id is not None else self.buyer_user_id
 
     @property
     def is_gift(self) -> bool:
@@ -151,6 +158,14 @@ def build_stars_payload(*, buyer_user_id: int, package_id: str, gift_token: str 
 
 
 def parse_stars_payload(payload: str | None) -> StarsOrder:
+    unmodified = payload or ""
+    if isinstance(unmodified, str) and unmodified.startswith("xtr:v3:"):
+        linked = parse_linked_stars_payload(unmodified)
+        return StarsOrder(
+            buyer_user_id=linked.canonical_account_id, package_id=linked.package_id,
+            amount_xtr=linked.amount_xtr, gift_token=linked.gift_token,
+            invoice_reference=linked.invoice_reference, telegram_payer_external_id=linked.telegram_payer_external_id,
+        )
     raw = str(payload or "").strip()
     parts = raw.split(":")
     if len(parts) < 2 or parts[0:2] not in (["xtr", "v1"], ["xtr", "v2"]):
@@ -194,6 +209,23 @@ def parse_stars_payload(payload: str | None) -> StarsOrder:
     )
 
 
+
+def _exact_legacy_order(payload: str) -> StarsOrder:
+    order = parse_stars_payload(payload)
+    if order.telegram_payer_external_id is not None:
+        raise ValueError("stars_linked_checkout_unavailable")
+    parts = payload.split(":")
+    version = parts[1] if len(parts) >= 2 else ""
+    canonical = ["xtr", version, "g" if order.is_gift else "p",
+                 str(order.buyer_user_id), order.package_id, str(order.amount_xtr)]
+    if order.is_gift:
+        canonical.append(order.gift_token)
+    if version == "v2":
+        canonical.append(parts[-1])
+    if version not in {"v1", "v2"} or ":".join(canonical) != payload:
+        raise ValueError("stars_invoice_payload_invalid")
+    return order
+
 def _gift_claim_problem(order: StarsOrder, *, pre_checkout: bool) -> str:
     if not order.is_gift:
         return ""
@@ -216,7 +248,7 @@ def _gift_claim_problem(order: StarsOrder, *, pre_checkout: bool) -> str:
         return "stars_gift_buyer_mismatch"
     if package_id != order.package_id:
         return "stars_gift_package_mismatch"
-    allowed_statuses = {"created"} if pre_checkout else {"created", "paid", "claimed"}
+    allowed_statuses = {"created"} if pre_checkout else {"created", "paid", "claiming", "claimed"}
     if status not in allowed_statuses:
         return "stars_gift_not_payable"
     return ""
@@ -237,19 +269,19 @@ def validate_stars_order(
         raise ValueError("stars_payments_disabled")
     if str(currency or "").strip().upper() != STARS_CURRENCY:
         raise ValueError("stars_currency_invalid")
-    order = parse_stars_payload(payload)
-    if int(user_id) != order.buyer_user_id:
+    order = _exact_legacy_order(payload or "") if pre_checkout else parse_stars_payload(payload)
+    if type(user_id) is not int or not 0 < user_id <= MAX_TELEGRAM_PAYER or user_id != order.payer_user_id:
         raise ValueError("stars_buyer_mismatch")
-    try:
-        amount = int(total_amount or 0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("stars_amount_invalid") from exc
+    if type(total_amount) is not int:
+        raise ValueError("stars_amount_invalid")
+    amount = total_amount
     if amount != order.amount_xtr:
         raise ValueError("stars_amount_mismatch")
     if pre_checkout and telegram_stars_price(order.package_id) != order.amount_xtr:
         raise ValueError("stars_invoice_price_stale")
     if pre_checkout:
-        require_stars_legacy_checkout_account(int(user_id))
+        # Reader compatibility does not authorize or emit v3 invoices.
+        require_stars_legacy_checkout_account(user_id)
     gift_problem = _gift_claim_problem(order, pre_checkout=pre_checkout)
     if gift_problem:
         raise ValueError(gift_problem)
@@ -266,7 +298,7 @@ def validate_stars_pre_checkout(
     try:
         validate_stars_order(
             payload=payload,
-            user_id=int(user_id),
+            user_id=user_id,
             currency=currency,
             total_amount=total_amount,
             pre_checkout=True,
@@ -397,17 +429,140 @@ def lock_stars_payment_transition(conn: Any, charge_id: str) -> tuple[str, str]:
     if provider == "refunded" or processing == "refunded":
         return "completed", str(processing or "")
     refund_state = str(refund or "")
-    return (refund_state if refund_state in {"preparing", "prepared", "provider_refunded", "completed"} else ""), str(processing or "")
+    return (refund_state if refund_state in {"preparing", "prepared", "provider_inflight", "provider_unknown", "provider_refunded", "completed"} else ""), str(processing or "")
 
 
-def _require_stars_grant(conn: Any, *, charge_id: str) -> None:
+def _require_stars_grant(conn: Any, *, charge_id: str, order: StarsOrder) -> None:
     refund_state, _ = lock_stars_payment_transition(conn, charge_id)
     if refund_state:
         raise StarsPaymentError("stars_refund_in_progress")
+    row = conn.execute(
+        "SELECT user_id,telegram_payer_external_id FROM payments WHERE telegram_charge_id=?", (charge_id,),
+    ).fetchone()
+    if row is None or row["user_id"] != order.buyer_user_id or row["telegram_payer_external_id"] != order.telegram_payer_external_id:
+        raise StarsPaymentError("stars_unbound_fulfillment_not_admitted")
+    if order.telegram_payer_external_id is not None:
+        admitted = conn.execute(
+            "SELECT stars_fulfillment_admitted_at_utc FROM payments WHERE telegram_charge_id=?", (charge_id,),
+        ).fetchone()
+        if not admitted or not admitted["stars_fulfillment_admitted_at_utc"]:
+            raise StarsPaymentError("stars_unbound_fulfillment_not_admitted")
+        # Never route a historically admitted charge to a new identity. A
+        # retired/missing canonical account requires recovery, not recreation.
+        active = conn.execute(
+            "UPDATE accounts SET status=status WHERE account_id=? AND status='active'", (order.buyer_user_id,),
+        )
+        if int(active.rowcount) != 1:
+            raise StarsPaymentError("stars_admitted_account_unavailable")
+    if order.is_gift:
+        # Fence the exact existing gift in the same transaction as the
+        # payment guard and gift owner write. A second charged invoice cannot
+        # retarget a paid gift through the legacy upsert.
+        gift = conn.execute(
+            "UPDATE gift_claims SET status=status WHERE gift_token=? AND buyer_user_id=? AND package_id=? "
+            "AND ((status='created' AND COALESCE(provider,'')='' AND COALESCE(provider_payment_id,'')='') "
+            "OR (status IN ('paid','claiming','claimed') AND provider=? AND provider_payment_id=?))",
+            (order.gift_token, order.buyer_user_id, order.package_id, STARS_PROVIDER, charge_id),
+        )
+        if int(gift.rowcount) != 1:
+            raise StarsPaymentError("stars_gift_payment_conflict")
 
 
 def _refund_replay_result(status: str) -> StarsPaymentResult:
     return StarsPaymentResult(completed=False, duplicate=True, package_id="", refund_status=status)
+
+
+def _locked_receipt_row(
+    conn: Any, *, charge_id: str, payer_user_id: int, payload: str,
+    amount: int, currency: str, provider_charge_id: str,
+) -> Any:
+    """Compare every immutable fact while holding the existing payment lock.
+
+    A missing provider identifier may be enriched once only after the other
+    fields match exactly. A later absence or a different nonempty identifier
+    is a conflict, not a reason to overwrite the captured receipt.
+    """
+    row = conn.execute(
+        """
+        SELECT user_id,telegram_payer_external_id,stars_fulfillment_admitted_at_utc,
+               provider_charge_id,payload,amount,currency
+        FROM payments WHERE telegram_charge_id=?
+        """.strip(),
+        (charge_id,),
+    ).fetchone()
+    if row is None:
+        raise StarsPaymentError("stars_payment_fact_missing")
+    raw_payer = row["telegram_payer_external_id"]
+    actual_payer = raw_payer if raw_payer is not None else row["user_id"]
+    if actual_payer != payer_user_id:
+        raise StarsPaymentError("stars_payment_payer_conflict" if raw_payer is not None else "stars_payment_user_conflict")
+    if row["payload"] != payload:
+        raise StarsPaymentError("stars_payment_payload_conflict")
+    if row["amount"] != amount:
+        raise StarsPaymentError("stars_payment_amount_conflict")
+    if row["currency"] != currency:
+        raise StarsPaymentError("stars_payment_currency_conflict")
+    saved_provider = row["provider_charge_id"]
+    if saved_provider not in (None, "") and saved_provider != provider_charge_id:
+        raise StarsPaymentError("stars_payment_provider_charge_conflict")
+    if saved_provider in (None, "") and provider_charge_id:
+        updated = conn.execute(
+            "UPDATE payments SET provider_charge_id=? WHERE telegram_charge_id=? "
+            "AND (provider_charge_id IS NULL OR provider_charge_id='')",
+            (provider_charge_id, charge_id),
+        )
+        if int(updated.rowcount) != 1:
+            raise StarsPaymentError("stars_payment_provider_charge_conflict")
+    return row
+
+
+def _classify_receipt(
+    *, payload: str, payer_user_id: int, amount: int, currency: str, private_chat: bool,
+) -> tuple[StarsOrder | None, str]:
+    if private_chat is not True:
+        return None, "stars_receipt_private_chat_required"
+    try:
+        # Never classify a padded or unknown payload as a legacy owner.
+        order = parse_stars_payload(payload) if payload.startswith("xtr:v3:") else _exact_legacy_order(payload)
+    except ValueError:
+        return None, "stars_receipt_owner_unproven"
+    if order.payer_user_id != payer_user_id:
+        return None, "stars_receipt_payer_mismatch"
+    if amount != order.amount_xtr or currency != STARS_CURRENCY:
+        return None, "stars_receipt_amount_or_currency_mismatch"
+    return order, ""
+
+
+def _admit_linked_receipt_in_conn(conn: Any, *, charge_id: str, order: StarsOrder) -> str:
+    """Return a stable denial or atomically bind the owner under the charge lock.
+
+    The initial payment row has NULL owner and exact authenticated payer. A
+    failed current mapping/gift check is committed as a terminal rejection in
+    the same transaction. An unexpected database error rolls back, permitting
+    a retry before any decision or side effect exists.
+    """
+    if not account_identity.lock_verified_account_identity(
+        conn, account_id=order.buyer_user_id, platform="telegram",
+        external_user_id=str(order.payer_user_id),
+    ):
+        return "stars_linked_account_changed_before_fulfillment"
+    if order.is_gift:
+        gift = conn.execute(
+            "UPDATE gift_claims SET status=status WHERE gift_token=? AND buyer_user_id=? AND package_id=? "
+            "AND status='created' AND COALESCE(provider,'')='' AND COALESCE(provider_payment_id,'')=''",
+            (order.gift_token, order.buyer_user_id, order.package_id),
+        )
+        if int(gift.rowcount) != 1:
+            return "stars_linked_gift_payment_conflict"
+    claimed = conn.execute(
+        "UPDATE payments SET user_id=?,stars_fulfillment_admitted_at_utc=?,processing_status='grant_pending' "
+        "WHERE telegram_charge_id=? AND user_id IS NULL AND telegram_payer_external_id=? "
+        "AND stars_fulfillment_admitted_at_utc IS NULL AND processing_status='grant_pending'",
+        (order.buyer_user_id, _utc_iso(), charge_id, order.payer_user_id),
+    )
+    if int(claimed.rowcount) != 1:
+        raise StarsPaymentError("stars_linked_admission_cas_failed")
+    return ""
 
 
 def _record_received_payment_fact(
@@ -418,20 +573,33 @@ def _record_received_payment_fact(
     payload: str,
     amount: int,
     currency: str,
+    private_chat: bool = True,
 ) -> str:
-    """Persist Telegram's successful-payment fact before business validation.
+    """Store the authenticated charged fact and permanent rejection atomically.
 
-    Telegram has already charged the buyer when this function is reached. Even
-    a stale/unknown payload must therefore be durable and visible to support and
-    reconciliation instead of disappearing before validation.
+    A new invalid or unsupported invoice never receives a guessed account.
+    The actual raw actor is durable, but only in the charge-scoped field.
+    Existing historical legacy ownership is not reinterpreted or rewritten.
     """
+    if type(user_id) is not int or not 0 < user_id <= MAX_TELEGRAM_PAYER:
+        raise StarsPaymentError("stars_payment_payer_invalid")
+    if type(amount) is not int:
+        raise StarsPaymentError("stars_amount_invalid")
+    if type(currency) is not str or type(payload) is not str or type(provider_charge_id) is not str:
+        raise StarsPaymentError("stars_receipt_fact_invalid")
     now = _utc_iso()
-    normalized_currency = str(currency or "").strip().upper()
+    normalized_currency = currency
+    order, rejection = _classify_receipt(
+        payload=payload, payer_user_id=user_id, amount=amount,
+        currency=normalized_currency, private_chat=private_chat,
+    )
+    linked = order is not None and order.telegram_payer_external_id is not None
+    raw_required = bool(rejection or linked)
     raw = json.dumps(
         {
             "provider": STARS_PROVIDER,
             "received": True,
-            "amount": int(amount),
+            "amount": amount,
             "currency": normalized_currency,
         },
         ensure_ascii=False,
@@ -440,50 +608,75 @@ def _record_received_payment_fact(
     )
     with db() as conn:
         with tx(conn):
-            conn.execute(
+            inserted = conn.execute(
                 """
                 INSERT OR IGNORE INTO payments(
                     user_id, telegram_charge_id, provider_charge_id, payload,
                     amount, currency, created_at, provider_status,
                     provider_event_id, provider_raw, reconciled_at, problem,
-                    processing_status, processing_error
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    processing_status, processing_error, telegram_payer_external_id
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """.strip(),
                 (
-                    int(user_id),
+                    None if raw_required else user_id,
                     charge_id,
                     provider_charge_id or None,
                     payload,
-                    int(amount),
+                    amount,
                     normalized_currency,
                     now,
                     "succeeded",
                     charge_id,
                     raw,
                     now,
-                    "",
-                    "grant_pending",
-                    "",
+                    rejection,
+                    "action_required" if rejection else "grant_pending",
+                    rejection,
+                    user_id if raw_required else None,
                 ),
             )
 
             refund_state, _ = lock_stars_payment_transition(conn, charge_id)
+            if raw_required and int(inserted.rowcount) == 1:
+                mark_payment_runtime_floor_in_conn(conn)
+            row = _locked_receipt_row(
+                conn, charge_id=charge_id, payer_user_id=user_id, payload=payload,
+                amount=amount, currency=normalized_currency, provider_charge_id=provider_charge_id,
+            )
+            # No re-admission of a previously rejected fact, including a B1
+            # quarantine. A first valid linked charge is admitted only within
+            # its original insert/lock transaction.
+            unbound = row["user_id"] is None
+            if order is not None and linked and not rejection and not refund_state:
+                if int(inserted.rowcount) == 1:
+                    rejection = _admit_linked_receipt_in_conn(conn, charge_id=charge_id, order=order)
+                    if rejection:
+                        updated = conn.execute(
+                            "UPDATE payments SET processing_status='action_required',processing_error=?,problem=? "
+                            "WHERE telegram_charge_id=? AND user_id IS NULL AND telegram_payer_external_id=? "
+                            "AND stars_fulfillment_admitted_at_utc IS NULL",
+                            (rejection, rejection, charge_id, user_id),
+                        )
+                        if int(updated.rowcount) != 1:
+                            raise StarsPaymentError("stars_linked_rejection_cas_failed")
+                    else:
+                        unbound = False
+                elif not unbound and (row["user_id"] != order.buyer_user_id
+                        or row["telegram_payer_external_id"] != user_id
+                        or not row["stars_fulfillment_admitted_at_utc"]):
+                    raise StarsPaymentError("stars_linked_admission_conflict")
+                # If an unexpected prior unbound grant_pending fact exists,
+                # fail closed rather than converting it into a new admission.
+            elif not rejection and row["telegram_payer_external_id"] is not None:
+                unbound = True
 
-    row = _payment_row(charge_id)
-    if not row:
-        raise StarsPaymentError("stars_payment_fact_missing")
-    if row.get("user_id") is None:
+    # Raise after the transaction commits; an already captured payment cannot
+    # disappear by raising its business-validation failure inside the lock.
+    if refund_state:
+        return refund_state
+    if rejection or unbound:
         raise StarsPaymentError("stars_unbound_receipt_requires_linked_reader")
-    if int(row["user_id"]) != int(user_id):
-        raise StarsPaymentError("stars_payment_user_conflict")
-    if str(row.get("payload") or "") != payload:
-        raise StarsPaymentError("stars_payment_payload_conflict")
-    if int(row.get("amount") or 0) != int(amount):
-        raise StarsPaymentError("stars_payment_amount_conflict")
-    if str(row.get("currency") or "").upper() != normalized_currency:
-        raise StarsPaymentError("stars_payment_currency_conflict")
-
-    return refund_state
+    return ""
 
 
 def _record_validated_payment_fact(
@@ -511,11 +704,19 @@ def _record_validated_payment_fact(
             refund_state, _ = lock_stars_payment_transition(conn, charge_id)
             if refund_state:
                 return refund_state
+            row = _locked_receipt_row(
+                conn, charge_id=charge_id, payer_user_id=order.payer_user_id,
+                payload=payload, amount=amount, currency=STARS_CURRENCY,
+                provider_charge_id=provider_charge_id,
+            )
+            if (row["user_id"] != order.buyer_user_id
+                    or row["telegram_payer_external_id"] != order.telegram_payer_external_id
+                    or (order.telegram_payer_external_id is not None and not row["stars_fulfillment_admitted_at_utc"])):
+                raise StarsPaymentError("stars_unbound_fulfillment_not_admitted")
             conn.execute(
                 """
                 UPDATE payments
-                SET provider_charge_id=COALESCE(provider_charge_id, ?),
-                    provider_status='succeeded', provider_event_id=?, provider_raw=?,
+                SET provider_status='succeeded', provider_event_id=?, provider_raw=?,
                     reconciled_at=?, problem='', processing_error='',
                     processing_status=CASE
                         WHEN side_effects_done_at_utc IS NOT NULL THEN processing_status
@@ -523,7 +724,7 @@ def _record_validated_payment_fact(
                     END
                 WHERE telegram_charge_id=?
                 """.strip(),
-                (provider_charge_id or None, charge_id, raw, now, charge_id),
+                (charge_id, raw, now, charge_id),
             )
     row = _payment_row(charge_id)
     if not row:
@@ -540,14 +741,13 @@ def _record_validated_payment_fact(
     return ""
 
 
-def _mark_payment_done(charge_id: str) -> None:
+def _mark_payment_done(charge_id: str, *, order: StarsOrder) -> bool:
+    """Commit first completion and its local paid event exactly once."""
     now = _utc_iso()
     with db() as conn:
         with tx(conn):
-            refund_state, _ = lock_stars_payment_transition(conn, charge_id)
-            if refund_state:
-                raise StarsPaymentError("stars_refund_in_progress")
-            conn.execute(
+            _require_stars_grant(conn, charge_id=charge_id, order=order)
+            updated = conn.execute(
                 """
                 UPDATE payments
                 SET processing_status='side_effects_done',
@@ -555,10 +755,20 @@ def _mark_payment_done(charge_id: str) -> None:
                     side_effects_done_at_utc=COALESCE(side_effects_done_at_utc, ?),
                     processing_error='', problem='', provider_status='succeeded',
                     reconciled_at=?
-                WHERE telegram_charge_id=?
+                WHERE telegram_charge_id=? AND side_effects_done_at_utc IS NULL
                 """.strip(),
                 (now, now, now, charge_id),
             )
+            if int(updated.rowcount) != 1:
+                return False
+            log_event(
+                order.buyer_user_id,
+                "telegram_stars_paid",
+                {"package_id": order.package_id, "gift": order.is_gift,
+                 "amount_xtr": order.amount_xtr, "charge_id": charge_id},
+                conn=conn,
+            )
+            return True
 
 
 def _mark_payment_error(charge_id: str, exc: BaseException) -> str:
@@ -582,6 +792,8 @@ def _mark_payment_error(charge_id: str, exc: BaseException) -> str:
 
 def _record_completed_conversion(order: StarsOrder, charge_id: str) -> None:
     """Record a local, gross fulfilled purchase, never a provider dispatch."""
+    if order.telegram_payer_external_id is not None:
+        return  # no linked attribution without separately proven consent
     try:
         from services.growth_conversion_hub import record_payment_conversion_dry_run_safe
     except ImportError:
@@ -619,24 +831,29 @@ def record_successful_stars_payment(
     currency: str,
     telegram_charge_id: str,
     provider_charge_id: str = "",
+    private_chat: bool = True,
 ) -> StarsPaymentResult:
-    charge_id = str(telegram_charge_id or "").strip()
-    if not charge_id:
+    charge_id = telegram_charge_id
+    if type(charge_id) is not str or not charge_id or not charge_id.strip():
         raise StarsPaymentError("stars_charge_id_missing")
-    normalized_payload = str(payload or "")
-    normalized_provider_charge = str(provider_charge_id or "").strip()
-    try:
-        normalized_amount = int(total_amount)
-    except (TypeError, ValueError) as exc:
-        raise StarsPaymentError("stars_amount_invalid") from exc
+    if type(user_id) is not int or not 0 < user_id <= MAX_TELEGRAM_PAYER:
+        raise StarsPaymentError("stars_payment_payer_invalid")
+    if type(total_amount) is not int:
+        raise StarsPaymentError("stars_amount_invalid")
+    if type(payload) is not str or type(provider_charge_id) is not str or type(currency) is not str:
+        raise StarsPaymentError("stars_receipt_fact_invalid")
+    normalized_payload = payload
+    normalized_provider_charge = provider_charge_id
+    normalized_amount = total_amount
 
     refund_state = _record_received_payment_fact(
-        user_id=int(user_id),
+        user_id=user_id,
         charge_id=charge_id,
         provider_charge_id=normalized_provider_charge,
         payload=normalized_payload,
         amount=normalized_amount,
-        currency=str(currency or ""),
+        currency=currency,
+        private_chat=private_chat,
     )
     if refund_state:
         return _refund_replay_result(refund_state)
@@ -677,7 +894,7 @@ def record_successful_stars_payment(
             gift_token=order.gift_token,
         )
 
-    guard = partial(_require_stars_grant, charge_id=charge_id)
+    guard = partial(_require_stars_grant, charge_id=charge_id, order=order)
     try:
         if order.is_gift:
             mark_gift_paid(
@@ -700,6 +917,7 @@ def record_successful_stars_payment(
                 package_id=order.package_id,
                 source="telegram_successful_payment",
                 payment_guard=guard,
+                canonical_owner=order.telegram_payer_external_id is not None,
             )
             premium = grant_premium_entitlements_for_payment(
                 provider=STARS_PROVIDER,
@@ -709,11 +927,13 @@ def record_successful_stars_payment(
                 source="telegram_successful_payment",
                 fallback_platform="telegram",
                 payment_guard=guard,
+                canonical_owner=order.telegram_payer_external_id is not None,
+                canonical_route_required=order.telegram_payer_external_id is not None,
             )
             wallet_balance = int(wallet.available_tokens)
             premium_outbox = int(premium.outbox_created)
             consultation_created = bool(premium.consultation_request_created)
-        _mark_payment_done(charge_id)
+        completed_first = _mark_payment_done(charge_id, order=order)
     except (RuntimeError, ValueError, sqlite3.Error) as exc:
         refund_state = _mark_payment_error(charge_id, exc)
         if refund_state:
@@ -722,16 +942,13 @@ def record_successful_stars_payment(
         raise StarsPaymentError("stars_post_payment_processing_failed") from exc
 
     _record_completed_conversion(order, charge_id)
-    log_event(
-        order.buyer_user_id,
-        "telegram_stars_paid",
-        {
-            "package_id": order.package_id,
-            "gift": order.is_gift,
-            "amount_xtr": normalized_amount,
-            "charge_id": charge_id,
-        },
-    )
+    if not completed_first:
+        return StarsPaymentResult(
+            completed=True,
+            duplicate=True,
+            package_id=order.package_id,
+            gift_token=order.gift_token,
+        )
     return StarsPaymentResult(
         completed=True,
         duplicate=False,

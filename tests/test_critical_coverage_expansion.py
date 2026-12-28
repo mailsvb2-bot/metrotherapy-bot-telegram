@@ -105,15 +105,20 @@ async def test_premium_delivery_flush_covers_success_skip_and_failures(
             {"id": 5, "platform": "max", "external_user_id": " ", "body": "skip"},
         ],
     )
+    monkeypatch.setattr(premium_delivery, "claim_premium_delivery", lambda delivery_id: {
+        **next(row for row in premium_delivery.pending_delivery(limit=5) if row["id"] == delivery_id),
+        "claim_token": "a" * 32,
+    })
+    monkeypatch.setattr(premium_delivery, "premium_delivery_claim_current", lambda delivery_id, token: token == "a" * 32)
     monkeypatch.setattr(
         premium_delivery,
         "mark_delivery_failed",
-        lambda delivery_id, reason: failed_marks.append((delivery_id, reason)),
+        lambda delivery_id, reason, *, claim_token, external_attempted: failed_marks.append((delivery_id, reason)) or True,
     )
     monkeypatch.setattr(
         premium_delivery,
         "mark_delivery_sent",
-        lambda delivery_id: sent_marks.append(delivery_id),
+        lambda delivery_id, *, claim_token, receipt_digest: sent_marks.append(delivery_id) is None and len(receipt_digest) == 64,
     )
 
     result = await premium_delivery.flush_premium_delivery_outbox(

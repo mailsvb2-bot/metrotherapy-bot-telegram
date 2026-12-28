@@ -2,6 +2,18 @@
 set -Eeuo pipefail
 
 RELEASE_DIR="${1:-}"
+CHECKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+FLOOR_ONLY=0
+RECOVERY_FROM_SHA=""
+if [ "$#" -eq 2 ] && [ "$2" = "--payment-floor-only" ]; then
+  FLOOR_ONLY=1
+elif [ "$#" -eq 3 ] && [ "$2" = "--recovery-from-sha" ] && [[ "$3" =~ ^[0-9a-f]{40}$ ]]; then
+  RECOVERY_FROM_SHA="$3"
+elif [ "$#" -ne 1 ]; then
+  echo "RELEASE_RUNTIME_COMPATIBILITY_FAILED invalid compatibility arguments" >&2
+  exit 2
+fi
+
 ENV_FILE="${METROTHERAPY_ENV_FILE:-/etc/metrotherapy/metrotherapy.env}"
 RUNTIME_ROOT="${METRO_RUNTIME_ROOT:-/var/lib/metrotherapy/runtime}"
 STATE_ROOT="${METRO_WRITABLE_ROOT:-$(dirname "$RUNTIME_ROOT")/state}"
@@ -47,6 +59,24 @@ mkdir -p \
   export METRO_WRITABLE_ROOT="$STATE_ROOT"
   export METRO_DATA_DIR="$STATE_ROOT/data"
   export METRO_LOGS_DIR="$STATE_ROOT/logs"
+
+  # Import this checker's new source, not a possibly older target module.
+  # The target is executed only after its immutable capability and read-only
+  # database floor pass. Contamination recovery does not stop the live
+  # writer, so additionally disallow dropping the current commit's capability.
+  (
+    cd "$CHECKER_ROOT"
+    if [ -n "$RECOVERY_FROM_SHA" ]; then
+      git -C "$CHECKER_ROOT" show "$RECOVERY_FROM_SHA:services/engine_state.py" | \
+        "$RELEASE_DIR/.venv/bin/python" -B -c 'import sys; from pathlib import Path; from services.engine_state import assert_payment_runtime_compatible; assert_payment_runtime_compatible(Path(sys.argv[1]), recovery_source=sys.stdin.read())' "$RELEASE_DIR"
+    else
+      "$RELEASE_DIR/.venv/bin/python" -B -c 'import sys; from pathlib import Path; from services.engine_state import assert_payment_runtime_compatible; assert_payment_runtime_compatible(Path(sys.argv[1]))' "$RELEASE_DIR"
+    fi
+  )
+  echo "RELEASE_PAYMENT_RUNTIME_FLOOR_OK"
+  if [ "$FLOOR_ONLY" -eq 1 ]; then
+    exit 0
+  fi
 
   cd "$RELEASE_DIR"
   "$RELEASE_DIR/.venv/bin/python" - <<'PY'

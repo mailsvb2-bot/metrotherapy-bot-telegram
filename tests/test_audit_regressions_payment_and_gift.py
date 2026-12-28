@@ -30,7 +30,8 @@ class _FakeStartMessage:
 
 class _FakeStarsMessage:
     def __init__(self) -> None:
-        self.from_user = SimpleNamespace(id=7)
+        self.from_user = SimpleNamespace(id=7, is_bot=False)
+        self.chat = SimpleNamespace(id=7, type="private")
         self.successful_payment = SimpleNamespace(
             currency="XTR",
             invoice_payload="payload",
