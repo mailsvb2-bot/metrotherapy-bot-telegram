@@ -15,6 +15,7 @@ from handlers import start
 class FakeUser:
     def __init__(self, user_id: int = 7) -> None:
         self.id = user_id
+        self.is_bot = False
         self.username = "user"
         self.full_name = "User Name"
         self.first_name = "User"
@@ -29,6 +30,7 @@ class FakeMessage:
         answer_exc: BaseException | None = None,
     ) -> None:
         self.from_user = FakeUser(user_id) if user_id is not None else None
+        self.chat = SimpleNamespace(type="private", id=user_id)
         self.text = text
         self.answer_exc = answer_exc
         self.answers: list[tuple[str, dict[str, Any]]] = []
@@ -109,16 +111,18 @@ def test_register_user_entry_safe_all_outcomes(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_claim_gift_safe_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert "личного профиля" in start._claim_gift_safe(FakeMessage(None), "gift_token")
+    assert "личного профиля" in start._claim_gift_safe(FakeMessage(None), "gift_token")[0]
 
     registrations: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *args: registrations.append(args))
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *args: registrations.append(args) or 7)
+    monkeypatch.setattr("services.accounts.identity.read_account_identity_binding",
+                        lambda *_args: SimpleNamespace(account_id=7,status="active",verified_at=None))
     monkeypatch.setattr(start, "claim_gift_token", lambda **_kwargs: claim_result())
     events: list[tuple[Any, ...]] = []
     monkeypatch.setattr(start, "log_event", lambda *args: events.append(args))
 
     message = FakeMessage(7)
-    assert start._claim_gift_safe(message, "gift_token") == "gift claimed"
+    assert start._claim_gift_safe(message, "gift_token") == ("gift claimed", 7)
     assert registrations == [(message, "gift_token")]
     assert events[-1][1] == "gift_claim_attempt"
 
@@ -127,7 +131,7 @@ def test_claim_gift_safe_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         "log_event",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("db")),
     )
-    assert start._claim_gift_safe(message, "gift_token") == "gift claimed"
+    assert start._claim_gift_safe(message, "gift_token") == ("gift claimed", 7)
 
 
 @pytest.mark.asyncio
@@ -166,7 +170,7 @@ async def test_start_cmd_canonical_gift_token(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(start.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(start, "normalize_gift_token", lambda payload: payload.strip())
     monkeypatch.setattr(start, "is_gift_token", lambda token: token == "gift-token")
-    monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: "claimed")
+    monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: ("claimed", 7))
     monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     opened: list[Any] = []
 
@@ -267,7 +271,7 @@ async def test_start_cmd_plain_entry(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_claim_gift_text_and_start_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(start.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(start, "normalize_gift_token", lambda text: text.strip())
-    monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: "claimed text")
+    monkeypatch.setattr(start, "_claim_gift_safe", lambda *_args: ("claimed text", 7))
     monkeypatch.setattr(start, "kb_main_async", AsyncMock(side_effect=lambda user_id: ("main", user_id)))
     message = FakeMessage(7, text=" gift-token ")
     await start.claim_gift_text(message)

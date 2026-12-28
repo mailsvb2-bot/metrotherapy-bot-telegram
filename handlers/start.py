@@ -113,17 +113,33 @@ def _register_user_entry_safe(message: Message, payload: str) -> int | None:
     return None
 
 
-def _claim_gift_safe(message: Message, token: str) -> str:
-    user_id = _user_id(message)
-    if user_id is None:
-        return "Подарок можно активировать только из личного профиля пользователя."
-    _register_user_entry_safe(message, token)
-    result = claim_gift_token(gift_token=token, recipient_user_id=int(user_id), platform="telegram")
+def _claim_gift_safe(message: Message, token: str) -> tuple[str, int | None]:
+    from services.accounts import identity as account_identity
+
+    user = _message_user(message)
+    chat = getattr(message, "chat", None)
+    if (user is None or getattr(user, "is_bot", None) is not False or type(user.id) is not int or user.id <= 0
+            or getattr(chat, "type", None) != "private"
+            or getattr(chat, "id", None) != user.id):
+        return "Подарок можно активировать только из личного профиля пользователя.", None
+    canonical_id = _register_user_entry_safe(message, token)
+    if canonical_id is None or canonical_id <= 0:
+        return "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.", None
     try:
-        log_event(int(user_id), "gift_claim_attempt", {"status": result.status, "package_id": result.package_id})
+        binding = account_identity.read_account_identity_binding("telegram", str(user.id))
+    except (sqlite3.Error, OSError, account_identity.AccountIdentitySnapshotUnavailable):
+        return "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.", None
+    # An ordinary first-seen Telegram account may not need a bridge
+    # verification. A different canonical account must be explicitly linked.
+    if (binding.account_id != canonical_id or binding.status != "active"
+            or (canonical_id != user.id and not binding.verified_at)):
+        return "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.", None
+    result = claim_gift_token(gift_token=token, recipient_user_id=canonical_id, platform="telegram")
+    try:
+        log_event(canonical_id, "gift_claim_attempt", {"status": result.status, "package_id": result.package_id})
     except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
         log.debug("gift claim event skipped", exc_info=True)
-    return result.message
+    return result.message, canonical_id
 
 
 async def _open_main_menu_fail_open(message: Message, *, fallback_text: str = START_FALLBACK_TEXT) -> None:
@@ -174,9 +190,15 @@ async def start_cmd(message: Message):
 
     token = normalize_gift_token(payload)
     if is_gift_token(token):
-        text = await asyncio.to_thread(_claim_gift_safe, message, token)
-        await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
-        await _open_main_menu_fail_open(message)
+        text, account_id = await asyncio.to_thread(_claim_gift_safe, message, token)
+        if account_id is None:
+            await message.answer(text)
+            return
+        await message.answer(text, reply_markup=await kb_main_async(user_id=account_id))
+        # The legacy main-menu helper accepts a raw Telegram Message. Do not
+        # run it with a different linked canonical owner after a gift claim.
+        if account_id == _user_id(message):
+            await _open_main_menu_fail_open(message)
         return
 
     # Legacy short gift/referral payloads still need entry registration before special handling.
@@ -227,8 +249,11 @@ async def start_cmd(message: Message):
 @router.message(lambda message: is_gift_token(normalize_gift_token(getattr(message, "text", ""))))
 async def claim_gift_text(message: Message):
     token = normalize_gift_token(message.text or "")
-    text = await asyncio.to_thread(_claim_gift_safe, message, token)
-    await message.answer(text, reply_markup=await kb_main_async(user_id=_user_id(message)))
+    text, account_id = await asyncio.to_thread(_claim_gift_safe, message, token)
+    if account_id is None:
+        await message.answer(text)
+        return
+    await message.answer(text, reply_markup=await kb_main_async(user_id=account_id))
 
 
 @router.message(F.text.casefold().in_({"start", "/start", "старт", "начать", "начать заново", "меню", "menu"}))
