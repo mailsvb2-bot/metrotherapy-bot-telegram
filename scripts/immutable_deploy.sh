@@ -386,7 +386,21 @@ rollback() {
     echo "=== atomically roll current back to previous release ===" >&2
     local rollback_release_dir=""
     rollback_release_dir="$(release_path_from_link "$PREVIOUS_LINK" 2>/dev/null || true)"
-    if [ -z "$rollback_release_dir" ] || ! (
+    # The failing current writer must be stopped before the read-only floor
+    # observation, otherwise it could expose a new charge/claim before switch.
+    if [ -z "$rollback_release_dir" ] || ! run_bounded "$SERVICE_RESTART_TIMEOUT_SECONDS" \
+        "stop current writer before rollback floor" systemctl stop "$SERVICE_NAME"; then
+      echo "IMMUTABLE_DEPLOY_ROLLBACK_FAILED current writer not quiesced; current link unchanged; recovery required" >&2
+      exit "$code"
+    fi
+    if ! run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" "previous release payment runtime floor" \
+        env METROTHERAPY_ENV_FILE="$ENV_FILE" METRO_RUNTIME_ROOT="$RUNTIME_ROOT" \
+          METRO_WRITABLE_ROOT="${METRO_WRITABLE_ROOT:-$(dirname "$RUNTIME_ROOT")/state}" \
+          bash "$SOURCE_DIR/scripts/check_release_runtime_compatibility.sh" "$rollback_release_dir" --payment-floor-only; then
+      echo "IMMUTABLE_DEPLOY_ROLLBACK_FAILED payment runtime floor; current link unchanged; recovery required" >&2
+      exit "$code"
+    fi
+    if ! (
       cd "$rollback_release_dir"
       run_bounded "$SCHEMA_COMPAT_TIMEOUT_SECONDS" "previous release read-only rollback privacy gate" \
         env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 LOAD_DOTENV=0 \

@@ -92,11 +92,15 @@ def _ownership_where(
     selected = tuple(
         column
         for column in policy.ownership_columns
-        if column in available
+        if column in available and not (policy.table == "telegram_stars_refunds" and column == "requested_by")
     )
     if not selected:
         return None
     clause = " OR ".join(f"{column}=?" for column in selected)
+    if policy.table == "telegram_stars_refunds":
+        # A requester is an operator audit fact, not a financial beneficiary.
+        # A NULL payment owner has no user-facing privacy attribution at all.
+        clause = f"({clause}) AND payment_user_id IS NOT NULL"
     return clause, tuple(int(user_id) for _ in selected)
 
 
@@ -123,6 +127,22 @@ def _owned_rows_cursor(conn: Any, policy: PrivacyPolicy, user_id: int) -> Any:
     )
 
 
+
+def _privacy_export_row(policy: PrivacyPolicy, row: Any) -> dict[str, Any]:
+    data = _row_to_dict(row)
+    if policy.table in {"payments", "telegram_stars_refunds"}:
+        raw = data.pop("telegram_payer_external_id", None)
+        if raw is not None and policy.table == "payments":
+            # The v3 invoice payload contains the original external payer
+            # and may contain a private gift token. Preserve the accounting
+            # facts, but not charge-only transport credentials/evidence.
+            data.pop("payload", None)
+            data.pop("provider_raw", None)
+    if policy.table == "premium_delivery_outbox":
+        data.pop("claim_token", None)
+    return data
+
+
 def _iter_owned_rows(
     conn: Any,
     policy: PrivacyPolicy,
@@ -134,7 +154,7 @@ def _iter_owned_rows(
     fetchmany = getattr(cursor, "fetchmany", None)
     if not callable(fetchmany):
         for row in cursor.fetchall():
-            yield _row_to_dict(row)
+            yield _privacy_export_row(policy, row)
         return
 
     size = max(1, int(batch_size))
@@ -143,7 +163,7 @@ def _iter_owned_rows(
         if not rows:
             return
         for row in rows:
-            yield _row_to_dict(row)
+            yield _privacy_export_row(policy, row)
 
 
 def _select_owned_rows(

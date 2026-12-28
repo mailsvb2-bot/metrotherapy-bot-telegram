@@ -14,6 +14,7 @@ from services.payments.telegram_stars import build_stars_payload, record_success
 from services.payments.telegram_stars_refunds import (
     cancel_prepared_stars_refund,
     complete_stars_refund,
+    claim_stars_refund_attempt,
     mark_stars_refund_provider_succeeded,
     prepare_stars_refund,
     preview_stars_refund,
@@ -62,7 +63,8 @@ def test_stars_refund_hold_can_be_released_and_retried(monkeypatch) -> None:
     prepared_again = prepare_stars_refund(charge_id, requested_by=900001)
     assert prepared_again.status == "prepared"
     assert prepared_again.attempt == 2
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     completed = complete_stars_refund(charge_id)
     duplicate = complete_stars_refund(charge_id)
 
@@ -122,7 +124,8 @@ def test_charged_payment_without_entitlement_can_still_be_refunded(monkeypatch) 
     assert plan.tokens == 0
 
     prepare_stars_refund(charge_id, requested_by=900001)
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     assert complete_stars_refund(charge_id).status == "completed"
 
 
@@ -144,7 +147,8 @@ def test_unclaimed_stars_gift_can_be_refunded(monkeypatch) -> None:
 
     assert preview_stars_refund(charge_id).reason == "gift_unclaimed"
     prepare_stars_refund(charge_id, requested_by=900001)
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     complete_stars_refund(charge_id)
 
     with db() as conn:
@@ -190,7 +194,8 @@ def test_pending_premium_side_effects_are_cancelled_on_refund(monkeypatch) -> No
 
     assert preview_stars_refund(charge_id).refundable is True
     prepare_stars_refund(charge_id, requested_by=900001)
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     complete_stars_refund(charge_id)
 
     with db() as conn:
@@ -226,7 +231,8 @@ async def test_admin_refund_command_requires_preview_then_confirmation(monkeypat
         answers.append(text)
 
     message = SimpleNamespace(
-        from_user=SimpleNamespace(id=900001),
+        from_user=SimpleNamespace(id=900001,is_bot=False),
+        chat=SimpleNamespace(id=900001,type="private"),
         text=f"/refundstars {charge_id}",
         answer=answer,
         bot=FakeBot(),
@@ -244,32 +250,37 @@ async def test_admin_refund_command_requires_preview_then_confirmation(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_provider_timeout_keeps_entitlement_held_for_safe_retry(monkeypatch) -> None:
+async def test_ambiguous_provider_timeout_keeps_entitlement_held_without_automatic_retry(monkeypatch) -> None:
     user_id = 782061
     charge_id = _charge("timeout")
     _pay(monkeypatch, user_id=user_id, package_id="practice_start_7", charge_id=charge_id)
     monkeypatch.setattr(payment_handler, "is_platform_admin", lambda _user_id: True)
 
     answers: list[str] = []
+    calls: list[str] = []
 
     class FakeBot:
         async def refund_star_payment(self, *, user_id: int, telegram_payment_charge_id: str) -> bool:
+            calls.append(telegram_payment_charge_id)
             raise asyncio.TimeoutError
 
     async def answer(text: str, **_kwargs) -> None:
         answers.append(text)
 
     message = SimpleNamespace(
-        from_user=SimpleNamespace(id=900001),
+        from_user=SimpleNamespace(id=900001,is_bot=False),
+        chat=SimpleNamespace(id=900001,type="private"),
         text=f"/refundstars {charge_id} CONFIRM",
         answer=answer,
         bot=FakeBot(),
     )
     await payment_handler.cmd_refund_stars(message)  # type: ignore[arg-type]
 
-    assert preview_stars_refund(charge_id).status == "prepared"
+    assert preview_stars_refund(charge_id).status == "provider_unknown"
     assert get_wallet(user_id).available_tokens == 0
     assert "остаётся временно удержанным" in answers[-1]
+    await payment_handler.cmd_refund_stars(message)
+    assert calls == [charge_id] and not preview_stars_refund(charge_id).refundable
 
 
 def test_already_refunded_provider_error_accepts_bot_api_code() -> None:
@@ -318,7 +329,8 @@ def test_successful_payment_replays_preserve_refund_and_never_resend_gift(monkey
     prepare_stars_refund(charge_id, requested_by=900001)
     pending = replay()
     assert pending.refund_status == "prepared" and not pending.gift_token and not pending.completed
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     assert replay().refund_status == "provider_refunded"
     complete_stars_refund(charge_id)
     result = replay()
@@ -345,7 +357,8 @@ def test_refunded_unfulfilled_payment_is_never_granted_on_late_replay(monkeypatc
             record_successful_stars_payment(user_id=user_id, payload=payload,total_amount=amount,currency="XTR",telegram_charge_id=charge_id)
     plan = prepare_stars_refund(charge_id, requested_by=900001)
     assert plan.tokens == 0
-    mark_stars_refund_provider_succeeded(charge_id)
+    provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+    mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
     complete_stars_refund(charge_id)
     result = record_successful_stars_payment(user_id=user_id,payload=payload,total_amount=amount,currency="XTR",telegram_charge_id=charge_id)
     assert result.refund_status == "completed"
@@ -393,7 +406,8 @@ def test_refund_admitted_before_guarded_grant_cannot_be_followed_by_credit(monke
         # invocation is paused immediately before the canonical wallet mutation.
         telegram_stars._mark_payment_error(charge_id, RuntimeError("another attempt failed"))
         assert prepare_stars_refund(charge_id, requested_by=900001).tokens == 0
-        mark_stars_refund_provider_succeeded(charge_id)
+        provider_claim = claim_stars_refund_attempt(charge_id, attempt=preview_stars_refund(charge_id).attempt)
+        mark_stars_refund_provider_succeeded(charge_id, attempt=provider_claim.attempt)
         complete_stars_refund(charge_id)
         return original_grant(**kwargs)
 
@@ -415,7 +429,8 @@ async def test_user_sees_refund_and_never_receives_old_gift_code(monkeypatch) ->
     monkeypatch.setattr(payment_handler, "record_successful_stars_payment", lambda **kwargs:
         telegram_stars.StarsPaymentResult(completed=False, duplicate=True, package_id="", refund_status="completed"))
     message = SimpleNamespace(
-        from_user=SimpleNamespace(id=782095), answer=answer,
+        from_user=SimpleNamespace(id=782095, is_bot=False), answer=answer,
+        chat=SimpleNamespace(id=782095, type="private"),
         successful_payment=SimpleNamespace(currency="XTR",invoice_payload="synthetic",total_amount=10,
                                            telegram_payment_charge_id="synthetic",provider_payment_charge_id="")
     )

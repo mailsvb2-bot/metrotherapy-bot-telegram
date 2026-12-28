@@ -56,7 +56,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             granted_at_utc TEXT,
             side_effects_done_at_utc TEXT,
             notified_at_utc TEXT,
-            processing_error TEXT
+            processing_error TEXT,
+            telegram_payer_external_id BIGINT
         )
         """
     )

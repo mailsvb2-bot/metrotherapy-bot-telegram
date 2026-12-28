@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
 
 from services.practice_token_contract import daily_practice_cost, normalize_delivery_mode
 from services.practice_tokens_access import (
@@ -47,6 +47,11 @@ _get_wallet_in_conn = get_wallet_in_conn
 _insert_ledger = insert_ledger
 
 
+class _PaymentGrantExtras(TypedDict, total=False):
+    payment_guard: Callable[[Any], None]
+    canonical_owner: bool
+
+
 def grant_tokens_for_payment(
     *,
     provider: str,
@@ -55,6 +60,7 @@ def grant_tokens_for_payment(
     package_id: str,
     source: str = "webhook",
     payment_guard: Callable[[Any], None] | None = None,
+    canonical_owner: bool = False,
 ) -> tuple[bool, PracticeWallet, int | None]:
     """Grant a paid package and close its referral side effect idempotently.
 
@@ -66,13 +72,18 @@ def grant_tokens_for_payment(
     """
 
     uid = int(user_id)
+    extras: _PaymentGrantExtras = {}
+    if payment_guard is not None:
+        extras["payment_guard"] = payment_guard
+    if canonical_owner:
+        extras["canonical_owner"] = True
     result = _grant_tokens_for_payment(
         provider=provider,
         provider_payment_id=provider_payment_id,
         user_id=uid,
         package_id=package_id,
         source=source,
-        **({"payment_guard": payment_guard} if payment_guard is not None else {}),
+        **extras,
     )
     normalized_provider = str(provider or "").strip().lower()
     if uid > 0 and normalized_provider in {"yookassa", "telegram_stars"}:

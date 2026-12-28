@@ -44,12 +44,13 @@ validate_release() {
 
 runtime_compatible_release() {
   local release="$1"
+  shift
   "$TIMEOUT_BIN" --signal=TERM --kill-after=30s "$RELEASE_COMPAT_TIMEOUT_SECONDS" \
     env \
       METROTHERAPY_ENV_FILE="$ENV_FILE" \
       METRO_RUNTIME_ROOT="$RUNTIME_ROOT" \
       METRO_WRITABLE_ROOT="$STATE_ROOT" \
-      bash "$COMPATIBILITY_CHECKER" "$release" >/dev/null 2>&1
+      bash "$COMPATIBILITY_CHECKER" "$release" "$@" >/dev/null 2>&1
 }
 
 is_safe_release_path() {
@@ -132,7 +133,7 @@ switch_to_recovery_target() {
   local remove_generation_on_failure="${5:-1}"
   local state_file
 
-  if ! runtime_compatible_release "$recovery_path"; then
+  if ! runtime_compatible_release "$recovery_path" --recovery-from-sha "$failed_sha"; then
     if [ "$remove_generation_on_failure" = "1" ]; then
       rm -rf --one-file-system "$(dirname "$recovery_path")"
     fi

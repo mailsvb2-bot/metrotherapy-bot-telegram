@@ -129,10 +129,11 @@ async def test_actual_purchase_readiness_all_three_direct_and_site_with_refunds_
     _stars_purchase(tg,"local-stars-unchanged",start_at,3,monkeypatch)
     _rub_purchase(vk,"local-vk-partial",start_at,"vk")
     _rub_purchase(max_buyer,"local-max-unchanged",start_at,"max")
-    from services.payments.telegram_stars_refunds import prepare_stars_refund,mark_stars_refund_provider_succeeded,complete_stars_refund
+    from services.payments.telegram_stars_refunds import prepare_stars_refund,claim_stars_refund_attempt,mark_stars_refund_provider_succeeded,complete_stars_refund
     from services.payments.yookassa_refunds import record_yookassa_refund
-    prepare_stars_refund("local-stars-refund",requested_by=ACTOR)
-    mark_stars_refund_provider_succeeded("local-stars-refund")
+    prepared = prepare_stars_refund("local-stars-refund",requested_by=ACTOR)
+    claimed = claim_stars_refund_attempt("local-stars-refund",attempt=prepared.attempt)
+    mark_stars_refund_provider_succeeded("local-stars-refund",attempt=claimed.attempt)
     complete_stars_refund("local-stars-refund")
     assert record_yookassa_refund({"event":"refund.succeeded","object":{"id":"local-vk-partial-refund","status":"succeeded","payment_id":"local-vk-partial","amount":{"value":"23.00","currency":"RUB"}}}).ok
     site_buyer=register_user_entry(USER+30,platform="vk",external_user_id=str(USER+30)).user_id

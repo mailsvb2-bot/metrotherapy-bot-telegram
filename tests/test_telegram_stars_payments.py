@@ -238,13 +238,16 @@ def test_invalid_successful_payment_is_persisted_for_manual_recovery(monkeypatch
     with db() as conn:
         payment = conn.execute(
             """
-            SELECT user_id, amount, currency, provider_status, processing_status, problem
+            SELECT user_id, telegram_payer_external_id, stars_fulfillment_admitted_at_utc,
+                   amount, currency, provider_status, processing_status, problem
             FROM payments
             WHERE telegram_charge_id=?
             """.strip(),
             (charge_id,),
         ).fetchone()
-    assert int(payment["user_id"]) == 781061
+    assert payment["user_id"] is None
+    assert payment["telegram_payer_external_id"] == 781061
+    assert payment["stars_fulfillment_admitted_at_utc"] is None
     assert int(payment["amount"]) == 1900
     assert payment["currency"] == STARS_CURRENCY
     assert payment["provider_status"] == "succeeded"

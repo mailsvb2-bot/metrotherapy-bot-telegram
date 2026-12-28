@@ -3,7 +3,7 @@ from services.growth_unit_economics import payment_kind_in_conn, read_commercial
 from services.gift_claims import claim_gift_token, create_gift_checkout_token
 from services.payments.reconciliation import record_yookassa_webhook
 from services.payments.telegram_stars import build_stars_payload, record_successful_stars_payment
-from services.payments.telegram_stars_refunds import complete_stars_refund, mark_stars_refund_provider_succeeded, prepare_stars_refund
+from services.payments.telegram_stars_refunds import claim_stars_refund_attempt, complete_stars_refund, mark_stars_refund_provider_succeeded, prepare_stars_refund, preview_stars_refund
 from services.payments.yookassa_refunds import record_yookassa_refund
 from services.practice_package_prices import telegram_stars_price
 
@@ -52,7 +52,8 @@ def test_purchase_refund_and_currency_projection_uses_canonical_lifecycle():
     assert xtr['purchase_kinds']['first_purchase'] == 1
 
     prepare_stars_refund('economics-stars', requested_by=900001)
-    mark_stars_refund_provider_succeeded('economics-stars')
+    provider_claim = claim_stars_refund_attempt('economics-stars', attempt=preview_stars_refund('economics-stars').attempt)
+    mark_stars_refund_provider_succeeded('economics-stars', attempt=provider_claim.attempt)
     complete_stars_refund('economics-stars')
     with db() as conn:
         after = read_commercial_economics_in_conn(conn)['currencies']['XTR']
@@ -155,7 +156,8 @@ def test_ltv_refund_ambiguity_blocks_currency_and_later_stars_refund_zero_is_rea
         # A foreign refund row cannot become zero or another payer's receipt.
         conn.execute("UPDATE yookassa_refunds SET user_id=? WHERE refund_id=?", (buyer+1, "ltv-rub-refund"))
     prepare_stars_refund("ltv-xtr-refund", requested_by=900001)
-    mark_stars_refund_provider_succeeded("ltv-xtr-refund")
+    provider_claim = claim_stars_refund_attempt("ltv-xtr-refund", attempt=preview_stars_refund("ltv-xtr-refund").attempt)
+    mark_stars_refund_provider_succeeded("ltv-xtr-refund", attempt=provider_claim.attempt)
     complete_stars_refund("ltv-xtr-refund")
     with db() as conn:
         result = read_commercial_economics_in_conn(conn)
