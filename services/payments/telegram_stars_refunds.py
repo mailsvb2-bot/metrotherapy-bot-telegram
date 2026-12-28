@@ -60,8 +60,14 @@ def _refund_state(charge_id: str) -> dict[str, Any]:
     return _dict(row)
 
 
+def _require_bound_refund_state(state: dict[str, Any]) -> None:
+    if state and state.get("payment_user_id") is None:
+        raise StarsRefundError("stars_unbound_receipt_requires_linked_reader")
+
+
 def _state_plan(state: dict[str, Any]) -> StarsRefundPlan:
     status = str(state.get("status") or "new")
+    _require_bound_refund_state(state)
     return StarsRefundPlan(
         telegram_charge_id=str(state.get("telegram_charge_id") or ""),
         payment_user_id=int(state.get("payment_user_id") or 0),
@@ -275,7 +281,9 @@ def preview_stars_refund(telegram_charge_id: str) -> StarsRefundPlan:
     if not payment:
         return StarsRefundPlan(charge_id, reason="payment_not_found")
 
-    payment_user_id = int(payment.get("user_id") or 0)
+    if payment.get("user_id") is None:
+        raise StarsRefundError("stars_unbound_receipt_requires_linked_reader")
+    payment_user_id = int(payment["user_id"])
     if str(payment.get("currency") or "").upper() != STARS_CURRENCY:
         return StarsRefundPlan(charge_id, payment_user_id=payment_user_id, reason="not_a_stars_payment")
     if str(payment.get("provider_status") or "").lower() == "refunded":
@@ -447,6 +455,7 @@ def prepare_stars_refund(telegram_charge_id: str, *, requested_by: int) -> Stars
 def cancel_prepared_stars_refund(telegram_charge_id: str, *, error: str) -> StarsRefundPlan:
     charge_id = str(telegram_charge_id or "").strip()
     state = _refund_state(charge_id)
+    _require_bound_refund_state(state)
     if not state or str(state.get("status") or "") != "prepared":
         return preview_stars_refund(charge_id)
 
@@ -524,17 +533,19 @@ def mark_stars_refund_provider_succeeded(telegram_charge_id: str) -> StarsRefund
                 UPDATE telegram_stars_refunds
                 SET status='provider_refunded', provider_refunded_at=COALESCE(provider_refunded_at, ?),
                     last_error='', updated_at=?
-                WHERE telegram_charge_id=? AND status IN ('prepared', 'provider_refunded')
+                WHERE telegram_charge_id=? AND payment_user_id IS NOT NULL
+                  AND status IN ('prepared', 'provider_refunded')
                 """.strip(),
                 (now, now, charge_id),
             )
             if int(getattr(cursor, "rowcount", 0) or 0) <= 0:
                 state = _dict(
                     conn.execute(
-                        "SELECT status FROM telegram_stars_refunds WHERE telegram_charge_id=?",
+                        "SELECT status,payment_user_id FROM telegram_stars_refunds WHERE telegram_charge_id=?",
                         (charge_id,),
                     ).fetchone()
                 )
+                _require_bound_refund_state(state)
                 if str(state.get("status") or "") != "completed":
                     raise StarsRefundError("refund_not_prepared")
     return preview_stars_refund(charge_id)
@@ -543,6 +554,7 @@ def mark_stars_refund_provider_succeeded(telegram_charge_id: str) -> StarsRefund
 def complete_stars_refund(telegram_charge_id: str) -> StarsRefundPlan:
     charge_id = str(telegram_charge_id or "").strip()
     state = _refund_state(charge_id)
+    _require_bound_refund_state(state)
     if str(state.get("status") or "") == "completed":
         return _state_plan(state)
     if str(state.get("status") or "") != "provider_refunded":

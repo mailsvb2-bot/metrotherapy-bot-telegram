@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from services.payments.reconciliation import payment_problem_summary
+from services.payments.reconciliation import payment_problem_summary, unbound_payment_problem_count, unbound_payment_problem_summary
 from services.premium_entitlements import consultation_requests_summary
 
 
@@ -13,6 +13,8 @@ class AdminPaymentReport:
     consultation_requests: tuple[dict[str, Any], ...]
     synthetic_payment_problems: tuple[dict[str, Any], ...] = ()
     commercial_economics: dict[str, Any] | None = None
+    unbound_payment_problems: tuple[dict[str, Any], ...] = ()
+    unbound_payment_count: int = 0
 
     @property
     def payment_problem_count(self) -> int:
@@ -37,11 +39,15 @@ def build_admin_payment_report(*, limit: int = 20, user_id: int | None = None) -
         # remain visible as a separate total, without filling the main page.
         payment_problems = payment_problem_summary(limit=limit, account_scope="real")
         synthetic_problems = payment_problem_summary(limit=limit, account_scope="synthetic")
+        unbound_problems = unbound_payment_problem_summary(limit=limit)
+        unbound_count = unbound_payment_problem_count()
     else:
         # Preserve the exact per-user lookup, including synthetic IDs when an
         # operator explicitly requests them.
         payment_problems = payment_problem_summary(limit=limit, user_id=user_id)
         synthetic_problems = []
+        unbound_problems = []
+        unbound_count = 0
     consultation_requests = consultation_requests_summary(limit=limit, user_id=user_id)
     from services.db import db
     from services.growth_unit_economics import read_commercial_economics_in_conn
@@ -53,6 +59,8 @@ def build_admin_payment_report(*, limit: int = 20, user_id: int | None = None) -
         consultation_requests=tuple(dict(item) for item in consultation_requests),
         synthetic_payment_problems=tuple(dict(item) for item in synthetic_problems),
         commercial_economics=commercial_economics,
+        unbound_payment_problems=tuple(dict(item) for item in unbound_problems),
+        unbound_payment_count=unbound_count,
     )
 
 
@@ -82,6 +90,16 @@ def render_admin_payment_report_text(report: AdminPaymentReport) -> str:
     else:
         lines.append("- no records requiring attention")
 
+    lines.append("")
+    lines.append(f"Unbound receipts requiring operator recovery (separate): {report.unbound_payment_count}")
+    for item in report.unbound_payment_problems[:10]:
+        lines.append(
+            "- "
+            f"charge={_short(item.get('telegram_charge_id') or '-')} "
+            f"status={_short(item.get('provider_status') or '-')} "
+            f"processing={_short(item.get('processing_status') or '-')} "
+            f"amount={_short(item.get('amount'))} {_short(item.get('currency') or '-')}"
+        )
     lines.append("")
     lines.append(f"Consultation requests: {report.consultation_request_count}")
     if report.consultation_requests:

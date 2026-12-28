@@ -666,7 +666,7 @@ def payment_problem_summary(
                provider_status, problem, reconciled_at, created_at,
                processing_status, processing_error, granted_at_utc, side_effects_done_at_utc
         FROM payments
-        WHERE (COALESCE(problem, '') <> ''
+        WHERE user_id IS NOT NULL AND (COALESCE(problem, '') <> ''
            OR provider_status IN ('canceled', 'cancelled', 'failed', 'refunded', 'waiting_for_capture')
            OR COALESCE(processing_status, '') IN ('grant_pending', 'action_required', 'provider_waiting', 'provider_terminal_problem'))
     """.strip()
@@ -686,3 +686,42 @@ def payment_problem_summary(
     with db() as conn:
         rows = conn.execute(base_query, tuple(params)).fetchall()
     return [_row_to_payment_problem(row) for row in rows]
+
+
+_UNBOUND_UNRESOLVED = """
+    user_id IS NULL
+      AND NOT (COALESCE(provider_status, '')='refunded'
+               AND COALESCE(processing_status, '')='refunded')
+""".strip()
+
+
+def unbound_payment_problem_count() -> int:
+    """Count the separate recovery queue without exposing charge identities."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM payments WHERE " + _UNBOUND_UNRESOLVED,  # nosec B608 - static operator recovery filter, no external input
+        ).fetchone()
+    return int(row["n"] if hasattr(row, "keys") else row[0])
+
+
+def unbound_payment_problem_summary(limit: int = 20) -> list[dict[str, Any]]:
+    """Operator-only recovery queue for captured receipts with no admitted owner.
+
+    Never project a missing owner as user 0 or a messenger ID. Do not select
+    payload, profile data or raw provider response. Charge identity is required
+    only for existing payment support/reconciliation, not customer analytics.
+    The nullable schema and writer are intentionally a later release.
+    """
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, telegram_charge_id, provider_charge_id, amount, currency,
+                   provider_status, processing_status, created_at
+            FROM payments WHERE
+            """.strip() + " " + _UNBOUND_UNRESOLVED + " ORDER BY id DESC LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+    return [dict(row) if hasattr(row, "keys") else {
+        key: row[i] for i, key in enumerate(("id", "telegram_charge_id", "provider_charge_id", "amount",
+                                            "currency", "provider_status", "processing_status", "created_at"))
+    } for row in rows]

@@ -139,12 +139,12 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
     if start:
         total_sql = (
             "SELECT COUNT(1) AS n "
-            "FROM payments p WHERE COALESCE(p.created_at, '') >= ?"
+            "FROM payments p WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?"
         )
         problems_sql = """
             SELECT COUNT(1) AS n
             FROM payments p
-            WHERE COALESCE(p.created_at, '') >= ?
+            WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?
               AND (
                 COALESCE(p.problem, '') <> ''
                 OR p.provider_status IN ('canceled', 'waiting_for_capture')
@@ -152,7 +152,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         """.strip()
         paid_users_sql = (
             "SELECT COUNT(DISTINCT user_id) AS n "
-            "FROM payments p WHERE COALESCE(p.created_at, '') >= ?"
+            "FROM payments p WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?"
         )
         rows_sql = """
             SELECT
@@ -164,7 +164,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
             LEFT JOIN subscriptions s ON s.user_id = p.user_id
-            WHERE COALESCE(p.created_at, '') >= ?
+            WHERE p.user_id IS NOT NULL AND COALESCE(p.created_at, '') >= ?
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()
@@ -173,16 +173,16 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
         paid_users_params: tuple[Any, ...] = (start,)
         rows_params: tuple[Any, ...] = (start, int(limit))
     else:
-        total_sql = "SELECT COUNT(1) AS n FROM payments p"
+        total_sql = "SELECT COUNT(1) AS n FROM payments p WHERE p.user_id IS NOT NULL"
         problems_sql = """
             SELECT COUNT(1) AS n
             FROM payments p
-            WHERE (
+            WHERE p.user_id IS NOT NULL AND (
                 COALESCE(p.problem, '') <> ''
                 OR p.provider_status IN ('canceled', 'waiting_for_capture')
             )
         """.strip()
-        paid_users_sql = "SELECT COUNT(DISTINCT user_id) AS n FROM payments p"
+        paid_users_sql = "SELECT COUNT(DISTINCT user_id) AS n FROM payments p WHERE p.user_id IS NOT NULL"
         rows_sql = """
             SELECT
                 p.id, p.user_id, p.amount, p.currency, p.created_at,
@@ -193,6 +193,7 @@ def money_period_summary(period: str = "today", *, limit: int = 20) -> dict[str,
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
             LEFT JOIN subscriptions s ON s.user_id = p.user_id
+            WHERE p.user_id IS NOT NULL
             ORDER BY p.id DESC
             LIMIT ?
         """.strip()
@@ -306,7 +307,7 @@ def payment_client_card(payment_id: int) -> dict[str, Any]:
             FROM payments p
             LEFT JOIN users u ON u.user_id = p.user_id
             LEFT JOIN subscriptions s ON s.user_id = p.user_id
-            WHERE p.id=?
+            WHERE p.id=? AND p.user_id IS NOT NULL
             LIMIT 1
             """.strip(),
             (payment_id,),

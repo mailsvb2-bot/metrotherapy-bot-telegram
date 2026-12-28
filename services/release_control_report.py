@@ -13,7 +13,7 @@ from typing import Any
 
 from services.auto_audio_recovery import auto_audio_lock_summary
 from services.disaster_recovery_status import disaster_recovery_status
-from services.payments.reconciliation import payment_problem_summary
+from services.payments.reconciliation import payment_problem_summary, unbound_payment_problem_count
 from services.probe_ledger import ProbeRun, get_recent_probe_runs
 from services.scheduler import scheduler_health_snapshot
 from services.storage_legacy_audit import storage_legacy_audit
@@ -71,6 +71,7 @@ class ReleaseControlSnapshot:
     probe_statuses: list[ReleaseProbeStatus]
     recent_probe_runs: list[ProbeRun]
     stale_auto_audio_locks: list[dict[str, Any]]
+    unbound_payment_problem_count: int = 0
 
 
 
@@ -242,6 +243,9 @@ def build_release_control_snapshot(*, limit: int = 25) -> ReleaseControlSnapshot
     synthetic_payment_problem_count = _payment_problem_count(synthetic_payment_summary)
     if payment_problem_count > 0:
         degraded_reasons.append(f"payment_problems={payment_problem_count}")
+    unbound_count = unbound_payment_problem_count()
+    if unbound_count > 0:
+        degraded_reasons.append(f"unbound_payment_problems={unbound_count}")
 
     stale_auto_audio_lock_count = _auto_audio_stale_count(auto_audio)
     if stale_auto_audio_lock_count > 0:
@@ -279,6 +283,7 @@ def build_release_control_snapshot(*, limit: int = 25) -> ReleaseControlSnapshot
         scheduler_loop_last_tick_age_sec=_scheduler_last_tick_age_sec(scheduler),
         payment_problem_count=payment_problem_count,
         synthetic_payment_problem_count=synthetic_payment_problem_count,
+        unbound_payment_problem_count=unbound_count,
         stale_auto_audio_lock_count=stale_auto_audio_lock_count,
         probe_statuses=probe_statuses,
         recent_probe_runs=recent,
@@ -308,6 +313,7 @@ def format_release_control_report(*, limit: int = 25) -> str:
     lines.extend([
         f"Проблемные платежи (реальные): {snapshot.payment_problem_count}",
         f"Платежи тестовых аккаунтов (отдельно): {snapshot.synthetic_payment_problem_count}",
+        f"Платежи без подтверждённого владельца (отдельно): {snapshot.unbound_payment_problem_count}",
         f"Stale auto-audio locks: {snapshot.stale_auto_audio_lock_count}",
         "Probes:",
     ])
