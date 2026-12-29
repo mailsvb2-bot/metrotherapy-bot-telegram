@@ -141,6 +141,10 @@ def format_creative_diagnostics(summary: dict[str, Any], *, limit: int = 5) -> l
         f"— отслеживаемых связок: {safe_int(summary.get('tracked_creatives'))}",
         f"— событий без source/campaign/creative: {safe_int(summary.get('unattributed_events'))}",
     ]
+    if summary.get("evidence_available") is False:
+        return [lines[0], "— часть источников недоступна: отсутствие событий и расходы не подтверждены."]
+    if summary.get("complete") is False:
+        lines.append("— частичная выборка; не является полной статистикой креативов.")
     if not items:
         lines.append("— данных по креативам пока нет")
         return lines

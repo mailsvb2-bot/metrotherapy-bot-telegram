@@ -1040,7 +1040,8 @@ def test_scheduled_funding_monitor_storage_failure_and_malformed_status(direct_f
 
 
 @pytest.mark.asyncio
-async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fixture, monkeypatch):
+@pytest.mark.parametrize("activity_unavailable", [False, True])
+async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fixture, monkeypatch, activity_unavailable):
     from aiogram.types import Chat, Message, User
     from handlers.admin import ad_funding_cmd
     from services import growth_autopilot
@@ -1058,7 +1059,12 @@ async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fix
                 'approval_only',0,?,'2026-12-01T10:00:00+00:00') RETURNING id""", (ACTOR,)).fetchone()[0]
         conn.execute("""INSERT INTO growth_apply_executions(request_id,executor_id,target_key,status,evidence_json,claimed_at)
                 VALUES(?,?, 'private-target','unknown','{}','2026-12-01T10:00:00+00:00')""", (request_id,ACTOR))
+    if activity_unavailable:
+        original = growth_autopilot._fetch_rows
+        monkeypatch.setattr(growth_autopilot, "_fetch_rows", lambda sql, params=(): None if "FROM events " in sql or "FROM demo_events " in sql or "FROM admin_ad_links" in sql else original(sql, params))
     result=growth_autopilot.build_owner_autopilot_report(ACTOR)
+    if activity_unavailable:
+        assert "/start: недоступно" in result and "реестр рекламных ссылок: недоступен" in result
     marker = f"Требует внимания #{request_id}"
     assert marker in result and "неопределено 1" in result and "private campaign" not in result and "private-target" not in result
     assert "Последнее подтверждённое наблюдение: 550.00 RUB" in result
@@ -1073,6 +1079,8 @@ async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fix
     assert mount.await_count
     tg="\n".join(call.args[0] for call in mount.await_args_list)
     assert "550.00 RUB" in tg and "Рекламный лимит не является балансом" in tg and marker in tg
+    if activity_unavailable:
+        assert "/start: недоступно" in tg and "реестр рекламных ссылок: недоступен" in tg
     for platform, external in (("vk", ACTOR+3), ("max", ACTOR+4)):
         bridge=issue_bridge_token(ACTOR,target_platform=platform,created_from_platform="telegram",created_from_external_user_id=str(ACTOR))
         register_user_entry(external,platform=platform,external_user_id=str(external),start_payload="bridge_"+bridge)
@@ -1084,6 +1092,8 @@ async def test_owner_autopilot_same_read_only_report_three_messengers(direct_fix
         assert actor==ACTOR and all(page.meta["commercial_surface"]=="advertising_funding" for page in pages)
         native_text = "\n".join(page.text for page in pages)
         assert "550.00 RUB" in native_text and marker in native_text and "private campaign" not in native_text
+        if activity_unavailable:
+            assert "/start: недоступно" in native_text and "реестр рекламных ссылок: недоступен" in native_text
     assert direct_fixture.calls==calls
     with db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM growth_funding_requests").fetchone()[0]==0

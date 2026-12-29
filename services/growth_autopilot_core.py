@@ -65,11 +65,17 @@ def parse_ad_spend_to_minor(value: Any) -> int | None:
 
 def data_gaps(*, ad_links: dict[str, Any], payments: dict[str, Any], funnel: dict[str, Any]) -> list[str]:
     gaps: list[str] = []
-    if safe_int(ad_links.get("links")) == 0:
+    if ad_links.get("evidence_available") is False:
+        gaps.append("Реестр рекламных ссылок недоступен; число ссылок и ручные расходы неизвестны.")
+    elif ad_links.get("complete") is False:
+        gaps.append("Реестр рекламных ссылок показан частично; общие расходы неизвестны.")
+    elif safe_int(ad_links.get("links")) == 0:
         gaps.append("Нет рекламных tracking-ссылок: невозможно связать канал/кампанию/креатив с оплатой.")
-    if safe_int(ad_links.get("without_spend")) > 0:
+    if ad_links.get("complete") is not False and safe_int(ad_links.get("without_spend")) > 0:
         gaps.append("Есть рекламные ссылки без расхода: CAC/ROMI будут неполными.")
-    if safe_int(funnel.get("start_users")) == 0:
+    if funnel.get("evidence_available") is False:
+        gaps.append("Часть общих событий недоступна: рекомендации по этим счётчикам отключены.")
+    elif safe_int(funnel.get("start_users")) == 0:
         gaps.append("Нет /start-событий за период: click→start и start→payment пока не считаются.")
     if str(payments.get("status_source")) in {"missing_table", "error"}:
         gaps.append("Платёжная таблица недоступна для Growth Autopilot snapshot.")
@@ -231,7 +237,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 title="Приближается недельный рекламный лимит", evidence=[f"Расходы: {levels['spent_percent']}%; с обязательствами: {levels['allocated_percent']}%"],
                 action="Сверить расходы и обязательства; не увеличивать лимит автоматически.", confidence="high", risk="medium"))
 
-    if safe_int(ad_links.get("links")) == 0 or safe_int(ad_links.get("without_spend")) > 0:
+    if ad_links.get("complete") is not False and (safe_int(ad_links.get("links")) == 0 or safe_int(ad_links.get("without_spend")) > 0):
         recs.append(recommendation(
             priority="yellow",
             kind="data_quality",
@@ -285,8 +291,9 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                     title=f"Сверить расходы прямого входа: {label}", evidence=evidence,
                     action="Проверить подтверждённый расход и источник конверсий, не считать когорту победителем или причиной роста. Бюджет не менять.",
                     confidence="medium"))
+    raw_complete = funnel.get("evidence_available") is not False
     start_to_demo = pct(demo_sent, start_users)
-    if start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
+    if raw_complete and start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
         recs.append(recommendation(
             priority="yellow",
             kind="start_to_demo_drop",
@@ -296,7 +303,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             confidence=confidence,
         ))
 
-    if demo_ack >= 10 and paid == 0 and payment_truth:
+    if raw_complete and demo_ack >= 10 and paid == 0 and payment_truth:
         recs.append(recommendation(
             priority="red",
             kind="creative_offer_mismatch",
@@ -310,7 +317,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     # Separate offer friction from actual payment friction. A tariff view is not
     # a checkout attempt; payment_started is emitted only after a real provider
     # invoice/confirmation surface has been created.
-    if tariff_open >= 5 and checkout_started == 0:
+    if raw_complete and tariff_open >= 5 and checkout_started == 0:
         recs.append(recommendation(
             priority="red",
             kind="tariff_to_checkout_drop",
@@ -325,7 +332,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             risk="medium",
         ))
 
-    if checkout_started >= 3 and paid == 0 and payment_truth:
+    if raw_complete and checkout_started >= 3 and paid == 0 and payment_truth:
         recs.append(recommendation(
             priority="red",
             kind="checkout_to_payment_drop",
@@ -376,7 +383,7 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
             priority="white",
             kind="observe_more",
             title="Данных пока мало — работаем в режиме наблюдения",
-            evidence=[f"/start: {start_users}", f"demo_ack: {demo_ack}", f"paid_users: {paid}"],
+            evidence=["Общие счётчики неполны; отсутствие событий не подтверждено."] if not raw_complete else [f"/start: {start_users}", f"demo_ack: {demo_ack}", f"paid_users: {paid}"],
             action="Продолжать сбор событий, закрыть разметку расходов и не включать автоуправление бюджетом.",
             confidence=confidence,
         ))
@@ -570,6 +577,10 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
 
     paid_users = _paid_users_from_snapshot(funnel=funnel, payments=payments)
     payment_rows = safe_int(payments.get("payments"))
+    def shown(value: Any) -> str:
+        return "недоступно" if value is None else str(safe_int(value))
+    def ratio(part: str, whole: str) -> str:
+        return fmt_pct(None if funnel.get(part) is None or funnel.get(whole) is None else pct(funnel[part], funnel[whole]))
 
     lines = [
         "🤖 Growth Autopilot v0",
@@ -577,16 +588,17 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "",
         f"Период: {snapshot.get('period')}",
         f"Режим: {snapshot.get('autopilot_mode')}",
+        "Режим рекомендаций: "+str((snapshot.get("recommendation_policy") or {}).get("mode","RECOMMEND"))+". /adfunding autopilot-mode",
         f"Достоверность данных: {dq.get('confidence', 'low')}",
         "",
         "📊 Общие события за период (отношения объёмов, не когортная конверсия)",
-        f"— рекламные клики: {safe_int(funnel.get('ad_clicks'))}",
-        f"— /start: {safe_int(funnel.get('start_users'))}; общие входы не относятся к одной рекламной когорте",
-        f"— демо отправлено: {safe_int(funnel.get('demo_sent_users'))} ({fmt_pct(funnel.get('start_to_demo_pct'))} от /start)",
-        f"— демо подтверждено: {safe_int(funnel.get('demo_ack_users'))} ({fmt_pct(funnel.get('demo_to_ack_pct'))} от demo)",
-        f"— тарифы открыли: {safe_int(funnel.get('tariff_open_users'))} ({fmt_pct(funnel.get('ack_to_tariff_pct'))} от ack)",
-        f"— checkout начали: {safe_int(funnel.get('payment_started_users'))} ({fmt_pct(pct(safe_int(funnel.get('payment_started_users')), safe_int(funnel.get('tariff_open_users'))))} от тарифов)",
-        (f"— оплатили пользователей: {paid_users} ({fmt_pct(pct(paid_users, safe_int(funnel.get('payment_started_users'))))} от checkout; {fmt_pct(funnel.get('start_to_paid_pct'))} от /start)"
+        f"— рекламные клики: {shown(funnel.get('ad_clicks'))}",
+        f"— /start: {shown(funnel.get('start_users'))}; общие входы не относятся к одной рекламной когорте",
+        f"— демо отправлено: {shown(funnel.get('demo_sent_users'))} ({fmt_pct(funnel.get('start_to_demo_pct'))} от /start)",
+        f"— демо подтверждено: {shown(funnel.get('demo_ack_users'))} ({fmt_pct(funnel.get('demo_to_ack_pct'))} от demo)",
+        f"— тарифы открыли: {shown(funnel.get('tariff_open_users'))} ({fmt_pct(funnel.get('ack_to_tariff_pct'))} от ack)",
+        f"— checkout начали: {shown(funnel.get('payment_started_users'))} ({ratio('payment_started_users','tariff_open_users')} от тарифов)",
+        (f"— оплатили пользователей: {paid_users} ({ratio('paid_users','payment_started_users')} от checkout; {fmt_pct(funnel.get('start_to_paid_pct'))} от /start)"
          if payments.get("evidence_available") is not False else "— оплатили пользователей: данные недоступны; конверсии оплаты неизвестны"),
         "",
         "💰 Деньги / реклама",
@@ -595,9 +607,11 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
          if payments.get("evidence_available") is True else "— подтверждённая сумма: данные недоступны"),
         f"— Telegram Stars отдельно: {safe_int(payments.get('stars_units'))} XTR" if payments.get("evidence_available") is True else "— Telegram Stars: данные недоступны",
         f"— требуют финансовой сверки: {safe_int(payments.get('unverified_count')) + safe_int(payments.get('refund_review_count'))}" if payments.get("evidence_available") is True else "— состояние финансовой сверки: неизвестно",
-        f"— рекламных ссылок: {safe_int(ad_links.get('links'))}",
-        f"— ссылок без расхода: {safe_int(ad_links.get('without_spend'))}",
-        f"— расход из ссылок (низкая достоверность): {money_rub_from_minor(safe_int(ad_links.get('spend_minor_low_confidence')))}",
+        *(["— реестр рекламных ссылок: недоступен; ручные расходы неизвестны"] if ad_links.get("evidence_available") is False else [
+            f"— рекламных ссылок в выборке: {safe_int(ad_links.get('links'))}" + ("+ (частичная выборка)" if ad_links.get("complete") is False else ""),
+            f"— ссылок без расхода в выборке: {safe_int(ad_links.get('without_spend'))}",
+            f"— расход из ссылок (низкая достоверность, только выборка): {money_rub_from_minor(safe_int(ad_links.get('spend_minor_low_confidence')))}",
+        ]),
         "",
     ]
 

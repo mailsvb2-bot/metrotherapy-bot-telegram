@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from services.growth_unit_economics import VerifiedReceiptMoney
 
 from services.db import db
+from services.probe_ledger import SYNTHETIC_USER_ID_MAX, SYNTHETIC_USER_ID_MIN
 from services.growth_autopilot_core import (
     SAFE_AUTOPILOT_MODE,
     build_growth_action_cards,
@@ -101,68 +102,47 @@ def _table_columns(conn: Any, table: str) -> set[str]:
         return set()
 
 
-def _fetch_rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+def _fetch_rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]] | None:
     try:
         with db() as conn:
-            return _rows(conn.execute(sql, params).fetchall())
+            rows = conn.execute(sql, params).fetchall()
+            converted = _rows(rows)
+            return converted if len(converted) == len(rows) else None
     except (sqlite3.Error, OSError, TypeError):
-        log.debug("growth autopilot query skipped", exc_info=True)
-        return []
+        log.debug("growth autopilot query unavailable", exc_info=True)
+        return None
 
 
-def _fetch_scalar(sql: str, params: tuple[Any, ...] = ()) -> int:
-    try:
-        with db() as conn:
-            row = conn.execute(sql, params).fetchone()
-        if row is None:
-            return 0
-        if hasattr(row, "keys"):
-            keys = list(row.keys())
-            return safe_int(row[keys[0]]) if keys else 0
-        return safe_int(row[0])
-    except (sqlite3.Error, OSError, TypeError):
-        log.debug("growth autopilot scalar query skipped", exc_info=True)
-        return 0
-
-
-def _event_counts(period: str) -> dict[str, int]:
+def _event_counts(period: str) -> dict[str, int | None]:
     start = _period_start(period)
-    names = [
-        "funnel_start_command",
-        "demo_sent",
-        "demo_ack",
-        "sub_menu_open",
-        "funnel_tariffs_command",
-        "payment_started",
-        "payment_success",
-        "gift_paid",
-        "gift_redeemed",
-    ]
-    out = {name: 0 for name in names}
-    where = "WHERE name=? AND COALESCE(created_at, '') >= ?" if start else "WHERE name=?"
-    for name in names:
-        params: tuple[Any, ...] = (name, start) if start else (name,)
-        out[name] = _fetch_scalar(f"SELECT COUNT(DISTINCT user_id) AS c FROM events {where}", params)
+    names = ("funnel_start_command", "demo_sent", "demo_ack", "sub_menu_open",
+             "funnel_tariffs_command", "payment_started", "payment_success", "gift_paid",
+             "gift_redeemed", "ad_click_redirect")
+    params = (*names, SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX)
+    where = f"name IN ({','.join('?' for _ in names)}) AND (user_id IS NULL OR user_id NOT BETWEEN ? AND ?)"
+    if start:
+        where += " AND COALESCE(created_at, '') >= ?"
+        params += (start,)
+    rows = _fetch_rows(f"SELECT name,COUNT(DISTINCT user_id) AS users,COUNT(*) AS total FROM events WHERE {where} GROUP BY name", params)
+    if rows is None:
+        return dict.fromkeys(names)
+    out: dict[str, int | None] = dict.fromkeys(names, 0)
+    for row in rows:
+        name = row.get("name")
+        count = row.get("total" if name == "ad_click_redirect" else "users")
+        if name not in out or type(count) is not int or count < 0:
+            return dict.fromkeys(names)
+        out[name] = count
     return out
 
 
-def _event_total_count(period: str, name: str) -> int:
-    start = _period_start(period)
-    if start:
-        return _fetch_scalar(
-            "SELECT COUNT(*) AS c FROM events WHERE name=? AND COALESCE(created_at, '') >= ?",
-            (name, start),
-        )
-    return _fetch_scalar("SELECT COUNT(*) AS c FROM events WHERE name=?", (name,))
-
-
-def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any]]:
+def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any]] | None:
     start = _period_start(period)
     try:
         with db() as conn:
             cols = _table_columns(conn, "events")
-            if not cols or "name" not in cols:
-                return []
+            if not {"id", "name", "user_id", "created_at"}.issubset(cols):
+                return None
             select_cols = ["name"]
             for optional in ("user_id", "meta", "payload", "created_at"):
                 if optional in cols:
@@ -170,19 +150,21 @@ def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any
             placeholders = ",".join("?" for _ in _CREATIVE_EVENT_NAMES)
             conditions = [f"name IN ({placeholders})"]
             params: list[Any] = list(_CREATIVE_EVENT_NAMES)
+            conditions.append("(user_id IS NULL OR user_id NOT BETWEEN ? AND ?)")
+            params.extend((SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX))
             if start and "created_at" in cols:
                 conditions.append("COALESCE(created_at, '') >= ?")
                 params.append(start)
             sql = (
                 f"SELECT {', '.join(select_cols)} FROM events "
                 f"WHERE {' AND '.join(conditions)} "
-                "ORDER BY rowid DESC LIMIT ?"
+                "ORDER BY id DESC LIMIT ?"
             )
-            params.append(int(limit))
+            params.append(int(limit)+1)
             return _rows(conn.execute(sql, tuple(params)).fetchall())
     except (sqlite3.Error, OSError, TypeError):
         log.debug("creative event rows unavailable", exc_info=True)
-        return []
+        return None
 
 
 def _verified_acquisition_window(*, start: str | None, end: str | None = None,
@@ -365,17 +347,20 @@ def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = 
     )
 
 
-def _demo_counts(period: str) -> dict[str, int]:
+def _demo_counts(period: str) -> dict[str, int | None]:
     start = _period_start(period)
-    params: tuple[Any, ...] = (start,) if start else ()
-    tail = "WHERE COALESCE(sent_at_utc, '') >= ?" if start else ""
-    ack_tail = "WHERE ack_at_utc IS NOT NULL AND COALESCE(sent_at_utc, '') >= ?" if start else "WHERE ack_at_utc IS NOT NULL"
-    return {
-        "sent_users": _fetch_scalar(f"SELECT COUNT(DISTINCT user_id) AS c FROM demo_events {tail}", params),
-        "sent_total": _fetch_scalar(f"SELECT COUNT(*) AS c FROM demo_events {tail}", params),
-        "ack_users": _fetch_scalar(f"SELECT COUNT(DISTINCT user_id) AS c FROM demo_events {ack_tail}", params),
-        "ack_total": _fetch_scalar(f"SELECT COUNT(*) AS c FROM demo_events {ack_tail}", params),
-    }
+    names = ("sent_users", "sent_total", "ack_users", "ack_total")
+    params = (SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX)
+    where = "user_id NOT BETWEEN ? AND ?"
+    if start:
+        where += " AND COALESCE(sent_at_utc, '') >= ?"
+        params += (start,)
+    rows = _fetch_rows(f"""SELECT COUNT(DISTINCT user_id) AS sent_users, COUNT(*) AS sent_total,
+        COUNT(DISTINCT CASE WHEN ack_at_utc IS NOT NULL THEN user_id END) AS ack_users,
+        COUNT(ack_at_utc) AS ack_total FROM demo_events WHERE {where}""", params)
+    if rows is None or len(rows) != 1 or any(type(rows[0].get(k)) is not int or rows[0][k] < 0 for k in names):
+        return dict.fromkeys(names)
+    return {k: rows[0][k] for k in names}
 
 
 def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -393,7 +378,7 @@ def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]
 def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
     start = _period_start(period)
     where = "WHERE COALESCE(created_at, '') >= ?" if start else ""
-    params: tuple[Any, ...] = (start, int(limit)) if start else (int(limit),)
+    params: tuple[Any, ...] = (start, int(limit)+1) if start else (int(limit)+1,)
     rows = _fetch_rows(
         f"""
         SELECT source, campaign, creative, ad_spend, start_payload, url, created_at
@@ -404,6 +389,9 @@ def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
         """.strip(),
         params,
     )
+    available = rows is not None
+    complete = available and len(rows or []) <= limit
+    rows = (rows or [])[:limit]
     spend_minor = 0
     with_spend = 0
     latest: list[dict[str, Any]] = []
@@ -422,6 +410,7 @@ def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
         item["parsed_spend_minor"] = parsed
         latest.append(item)
     return {
+        "evidence_available": available, "complete": complete,
         "links": len(rows),
         "with_spend": with_spend,
         "without_spend": max(0, len(rows) - with_spend),
@@ -464,13 +453,17 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     No writes, no external calls, no budget mutations.
     """
 
+    from services.growth_autopilot_policy import read_policy, recommendations_allowed
+    policy_at_start = read_policy()
     period = normalize_period(period)
     events = _event_counts(period)
     demo = _demo_counts(period)
     payments, access_alert_rows = _payment_evidence(period)
     ad_links = _ad_link_summary(period)
     creative_event_rows = _creative_event_rows(period)
-    creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=creative_event_rows)
+    creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=(creative_event_rows or [])[:500])
+    creative_diagnostics["evidence_available"] = creative_event_rows is not None and ad_links["evidence_available"]
+    creative_diagnostics["complete"] = creative_diagnostics["evidence_available"] and len(creative_event_rows or []) <= 500 and ad_links["complete"] and len(ad_links["latest"]) == ad_links["links"]
     acquisition = _verified_acquisition_snapshot(period, horizon_hours=24)
     from services.funnel_analytics import direct_entry_breakdown
 
@@ -481,31 +474,29 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     segments = _safe_segments()
     funnel2 = _safe_funnel2()
 
-    ad_clicks = _event_total_count(period, "ad_click_redirect")
-    start_users = max(events.get("funnel_start_command", 0), 0)
-    demo_sent = max(demo.get("sent_users", 0), events.get("demo_sent", 0))
-    demo_ack = max(demo.get("ack_users", 0), events.get("demo_ack", 0))
-    tariff_open = max(events.get("sub_menu_open", 0), events.get("funnel_tariffs_command", 0))
-    pay_click = events.get("payment_started", 0)
-    paid = safe_int(payments.get("paid_users"))
-
+    raw_complete = all(value is not None for value in (*events.values(), *demo.values()))
+    def maximum(*values: int | None) -> int | None:
+        return max(values) if all(value is not None for value in values) else None
+    def ratio(part: int | None, whole: int | None) -> float | None:
+        return pct(part, whole) if part is not None and whole is not None else None
+    ad_clicks = events.get("ad_click_redirect")
+    start_users = events.get("funnel_start_command")
+    demo_sent = maximum(demo.get("sent_users"), events.get("demo_sent"))
+    demo_ack = maximum(demo.get("ack_users"), events.get("demo_ack"))
+    tariff_open = maximum(events.get("sub_menu_open"), events.get("funnel_tariffs_command"))
+    pay_click = events.get("payment_started")
+    paid = safe_int(payments.get("paid_users")) if payments.get("evidence_available") is not False else None
     funnel = {
-        "ad_clicks": ad_clicks,
-        "start_users": start_users,
-        "demo_sent_users": demo_sent,
-        "demo_ack_users": demo_ack,
-        "tariff_open_users": tariff_open,
-        "payment_started_users": pay_click,
-        "paid_users": paid,
-        # All starts include organic and returning users, unlike the ad-click
-        # counter. Only the same-receipt cohort supports an acquisition rate.
+        "evidence_available": raw_complete,
+        "ad_clicks": ad_clicks, "start_users": start_users,
+        "demo_sent_users": demo_sent, "demo_ack_users": demo_ack,
+        "tariff_open_users": tariff_open, "payment_started_users": pay_click, "paid_users": paid,
+        # Organic and returning users are not an advertising cohort.
         "click_to_start_pct": None,
         "verified_choice_to_start_pct": pct(acquisition["starts"], acquisition["choices"]) if acquisition["complete"] else None,
-        "start_to_demo_pct": pct(demo_sent, start_users),
-        "demo_to_ack_pct": pct(demo_ack, demo_sent),
-        "ack_to_tariff_pct": pct(tariff_open, demo_ack),
-        "tariff_to_paid_pct": pct(paid, tariff_open),
-        "start_to_paid_pct": pct(paid, start_users),
+        "start_to_demo_pct": ratio(demo_sent, start_users), "demo_to_ack_pct": ratio(demo_ack, demo_sent),
+        "ack_to_tariff_pct": ratio(tariff_open, demo_ack), "tariff_to_paid_pct": ratio(paid, tariff_open),
+        "start_to_paid_pct": ratio(paid, start_users),
     }
 
     quality: dict[str, Any] = {
@@ -517,6 +508,8 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "gaps": data_gaps(ad_links=ad_links, payments=payments, funnel=funnel),
     }
 
+    if not raw_complete or not ad_links["complete"]:
+        quality["confidence"] = "low"
     if acquisition.get("bridge_pending_choices"):
         quality["gaps"].append("Ещё не обработаны события согласованных переходов: повторить локальный отчёт после фоновой сверки. Данные не означают, что демо или тарифы не открывали.")
     if not acquisition["complete"] or not acquisition["choices"]:
@@ -547,7 +540,14 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     from services.growth_budget_reservations import read_budget_admin_snapshot
     from services.growth_autopilot_core import budget_admission_context
     snapshot["budget_readiness"] = budget_admission_context(read_budget_admin_snapshot())
-    snapshot["recommendations"] = diagnose_growth_snapshot(snapshot)
+    policy_at_end = read_policy()
+    snapshot["recommendation_policy"] = policy_at_end
+    snapshot["recommendations"] = (diagnose_growth_snapshot(snapshot)
+        if policy_at_start == policy_at_end and recommendations_allowed(policy_at_end) else [])
+    latest_policy = read_policy()
+    if latest_policy != policy_at_end:
+        snapshot["recommendation_policy"] = latest_policy
+        snapshot["recommendations"] = []
     return snapshot
 
 
@@ -1058,9 +1058,20 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
     if now.tzinfo is None or now.utcoffset() != timedelta(0):
         raise ValueError("growth_cycle_requires_utc")
     hour = int(now.timestamp()) // 3600 * 3600
+    from services.growth_autopilot_policy import read_policy
+    mode = read_policy()
+    disabled = {"hour_utc": datetime.fromtimestamp(hour, timezone.utc).isoformat(),
+                "mode": "off", "dispatch_allowed": False,"recommendation_kinds": [],
+                "recommendation_policy": mode}
+    if not mode["available"] or mode["mode"] == "OFF":
+        return disabled
     existing = _cycle_read()
-    if existing is not None and existing[0] >= hour:
-        return existing[1]
+    if (existing is not None and existing[0] >= hour
+            and existing[1].get("recommendation_policy", {"available":True,"mode":"RECOMMEND","version":0}) == mode):
+        latest = read_policy()
+        if latest == mode:
+            return existing[1]
+        return {**disabled, "recommendation_policy": latest}
     snapshot = build_growth_autopilot_snapshot("week")
     from services.growth_apply_gateway import GrowthApplyGatewayUnavailable, apply_gateway_snapshot
 
@@ -1125,8 +1136,13 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
         "gateway_review_counts": states, "latest_execution_counts": attempts, "all_execution_counts": execution_counts,
         "previous_cycle_hour_utc": existing[1].get("hour_utc") if existing else None,
     }
+    result["recommendation_policy"] = mode
+    if mode["mode"] != "RECOMMEND":
+        result["recommendation_kinds"] = []
     encoded = json.dumps(result, sort_keys=True, ensure_ascii=False)
     with db() as conn:
+        if read_policy(conn=conn) != mode:
+            return disabled
         conn.execute(
             "INSERT INTO engine_state(key,value,updated_at) VALUES(?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at "
@@ -1136,6 +1152,9 @@ def run_growth_cycle(*, now_utc: datetime | None = None) -> dict[str, Any]:
     persisted = _cycle_read()
     if persisted is None:
         raise RuntimeError("growth_cycle_checkpoint_missing")
+    latest = read_policy()
+    if latest != mode or persisted[1].get("recommendation_policy", {"available":True,"mode":"RECOMMEND","version":0}) != mode:
+        return {**disabled, "recommendation_policy":latest, "mode":"off" if latest["mode"]=="OFF" else "observe"}
     return persisted[1]
 
 
@@ -1145,8 +1164,12 @@ def build_growth_cycle_report() -> str:
         item = _cycle_read()
     except (sqlite3.Error, OSError, ValueError):
         item = None
-    lines = ["🔄 Коммерческий цикл", "Режим: наблюдение. Автономные расходы и postbacks выключены."]
-    if item is None:
+    from services.growth_autopilot_policy import read_policy
+    mode=read_policy()
+    lines = ["🔄 Коммерческий цикл", "Режим: наблюдение. Автономные расходы и postbacks выключены.",
+             "Рекомендации: "+mode["mode"]+". /adfunding autopilot-mode"]
+    if (not mode["available"] or mode["mode"] == "OFF" or item is None or
+            item[1].get("recommendation_policy", {"available":True,"mode":"RECOMMEND","version":0}) != mode):
         return "\n".join((*lines, "Подтверждённый фоновый снимок пока отсутствует."))
     cycle = item[1]
     labels = {
