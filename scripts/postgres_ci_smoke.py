@@ -2235,9 +2235,40 @@ def _exercise_weekly_budget_warning_notifications() -> None:
     print("POSTGRES_CI_BUDGET_WARNING_NATIVE_ONE_SHOT_OK")
 
 
+def _exercise_growth_activity_observation() -> None:
+    """Real PostgreSQL canonical event IDs and synthetic-probe exclusion."""
+    from services import growth_autopilot as growth
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN
+    stamp = f"2099-12-01T10:00:00.{uuid.uuid4().int % 1000000:06d}+00:00"
+    actor = 9000000000 + uuid.uuid4().int % 1000000000
+    meta = json.dumps({"source":"vk", "campaign":"isolated-ci", "creative":"fixture"})
+    event_ids, demo_ids = [], []
+    try:
+        with db() as conn:
+            for uid in (actor, SYNTHETIC_USER_ID_MIN):
+                event_ids.append(conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?) RETURNING id", ("funnel_start_command",uid,meta,stamp)).fetchone()[0])
+                demo_ids.append(conn.execute("INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc) VALUES(?,?,?,?,?) RETURNING id", (uid,"morning",1,stamp,stamp)).fetchone()[0])
+            event_ids.append(conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?) RETURNING id", ("ad_click_redirect",0,meta,stamp)).fetchone()[0])
+        with patch.object(growth,"_period_start",return_value=stamp):
+            events = growth._event_counts("today")
+            demo = growth._demo_counts("today")
+            creatives = growth._creative_event_rows("today")
+            assert events["funnel_start_command"] == events["ad_click_redirect"] == 1, events
+            assert demo == {"sent_users":1,"sent_total":1,"ack_users":1,"ack_total":1}, demo
+            assert creatives is not None and [row["name"] for row in creatives] == ["ad_click_redirect","funnel_start_command"]
+    finally:
+        with db() as conn:
+            for rowid in event_ids:
+                conn.execute("DELETE FROM events WHERE id=? AND created_at=?", (rowid,stamp))
+            for rowid in demo_ids:
+                conn.execute("DELETE FROM demo_events WHERE id=? AND sent_at_utc=?", (rowid,stamp))
+    print("POSTGRES_CI_GROWTH_ACTIVITY_OBSERVATION_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
+    _exercise_growth_activity_observation()
     _exercise_weekly_budget_observation_identity()
     _exercise_weekly_budget_warning_notifications()
     _exercise_nested_postgres_scope()

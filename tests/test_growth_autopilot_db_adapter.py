@@ -32,7 +32,7 @@ def _fake_db(path: Path):
 def _setup(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        CREATE TABLE events(name TEXT, user_id INTEGER, meta TEXT, created_at TEXT);
+        CREATE TABLE events(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, user_id INTEGER, meta TEXT, created_at TEXT);
         CREATE TABLE demo_events(user_id INTEGER, sent_at_utc TEXT, ack_at_utc TEXT);
         CREATE TABLE users(user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT);
         CREATE TABLE payments(
@@ -229,7 +229,7 @@ def test_growth_money_and_fulfillment_use_confirmed_provider_facts(tmp_path, mon
                          (uid, amount, currency, stamp, status, processing, done, problem))
         conn.execute("INSERT INTO subscriptions VALUES(103,'active','morning','5')")
         conn.execute("INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at) VALUES('vk','test','a','100rub','p','https://example.test',?)", (stamp,))
-        conn.execute("INSERT INTO events VALUES('funnel_start_command',101,'{}',?)", (stamp,))
+        conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES('funnel_start_command',101,'{}',?)", (stamp,))
     _patch_snapshot_dependencies(monkeypatch, path)
     result = growth_autopilot.build_growth_autopilot_snapshot("today")
     money = result["payments"]
@@ -345,3 +345,50 @@ def test_growth_cycle_persists_bounded_aggregate_checkpoint_and_restarts(tmp_pat
     text = growth_autopilot.build_growth_cycle_report()
     assert "Режим: наблюдение" in text and "предыдущая операция требует сверки" in text
     assert "user private details" not in text
+
+
+def test_missing_event_or_link_source_is_not_zero_and_does_not_issue_false_diagnoses(tmp_path, monkeypatch):
+    path = tmp_path / "missing-event.db"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        for uid in range(1, 21):
+            conn.execute("INSERT INTO demo_events VALUES(?, '2026-05-10T12:00:00+00:00', '2026-05-10T12:01:00+00:00')", (uid,))
+        conn.execute("DROP TABLE events")
+        conn.execute("DROP TABLE admin_ad_links")
+    _patch_snapshot_dependencies(monkeypatch, path)
+    snapshot = growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert snapshot["funnel"]["start_users"] is None
+    assert snapshot["funnel"]["demo_ack_users"] is None
+    assert snapshot["funnel"]["evidence_available"] is False
+    assert snapshot["ad_links"]["evidence_available"] is False
+    assert snapshot["creative_diagnostics"]["evidence_available"] is False
+    assert snapshot["data_quality"]["confidence"] == "low"
+    assert not {r["kind"] for r in snapshot["recommendations"]} & {
+        "data_quality", "start_to_demo_drop", "creative_offer_mismatch", "tariff_to_checkout_drop", "checkout_to_payment_drop"
+    }
+    report = growth_autopilot._render_autopilot_snapshot(snapshot)
+    assert "/start: недоступно" in report and "реестр рекламных ссылок: недоступен" in report
+    assert "часть источников недоступна" in report
+
+
+def test_activity_counters_exclude_synthetic_probes_and_label_bounded_link_sample(tmp_path, monkeypatch):
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN
+    path = tmp_path / "bounded-event.db"
+    stamp = "2026-05-10T12:00:00+00:00"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        for uid in (12, SYNTHETIC_USER_ID_MIN):
+            conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?)", ("funnel_start_command", uid, _attr_meta(), stamp))
+            conn.execute("INSERT INTO demo_events VALUES(?,?,?)", (uid, stamp, stamp))
+        conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?)", ("ad_click_redirect", 0, _attr_meta(), stamp))
+        for idx in range(51):
+            conn.execute("INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at) VALUES('vk','test','a','100rub',?,'https://example.test',?)", (f"p{idx}", stamp))
+    _patch_snapshot_dependencies(monkeypatch, path)
+    snapshot = growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert snapshot["funnel"]["evidence_available"] is True
+    assert snapshot["funnel"]["start_users"] == 1 and snapshot["funnel"]["demo_ack_users"] == 1
+    assert snapshot["funnel"]["ad_clicks"] == 1
+    assert snapshot["ad_links"]["links"] == 50 and snapshot["ad_links"]["complete"] is False
+    assert snapshot["creative_diagnostics"]["complete"] is False
+    assert "частичная выборка" in growth_autopilot._render_autopilot_snapshot(snapshot)
+    assert "data_quality" not in {r["kind"] for r in snapshot["recommendations"]}

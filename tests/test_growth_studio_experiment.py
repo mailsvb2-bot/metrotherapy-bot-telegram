@@ -315,3 +315,79 @@ def test_studio_comparison_requires_exact_same_segment_mature_sample(creative_ow
         conn.execute("UPDATE admin_ad_links SET dimensions_json=? WHERE id=?",(malformed,links[0]["link_id"]))
     with pytest.raises(ValueError,match="Регистрац"):
         build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0))
+
+
+@pytest.mark.asyncio
+async def test_owner_recommendation_mode_is_shared_private_versioned_and_never_enables_spend(creative_owner, monkeypatch):
+    from services import growth_autopilot, growth_autopilot_policy as policy
+    from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,True)
+
+    experiment,_,_=_links()
+    assert policy.read_policy()=={"available":True,"mode":"RECOMMEND","version":0}
+    command="/adfunding autopilot-mode off 0"
+    msg=_message(command)
+    msg.from_user.is_bot=False
+    await admin.ad_funding_cmd(msg)
+    assert "OFF" in msg.answer.await_args.args[0]
+    assert policy.read_policy()["mode"]=="OFF"
+    assert policy.read_policy()["version"]==1
+    for channel,uid in (("vk",ACTOR+101),("max",ACTOR+102)):
+        text=_native_ingress(channel,uid,"/adfunding autopilot-mode","local-mode-"+channel)
+        assert "OFF" in text and "Версия: 1" in text
+        assert _native(channel,uid,command,group=True) is None
+    blocked=build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0),action_view=True)
+    assert "Рекомендации выключены" in blocked
+    snapshot=growth_autopilot.build_growth_autopilot_snapshot("all")
+    assert snapshot["recommendations"]==[] and snapshot["data_quality"]["external_writes_enabled"] is False
+    with monkeypatch.context() as m:
+        m.setattr(growth_autopilot,"build_growth_autopilot_snapshot",lambda *a,**k: pytest.fail("OFF cycle reads report"))
+        assert growth_autopilot.run_growth_cycle()["recommendation_kinds"]==[]
+    stale=_native_ingress("vk",ACTOR+101,"/adfunding autopilot-mode recommend 0","local-mode-stale")
+    assert policy.read_policy()["version"]==1
+    assert policy.read_policy()["mode"]=="OFF"
+    _native_ingress("max",ACTOR+102,"/adfunding autopilot-mode analytics 1","local-mode-analytics")
+    assert policy.read_policy()=={"available":True,"mode":"ANALYTICS","version":2}
+    assert growth_autopilot.build_growth_autopilot_snapshot("all")["recommendations"]==[]
+    assert "Рекомендации выключены" in build_studio_experiment_report(staff_id=ACTOR,parameters=(experiment,"all",24,0),action_view=True)
+    _native_ingress("vk",ACTOR+101,"/adfunding autopilot-mode guarded_auto 2","local-mode-impossible")
+    assert policy.read_policy()["version"]==2
+    _native_ingress("vk",ACTOR+101,"/adfunding autopilot-mode recommend 2","local-mode-recommend")
+    assert policy.read_policy()=={"available":True,"mode":"RECOMMEND","version":3}
+    assert growth_autopilot.build_growth_autopilot_snapshot("all")["recommendations"]
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0]==0
+
+
+def test_recommendation_policy_compare_and_swap_corrupt_state_and_revocation(creative_owner, monkeypatch):
+    from services import growth_autopilot_policy as policy
+    from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,True)
+    with pytest.raises(ValueError):
+        policy.change_policy(ACTOR,mode="GUARDED_AUTO",expected_version=0)
+    assert policy.change_policy(ACTOR,mode="ANALYTICS",expected_version=0)["version"]==1
+    assert policy.change_policy(ACTOR,mode="ANALYTICS",expected_version=1)["version"]==1
+    with pytest.raises(ValueError,match="stale"):
+        policy.change_policy(ACTOR,mode="RECOMMEND",expected_version=0)
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,False)
+    with pytest.raises(PermissionError):
+        policy.change_policy(ACTOR,mode="RECOMMEND",expected_version=1)
+    assert policy.read_policy()["mode"]=="ANALYTICS"
+    with db() as conn, tx(conn):
+        conn.execute("UPDATE engine_state SET value=? WHERE key=?", ('{"mode":"RECOMMEND","version":1,"history":[{}]}',policy._KEY))
+    assert policy.read_policy()=={"available":False,"mode":"OFF","version":None}
+    assert not policy.recommendations_allowed(policy.read_policy())
+
+
+def test_recommendation_mode_change_during_snapshot_invalidates_cards(creative_owner, monkeypatch):
+    from services import growth_autopilot, growth_autopilot_policy as policy
+    from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
+    set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,True)
+    original=growth_autopilot._event_counts
+    def changed(period):
+        policy.change_policy(ACTOR,mode="OFF",expected_version=0)
+        return original(period)
+    monkeypatch.setattr(growth_autopilot,"_event_counts",changed)
+    snapshot=growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert snapshot["recommendation_policy"]["mode"]=="OFF"
+    assert snapshot["recommendations"]==[]

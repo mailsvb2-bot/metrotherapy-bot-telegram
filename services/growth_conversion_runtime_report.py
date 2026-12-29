@@ -309,10 +309,13 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
         return text + f"\nРучная проверка автопилота: /adfunding experiment-actions {experiment_id} {period} {horizon} 0"
     from services.growth_autopilot_core import (build_growth_action_cards, find_growth_action_card,
         format_growth_action_card, format_growth_action_inbox, studio_experiment_recommendations)
-    entries = studio_experiment_entries(inventory, chooser, maturity, experiment_id=experiment_id, horizon_hours=horizon)
-    disabled = ("Режимы: ANALYTICS — локальное чтение; RECOMMEND — ручная проверка по запросу. "
-                "Переключаемый OFF и постоянный RECOMMEND не реализованы; GUARDED_AUTO недоступен. "
+    from services.growth_autopilot_policy import read_policy, recommendations_allowed
+    policy = read_policy()
+    disabled = ("Текущий режим: "+policy["mode"]+". /adfunding autopilot-mode. GUARDED_AUTO недоступен. "
                 "Запуск, изменение бюджета, отправка данных и запись решения заблокированы.")
+    if not recommendations_allowed(policy):
+        return "Рекомендации выключены; используйте локальный отчёт.\n"+disabled
+    entries = studio_experiment_entries(inventory, chooser, maturity, experiment_id=experiment_id, horizon_hours=horizon)
     if entries is None:
         return "Доказательства неполны. Рекомендации и оптимизация заблокированы.\n" + disabled
     cards = build_growth_action_cards(studio_experiment_recommendations(entries, experiment_id=experiment_id,
@@ -323,6 +326,8 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
         return "Доказательства недоступны. Рекомендации и оптимизация заблокированы.\n" + disabled
     if latest_inventory != (scope, inventory) or authorize() != owner:
         raise PermissionError("Права или регистрации изменились во время проверки.")
+    if read_policy() != policy:
+        return "Режим рекомендаций изменился; откройте свежий отчёт. Ни одно действие не выполнено."
     if card_id is not None:
         import re
         if not re.fullmatch(r"ga:h[a-f0-9]{16}", card_id):

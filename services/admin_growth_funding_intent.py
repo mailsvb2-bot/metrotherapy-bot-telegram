@@ -20,7 +20,7 @@ _ROUTES = {"telegram", "vk", "max"}
 _HELP = ("Формат: /adfunding request direct 500,00 RUB или /adfunding request vk 50000 RUB minor. "
          "Для валют без подтверждённого формата используйте целое число в минимальных единицах с minor. "
          "Оплата только на официальной площадке; бюджет не меняется.")
-_COMMANDS = {"request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm", "attention", "history", "timeline"}
+_COMMANDS = {"autopilot-mode", "request", "confirm", "status", "cancel", "verify", "policy", "notify", "budget-notify", "plan", "plan-confirm", "attention", "history", "timeline"}
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -87,7 +87,7 @@ def is_intent_command(text: str) -> bool:
 def is_owner_funding_read(text: str) -> bool:
     parts = text.split(maxsplit=2)
     return (text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
-            or len(parts) >= 2 and parts[0] == "/adfunding" and parts[1] in {"status", "attention", "history", "timeline"})
+            or len(parts) >= 2 and parts[0] == "/adfunding" and parts[1] in {"autopilot-mode", "status", "attention", "history", "timeline"})
 
 
 def _amount(value: str, currency: str, unit: str) -> int:
@@ -178,6 +178,13 @@ def execute_intent(actor_id: int, route: str, text: str, source_id: str = "", *,
         if not is_intent_command(text):
             return _HELP
         op = parts[1]
+        if op == "autopilot-mode":
+            from services.growth_autopilot_policy import change_policy, format_policy, read_policy
+            if len(parts) == 2:
+                return format_policy(read_policy())
+            if len(parts)!=4 or parts[2] not in {"off","analytics","recommend"} or not re.fullmatch(r"[0-9]{1,12}",parts[3]):
+                return "Откройте /adfunding autopilot-mode; нужен поддерживаемый режим и актуальная версия."
+            return format_policy(change_policy(actor_id,mode=parts[2].upper(),expected_version=int(parts[3])))
         if op == "budget-notify":
             from services.growth_budget_notifications import change_preference, format_preference, read_preference
             if len(parts) == 2:
