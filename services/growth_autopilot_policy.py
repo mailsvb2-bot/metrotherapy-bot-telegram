@@ -6,6 +6,8 @@ import sqlite3
 import time
 from typing import Any
 
+from psycopg import Error as PsycopgError
+
 from services.db import db, tx
 
 _KEY = "growth:recommendation_policy:v1"
@@ -16,6 +18,8 @@ def _decode(raw: str | None) -> dict[str, Any]:
     if raw is None:
         # Preserve the already shipped local read-only recommendation mode.
         return {"mode": "RECOMMEND", "version": 0, "history": []}
+    if not isinstance(raw, str):
+        raise ValueError("invalid_growth_recommendation_policy")
     value = json.loads(raw)
     if (not isinstance(value, dict) or not isinstance(value.get("mode"), str) or value.get("mode") not in _MODES
             or type(value.get("version")) is not int or not 1 <= value["version"] < 2**63
@@ -48,13 +52,22 @@ def _public(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_policy(*, conn: Any = None) -> dict[str, Any]:
+    unavailable = {"available": False, "mode": "OFF", "version": None}
+    # Storage failures and invalid persisted policy are different boundaries.
+    # Do not hide programming errors in the policy projection or DB adapter.
     try:
         if conn is not None:
-            return _public(_decode(_raw(conn)))
-        with db() as dbconn:
-            return _public(_decode(_raw(dbconn)))
-    except (sqlite3.Error, OSError, TypeError, ValueError):
-        return {"available": False, "mode": "OFF", "version": None}
+            raw = _raw(conn)
+        else:
+            with db() as dbconn:
+                raw = _raw(dbconn)
+    except (sqlite3.Error, PsycopgError, OSError):
+        return unavailable
+    try:
+        value = _decode(raw)
+    except ValueError:
+        return unavailable
+    return _public(value)
 
 
 def change_policy(actor: int, *, mode: str, expected_version: int) -> dict[str, Any]:

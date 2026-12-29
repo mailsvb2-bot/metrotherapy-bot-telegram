@@ -391,3 +391,30 @@ def test_recommendation_mode_change_during_snapshot_invalidates_cards(creative_o
     snapshot=growth_autopilot.build_growth_autopilot_snapshot("today")
     assert snapshot["recommendation_policy"]["mode"]=="OFF"
     assert snapshot["recommendations"]==[]
+
+
+def test_recommendation_policy_read_fails_closed_at_storage_and_decode_boundaries(creative_owner, monkeypatch):
+    import sqlite3
+    from psycopg import OperationalError as PgOperationalError
+    from services import growth_autopilot_policy as policy
+
+    unavailable = {"available": False, "mode": "OFF", "version": None}
+    for failure in (sqlite3.OperationalError("unavailable"), PgOperationalError("unavailable"), OSError("read failure")):
+        with monkeypatch.context() as m:
+            def failed_read(_conn):
+                raise failure
+            m.setattr(policy, "_raw", failed_read)
+            assert policy.read_policy() == unavailable
+            with db() as conn:
+                assert policy.read_policy(conn=conn) == unavailable
+    for malformed in ("invalid json", b'{"mode":"RECOMMEND"}', 1):
+        with monkeypatch.context() as m:
+            m.setattr(policy, "_raw", lambda _conn: malformed)
+            assert policy.read_policy() == unavailable
+            assert not policy.recommendations_allowed(policy.read_policy())
+    with monkeypatch.context() as m:
+        def programming_error(_conn):
+            raise TypeError("adapter defect")
+        m.setattr(policy, "_raw", programming_error)
+        with pytest.raises(TypeError, match="adapter defect"):
+            policy.read_policy()
