@@ -395,6 +395,12 @@ def is_direct_ad_consent(payload: str) -> bool:
     return str(payload or "").startswith("acq_d_")
 
 
+def is_local_measurement_payload(payload: str) -> bool:
+    """Recognize even malformed measurement markers without redeeming them."""
+    raw = str(payload or "").strip()
+    return raw.casefold().startswith(_TICKET_PREFIX) or is_direct_ad_entry(raw)
+
+
 def _direct_signature(user_id: int, platform: str, message: str) -> str:
     import base64
     import hashlib

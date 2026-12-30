@@ -225,3 +225,24 @@ async def test_csv_creation_and_transport_failures_are_distinguished(monkeypatch
     assert await ui.run(cb, None, SimpleNamespace(uid=MARKETER), None)
     assert expected in safe.call_args.args[1] and str(error) not in safe.call_args.args[1]
     assert msg.answer_document.await_count == int(isinstance(error, TimeoutError))
+
+
+def test_chooser_csv_freezes_actual_utc_period_and_observation_cutoff(monkeypatch):
+    from services import growth_autopilot
+
+    grant_role(MARKETER, "marketing")
+    _entry("timed", platform="telegram", buyer=BUYER)
+    run_event_conversion_bridge_once()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    before_midnight = (now + timedelta(days=1)).replace(hour=23, minute=59, second=59)
+    clocks = []
+    def clock():
+        clocks.append(True)
+        return before_midnight if len(clocks) == 1 else before_midnight+timedelta(seconds=1)
+    monkeypatch.setattr(growth_autopilot, "_utc_now", clock)
+    row, = _rows(build_local_conversion_export("week", staff_id=MARKETER, horizon_hours=24))
+    assert len(clocks) == 1
+    assert row["period"] == "week"
+    assert row["period_choice_utc"] == (before_midnight-timedelta(days=7)).isoformat()
+    assert row["observed_through_utc"] == before_midnight.isoformat()
+    assert row["first_hours_from_choice"] == "24"

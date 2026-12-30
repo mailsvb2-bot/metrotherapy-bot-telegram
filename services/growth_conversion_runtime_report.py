@@ -62,7 +62,32 @@ def build_owner_conversion_hub_report(period: str, *, staff_id: int) -> str:
     owner = _require_provider_report(staff_id)
     if period != normalize_period(period):
         raise ValueError("Некорректный период отчёта.")
-    text = build_growth_conversion_runtime_report(period)
+    from sqlite3 import Error as DatabaseError
+    from psycopg import Error as PsycopgError
+
+    try:
+        text = build_growth_conversion_runtime_report(period)
+    except PermissionError:
+        raise
+    except (DatabaseError, PsycopgError, OSError):
+        if _require_provider_report(staff_id) != owner:
+            raise PermissionError("Права изменились во время проверки.") from None
+        return "Данные конверсий недоступны. Внешняя отправка запрещена."
+    # Configuration belongs to the existing owner-only connection report, not
+    # to the marketing staff scope or to a conversion recipient/provider.
+    if owner:
+        from services.growth_provider_readiness import build_provider_readiness_snapshot, format_passive_conversion_configuration
+
+        try:
+            configuration = build_provider_readiness_snapshot(staff_id, probe="")
+        except PermissionError:
+            raise
+        except (DatabaseError, PsycopgError, OSError):
+            text += "\n\nПодключения для конверсий: локальная конфигурация недоступна. Внешняя отправка запрещена."
+        except (ValueError, RuntimeError):
+            text += "\n\nПодключения для конверсий: локальная конфигурация недоступна. Внешняя отправка запрещена."
+        else:
+            text += "\n\n" + format_passive_conversion_configuration(configuration)
     if _require_provider_report(staff_id) != owner:
         raise PermissionError("Права изменились во время проверки.")
     return text
@@ -74,8 +99,11 @@ def _direct_mature_summary(period: str, horizon_hours: int) -> dict[str, Any]:
 
     if horizon_hours not in (24, 168):
         raise ValueError("Некорректное окно наблюдения.")
-    report = direct_entry_breakdown(_period_start(period), now=_utc_now())
-    return report.get("maturity" if horizon_hours == 24 else "maturity_168h") or {"complete": False}
+    as_of = _utc_now()
+    start = _period_start(period, now=as_of)
+    report = direct_entry_breakdown(start, now=as_of)
+    window = report.get("maturity" if horizon_hours == 24 else "maturity_168h") or {"complete": False}
+    return {**window, "period_start_utc": start, "observed_through_utc": as_of.isoformat()}
 
 
 def _csv_cell(value: Any) -> str:
@@ -118,13 +146,13 @@ def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: 
             raise ValueError("Нет зрелых подтверждённых прямых входов.")
         stream = io.StringIO(newline="")
         writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(["scope", "period_start_utc", "first_hours_from_start", "registered_link_id",
+        writer.writerow(["scope", "period", "period_start_utc", "observed_through_utc", "first_hours_from_start", "registered_link_id",
                          "ad_provider", "campaign", "creative", "messenger",
                          "starts", "demo_ack", "tariff_open", "gross_paid_starts",
                          "gross_yookassa_starts_rub", "gross_stars_starts_xtr", "provider_import_allowed"])
         fields = ("starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars")
         for row in items:
-            writer.writerow(["local_direct_first_party_only", period, window["horizon_hours"],
+            writer.writerow(["local_direct_first_party_only", period, window["period_start_utc"] or "", window["observed_through_utc"], window["horizon_hours"],
                              *[_csv_cell(row[key]) for key in ("registered_link_id", "ad_provider", "campaign", "creative", "platform")],
                              *[row["mature_"+field] for field in fields], "false"])
         return stream.getvalue().encode("utf-8-sig")
@@ -145,12 +173,12 @@ def build_local_conversion_export(period: str, *, staff_id: int, horizon_hours: 
     stream = io.StringIO(newline="")
     writer = csv.writer(stream, lineterminator="\n")
     window_header = ["first_hours_from_choice"] if horizon_hours is not None else []
-    writer.writerow(["scope", "period_choice_utc", *window_header, "registered_link_id", "source", "campaign", "creative", "messenger",
+    writer.writerow(["scope", "period", "period_choice_utc", "observed_through_utc", *window_header, "registered_link_id", "source", "campaign", "creative", "messenger",
                      "choices", "starts", "demo_ack", "tariff_open", "gross_paid_visits",
                      "gross_yookassa_visits_rub", "gross_stars_visits_xtr", "provider_import_allowed"])
     fields = ("choices", "starts", "demo_ack", "tariff_open", "paid", "paid_yookassa", "paid_stars")
     for row in eligible:
-        writer.writerow(["local_first_party_only", period, *([horizon_hours] if horizon_hours is not None else []),
+        writer.writerow(["local_first_party_only", period, summary["period_start_utc"] or "", summary["observed_through_utc"], *([horizon_hours] if horizon_hours is not None else []),
                          *[_csv_cell(row[key]) for key in ("registered_link_id", "source", "campaign", "creative", "platform")],
                          *[row["mature_" + key] for key in fields], "false"])
     return stream.getvalue().encode("utf-8-sig")
@@ -290,7 +318,7 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
     try:
         scope,inventory=read_studio_experiment_inventory(experiment_id)
         now=_utc_now()
-        start=_period_start(period)
+        start=_period_start(period, now=now)
         chooser=_verified_acquisition_snapshot(period,start_utc=datetime.fromisoformat(start) if start else None,
                     end_utc=now,horizon_hours=horizon,studio_scope=scope,as_of_utc=now)
         direct=direct_entry_breakdown(start,now.isoformat(),now=now,studio_scope=scope)

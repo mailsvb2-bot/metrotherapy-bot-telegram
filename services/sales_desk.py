@@ -140,7 +140,7 @@ def format_lead_card(lead: dict[str, Any]) -> str:
         f"User ID: {lead.get('user_id') or '—'}",
         f"Этап: {stage_title(str(lead.get('stage') or 'new'))}",
         f"Ответственный: {owner if owner is not None else 'не назначен'}",
-        f"Источник: {str(lead.get('source') or 'organic')}",
+        f"Источник текущего входа: {lead.get('source') if lead.get('source') not in (None, '', 'unknown') else 'не подтверждён'}",
         f"Кампания: {str(lead.get('campaign') or '—')}",
         f"Креатив: {str(lead.get('creative') or '—')}",
         "Выручка: "

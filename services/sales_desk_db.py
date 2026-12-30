@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 from services.migrations._helpers import table_exists
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
 
 
 class SalesDeskUnavailable(RuntimeError):
@@ -117,7 +118,7 @@ def changed_count(conn: Any) -> int:
 def fetch_lead(conn: Any, lead_id: int) -> dict[str, Any]:
     return rowdict(
         conn.execute(
-            "SELECT * FROM sales_leads WHERE id=? LIMIT 1",
-            (int(lead_id),),
+            "SELECT * FROM sales_leads WHERE id=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? LIMIT 1",
+            (int(lead_id), *SYNTHETIC_USER_ID_RANGE),
         ).fetchone()
     )

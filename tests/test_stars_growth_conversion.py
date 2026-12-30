@@ -231,7 +231,7 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
     grant_role(support, ROLE_SUPPORT)
     permission = "admin:growth:autopilot"
     set_perm(owner, permission, True)
-    admin_message = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock())
+    admin_message = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock(), chat=SimpleNamespace(type="private", id=owner))
     monkeypatch.setattr(admin_inline_common, "_callback_message", lambda cb: admin_message)
     callback = SimpleNamespace(
         data=permission + ":conversions:all",
@@ -247,6 +247,7 @@ async def test_consented_native_stars_invoice_preserves_its_campaign_through_pay
     await admin_inline.admin_gate(callback, state)
     admin_message.edit_text.assert_not_awaited()
     callback.from_user.id = support
+    admin_message.chat.id = support
     await admin_inline.admin_gate(callback, state)
     admin_message.edit_text.assert_not_awaited()
 

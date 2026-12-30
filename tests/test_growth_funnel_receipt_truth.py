@@ -264,3 +264,95 @@ async def test_direct_owner_report_never_presents_unconfirmed_numbers(case, crea
                 assert "Превышен безопасный предел" in section
     with db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_reports_do_not_count_probe_or_anonymous_users(creative_owner, monkeypatch):  # noqa: F811
+    from services.demo_analytics import demo_summary, demo_summary_for_range, demo_listen_distribution, demo_user_breakdown, ordered_demo_evidence
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX
+
+    set_perm(ACTOR, "admin:conversion", True)
+    t = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    stamp = lambda mins: (t + timedelta(minutes=mins)).isoformat()  # noqa: E731
+    real = 810987
+    with db() as conn:
+        for i, uid in enumerate((real, SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, 0)):
+            for j, name in enumerate(("demo_sent", "demo_ack", "view_tariffs", "payment_started")):
+                conn.execute("INSERT INTO events(user_id,name,meta,created_at) VALUES(?,?,?,?)", (uid, name, "{}", stamp(j)))
+            conn.execute("""
+                INSERT INTO payment_token_grants(provider,provider_payment_id,user_id,package_id,tokens_granted,ledger_id,created_at)
+                VALUES(?,?,?,?,?,?,?)
+            """, ("yookassa", f"isolated-report-{i}", uid, "practice_60", 60, None, stamp(5)))
+            conn.execute("""
+                INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc,ack_delay_sec,voice_duration_sec)
+                VALUES(?,?,?,?,?,?,?)
+            """, (uid, "work", 777, stamp(-1), stamp(1), 120, 71))
+            conn.execute("""
+                INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc,ack_delay_sec,voice_duration_sec)
+                VALUES(?,?,?,?,?,?,?)
+            """, (uid, "home", 778, stamp(2), stamp(9), 420, 83))
+    monkeypatch.setattr("requests.post", lambda *a, **k: pytest.fail("provider call"))
+    monkeypatch.setattr("requests.get", lambda *a, **k: pytest.fail("provider call"))
+    for platform in ("telegram", "vk", "max"):
+        text = await _report(platform)
+        assert "Открыли/получили демо: 1" in text
+        assert "Оплатили пакет: 1" in text
+        assert "Всего плативших за пакеты в периоде: 1" in text
+        assert "Первое: 1 / 1" in text
+        assert "Второе: 1 / 1" in text
+
+    assert demo_summary_for_range(stamp(0), stamp(8)) == {
+        "uniq_users": 1, "sent_work": 0, "sent_home": 1, "ack_work": 1, "ack_home": 0, "duration_sum_sec": 83,
+    }
+    assert ordered_demo_evidence(stamp(0), stamp(8)) == {
+        "first_delivered": 0, "first_confirmed": 1, "second_delivered": 1, "second_confirmed": 0,
+    }
+    top = demo_user_breakdown()
+    assert [row["user_id"] for row in top] == [real]
+    assert top[0]["dur_sec"] == 154
+    assert top[0]["avg_ack_delay_sec"] == 270
+
+    # The administrator's former "trial paid" denominator counted unrelated
+    # payment rows; even a legitimate grant before demo must not be attributed.
+    from services.trial_analytics import trial_conversion_summary, trial_outcome_summary
+    from handlers.admin_reports import demo_brief, demo_full
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    with db() as conn:
+        for i, uid in enumerate((real, SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, 0)):
+            conn.execute("""
+                INSERT INTO mood_sessions(user_id,kind,source,day,pre_score,post_score,created_at_utc,updated_at_utc)
+                VALUES(?,?,?,?,?,?,?,?)
+            """, (uid, "work", "demo", "2099-01-01", 0, 3, stamp(-1), stamp(2)))
+        prior_buyer, other_buyer = 810988, 810989
+        conn.execute("INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc) VALUES(?,?,?,?)",
+                     (prior_buyer, "work", 991, stamp(3)))
+        for uid in (prior_buyer, other_buyer):
+            conn.execute("""
+                INSERT INTO payment_token_grants(provider,provider_payment_id,user_id,package_id,tokens_granted,ledger_id,created_at)
+                VALUES(?,?,?,?,?,?,?)
+            """, ("yookassa", f"isolated-earlier-{uid}", uid, "practice_60", 60, None, stamp(-2)))
+
+    conv = trial_conversion_summary()
+    assert conv["demo_users"] == 2 and conv["paid_users"] == 1
+    assert conv["paid_from_demo_pct"] == 50.0
+    assert conv["ack_users"] == conv["outcome_users"] == conv["positive_users"] == 1
+    assert trial_outcome_summary()["total_sessions"] == 1
+    edit = AsyncMock()
+    monkeypatch.setattr(demo_full, "safe_edit", edit)
+    await demo_full.run(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(staff_kb=None), None)
+    detail = edit.await_args.args[1]
+    assert f"• {real}: dur=02:34, ack=04:30" in detail
+    assert str(SYNTHETIC_USER_ID_MIN) not in detail and str(SYNTHETIC_USER_ID_MAX) not in detail
+    assert demo_summary() == {
+        "sent_work": 2, "sent_home": 1, "ack_work": 1, "ack_home": 1,
+        "both_acked_users": 1, "avg_ack_delay_sec": 270,
+    }
+    assert demo_listen_distribution() == {"sent_users": 2, "acked_users": 1, "acked_one": 0, "acked_two": 1}
+    edit.reset_mock()
+    monkeypatch.setattr(demo_brief, "safe_edit", edit)
+    await demo_brief.run(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(staff_kb=None), None)
+    brief = edit.await_args.args[1]
+    assert "выдача оплаченного пакета после демо: 1 (50.0% от demo)" in brief
+    assert "Последовательность событий, не доказанная причинность" in brief

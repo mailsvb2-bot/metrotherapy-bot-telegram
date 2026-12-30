@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from services.db import db
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
 
 
 def _now_utc_iso() -> str:
@@ -44,10 +45,10 @@ def funnel_counts(names: list[str]) -> dict[str, int]:
         return {}
 
     res: dict[str, int] = {n: 0 for n in names}
-    sql = "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=?"
+    sql = "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ?"
     with db() as c:
         for name in names:
-            row = c.execute(sql, (name,)).fetchone()
+            row = c.execute(sql, (name, *SYNTHETIC_USER_ID_RANGE)).fetchone()
             try:
                 res[name] = int((row[0] if row else 0) or 0)
             except (IndexError, TypeError, ValueError):

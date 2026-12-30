@@ -63,7 +63,7 @@ def _setup(conn: sqlite3.Connection) -> None:
 
 def _patch_snapshot_dependencies(monkeypatch, path: Path) -> None:
     monkeypatch.setattr(growth_autopilot, "db", lambda: _fake_db(path))
-    monkeypatch.setattr(growth_autopilot, "_period_start", lambda period: "2026-05-10T00:00:00+00:00")
+    monkeypatch.setattr(growth_autopilot, "_period_start", lambda period, **kwargs: "2026-05-10T00:00:00+00:00")
     monkeypatch.setattr(growth_autopilot, "_safe_segments", lambda: {})
     monkeypatch.setattr(growth_autopilot, "_safe_funnel2", lambda: {})
 
@@ -392,3 +392,44 @@ def test_activity_counters_exclude_synthetic_probes_and_label_bounded_link_sampl
     assert snapshot["creative_diagnostics"]["complete"] is False
     assert "частичная выборка" in growth_autopilot._render_autopilot_snapshot(snapshot)
     assert "data_quality" not in {r["kind"] for r in snapshot["recommendations"]}
+
+
+def test_period_reference_does_not_move_at_midnight_and_ack_is_own_activity(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    path = tmp_path / "period-reference.db"
+    previous = "2026-05-09T23:59:00+00:00"
+    today = "2026-05-10T12:00:00+00:00"
+    with _fake_db(path) as conn:
+        _setup(conn)
+        conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?)", ("funnel_start_command", 21, "{}", today))
+        conn.execute("INSERT INTO demo_events VALUES(?,?,?)", (21, today, today))
+        conn.execute("INSERT INTO demo_events VALUES(?,?,?)", (22, previous, today))
+        conn.execute("INSERT INTO demo_events VALUES(?,?,?)", (23, previous, previous))
+        conn.execute("INSERT INTO payments(user_id,amount,currency,created_at,provider_status) VALUES(?,?,?,?,?)",
+                     (21, 100, "RUB", today, "succeeded"))
+        conn.execute("INSERT INTO admin_ad_links(source,campaign,creative,ad_spend,start_payload,url,created_at) VALUES(?,?,?,?,?,?,?)",
+                     ("vk", "fixture", "a", "1rub", "fixture", "https://example.test", today))
+
+    real_period_start = growth_autopilot._period_start
+    _patch_snapshot_dependencies(monkeypatch, path)
+    monkeypatch.setattr(growth_autopilot, "_period_start", real_period_start)
+    midnight = datetime(2026, 5, 10, 23, 59, 59, tzinfo=timezone.utc)
+    next_day = datetime(2026, 5, 11, 0, 0, 1, tzinfo=timezone.utc)
+    times = iter((midnight, next_day))
+    monkeypatch.setattr(growth_autopilot, "_utc_now", lambda: next(times, next_day))
+
+    snapshot = growth_autopilot.build_growth_autopilot_snapshot("today")
+    assert snapshot["period_start_utc"] == "2026-05-10T00:00:00+00:00"
+    assert snapshot["period_reference_utc"] == midnight.isoformat()
+    assert snapshot["generated_at_utc"] == next_day.isoformat()
+    assert snapshot["verified_acquisition"]["observed_through_utc"] == midnight.isoformat()
+    assert snapshot["funnel"]["start_users"] == 1
+    assert snapshot["funnel"]["demo_sent_users"] == 1
+    assert snapshot["funnel"]["demo_ack_users"] == 2
+    assert snapshot["payments"]["paid_users"] == 1
+    assert snapshot["ad_links"]["links"] == 1
+    assert snapshot["period_read_basis"] == "independent_current_state_reads"
+    text = growth_autopilot._render_autopilot_snapshot(snapshot)
+    assert "2026-05-10T00:00:00+00:00" in text
+    assert "не атомарный снимок" in text

@@ -333,8 +333,8 @@ def test_commercial_counts_cover_open_periods_without_extra_scans(
 def test_rate_chain_and_empty_format_are_stable() -> None:
     chain = funnel_analytics._rate_chain([("a", 0), ("b", 0)])
     assert chain[0]["from_prev_pct"] is None
-    assert chain[1]["from_prev_pct"] == 0.0
-    assert chain[1]["dropped_from_prev"] == 0
+    assert chain[1]["from_prev_pct"] is None
+    assert chain[1]["dropped_from_prev"] is None
 
     text = funnel_analytics.format_conversion_report(
         {"money_chain": [], "paid_users": 0, "strict_paid_users": 0},

@@ -29,7 +29,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         "📈 Демо — подробно",
         f"Срез: сегодня ({settings.TIMEZONE}), сформировано: {now}",
         "",
-        f"Уникальных пользователей сегодня: {t['uniq_users']}",
+        f"Пользователей, которым сегодня отправлено демо: {t['uniq_users']}",
         f"Отправлено work/home сегодня: {t['sent_work']} / {t['sent_home']}",
         f"Отметили прослушивание work/home: {t['ack_work']} / {t['ack_home']}",
         f"Суммарная длительность (по метаданным): {fmt_sec(t['duration_sum_sec'])}",
@@ -39,7 +39,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
 
     for x in top:
         uid = x["user_id"]
-        dur = fmt_sec(x.get("duration_sum_sec"))
+        dur = fmt_sec(x.get("dur_sec"))
         ack = fmt_sec(x.get("avg_ack_delay_sec"))
         span = spans_today.get(uid) or {}
         last = fmt_ts(span.get("last_ts"), tz)

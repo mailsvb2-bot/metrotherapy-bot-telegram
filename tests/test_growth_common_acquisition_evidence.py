@@ -284,3 +284,28 @@ def test_direct_csv_counts_same_receipt_paid_once_with_overlapping_rub_and_xtr(d
     assert row["starts"] == row["gross_paid_starts"] == row["gross_yookassa_starts_rub"] == row["gross_stars_starts_xtr"] == "1"
     assert row["provider_import_allowed"] == "false"
     assert "csv-direct-yookassa" not in raw.decode() and "csv-direct-stars" not in raw.decode()
+
+
+@pytest.mark.parametrize("channel", ["telegram", "vk", "max"])
+def test_direct_csv_uses_one_real_utc_window_even_when_clock_rolls_over(channel, direct_settings, monkeypatch):
+    from services import growth_autopilot
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    before_midnight = (now+timedelta(days=1)).replace(hour=23, minute=59, second=59)
+    link = create_ad_link("organic", campaign="timed-direct", creative="one")
+    actor = 853222
+    grant_role(actor, "marketing")
+    _direct_receipt(link, channel, 853223, now-timedelta(hours=48), demo_age=10, tariff_age=25)
+    run_event_conversion_bridge_once()
+    clocks = []
+    def clock():
+        clocks.append(True)
+        return before_midnight if len(clocks) == 1 else before_midnight+timedelta(seconds=1)
+    monkeypatch.setattr(growth_autopilot, "_utc_now", clock)
+    raw = build_local_conversion_export("week", staff_id=actor, horizon_hours=24, entry_kind="direct")
+    row, = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+    assert len(clocks) == 1 and row["period"] == "week"
+    assert row["period_start_utc"] == (before_midnight-timedelta(days=7)).isoformat()
+    assert row["observed_through_utc"] == before_midnight.isoformat()
+    assert row["starts"] == row["demo_ack"] == "1"
+    assert row["provider_import_allowed"] == "false"

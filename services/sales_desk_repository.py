@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from services.acquisition_attribution import current_operational_attribution
 from services.db import db, tx
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
 from services.sales_desk_core import (
     SALES_STAGES,
     assert_transition,
@@ -89,7 +91,7 @@ def read_sales_snapshot(
                            WHERE n.lead_id=l.id
                        ) AS note_count
                 FROM sales_leads l
-                WHERE
+                WHERE l.user_id<>0 AND l.user_id NOT BETWEEN ? AND ? AND (
                     (? <> '' AND l.stage=?)
                     OR (
                         ?='overdue'
@@ -111,6 +113,7 @@ def read_sales_snapshot(
                         ?='open'
                         AND l.stage IN ('new','contacted','qualified','checkout')
                     )
+                )
                 ORDER BY
                     CASE
                         WHEN next_contact_at IS NOT NULL
@@ -129,12 +132,13 @@ def read_sales_snapshot(
                     id DESC
                 LIMIT ?
                 """.strip(),
-                (*filter_params, now_iso, max(1, min(int(limit), 50))),
+                (*SYNTHETIC_USER_ID_RANGE, *filter_params, now_iso, max(1, min(int(limit), 50))),
             ).fetchall()
         )
         count_rows = rows(
             conn.execute(
-                "SELECT stage, COUNT(*) AS n FROM sales_leads GROUP BY stage"
+                "SELECT stage, COUNT(*) AS n FROM sales_leads WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ? GROUP BY stage",
+                SYNTHETIC_USER_ID_RANGE
             ).fetchall()
         )
         operational = rowdict(
@@ -157,25 +161,28 @@ def read_sales_snapshot(
                         END
                     ) AS overdue,
                     SUM(CASE WHEN stage='won' THEN revenue_minor ELSE 0 END) AS won_revenue_minor
-                FROM sales_leads
+                FROM sales_leads WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
                 """.strip(),
-                (now_iso,),
+                (now_iso, *SYNTHETIC_USER_ID_RANGE),
             ).fetchone()
         )
-        lead_revenue = _revenue_map(conn, [int(item.get("user_id") or 0) for item in lead_rows])
+        user_ids = [int(item.get("user_id") or 0) for item in lead_rows]
+        entry_attribution = current_operational_attribution(conn, set(user_ids), as_of=now_iso)
+        lead_revenue = _revenue_map(conn, user_ids)
         won_currency_rows = rows(
             conn.execute(
                 """
                 SELECT r.currency, SUM(r.amount_units) AS amount_units
                 FROM sales_lead_revenue r
                 JOIN sales_leads l ON l.user_id=r.user_id
-                WHERE l.stage='won'
+                WHERE l.stage='won' AND l.user_id<>0 AND l.user_id NOT BETWEEN ? AND ?
                 GROUP BY r.currency
-                """
+                """, SYNTHETIC_USER_ID_RANGE
             ).fetchall()
         )
 
     for lead in lead_rows:
+        lead.update(entry_attribution.get(int(lead.get("user_id") or 0), {}))
         lead["revenue_by_currency"] = lead_revenue.get(int(lead.get("user_id") or 0), {})
     won_revenue_by_currency = {str(item.get("currency") or "RUB"): int(item.get("amount_units") or 0) for item in won_currency_rows}
     counts = {stage: 0 for stage in SALES_STAGES}
@@ -201,7 +208,9 @@ def get_lead(lead_id: int) -> dict[str, Any]:
         lead = fetch_lead(conn, int(lead_id))
         if not lead:
             raise ValueError("sales_lead_not_found")
-        lead["revenue_by_currency"] = _revenue_map(conn, [int(lead.get("user_id") or 0)]).get(int(lead.get("user_id") or 0), {})
+        user_id = int(lead.get("user_id") or 0)
+        lead.update(current_operational_attribution(conn, {user_id}, as_of=iso_now()).get(user_id, {}))
+        lead["revenue_by_currency"] = _revenue_map(conn, [user_id]).get(user_id, {})
         lead["notes"] = rows(
             conn.execute(
                 """

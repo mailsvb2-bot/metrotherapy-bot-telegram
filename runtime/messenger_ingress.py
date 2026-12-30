@@ -314,15 +314,20 @@ def _process_and_persist(
             canonical_user_id, replies = claim_result
             action = "gift_claim"
         else:
-            referral_ref = str(extracted.get("referral_ref") or "")
+            referral_ref = str(extracted.get("referral_ref") or "") if extracted.get("private_entry") is True else ""
             if referral_ref:
                 # A verified VK ref is functional, not advertising consent.
                 # Preserve the user's actual command after canonical attribution.
-                register_user_entry(
+                referral_entry = register_user_entry(
                     extracted["user_id"], platform=platform, external_user_id=extracted["external_user_id"],
                     username=extracted["username"], display_name=extracted["display_name"],
                     first_name=extracted["first_name"], start_payload=referral_ref,
                 )
+                # VK ref is an entry independent of the actual command, which
+                # may already open a tariff. Close the prior measured interval
+                # before its action is executed, without storing the ref token.
+                log_runtime_event(int(referral_entry.user_id), event_type="funnel_start_command", source=platform,
+                                  payload=unmeasured_start_meta(referral_ref, platform=platform))
             canonical_user_id, replies = handle_incoming_text(
                 extracted["user_id"],
                 platform=platform,
@@ -333,19 +338,31 @@ def _process_and_persist(
                 first_name=extracted["first_name"],
             )
             action = classify_messenger_action(normalized_text)
-            measurement_ref = str(extracted.get("measurement_ref") or "")
-            direct_payload = measurement_ref or (normalized_text.split(maxsplit=1)[1]
-                                                  if normalized_text.casefold().startswith("/start ") else "")
-            direct_reply = handle_direct_measurement_entry(int(canonical_user_id), platform=platform, payload=direct_payload)
-            if direct_reply is not None:
-                if direct_reply:
-                    replies = [*replies, MessengerReply(text=direct_reply)]
-            elif not (measurement_ref and record_measured_start_safe(
-                int(canonical_user_id), platform=platform, payload=measurement_ref
-            )):
-                _log_acquisition_start_if_needed(
-                    int(canonical_user_id), platform=platform, normalized_text=normalized_text
-                )
+            # Only a confirmed private entry can establish or reset
+            # account-level acquisition history. A group or incomplete native
+            # envelope must not silently overwrite an earlier receipt.
+            if extracted.get("private_entry") is True:
+                measurement_ref = str(extracted.get("measurement_ref") or "")
+                direct_payload = measurement_ref or (normalized_text.split(maxsplit=1)[1]
+                                                      if normalized_text.casefold().startswith("/start ") else "")
+                direct_reply = handle_direct_measurement_entry(int(canonical_user_id), platform=platform, payload=direct_payload)
+                if direct_reply is not None:
+                    if direct_reply:
+                        replies = [*replies, MessengerReply(text=direct_reply)]
+                elif not (measurement_ref and record_measured_start_safe(
+                    int(canonical_user_id), platform=platform, payload=measurement_ref
+                )):
+                    if referral_ref:
+                        # The accepted native entry already owns this start. A
+                        # distinct explicit measurement ticket in the user's text
+                        # still goes through its existing consent redeemer.
+                        record_measured_start_safe(int(canonical_user_id), platform=platform, payload=direct_payload)
+                    # Back/Main menu is normalized to the same "start" UI
+                    # action; it must not create a new unmeasured acquisition.
+                    elif normalized_text.casefold() not in {"start", "/start"} or extracted.get("entry_requested") is True:
+                        _log_acquisition_start_if_needed(
+                            int(canonical_user_id), platform=platform, normalized_text=normalized_text
+                        )
 
         log.info(
             "%s %s processed: canonical_user_id=%s action=%s replies=%s",

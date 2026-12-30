@@ -253,18 +253,28 @@ async def test_start_cmd_plain_entry(monkeypatch: pytest.MonkeyPatch) -> None:
         order.append(("menu", message))
 
     monkeypatch.setattr(start, "_open_main_menu_fail_open", open_menu)
-    monkeypatch.setattr(start, "_register_user_entry_safe", lambda message, payload: order.append(("register", payload)))
-    monkeypatch.setattr(start, "_log_safe", lambda uid, event, data: order.append((event, (uid, data))))
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda message, payload: order.append(("register", payload)) or 7)
+    monkeypatch.setattr(start, "log_runtime_event", lambda uid, *, event_type, payload, source: order.append((event_type, (uid, payload, source))))
 
     message = FakeMessage(7, text="/start campaign")
     await start.start_cmd(message)
     assert order[0][0] == "menu"
     assert ("register", "campaign") in order
-    assert ("funnel_start_command", (7, {"platform": "telegram", "measurement_declined": True})) in order
+    assert ("funnel_start_command", (7, {"platform": "telegram", "measurement_declined": True}, "telegram")) in order
 
     no_payload = FakeMessage(7, text="/start")
     await start.start_cmd(no_payload)
     assert ("register", "") in order
+    count = len([event for event, _ in order if event == "funnel_start_command"])
+    assert count == 2
+    group, bot, unbound = (FakeMessage(7, text="/start ref_8") for _ in range(3))
+    group.chat.type = "group"
+    bot.from_user.is_bot = True
+    await start.start_cmd(group)
+    await start.start_cmd(bot)
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *_args: None)
+    await start.start_cmd(unbound)
+    assert len([event for event, _ in order if event == "funnel_start_command"]) == count
 
 
 @pytest.mark.asyncio

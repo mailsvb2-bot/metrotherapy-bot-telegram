@@ -12,8 +12,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, U
 from handlers.menu import send_main_menu
 from keyboards.inline import kb_demo_kind, kb_main_async
 from services.acquisition_attribution import unmeasured_start_meta
-from services.growth_click_tracking import handle_direct_measurement_entry, record_measured_start_safe
-from services.events import log_event
+from services.growth_click_tracking import handle_direct_measurement_entry, is_local_measurement_payload, record_measured_start_safe
+from services.events import log_event, log_runtime_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.entrypoints import register_user_entry
 from services.messenger.release_probe import candidate_probe_response
@@ -59,6 +59,15 @@ def _user_id(message: Message) -> int | None:
     return user.id if user is not None else None
 
 
+def _private_entry(message: Message) -> bool:
+    user = _message_user(message)
+    chat = getattr(message, "chat", None)
+    return (user is not None and getattr(user, "is_bot", None) is False
+            and type(user.id) is int and user.id > 0
+            and getattr(chat, "type", None) == "private"
+            and getattr(chat, "id", None) == user.id)
+
+
 def _payload_log_meta(payload: str | None) -> dict[str, object]:
     """Describe a start payload without exposing bearer tokens or raw campaign text."""
     raw = str(payload or "").strip()
@@ -94,11 +103,8 @@ def _register_user_entry_safe(message: Message, payload: str) -> int | None:
     if user is None:
         return
     user_id = user.id
-    if payload.startswith("ref_"):
-        chat = getattr(message, "chat", None)
-        if (getattr(user, "is_bot", None) is not False or getattr(chat, "type", None) != "private"
-                or getattr(chat, "id", None) != user_id):
-            payload = ""  # the public menu remains functional, but no referral credit in a group
+    if not _private_entry(message) and (payload.startswith("ref_") or is_local_measurement_payload(payload)):
+        payload = ""  # Public menu remains functional, but no referral or measurement authority.
     safe_extra = {"user_id": user_id, **_payload_log_meta(payload)}
     try:
         registered = register_user_entry(
@@ -235,19 +241,23 @@ async def start_cmd(message: Message):
         "entry_registration",
         asyncio.to_thread(_register_user_entry_safe, message, payload),
     )
-    if canonical_user_id and getattr(getattr(message, "chat", None), "type", None) == "private":
-        direct_reply = await asyncio.to_thread(handle_direct_measurement_entry, canonical_user_id, platform="telegram", payload=payload)
-        if direct_reply is not None:
-            if direct_reply:
-                await message.answer(direct_reply)
-            return
+    # Only the confirmed private human sender's resolved account can close
+    # or open a measurement interval. Keep the menu functional without it.
+    if not canonical_user_id or not _private_entry(message):
+        return
+    direct_reply = await asyncio.to_thread(handle_direct_measurement_entry, canonical_user_id, platform="telegram", payload=payload)
+    if direct_reply is not None:
+        if direct_reply:
+            await message.answer(direct_reply)
+        return
     if payload.casefold().startswith("acq_"):
         await _timed_start_stage("funnel_log", asyncio.to_thread(
             record_measured_start_safe, canonical_user_id, platform="telegram", payload=payload))
     else:
         await _timed_start_stage(
             "funnel_log",
-            asyncio.to_thread(_log_safe, canonical_user_id or _user_id(message), "funnel_start_command", unmeasured_start_meta(payload, platform="telegram")),
+            asyncio.to_thread(log_runtime_event, canonical_user_id, event_type="funnel_start_command",
+                              payload=unmeasured_start_meta(payload, platform="telegram"), source="telegram"),
         )
 
 

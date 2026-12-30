@@ -93,7 +93,8 @@ def test_sync_discovers_lead_and_verified_payment_promotes_to_won(
     assert result["inserted"] == 1
     lead = sales_desk.sales_desk_snapshot(sync=False)["leads"][0]
     assert lead["stage"] == "qualified"
-    assert lead["source"] == "tgads"
+    assert lead["source"] == "unknown"
+    assert not lead["campaign"]
     assert lead["display_name"] == "Анна (@anna)"
 
     conn.execute(
@@ -282,7 +283,7 @@ def test_refund_reduces_sales_revenue_instead_of_preserving_historical_max(monke
     assert int(lead["revenue_minor"]) == 0
 
 
-def test_revenue_reset_does_not_overwrite_manual_stage_or_attribution(
+def test_revenue_reset_preserves_manual_stage_but_not_unverified_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import services.sales_desk as sales_desk
@@ -331,8 +332,32 @@ def test_revenue_reset_does_not_overwrite_manual_stage_or_attribution(
     lead = sales_desk.get_lead(1)
     assert lead["revenue_by_currency"] == {}
     assert int(lead["revenue_minor"]) == 0
-    assert lead["source"] == "vkads"
-    assert lead["campaign"] == "protected"
+    assert lead["source"] == "unknown"
+    assert not lead["campaign"]
     assert lead["stage"] == "contacted"
     assert lead["stage_source"] == "manual"
     assert int(lead["assigned_to"]) == 9001
+
+
+def test_anonymous_and_probe_actors_never_appear_in_operational_sales(monkeypatch):
+    from services import sales_desk
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN
+
+    conn = _connection()
+    _patch_db(monkeypatch, conn)
+    for uid in (0, SYNTHETIC_USER_ID_MIN, 707):
+        conn.execute("INSERT INTO events(user_id,name,created_at,meta,payload) VALUES(?,?,?,?,?)",
+                     (uid, "sub_menu_open", "2026-07-14T10:00:00+00:00", "{}", "{}"))
+    for uid in (0, SYNTHETIC_USER_ID_MIN):
+        conn.execute("INSERT INTO sales_leads(lead_key,user_id,display_name,stage,stage_source,revenue_minor,currency,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (f"old:{uid}", uid, "Legacy probe", "won", "auto", 123, "RUB", 1, "now", "now"))
+        conn.execute("INSERT INTO sales_lead_revenue(user_id,currency,amount_units,updated_at) VALUES(?,?,?,?)", (uid,"RUB",123,"now"))
+    conn.commit()
+    assert sales_desk.sync_sales_leads()["inserted"] == 1
+    snapshot = sales_desk.sales_desk_snapshot(sync=False)
+    assert [row["user_id"] for row in snapshot["leads"]] == [707]
+    assert snapshot["counts"]["won"] == 0
+    assert snapshot["won_revenue_by_currency"] == {}
+    for lead_id in (1, 2):
+        with pytest.raises(ValueError, match="sales_lead_not_found"):
+            sales_desk.get_lead(lead_id)

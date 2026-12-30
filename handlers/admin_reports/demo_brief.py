@@ -46,7 +46,7 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     text = (
         "📊 Демо / Try-before-buy — кратко\n\n"
         f"Сегодня ({settings.TIMEZONE}):\n"
-        f"— уникальных пользователей: {t['uniq_users']}\n"
+        f"— пользователи с доставкой демо: {t['uniq_users']}\n"
         f"— отправлено work/home: {t['sent_work']} / {t['sent_home']}\n"
         f"— отметили прослушивание work/home: {t['ack_work']} / {t['ack_home']}\n"
         f"— суммарная длительность (по метаданным): {fmt_sec(t['duration_sum_sec'])}\n\n"
@@ -79,8 +79,8 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         "Trial → оплата:\n"
         f"— demo users: {conv['demo_users']}\n"
         f"— ack users: {conv['ack_users']} ({_fmt_pct(conv['ack_from_demo_pct'])})\n"
-        f"— outcome users: {conv['outcome_users']} ({_fmt_pct(conv['outcome_from_ack_pct'])})\n"
-        f"— paid users: {conv['paid_users']} ({_fmt_pct(conv['paid_from_demo_pct'])} от demo)\n\n"
+        f"— outcome users: {conv['outcome_users']}; после отметки: {_fmt_pct(conv['outcome_from_ack_pct'])} от отметивших\n"
+        f"— выдача оплаченного пакета после демо: {conv['paid_users']} ({_fmt_pct(conv['paid_from_demo_pct'])} от demo)\nПоследовательность событий, не доказанная причинность; до возвратов.\n\n"
         "ℹ️ Telegram не даёт реальное время прослушивания; длительность — по метаданным файла. "
         "Outcome считается только по собственным pre/post оценкам пользователя."
     )

@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from services.db import db, tx
 from services.events import log_event
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
+
 
 
 def record_demo_sent(user_id: int, kind: str, message_id: int, sent_at_utc: str, voice_duration_sec: int | None):
@@ -58,7 +60,7 @@ def ordered_demo_evidence(start_utc: str | None = None, end_utc: str | None = No
             WITH first_track AS (
                 SELECT user_id, kind, sent_at_utc AS sent_at, id,
                     ROW_NUMBER() OVER (PARTITION BY user_id, kind ORDER BY sent_at_utc, id) AS duplicate_rank
-                FROM demo_events WHERE kind IN ('work','home') AND user_id<>0
+                FROM demo_events WHERE kind IN ('work','home') AND user_id<>0 AND user_id NOT BETWEEN ? AND ?
             ), ordered AS (
                 SELECT user_id, kind, sent_at,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY sent_at, id) AS position
@@ -84,7 +86,7 @@ def ordered_demo_evidence(start_utc: str | None = None, end_utc: str | None = No
                 SUM(confirmed) AS confirmed
             FROM evidence GROUP BY position
             """,
-            (start_utc or "", end_utc or "9999", start_utc or "", end_utc or "9999",
+            (*SYNTHETIC_USER_ID_RANGE, start_utc or "", end_utc or "9999", start_utc or "", end_utc or "9999",
              end_utc or "9999", start_utc or ""),
         ).fetchall()
     counts = {
@@ -121,22 +123,26 @@ def demo_sent_kinds(user_id: int) -> set[str]:
 
 def demo_summary() -> dict:
     with db() as conn:
-        sent_work = conn.execute("SELECT COUNT(*) c FROM demo_events WHERE kind='work'").fetchone()["c"]
-        sent_home = conn.execute("SELECT COUNT(*) c FROM demo_events WHERE kind='home'").fetchone()["c"]
-        ack_work = conn.execute("SELECT COUNT(*) c FROM demo_events WHERE kind='work' AND ack_at_utc IS NOT NULL").fetchone()["c"]
-        ack_home = conn.execute("SELECT COUNT(*) c FROM demo_events WHERE kind='home' AND ack_at_utc IS NOT NULL").fetchone()["c"]
-
+        counts = conn.execute("""
+            SELECT COUNT(CASE WHEN kind='work' THEN 1 END) AS sent_work,
+                   COUNT(CASE WHEN kind='home' THEN 1 END) AS sent_home,
+                   COUNT(CASE WHEN kind='work' AND ack_at_utc>=sent_at_utc THEN 1 END) AS ack_work,
+                   COUNT(CASE WHEN kind='home' AND ack_at_utc>=sent_at_utc THEN 1 END) AS ack_home,
+                   AVG(CASE WHEN ack_at_utc>=sent_at_utc AND ack_delay_sec>=0 THEN ack_delay_sec END) AS avg_delay
+            FROM demo_events WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
+        """, SYNTHETIC_USER_ID_RANGE).fetchone()
         both = conn.execute("""
-        SELECT COUNT(*) c FROM (
-            SELECT user_id FROM demo_events
-            WHERE ack_at_utc IS NOT NULL
-            GROUP BY user_id
-            HAVING SUM(CASE WHEN kind='work' THEN 1 ELSE 0 END) > 0
-               AND SUM(CASE WHEN kind='home' THEN 1 ELSE 0 END) > 0
-        )
-        """).fetchone()["c"]
-
-        avg_delay = conn.execute("SELECT AVG(ack_delay_sec) a FROM demo_events WHERE ack_delay_sec IS NOT NULL").fetchone()["a"]
+            SELECT COUNT(*) c FROM (
+                SELECT user_id FROM demo_events
+                WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ? AND ack_at_utc>=sent_at_utc
+                GROUP BY user_id
+                HAVING SUM(CASE WHEN kind='work' THEN 1 ELSE 0 END) > 0
+                   AND SUM(CASE WHEN kind='home' THEN 1 ELSE 0 END) > 0
+            ) AS acknowledged
+        """, SYNTHETIC_USER_ID_RANGE).fetchone()["c"]
+        sent_work, sent_home = counts["sent_work"], counts["sent_home"]
+        ack_work, ack_home = counts["ack_work"], counts["ack_home"]
+        avg_delay = counts["avg_delay"]
 
     return {
         "sent_work": int(sent_work),
@@ -149,36 +155,26 @@ def demo_summary() -> dict:
 
 
 def demo_summary_for_range(start_utc: str, end_utc: str) -> dict:
-    """Краткая статистика по демо за диапазон (sent_at_utc в [start,end))."""
-
+    """Delivery and confirmations are separate event clocks, both [start,end)."""
     with db() as conn:
-        sent_work = conn.execute(
-            "SELECT COUNT(*) c FROM demo_events WHERE kind='work' AND sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["c"]
-        sent_home = conn.execute(
-            "SELECT COUNT(*) c FROM demo_events WHERE kind='home' AND sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["c"]
-
-        ack_work = conn.execute(
-            "SELECT COUNT(*) c FROM demo_events WHERE kind='work' AND ack_at_utc IS NOT NULL AND sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["c"]
-        ack_home = conn.execute(
-            "SELECT COUNT(*) c FROM demo_events WHERE kind='home' AND ack_at_utc IS NOT NULL AND sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["c"]
-
-        uniq_users = conn.execute(
-            "SELECT COUNT(DISTINCT user_id) c FROM demo_events WHERE sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["c"]
-
-        dur_sum = conn.execute(
-            "SELECT SUM(COALESCE(voice_duration_sec,0)) s FROM demo_events WHERE sent_at_utc>=? AND sent_at_utc<?",
-            (start_utc, end_utc),
-        ).fetchone()["s"]
+        row = conn.execute("""
+            WITH observations AS (
+                SELECT *,
+                       CASE WHEN sent_at_utc>=? AND sent_at_utc<? THEN 1 ELSE 0 END AS delivered,
+                       CASE WHEN ack_at_utc>=sent_at_utc AND ack_at_utc>=? AND ack_at_utc<? THEN 1 ELSE 0 END AS confirmed
+                FROM demo_events WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
+            )
+            SELECT COUNT(CASE WHEN kind='work' AND delivered=1 THEN 1 END) AS sent_work,
+                   COUNT(CASE WHEN kind='home' AND delivered=1 THEN 1 END) AS sent_home,
+                   COUNT(CASE WHEN kind='work' AND confirmed=1 THEN 1 END) AS ack_work,
+                   COUNT(CASE WHEN kind='home' AND confirmed=1 THEN 1 END) AS ack_home,
+                   COUNT(DISTINCT CASE WHEN delivered=1 THEN user_id END) AS uniq_users,
+                   SUM(CASE WHEN delivered=1 THEN COALESCE(voice_duration_sec,0) ELSE 0 END) AS dur_sum
+            FROM observations
+        """, (start_utc, end_utc, start_utc, end_utc, *SYNTHETIC_USER_ID_RANGE)).fetchone()
+        sent_work, sent_home = row["sent_work"], row["sent_home"]
+        ack_work, ack_home = row["ack_work"], row["ack_home"]
+        uniq_users, dur_sum = row["uniq_users"], row["dur_sum"]
 
     return {
         "uniq_users": int(uniq_users),
@@ -198,9 +194,9 @@ def demo_listen_distribution() -> dict:
             """
             SELECT user_id, COUNT(DISTINCT kind) k
             FROM demo_events
-            WHERE ack_at_utc IS NOT NULL
+            WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ? AND ack_at_utc>=sent_at_utc
             GROUP BY user_id
-            """
+            """, SYNTHETIC_USER_ID_RANGE
         ).fetchall()
 
         one = 0
@@ -212,9 +208,9 @@ def demo_listen_distribution() -> dict:
             elif k == 1:
                 one += 1
 
-        sent_users = conn.execute("SELECT COUNT(DISTINCT user_id) c FROM demo_events").fetchone()["c"]
+        sent_users = conn.execute("SELECT COUNT(DISTINCT user_id) c FROM demo_events WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?", SYNTHETIC_USER_ID_RANGE).fetchone()["c"]
         ack_users = conn.execute(
-            "SELECT COUNT(DISTINCT user_id) c FROM demo_events WHERE ack_at_utc IS NOT NULL"
+            "SELECT COUNT(DISTINCT user_id) c FROM demo_events WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ? AND ack_at_utc>=sent_at_utc", SYNTHETIC_USER_ID_RANGE
         ).fetchone()["c"]
 
     return {
@@ -239,16 +235,18 @@ def demo_user_breakdown(limit: int = 25) -> list[dict]:
             """
             SELECT user_id,
                    COUNT(*) sent,
-                   SUM(CASE WHEN ack_at_utc IS NOT NULL THEN 1 ELSE 0 END) ack,
+                   SUM(CASE WHEN ack_at_utc>=sent_at_utc THEN 1 ELSE 0 END) ack,
+                   AVG(CASE WHEN ack_at_utc>=sent_at_utc AND ack_delay_sec>=0 THEN ack_delay_sec END) avg_delay,
                    SUM(COALESCE(voice_duration_sec,0)) dur,
                    MIN(sent_at_utc) first_sent,
                    MAX(sent_at_utc) last_sent
             FROM demo_events
+            WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
             GROUP BY user_id
             ORDER BY dur DESC, sent DESC
             LIMIT ?
             """,
-            (limit,),
+            (*SYNTHETIC_USER_ID_RANGE, limit),
         ).fetchall()
 
     out = []
@@ -259,6 +257,7 @@ def demo_user_breakdown(limit: int = 25) -> list[dict]:
                 "sent": int(r["sent"]),
                 "ack": int(r["ack"]),
                 "dur_sec": int(r["dur"] or 0),
+                "avg_ack_delay_sec": int(r["avg_delay"]) if r["avg_delay"] is not None else None,
                 "first_sent": r["first_sent"],
                 "last_sent": r["last_sent"],
             }

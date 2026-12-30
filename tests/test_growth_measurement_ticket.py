@@ -215,20 +215,25 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
     campaign = link["campaign"]
     path = f"/pay/r/{link['payload']}/{channel}"
 
-    async def inbound(client, command, *, seq, receipt=""):
+    async def inbound(client, command, *, seq, receipt="", group=False, button=False):
         seq += 1000 if direct_campaign else 0
         if channel == "vk":
-            msg = {"from_id": int(external), "peer_id": int(external), "id": seq, "text": command}
+            msg = {"from_id": int(external), "peer_id": 2000001000 if group else int(external), "id": seq, "text": command}
             if receipt:
                 msg.update(ref=receipt, ref_source="metrotherapy")
+            if button:
+                msg["payload"] = {"command":"start"}
             envelope = {"group_id":123456, "secret":"test-callback", "type":"message_new",
                         "event_id":f"test-vk-{seq}", "object":{"message":msg}}
             response = await client.post("/webhooks/vk", json=envelope)
         else:
             envelope = {"update_type":"bot_started", "timestamp":seq, "user":{"user_id":int(external)},
-                        "payload":receipt} if receipt else {
+                        "payload":receipt} if receipt and not group else {
                 "update_type":"message_created", "timestamp":seq,
-                "message":{"sender":{"user_id":int(external)},"body":{"mid":f"m{seq}","text":command}}}
+                "message":{"sender":{"user_id":int(external)},"recipient":{"chat_type":"chat" if group else "dialog"},
+                           "body":{"mid":f"m{seq}","text":"/start "+receipt if receipt else command}}}
+            if button:
+                envelope["message"]["body"]["payload"] = {"command":"start"}
             response = await client.post("/webhooks/max", json=envelope,
                                          headers={"X-Max-Bot-Api-Secret":"test-callback"})
         assert response.status == 200, await response.text()
@@ -242,7 +247,24 @@ async def test_real_landing_to_webhook_to_delivered_tariff_with_opt_out(monkeypa
         field = "ref" if channel == "vk" else "start"
         receipt = parse_qs(urlparse(response.headers["Location"]).query)[field][0]
         assert growth.is_measurement_ticket(receipt)
+        # A group/ambiguous envelope cannot consume a valid measurement
+        # ticket or reset existing account consent. The same receipt still
+        # works when the owner opens the actual private messenger entry.
+        await inbound(client, "Начать", seq=11, receipt=receipt, group=True)
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (account,)).fetchone()[0] == 0
+            assert conn.execute("SELECT 1 FROM growth_measurement_tickets WHERE token_hash=?", (growth._ticket_hash(receipt),)).fetchone()
         await inbound(client, "Начать", seq=1, receipt=receipt)
+        await inbound(client, "Начать", seq=12, receipt="acq_none", group=True)
+        await inbound(client, "/measurementoff", seq=13, group=True)
+        # Native Back uses command=start on both keyboards. Both visible-only
+        # and callback forms must retain the exact original acquisition.
+        await inbound(client, "⬅️ Главное меню", seq=14)
+        await inbound(client, "⬅️ Назад", seq=15, button=True)
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (account,)).fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='growth_measurement_withdrawn'", (account,)).fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM messenger_webhook_events WHERE status IN ('failed','dead_letter')").fetchone()[0] == 0
         await inbound(client, "pay", seq=2)
         assert sent
         from services.growth_autopilot import _verified_acquisition_snapshot
@@ -315,17 +337,22 @@ async def test_telegram_actual_start_handler_redeems_and_declined_marker_does_no
 
     monkeypatch.setattr(start, "send_main_menu", menu)
     monkeypatch.setattr(subscription, "Message", Message)
-    user = SimpleNamespace(id=account, username="test", full_name="Test", first_name="Test")
+    user = SimpleNamespace(id=account, is_bot=False, username="test", full_name="Test", first_name="Test")
     from services.growth_autopilot import _verified_acquisition_snapshot
     for marker in (receipt, "acq_none"):
-        await start.start_cmd(SimpleNamespace(text=f"/start {marker}", from_user=user))
+        before = len(_rows("telegram_actual_start"))
+        await start.start_cmd(SimpleNamespace(text=f"/start {marker}", from_user=user, chat=SimpleNamespace(type="group", id=-100)))
+        assert len(_rows("telegram_actual_start")) == before
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (account,)).fetchone()[0] == (0 if marker == receipt else 1)
+        await start.start_cmd(SimpleNamespace(text=f"/start {marker}", from_user=user, chat=SimpleNamespace(type="private", id=account)))
         await subscription.sub_menu(SimpleNamespace(message=Message(), from_user=user))
         pending = _verified_acquisition_snapshot("all", link=link)
         if marker == receipt:
             assert not pending["complete"] and pending["bridge_pending_choices"] == 1
         else:
             assert pending["complete"] and pending["bridge_pending_choices"] == 0
-    assert len(opened) == len(delivered) == 2
+    assert len(opened) == 4 and len(delivered) == 2
     assert all("Выберите пакет практик" in text for text, _ in delivered)
     run_event_conversion_bridge_once(batch_size=500)
     with db() as conn:

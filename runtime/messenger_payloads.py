@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from services.messenger.menu_contract import normalize_menu_command
-from services.growth_click_tracking import is_direct_ad_consent, is_direct_ad_entry, is_measurement_withdrawal_command, external_conversion_privacy_action
+from services.growth_click_tracking import is_direct_ad_entry, is_local_measurement_payload, is_measurement_ticket, is_measurement_withdrawal_command, external_conversion_privacy_action
 
 
 def _format_score(score: int) -> str:
@@ -283,7 +283,30 @@ def _has_pending_score_context(user_id: int | None) -> bool:
         return False
 
 
-def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
+def _start_payload_text(text: str) -> str:
+    fields = str(text or "").strip().split(maxsplit=1)
+    if len(fields) == 2 and fields[0].casefold() in ("/start", "start"):
+        return fields[1].strip()
+    return str(text or "").strip()
+
+
+def _explicit_entry_start(text: str) -> bool:
+    """Distinguish a user's entry command from a caption/callback for Back."""
+    raw = " ".join(str(text or "").strip().casefold().split())
+    return raw in {"start", "/start", "старт", "начать", "🌿 начать"}
+
+
+class PrivateEntryRejected(RuntimeError):
+    """Recognized commercial action without a confirmed private context."""
+
+
+def _reject_private_entry(report: bool) -> None:
+    if report:
+        raise PrivateEntryRejected("private_entry_required")
+    return None
+
+
+def extract_vk_message(payload: dict[str, Any], *, report_private_rejection: bool = False) -> dict[str, Any] | None:
     obj = _dict_or_empty(payload.get("object"))
     message = _dict_or_empty(obj.get("message") or obj)
     from_id = (
@@ -311,29 +334,27 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
         actor = message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id")
         if safe_int(actor) != safe_user_id or safe_int(message.get("peer_id")) != safe_user_id or external_conversion_privacy_action(message.get("text") or "") != external_conversion_privacy_action(text):
             return None
-    if (is_measurement_withdrawal_command(text) or is_direct_ad_consent(text.removeprefix("/start "))
-            or is_direct_ad_entry(text.removeprefix("/start "))):
-        actor = message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id")
-        if safe_int(actor) != safe_user_id or (message.get("peer_id") is not None
-                                               and safe_int(message["peer_id"]) != safe_user_id):
-            return None
+    actor = safe_int(message.get("from_id") or message.get("user_id") or obj.get("from_id") or obj.get("user_id"))
+    private_entry = actor == safe_user_id and safe_int(message.get("peer_id")) == safe_user_id and safe_user_id > 0
+    if is_measurement_withdrawal_command(text):
+        if not private_entry or not is_measurement_withdrawal_command(message.get("text") or ""):
+            return _reject_private_entry(report_private_rejection)
+    if is_local_measurement_payload(_start_payload_text(text)) and not private_entry:
+        return _reject_private_entry(report_private_rejection)
     if text.removeprefix("/start ").startswith("ref_"):
         if (safe_int(message.get("from_id") or message.get("user_id")) != safe_user_id
                 or safe_int(message.get("peer_id")) != safe_user_id):
-            return None
+            return _reject_private_entry(report_private_rejection)
     ref = str(message.get("ref") or "")
     referral_ref = ref if (message.get("ref_source") == "metrotherapy" and re.fullmatch(r"ref_(?:v2_)?[1-9][0-9]{0,18}", ref)
                            and safe_int(message.get("from_id") or message.get("user_id")) == safe_user_id
                            and safe_int(message.get("peer_id")) == safe_user_id) else ""
-    measurement_ref = ref if message.get("ref_source") == "metrotherapy" and (
-        ref == "acq_none" or re.fullmatch(r"acq_[A-Za-z0-9_-]{32}", ref) or is_direct_ad_entry(ref)
+    measurement_ref = ref if private_entry and message.get("ref_source") == "metrotherapy" and (
+        ref == "acq_none" or is_measurement_ticket(ref) or is_direct_ad_entry(ref)
     ) else ""
-    if measurement_ref and is_direct_ad_entry(measurement_ref) and (
-        safe_int(message.get("from_id") or message.get("user_id")) != safe_user_id
-        or (message.get("peer_id") is not None and safe_int(message["peer_id"]) != safe_user_id)
-    ):
-        measurement_ref = ""
     return {
+        "private_entry": private_entry,
+        "entry_requested": _explicit_entry_start(message.get("text") or obj.get("text") or ""),
         **({"measurement_ref": measurement_ref} if measurement_ref else {}),
         **({"referral_ref": referral_ref} if referral_ref else {}),
         "user_id": safe_user_id,
@@ -345,7 +366,7 @@ def extract_vk_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
+def extract_max_message(payload: dict[str, Any], *, report_private_rejection: bool = False) -> dict[str, Any] | None:
     message = _dict_or_empty(payload.get("message"))
     body = _dict_or_empty(message.get("body"))
     callback = _dict_or_empty(payload.get("callback") or payload.get("button") or payload.get("payload"))
@@ -391,21 +412,26 @@ def extract_max_message(payload: dict[str, Any]) -> dict[str, Any] | None:
         if (safe_int(sender.get("user_id") or sender.get("id")) != user_id or not isinstance(recipient, dict)
                 or recipient.get("chat_type") != "dialog" or external_conversion_privacy_action(raw_text) != external_conversion_privacy_action(text)):
             return None
-    if (is_measurement_withdrawal_command(text) or is_direct_ad_consent(text.removeprefix("/start "))
-            or is_direct_ad_entry(text.removeprefix("/start "))):
-        actor = safe_int(sender.get("user_id") or sender.get("id"))
-        if actor != user_id:
-            return None
-    if text.removeprefix("/start ").startswith("ref_"):
-        recipient = message.get("recipient") or {}
-        # A provider bot_started user is the entry identity; an ordinary
-        # message needs an explicit private dialog, never fallback chat_id.
-        started = (payload.get("update_type") == "bot_started"
-                   and safe_int(user.get("user_id") or user.get("id")) == user_id)
-        dialog = isinstance(recipient, dict) and recipient.get("chat_type") == "dialog"
-        if safe_int(sender.get("user_id") or sender.get("id")) != user_id or not (started or dialog):
-            return None
+    recipient = message.get("recipient") or {}
+    actor = safe_int(sender.get("user_id") or sender.get("id"))
+    # Official bot_started binds the real entry user even when dialog chat_id
+    # differs. Ordinary messages require explicit dialog evidence.
+    started = (payload.get("update_type") == "bot_started"
+               and safe_int(user.get("user_id") or user.get("id")) == user_id
+               and not recipient)
+    dialog = isinstance(recipient, dict) and recipient.get("chat_type") == "dialog"
+    private_entry = actor == user_id and user_id > 0 and (started or dialog)
+    if is_measurement_withdrawal_command(text):
+        raw_text = message.get("text") or body.get("text") or ""
+        if not private_entry or not dialog or not is_measurement_withdrawal_command(raw_text):
+            return _reject_private_entry(report_private_rejection)
+    if is_local_measurement_payload(_start_payload_text(text)) and not private_entry:
+        return _reject_private_entry(report_private_rejection)
+    if _start_payload_text(text).startswith("ref_") and not private_entry:
+        return _reject_private_entry(report_private_rejection)
     return {
+        "private_entry": private_entry,
+        "entry_requested": started or _explicit_entry_start(message.get("text") or body.get("text") or ""),
         "user_id": int(user_id),
         "external_user_id": str(user_id),
         "username": None,
