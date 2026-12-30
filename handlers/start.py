@@ -145,7 +145,10 @@ def _claim_gift_safe(message: Message, token: str) -> tuple[str, int | None]:
     if (binding.account_id != canonical_id or binding.status != "active"
             or (canonical_id != user.id and not binding.verified_at)):
         return "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.", None
-    result = claim_gift_token(gift_token=token, recipient_user_id=canonical_id, platform="telegram")
+    result = claim_gift_token(gift_token=token, recipient_user_id=canonical_id, platform="telegram",
+                              recipient_external_user_id=str(user.id))
+    if result.status == "recipient_unverified":
+        return result.message, None  # The transactional identity fence denied a stale snapshot.
     try:
         log_event(canonical_id, "gift_claim_attempt", {"status": result.status, "package_id": result.package_id})
     except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):

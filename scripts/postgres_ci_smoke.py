@@ -2596,6 +2596,88 @@ def _exercise_conversion_sources_readiness() -> None:
     print("POSTGRES_CI_SOURCE_CONVERSION_READINESS_OK")
 
 
+def _exercise_native_gift_claim_actor_and_reset() -> None:
+    """Synthetic gift only: the real PostgreSQL admission locks identity and reset together."""
+    import sqlite3
+    from services import events
+    from services.accounts.identity import lock_verified_account_identity, link_channel_to_account
+    from services.gift_claims import create_gift_checkout_token, mark_gift_paid, claim_gift_token
+    from services.messenger.entrypoints import register_user_entry
+
+    base = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    buyer = register_user_entry(base, platform="telegram", external_user_id=str(base)).user_id
+    package = "practice_start_7"
+
+    def new_paid_fixture() -> str:
+        token = create_gift_checkout_token(buyer_user_id=buyer, package_id=package)
+        mark_gift_paid(gift_token=token, buyer_user_id=buyer, package_id=package,
+                       provider="telegram_stars", provider_payment_id="pg-synthetic-gift-"+uuid.uuid4().hex,
+                       source_platform="telegram")
+        return token
+
+    def assert_unclaimed(token: str) -> None:
+        with db() as conn:
+            row = conn.execute("SELECT status,recipient_user_id FROM gift_claims WHERE gift_token=?", (token,)).fetchone()
+            assert row[0] == "paid" and row[1] is None
+            assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='gift_claim' AND provider_payment_id=?",
+                                (token,)).fetchone()[0] == 0
+
+    for offset, platform in enumerate(("telegram", "vk", "max"), 1):
+        raw = base + offset
+        uid = register_user_entry(raw, platform=platform, external_user_id=str(raw)).user_id
+        with db() as conn:
+            assert not lock_verified_account_identity(conn, account_id=uid, platform=platform, external_user_id=str(raw))
+            assert lock_verified_account_identity(conn, account_id=uid, platform=platform, external_user_id=str(raw),
+                                                  allow_ordinary=True)
+        token = new_paid_fixture()
+        original = events.log_runtime_event
+
+        def fail_after_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise sqlite3.OperationalError("synthetic event failure")
+
+        with patch.object(events, "log_runtime_event", side_effect=fail_after_write):
+            retry = claim_gift_token(gift_token=token, recipient_user_id=uid, platform=platform,
+                                     recipient_external_user_id=str(raw))
+            assert not retry.ok and retry.status == "entry_retry"
+        assert_unclaimed(token)
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'",
+                                (uid,)).fetchone()[0] == 0
+        for expected in ("claimed", "already_claimed"):
+            claim = claim_gift_token(gift_token=token, recipient_user_id=uid, platform=platform,
+                                     recipient_external_user_id=str(raw))
+            assert claim.ok and claim.status == expected
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='gift_claim' AND provider_payment_id=? AND user_id=?",
+                                (token,uid)).fetchone()[0] == 1
+            reset = conn.execute("SELECT source,meta FROM events WHERE user_id=? AND name='funnel_start_command' ORDER BY id DESC LIMIT 1",
+                                 (uid,)).fetchone()
+            assert reset[0] == platform and json.loads(reset[1]) == {"platform": platform, "measurement_declined": True}
+    for offset, platform in enumerate(("vk", "max"), 4):
+        raw = base + offset
+        bridge = issue_bridge_token(buyer, target_platform=platform, created_from_platform="telegram",
+                                    created_from_external_user_id=str(base))
+        assert register_user_entry(raw, platform=platform, external_user_id=str(raw), start_payload="bridge_"+bridge).user_id == buyer
+        token = new_paid_fixture()
+        with db() as conn:
+            conn.execute("UPDATE account_channel_identities SET verified_at=NULL WHERE account_id=? AND platform=?",
+                         (buyer,platform))
+        result = claim_gift_token(gift_token=token, recipient_user_id=buyer, platform=platform,
+                                  recipient_external_user_id=str(raw))
+        assert not result.ok and result.status == "recipient_unverified"
+        assert_unclaimed(token)
+        foreign = register_user_entry(raw+500, platform="telegram", external_user_id=str(raw+500)).user_id
+        link_channel_to_account(foreign, platform, str(raw), verified=True, replace_existing=True)
+        result = claim_gift_token(gift_token=token, recipient_user_id=buyer, platform=platform,
+                                  recipient_external_user_id=str(raw))
+        assert not result.ok and result.status == "recipient_unverified"
+        assert_unclaimed(token)
+        assert claim_gift_token(gift_token=token, recipient_user_id=foreign, platform=platform,
+                                recipient_external_user_id=str(raw)).ok
+    print("POSTGRES_CI_NATIVE_PRIVATE_GIFT_ADMISSION_RESET_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -2633,6 +2715,7 @@ def main() -> int:
     _exercise_advertising_reconciliation_backlog()
     _exercise_gift_payment_claim_and_refund_ltv()
     _exercise_conversion_hub_canonical_money()
+    _exercise_native_gift_claim_actor_and_reset()
     asyncio.run(_exercise_private_commercial_entry_journey())
     _exercise_conversion_sources_readiness()
     print("POSTGRES_CI_SMOKE_OK")

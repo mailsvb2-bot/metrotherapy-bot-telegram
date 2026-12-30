@@ -117,18 +117,29 @@ def read_account_identity_binding(
 
 
 def lock_verified_account_identity(
-    conn: Any, *, account_id: int, platform: str, external_user_id: str,
+    conn: Any, *, account_id: int, platform: str, external_user_id: str, allow_ordinary: bool = False,
 ) -> bool:
     """Fence the active account and exact verified route in the caller's transaction.
 
     No account creation, relink, or last-seen mutation. PostgreSQL locks the
     selected rows; SQLite serializes the writer. Caller retains the lock until
-    its charge/dispatch admission transaction completes.
+    its charge/dispatch admission transaction completes. Only callers that
+    explicitly allow a provider-confirmed ordinary private actor may use its
+    deterministic first-seen route without a bridge verification.
     """
     norm = parse_platform(platform)
     ext = str(external_user_id or "").strip()
     if norm is None or not ext or type(account_id) is not int or account_id <= 0:
         return False
+    ordinary = 0
+    if allow_ordinary:
+        if norm == "telegram":
+            if ext.isascii() and ext.isdecimal() and len(ext) <= 19:
+                number = int(ext)
+                if 0 < number < 2**63 and str(number) == ext:
+                    ordinary = number
+        else:
+            ordinary = _platform_scoped_account_id(norm, ext)
     account = conn.execute(
         "UPDATE accounts SET status=status WHERE account_id=? AND status='active'",
         (account_id,),
@@ -138,8 +149,8 @@ def lock_verified_account_identity(
     identity = conn.execute(
         "UPDATE account_channel_identities SET account_id=account_id "
         "WHERE account_id=? AND platform=? AND external_user_id=? "
-        "AND verified_at IS NOT NULL AND verified_at<>''",
-        (account_id, norm, ext),
+        "AND ((verified_at IS NOT NULL AND verified_at<>'') OR account_id=?)",
+        (account_id, norm, ext, ordinary),
     )
     return int(identity.rowcount) == 1
 

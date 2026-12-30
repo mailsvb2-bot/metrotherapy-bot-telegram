@@ -153,6 +153,7 @@ def _claim_replies_if_needed(*, platform: str, extracted: dict) -> tuple[int, li
         gift_token=token,
         recipient_user_id=int(entry.user_id),
         platform=platform,
+        recipient_external_user_id=str(extracted["external_user_id"]),
     )
     return int(entry.user_id), [MessengerReply(text=result.message)]
 
@@ -285,6 +286,11 @@ def _process_and_persist(
 ) -> tuple[bool, int, int]:
     """Own the synchronous DB/business boundary outside the aiohttp event loop."""
 
+    # Defense in depth: no bearer gift from a group or unknown envelope can
+    # reach registration, claiming, attribution, or the durable reply queue,
+    # even if a future adapter bypasses the common native payload extractor.
+    if (is_gift_token(normalized_text) or is_gift_token(extracted.get("text"))) and extracted.get("private_entry") is not True:
+        return False, 0, 0
     claim = try_claim_inbound_event(platform, event_key, payload)
     if claim.state == InboundClaim.IN_FLIGHT:
         raise _InboundInFlight

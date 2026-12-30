@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from services.messenger.menu_contract import normalize_menu_command
+from services.gift_claims import is_gift_token
 from services.growth_click_tracking import is_direct_ad_entry, is_local_measurement_payload, is_measurement_ticket, is_measurement_withdrawal_command, external_conversion_privacy_action
 
 
@@ -339,7 +340,7 @@ def extract_vk_message(payload: dict[str, Any], *, report_private_rejection: boo
     if is_measurement_withdrawal_command(text):
         if not private_entry or not is_measurement_withdrawal_command(message.get("text") or ""):
             return _reject_private_entry(report_private_rejection)
-    if is_local_measurement_payload(_start_payload_text(text)) and not private_entry:
+    if (is_local_measurement_payload(_start_payload_text(text)) or is_gift_token(text)) and not private_entry:
         return _reject_private_entry(report_private_rejection)
     if text.removeprefix("/start ").startswith("ref_"):
         if (safe_int(message.get("from_id") or message.get("user_id")) != safe_user_id
@@ -425,7 +426,7 @@ def extract_max_message(payload: dict[str, Any], *, report_private_rejection: bo
         raw_text = message.get("text") or body.get("text") or ""
         if not private_entry or not dialog or not is_measurement_withdrawal_command(raw_text):
             return _reject_private_entry(report_private_rejection)
-    if is_local_measurement_payload(_start_payload_text(text)) and not private_entry:
+    if (is_local_measurement_payload(_start_payload_text(text)) or is_gift_token(text)) and not private_entry:
         return _reject_private_entry(report_private_rejection)
     if _start_payload_text(text).startswith("ref_") and not private_entry:
         return _reject_private_entry(report_private_rejection)
