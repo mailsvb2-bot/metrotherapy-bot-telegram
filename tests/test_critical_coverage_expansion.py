@@ -333,35 +333,43 @@ def test_delivery_health_age_and_snapshot(monkeypatch: pytest.MonkeyPatch) -> No
 
 @pytest.mark.asyncio
 async def test_subscription_surfaces_and_legacy_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(subscription, "Message", FakeMessage)
+    class DeliveredMessage(FakeMessage):
+        def __init__(self):
+            super().__init__(user_id=11)
+            self.chat = SimpleNamespace(type="private", id=11)
+            self.message_id = 1
+
+        async def answer(self, text, reply_markup=None, **kwargs):
+            await super().answer(text, reply_markup=reply_markup, **kwargs)
+            return self
+
+        async def edit_text(self, text, reply_markup=None, **kwargs):
+            await super().edit_text(text, reply_markup=reply_markup, **kwargs)
+            return self
+
+    async def resolve(message, _user):
+        return 11 if isinstance(message, DeliveredMessage) else None
+
+    monkeypatch.setattr(subscription, "Message", DeliveredMessage)
+    monkeypatch.setattr(subscription, "private_telegram_account", resolve)
     monkeypatch.setattr(subscription, "kb_tariffs", lambda user_id: ("tariffs", user_id))
     monkeypatch.setattr(subscription, "kb_back", lambda callback: ("back", callback))
     events: list[tuple[int, str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        subscription,
-        "log_event",
-        lambda uid, name, meta: events.append((uid, name, dict(meta))),
-    )
+    receipts = []
+    monkeypatch.setattr(subscription, "log_event", lambda uid, name, meta: events.append((uid, name, dict(meta))))
+    monkeypatch.setattr(subscription, "record_confirmed_tariff_surface", lambda uid, **kwargs: receipts.append((uid, kwargs)))
+    monkeypatch.setattr(subscription, "get_preface", lambda uid, surface: "Привет. ")
 
-    message = FakeMessage(user_id=11)
-    assert subscription._message_user_id(FakeMessage(user_id=None)) is None
-    assert subscription._message_user_id(message) == 11
+    message = DeliveredMessage()
     assert subscription._callback_message(FakeCallback(object())) is None
     assert subscription._callback_user_id(FakeCallback(message, user_id=11)) == 11
 
     await subscription.cmd_subscribe(message)
     assert message.answers[-1] == ("💳 Тарифы:", ("tariffs", 11))
-
-    async def fake_to_thread(func: Any, user_id: int, surface: str) -> str:
-        assert func is subscription.get_preface
-        assert (user_id, surface) == (11, "sub")
-        return "Привет. "
-
-    monkeypatch.setattr(subscription.asyncio, "to_thread", fake_to_thread)
     callback = FakeCallback(message, user_id=11)
     await subscription.sub_menu(callback)
     assert message.edits[-1] == ("Привет. 💳 Выберите пакет практик:", ("tariffs", 11))
-    assert [event[1] for event in events[-2:]] == ["view_tariffs", "sub_menu_open"]
+    assert receipts == [(11, {"platform": "telegram", "external_user_id": "11"})] * 2
 
     await subscription.sub_pick(callback)
     await subscription.pay_selected(callback)

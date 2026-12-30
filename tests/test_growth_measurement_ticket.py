@@ -331,9 +331,12 @@ async def test_telegram_actual_start_handler_redeems_and_declined_marker_does_no
         opened.append(message.text)
 
     class Message:
+        chat = SimpleNamespace(type="private", id=account)
+        message_id = 1
+
         async def edit_text(self, text, **kwargs):
             delivered.append((text, kwargs))
-            return True
+            return self
 
     monkeypatch.setattr(start, "send_main_menu", menu)
     monkeypatch.setattr(subscription, "Message", Message)

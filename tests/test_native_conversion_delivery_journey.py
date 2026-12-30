@@ -91,7 +91,7 @@ def test_tariff_telemetry_never_counts_failed_transport_or_retries_success(monke
     def telemetry_fail(*args, **kwargs):
         raise OSError("isolated telemetry outage")
     monkeypatch.setattr(VkBotSender, "_vk_method", transport_ok)
-    monkeypatch.setattr(reply_dispatcher, "log_runtime_event", telemetry_fail)
+    monkeypatch.setattr("services.events.log_runtime_event", telemetry_fail)
     before = len(calls)
     asyncio.run(reply_dispatcher.send_reply_bundle("vk", recipient, canonical, replies))
     assert len(calls) == before + 1

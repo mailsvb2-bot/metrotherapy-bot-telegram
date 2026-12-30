@@ -217,7 +217,13 @@ async def start_cmd(message: Message):
 
     # Legacy short gift/referral payloads still need entry registration before special handling.
     if payload.startswith("gift_"):
-        await asyncio.to_thread(_register_user_entry_safe, message, payload)
+        if not _private_entry(message):
+            await message.answer("Подарок можно активировать только из личного профиля пользователя.")
+            return
+        account_id = await asyncio.to_thread(_register_user_entry_safe, message, payload)
+        if not account_id:
+            await message.answer("Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.")
+            return
         code = payload.removeprefix("gift_").strip()
         safe_extra = {"user_id": _user_id(message), **_payload_log_meta(payload)}
         try:
@@ -233,7 +239,8 @@ async def start_cmd(message: Message):
         except (ValueError, TypeError, AttributeError):
             log.exception("gift intro failed (unexpected)", extra=safe_extra)
             await message.answer("🎁 Вам подарили «Метротерапию». Откройте ссылку ещё раз.")
-        await _open_main_menu_fail_open(message)
+        if account_id == _user_id(message):
+            await _open_main_menu_fail_open(message)
         return
 
     # Plain /start is a hot path: answer first, all side effects afterwards.

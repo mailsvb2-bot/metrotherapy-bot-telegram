@@ -85,6 +85,14 @@ def _canonical_account_id(user_id: int) -> int:
     uid = int(user_id)
     external = str(uid)
     with db() as conn:
+        # A supplied canonical account id is authoritative. Legacy callers
+        # without an account row can still resolve an unambiguous old alias.
+        row = conn.execute(
+            "SELECT account_id FROM accounts WHERE account_id=? LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if row is not None:
+            return int(row["account_id"])
         rows = conn.execute(
             """
             SELECT DISTINCT account_id
@@ -97,13 +105,9 @@ def _canonical_account_id(user_id: int) -> int:
         account_ids = [int(row["account_id"]) for row in rows]
         if len(account_ids) == 1:
             return account_ids[0]
-
-        row = conn.execute(
-            "SELECT account_id FROM accounts WHERE account_id=? LIMIT 1",
-            (uid,),
-        ).fetchone()
-        if row is not None:
-            return int(row["account_id"])
+        if len(account_ids) > 1:
+            from services.accounts.identity import AccountIdentityConflict
+            raise AccountIdentityConflict("ambiguous legacy audio account")
     return uid
 
 
@@ -315,6 +319,7 @@ def record_audio_delivery(
     # Store the physical version when an audio asset symlink is present.
     if item.path.is_file():
         item = replace(item, path=item.path.resolve(strict=True))
+    account_id = _canonical_account_id(int(user_id))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
@@ -358,7 +363,6 @@ def record_audio_delivery(
                     None,
                 ),
             )
-    account_id = _canonical_account_id(int(user_id))
     with db() as conn:
         with tx(conn):
             _mirror_account_media_identity(
@@ -384,6 +388,7 @@ def mark_pending_audio_delivery(
 ) -> None:
     if item.path.is_file():
         item = replace(item, path=item.path.resolve(strict=True))
+    account_id = _canonical_account_id(int(user_id))
     now = utc_now().replace(microsecond=0).isoformat()
     with db() as conn:
         with tx(conn):
@@ -421,7 +426,6 @@ def mark_pending_audio_delivery(
                     now,
                 ),
             )
-    account_id = _canonical_account_id(int(user_id))
     with db() as conn:
         with tx(conn):
             _mirror_account_media_identity(

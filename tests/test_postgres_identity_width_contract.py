@@ -141,3 +141,20 @@ def test_referral_width_migration_is_postgres_only_and_idempotent(monkeypatch) -
     migration.apply(conn)  # type: ignore[arg-type]
     assert calls == [(conn, {"referrals": ("referred_id", "referrer_id")})]
     assert marked == {migration.NAME}
+
+
+
+def test_legacy_gift_identity_width_migration_is_postgres_only_and_idempotent(monkeypatch) -> None:
+    from services.migrations import postgres_legacy_gift_identity_width_v1 as migration
+
+    migration.apply(object())  # SQLite INTEGER is already 64-bit.
+    marked, calls = set(), []
+    monkeypatch.setattr(migration, "is_postgres_enabled", lambda: True)
+    monkeypatch.setattr(migration, "migration_applied", lambda _conn, name: name in marked)
+    monkeypatch.setattr(migration, "mark_migration", lambda _conn, name: marked.add(name))
+    monkeypatch.setattr(migration, "widen_postgres_reference_columns", lambda conn, refs: calls.append((conn, refs)))
+    conn = object()
+    migration.apply(conn)  # type: ignore[arg-type]
+    migration.apply(conn)  # type: ignore[arg-type]
+    assert calls == [(conn, {"gift_codes": ("created_by", "recipient_id", "claimed_by", "redeemed_by")})]
+    assert marked == {migration.NAME}

@@ -181,9 +181,11 @@ def grant_tx(
 
     row = conn.execute(
         """
-        SELECT COALESCE(total_morning,0), COALESCE(total_evening,0),
-               COALESCE(used_morning,0),  COALESCE(used_evening,0),
-               COALESCE(status,'active')
+        SELECT COALESCE(total_morning,0) AS total_morning,
+               COALESCE(total_evening,0) AS total_evening,
+               COALESCE(used_morning,0) AS used_morning,
+               COALESCE(used_evening,0) AS used_evening,
+               COALESCE(status,'active') AS status
         FROM subscriptions WHERE user_id=?
         """,
         (int(user_id),),
@@ -208,7 +210,7 @@ def grant_tx(
         )
         return
 
-    total_m, total_e, used_m, used_e, status = row
+    total_m, total_e, used_m, used_e, status = (row[i] for i in range(5))
     total_m = int(total_m or 0) + int(add_m)
     total_e = int(total_e or 0) + int(add_e)
 

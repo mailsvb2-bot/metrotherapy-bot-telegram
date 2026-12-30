@@ -24,6 +24,7 @@ from services.messenger.outbound import (
     SenderRegistry,
     UnsupportedMessengerDelivery,
     build_delivery_plan,
+    require_current_telegram_delivery,
 )
 from services.messenger.platforms import MessengerPlatform
 from services.messenger.timeline import log_audio_timeline_event
@@ -421,11 +422,16 @@ async def send_next_audio_to_user(
     telegram_bot: Any | None = None,
     fallback: str = MessengerPlatform.TELEGRAM.value,
     target_platform: str | None = None,
+    expected_external_user_id: str | None = None,
 ) -> AudioDeliveryResult:
     """Send current pending audio or one new paid audio under wallet control."""
 
     uid = int(user_id)
-    plan = build_delivery_plan(uid, fallback=fallback, preferred_platform=target_platform)
+    if expected_external_user_id is not None and target_platform not in (None, "telegram"):
+        raise UnsupportedMessengerDelivery("Telegram actor requires Telegram delivery")
+    plan = (require_current_telegram_delivery(uid, expected_external_user_id)
+            if expected_external_user_id is not None else
+            build_delivery_plan(uid, fallback=fallback, preferred_platform=target_platform))
     snapshot = get_progress_snapshot(uid)
     pending = snapshot.pending_item
     replay = False
@@ -467,6 +473,8 @@ async def send_next_audio_to_user(
 
     try:
         if plan.platform == MessengerPlatform.TELEGRAM.value:
+            if expected_external_user_id is not None:
+                require_current_telegram_delivery(uid, expected_external_user_id)
             if telegram_bot is None:
                 raise UnsupportedMessengerDelivery(
                     "Telegram bot instance is required for telegram audio delivery"

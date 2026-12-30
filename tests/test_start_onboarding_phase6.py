@@ -190,7 +190,7 @@ async def test_start_cmd_legacy_gift_success_and_failures(monkeypatch: pytest.Mo
     monkeypatch.setattr(start, "normalize_gift_token", lambda payload: payload)
     monkeypatch.setattr(start, "is_gift_token", lambda _token: False)
     registrations: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *args: registrations.append(args))
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *args: registrations.append(args) or 7)
     opened: list[Any] = []
 
     async def open_menu(message: Any, **_kwargs: Any) -> None:

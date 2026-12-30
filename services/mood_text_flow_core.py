@@ -20,6 +20,7 @@ from services.messenger.outbound import (
     SenderRegistry,
     UnsupportedMessengerDelivery,
     build_delivery_plan,
+    require_current_telegram_delivery,
 )
 from services.messenger.platforms import MessengerPlatform
 from services.messenger.timeline import log_audio_timeline_event
@@ -175,6 +176,7 @@ async def complete_pre_score_and_send(
     senders: SenderRegistry,
     telegram_bot: Any | None = None,
     session_id: int | None = None,
+    expected_external_user_id: str | None = None,
 ) -> MoodTextFlowResult:
     """Complete pre-score and deliver exactly one audio under the token contract."""
 
@@ -218,6 +220,11 @@ async def complete_pre_score_and_send(
             path=anchored.path,
         )
 
+    if expected_external_user_id is not None:
+        if platform != "telegram":
+            raise UnsupportedMessengerDelivery("Telegram actor requires Telegram delivery")
+        await asyncio.to_thread(require_current_telegram_delivery, int(user_id), expected_external_user_id)
+
     access_decision = check_and_reserve_for_audio(
         int(user_id),
         is_demo=is_demo,
@@ -229,6 +236,13 @@ async def complete_pre_score_and_send(
             False,
             access_decision.message or "🔐 Для продолжения нужна доступная практика.",
         )
+
+    if expected_external_user_id is not None:
+        try:
+            await asyncio.to_thread(require_current_telegram_delivery, int(user_id), expected_external_user_id)
+        except UnsupportedMessengerDelivery:
+            finalize_audio_access(access_decision, delivered=False)
+            raise
 
     if not set_pre(session_id, int(score)):
         finalize_audio_access(access_decision, delivered=False)
@@ -262,6 +276,8 @@ async def complete_pre_score_and_send(
     transport: str | None = None
 
     try:
+        if expected_external_user_id is not None:
+            plan = await asyncio.to_thread(require_current_telegram_delivery, int(user_id), expected_external_user_id)
         if plan.platform == MessengerPlatform.TELEGRAM.value:
             if telegram_bot is None:
                 raise UnsupportedMessengerDelivery(
@@ -467,6 +483,7 @@ async def complete_post_score_and_send_next(
     senders: SenderRegistry,
     telegram_bot: Any | None = None,
     session_id: int | None = None,
+    expected_external_user_id: str | None = None,
 ) -> MoodTextFlowResult:
     del senders, telegram_bot
 
@@ -492,6 +509,13 @@ async def complete_post_score_and_send_next(
     # record POST on a practice whose audio was never delivered.
     if session.pre_score is None or int(getattr(session, "audio_sent", 0) or 0) != 1:
         return MoodTextFlowResult(False, "Аудио этой практики ещё не отправлено. Сначала завершите оценку ДО.")
+    if expected_external_user_id is not None:
+        if platform != "telegram":
+            return MoodTextFlowResult(False, "Не удалось подтвердить канал оценки.")
+        try:
+            await asyncio.to_thread(require_current_telegram_delivery, int(user_id), expected_external_user_id)
+        except UnsupportedMessengerDelivery:
+            return MoodTextFlowResult(False, "Не удалось подтвердить канал оценки.")
     if not set_post(session_id, int(score)):
         return MoodTextFlowResult(
             False,

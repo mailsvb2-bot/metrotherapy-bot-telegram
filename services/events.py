@@ -177,3 +177,30 @@ def log_runtime_event(
         if strict:
             raise
         logging.getLogger(__name__).exception("invalid runtime event (best-effort)")
+
+
+def record_confirmed_tariff_surface(user_id: int, *, platform: str, external_user_id: str) -> bool:
+    """Record one accepted package surface (not payment) at its canonical owner.
+
+    Call only after a concrete provider delivery receipt. Both existing funnel
+    markers commit together under the same current account binding. A storage
+    failure after external delivery is optional telemetry, never a send retry.
+    """
+    from services.accounts.identity import lock_verified_account_identity
+
+    try:
+        with db() as conn:
+            if not lock_verified_account_identity(
+                conn, account_id=user_id, platform=platform,
+                external_user_id=external_user_id, allow_ordinary=True,
+            ):
+                return False
+            for event_name in ("view_tariffs", "sub_menu_open"):
+                log_runtime_event(user_id, event_type=event_name, source=platform,
+                                  payload={"surface": "package_checkout"}, conn=conn, strict=True)
+        return True
+    except Exception as exc:  # validator: allow-wide-except
+        # Already-delivered UI must not be sent again because optional telemetry
+        # failed. Never log the user, provider response or advertising payload.
+        logging.getLogger(__name__).warning("Tariff telemetry unavailable: %s", type(exc).__name__)
+        return False

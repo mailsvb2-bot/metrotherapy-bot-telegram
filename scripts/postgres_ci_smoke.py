@@ -2422,10 +2422,21 @@ async def _exercise_private_commercial_entry_journey() -> None:
     user = SimpleNamespace(id=external, is_bot=False, username=None, first_name=None, full_name=None)
     message = SimpleNamespace(chat=SimpleNamespace(type="private", id=external), from_user=user,
                               text="/start "+marker, answer=AsyncMock())
-    class TariffMessage:
-        async def edit_text(self, text, **kwargs):
-            assert "Выберите пакет практик" in text
-    with patch.object(start, "_open_main_menu_fail_open", AsyncMock()), patch.object(subscription, "Message", TariffMessage):
+    from datetime import datetime, timezone
+    from aiogram.types import Chat, Message, User
+
+    tariff_message = Message(
+        message_id=1, date=datetime.now(timezone.utc),
+        chat=Chat(id=external, type="private"),
+        from_user=User(id=external, is_bot=False, first_name="Synthetic"),
+        text="Тарифы",
+    )
+
+    async def edit_tariff_text(text, **kwargs):
+        assert "Выберите пакет практик" in text
+        return tariff_message
+
+    with patch.object(start, "_open_main_menu_fail_open", AsyncMock()), patch.object(Message, "edit_text", new=AsyncMock(side_effect=edit_tariff_text)):
         await start.start_cmd(message)
         token = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", message.answer.await_args.args[0]).group(1)
         message.text = "/start "+token
@@ -2436,7 +2447,7 @@ async def _exercise_private_commercial_entry_journey() -> None:
         assert "включён" in message.answer.await_args.args[0]
         message.text = "меню"
         await start.safe_start_text_fallback(message)
-        await subscription.sub_menu(SimpleNamespace(message=TariffMessage(), from_user=user))
+        await subscription.sub_menu(SimpleNamespace(message=tariff_message, from_user=tariff_message.from_user))
     accounts.append((external, "telegram"))
 
     for platform in ("vk", "max"):
@@ -2678,6 +2689,59 @@ def _exercise_native_gift_claim_actor_and_reset() -> None:
     print("POSTGRES_CI_NATIVE_PRIVATE_GIFT_ADMISSION_RESET_OK")
 
 
+def _exercise_legacy_duration_gift() -> None:
+    import sqlite3
+    from services import subscription
+    from services.gifts import legacy_gift_for_private_actor
+    from services.messenger.entrypoints import register_user_entry
+
+    base = 985000000 + int(uuid.uuid4().hex[:5], 16)
+    actor = register_user_entry(base, platform="telegram", external_user_id=str(base)).user_id
+    owner = register_user_entry(base+1, platform="vk", external_user_id=str(base+1)).user_id
+    with db() as conn:
+        conn.execute("UPDATE account_channel_identities SET account_id=?,verified_at=? WHERE platform='telegram' AND external_user_id=?",
+                     (owner, "2026-01-01T00:00:00+00:00", str(base)))
+    code = uuid.uuid4().hex[:18]
+    with db() as conn:
+        conn.execute("INSERT INTO gift_codes(code,scope,days,created_by,created_at,paid,status) VALUES(?,?,?,?,?,?,?)",
+                     (code, "both", 5, owner, "2026-01-01T00:00:00+00:00", 1, "created"))
+    from services.migrations.postgres_legacy_gift_identity_width_v1 import GIFT_REFERENCES
+    with db() as conn:
+        refs = conn.execute("SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='gift_codes'").fetchall()
+        types = {row["column_name"]: row["data_type"] for row in refs}
+        assert all(types[column] == "bigint" for column in GIFT_REFERENCES["gift_codes"])
+    original = subscription.grant_tx
+
+    def fail_after_grant(*args, **kwargs):
+        original(*args, **kwargs)
+        raise sqlite3.OperationalError("synthetic grant failure")
+
+    with patch.dict(os.environ, {"TOKEN_ENFORCEMENT_MODE": "off"}):
+        subscription.grant(owner, "both", 2)
+        with patch.object(subscription, "grant_tx", side_effect=fail_after_grant):
+            assert not legacy_gift_for_private_actor(code, base, activate=True).ok
+        with db() as conn:
+            assert conn.execute("SELECT status FROM gift_codes WHERE code=?", (code,)).fetchone()[0] == "created"
+            row = conn.execute("SELECT total_morning,total_evening FROM subscriptions WHERE user_id=?", (owner,)).fetchone()
+            assert (row[0], row[1]) == (2, 2)
+        barrier = Barrier(4)
+
+        def redeem(_index):
+            barrier.wait(timeout=10)
+            return legacy_gift_for_private_actor(code, base, activate=True)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert all(result.ok for result in pool.map(redeem, range(4)))
+        with db() as conn:
+            row = conn.execute("SELECT total_morning,total_evening FROM subscriptions WHERE user_id=?", (owner,)).fetchone()
+            assert (row[0], row[1]) == (7, 7)
+            assert conn.execute("SELECT COUNT(*) FROM subscriptions WHERE user_id=?", (actor,)).fetchone()[0] == 0
+            row = conn.execute("SELECT status,redeemed_by FROM gift_codes WHERE code=?", (code,)).fetchone()
+            assert (row[0], row[1]) == ("activated", owner)
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='gift_accepted'", (owner,)).fetchone()[0] == 1
+    print("POSTGRES_CI_LEGACY_DURATION_GIFT_ATOMIC_OWNER_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -2716,6 +2780,7 @@ def main() -> int:
     _exercise_gift_payment_claim_and_refund_ltv()
     _exercise_conversion_hub_canonical_money()
     _exercise_native_gift_claim_actor_and_reset()
+    _exercise_legacy_duration_gift()
     asyncio.run(_exercise_private_commercial_entry_journey())
     _exercise_conversion_sources_readiness()
     print("POSTGRES_CI_SMOKE_OK")

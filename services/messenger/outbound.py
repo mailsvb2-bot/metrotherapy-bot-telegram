@@ -74,3 +74,41 @@ async def send_text_to_user(
     if not plan.external_user_id:
         raise UnsupportedMessengerDelivery(f'No external user id for user_id={user_id}, platform={plan.platform}')
     return await sender.send_text(plan.external_user_id, text, **kwargs)
+
+
+def current_telegram_external_user_id(user_id: int) -> str | None:
+    """Resolve an active canonical account's exact current Telegram route.
+
+    Never treat a platform-scoped account number as a Telegram chat. The
+    ordinary first-seen route or verified linked reverse identity is required.
+    """
+    from services.accounts.identity import get_account_snapshot, read_account_identity_binding
+
+    uid = int(user_id)
+    snapshot = get_account_snapshot(uid)
+    if snapshot["status"] != "active":
+        return None
+    identities = [item for item in snapshot["identities"] if item["platform"] == "telegram"]
+    if len(identities) != 1:
+        return None
+    external = str(identities[0].get("external_user_id") or "")
+    if not external.isascii() or not external.isdecimal() or len(external) > 16:
+        return None
+    actor = int(external)
+    if not 0 < actor < 2**52 or str(actor) != external:
+        return None
+    binding = read_account_identity_binding("telegram", external)
+    if (binding.account_id != uid or binding.status != "active"
+            or (uid != actor and not binding.verified_at)):
+        return None
+    return external
+
+
+def require_current_telegram_delivery(user_id: int, expected_external_user_id: str) -> DeliveryPlan:
+    """Check both the existing transport plan and current reverse identity."""
+    plan = build_delivery_plan(int(user_id), fallback="telegram", preferred_platform="telegram")
+    if (not expected_external_user_id or plan.platform != "telegram"
+            or plan.external_user_id != expected_external_user_id
+            or current_telegram_external_user_id(int(user_id)) != expected_external_user_id):
+        raise UnsupportedMessengerDelivery("Telegram account route changed; reopen the private route")
+    return plan

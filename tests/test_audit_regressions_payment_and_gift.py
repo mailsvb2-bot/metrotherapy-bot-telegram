@@ -16,8 +16,10 @@ async def _direct_to_thread(func: Callable[..., Any], *args: Any, **kwargs: Any)
 class _FakeStartMessage:
     def __init__(self, text: str) -> None:
         self.text = text
+        self.chat = SimpleNamespace(type="private", id=7)
         self.from_user = SimpleNamespace(
             id=7,
+            is_bot=False,
             username="user",
             full_name="User Name",
             first_name="User",
@@ -63,7 +65,7 @@ async def test_legacy_gift_parser_removes_only_the_leading_prefix(
     monkeypatch.setattr(start.asyncio, "to_thread", _direct_to_thread)
     monkeypatch.setattr(start, "normalize_gift_token", lambda payload: payload)
     monkeypatch.setattr(start, "is_gift_token", lambda _token: False)
-    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *_args: None)
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *_args: 7)
 
     opened: list[Any] = []
 

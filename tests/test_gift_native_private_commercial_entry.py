@@ -134,12 +134,15 @@ async def test_private_gift_entry_does_not_inherit_earlier_advertising_campaign(
         from services.payments import subscription
 
         class MenuMessage:
+            chat = SimpleNamespace(type="private", id=actor)
+            message_id = 1
+
             async def edit_text(self, text, **kwargs):
                 assert "пакет" in text.casefold()
-                return True
+                return self
 
         monkeypatch.setattr(subscription,"Message",MenuMessage)
-        await subscription.sub_menu(SimpleNamespace(message=MenuMessage(),from_user=SimpleNamespace(id=actor)))
+        await subscription.sub_menu(SimpleNamespace(message=MenuMessage(),from_user=SimpleNamespace(id=actor,is_bot=False)))
     else:
         from services.messenger import delivery_outbox,reply_dispatcher
 

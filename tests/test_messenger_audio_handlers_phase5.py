@@ -11,7 +11,8 @@ from services.messenger.outbound import SenderRegistry, UnsupportedMessengerDeli
 
 class FakeMessage:
     def __init__(self, user_id: int | None = 7, *, bot: Any = None) -> None:
-        self.from_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        self.from_user = SimpleNamespace(id=user_id,is_bot=False,username=None,first_name="Synthetic") if user_id is not None else None
+        self.chat = SimpleNamespace(type="private", id=user_id)
         self.bot = bot
         self.answers: list[tuple[str, dict[str, Any]]] = []
 
@@ -44,9 +45,6 @@ def progress(**kwargs: Any) -> SimpleNamespace:
 
 
 def test_message_user_id_and_registry(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert handlers._message_user_id(FakeMessage(7)) == 7
-    assert handlers._message_user_id(FakeMessage(None)) is None
-
     monkeypatch.setattr(handlers, "TelegramBotSender", lambda bot: ("tg", bot))
     monkeypatch.setattr(handlers, "MaxBotSender", lambda: "max")
     monkeypatch.setattr(handlers, "VkBotSender", lambda: "vk")
@@ -242,7 +240,7 @@ async def test_switch_channel_missing_and_success(monkeypatch: pytest.MonkeyPatc
     await handlers.switch_channel(missing)
     assert missing.answers == []
 
-    monkeypatch.setattr(handlers, "issue_bridge_token", lambda uid: f"token-{uid}")
+    monkeypatch.setattr(handlers, "issue_bridge_token", lambda uid, **kwargs: f"token-{uid}")
     monkeypatch.setattr(handlers, "build_switch_targets", lambda _token: [])
     not_configured = FakeMessage(7)
     await handlers.switch_channel(not_configured)
