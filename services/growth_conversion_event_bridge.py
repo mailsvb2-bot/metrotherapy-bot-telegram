@@ -179,6 +179,28 @@ def _unique_entry_choice(conn: Any, row: dict[str, Any]) -> bool:
                      "experiment_id", "variant_id")))
 
 
+def verified_registered_entry(conn: Any, entry: dict[str, Any]) -> dict[str, Any]:
+    """Use the one canonical choice/start receipt and current registered link.
+
+    This is only local evidence of the recorded entry. The caller still owns
+    expiry/withdrawal and any subsequent action or payment verification.
+    """
+    from services.admin_ad_links import resolve_ad_link_payload
+    from services.growth_conversion_event_bridge_core import trusted_start_attribution
+
+    platform, receipt = entry.get("source"), entry.get("correlation_id")
+    proof = trusted_start_attribution(entry.get("meta"), source=platform, correlation_id=receipt)
+    if not proof.get("measurement_receipt") or not _unique_entry_choice(conn, entry):
+        return {}
+    meta = parse_event_meta(entry["meta"])
+    registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)
+    if (not registered or not meta.get("registered_link_id") or any(meta.get(key) != registered.get(key) for key in (
+        "registered_link_id", "source", "campaign", "creative", "campaign_id", "creative_id", "ad_provider",
+        "ad_placement", "experiment_id", "variant_id")) or registered.get("destination_messenger") not in (None, "", platform)):
+        return {}
+    return proof
+
+
 def measured_entry_progress(conn: Any, entry: dict[str, Any], *, as_of: datetime,
                             require_start_projection: bool = True,
                             money: list[VerifiedReceiptMoney] | None = None) -> tuple[dict[str, datetime | None], bool, bool]:

@@ -40,6 +40,7 @@ from services.idempotency_keys import for_session
 
 # ЭТАП 2: самооценка до/после + графики
 from services.mood import get_or_create_demo_session, get_session
+from services.messenger.outbound import current_telegram_external_user_id
 from keyboards.inline import kb_mood_scale
 
 # Funnel 2.0 (сценарии)
@@ -691,8 +692,13 @@ class Engine:
         if await asyncio.to_thread(was_delivered, int(user_id), idem_kind, "post_prompt_sent", scheduled):
             return
 
+        external = await asyncio.to_thread(current_telegram_external_user_id, int(user_id))
+        if external is None:
+            if exclusive:
+                raise CandidateAccessBlocked("scheduled post prompt has no verified Telegram route")
+            return
         await bot.send_message(
-            int(user_id),
+            int(external),
             "Оцени состояние после прослушивания:",
             reply_markup=kb_mood_scale(session_id, stage="post"),
         )

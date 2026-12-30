@@ -12,8 +12,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, U
 from handlers.menu import send_main_menu
 from keyboards.inline import kb_demo_kind, kb_main_async
 from services.acquisition_attribution import unmeasured_start_meta
-from services.growth_click_tracking import handle_direct_measurement_entry, record_measured_start_safe
-from services.events import log_event
+from services.growth_click_tracking import handle_direct_measurement_entry, is_local_measurement_payload, record_measured_start_safe
+from services.events import log_event, log_runtime_event
 from services.gift_claims import claim_gift_token, is_gift_token, normalize_gift_token
 from services.messenger.entrypoints import register_user_entry
 from services.messenger.release_probe import candidate_probe_response
@@ -59,6 +59,15 @@ def _user_id(message: Message) -> int | None:
     return user.id if user is not None else None
 
 
+def _private_entry(message: Message) -> bool:
+    user = _message_user(message)
+    chat = getattr(message, "chat", None)
+    return (user is not None and getattr(user, "is_bot", None) is False
+            and type(user.id) is int and user.id > 0
+            and getattr(chat, "type", None) == "private"
+            and getattr(chat, "id", None) == user.id)
+
+
 def _payload_log_meta(payload: str | None) -> dict[str, object]:
     """Describe a start payload without exposing bearer tokens or raw campaign text."""
     raw = str(payload or "").strip()
@@ -94,11 +103,8 @@ def _register_user_entry_safe(message: Message, payload: str) -> int | None:
     if user is None:
         return
     user_id = user.id
-    if payload.startswith("ref_"):
-        chat = getattr(message, "chat", None)
-        if (getattr(user, "is_bot", None) is not False or getattr(chat, "type", None) != "private"
-                or getattr(chat, "id", None) != user_id):
-            payload = ""  # the public menu remains functional, but no referral credit in a group
+    if not _private_entry(message) and (payload.startswith("ref_") or is_local_measurement_payload(payload)):
+        payload = ""  # Public menu remains functional, but no referral or measurement authority.
     safe_extra = {"user_id": user_id, **_payload_log_meta(payload)}
     try:
         registered = register_user_entry(
@@ -139,7 +145,10 @@ def _claim_gift_safe(message: Message, token: str) -> tuple[str, int | None]:
     if (binding.account_id != canonical_id or binding.status != "active"
             or (canonical_id != user.id and not binding.verified_at)):
         return "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.", None
-    result = claim_gift_token(gift_token=token, recipient_user_id=canonical_id, platform="telegram")
+    result = claim_gift_token(gift_token=token, recipient_user_id=canonical_id, platform="telegram",
+                              recipient_external_user_id=str(user.id))
+    if result.status == "recipient_unverified":
+        return result.message, None  # The transactional identity fence denied a stale snapshot.
     try:
         log_event(canonical_id, "gift_claim_attempt", {"status": result.status, "package_id": result.package_id})
     except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
@@ -208,7 +217,13 @@ async def start_cmd(message: Message):
 
     # Legacy short gift/referral payloads still need entry registration before special handling.
     if payload.startswith("gift_"):
-        await asyncio.to_thread(_register_user_entry_safe, message, payload)
+        if not _private_entry(message):
+            await message.answer("Подарок можно активировать только из личного профиля пользователя.")
+            return
+        account_id = await asyncio.to_thread(_register_user_entry_safe, message, payload)
+        if not account_id:
+            await message.answer("Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.")
+            return
         code = payload.removeprefix("gift_").strip()
         safe_extra = {"user_id": _user_id(message), **_payload_log_meta(payload)}
         try:
@@ -224,7 +239,8 @@ async def start_cmd(message: Message):
         except (ValueError, TypeError, AttributeError):
             log.exception("gift intro failed (unexpected)", extra=safe_extra)
             await message.answer("🎁 Вам подарили «Метротерапию». Откройте ссылку ещё раз.")
-        await _open_main_menu_fail_open(message)
+        if account_id == _user_id(message):
+            await _open_main_menu_fail_open(message)
         return
 
     # Plain /start is a hot path: answer first, all side effects afterwards.
@@ -235,19 +251,23 @@ async def start_cmd(message: Message):
         "entry_registration",
         asyncio.to_thread(_register_user_entry_safe, message, payload),
     )
-    if canonical_user_id and getattr(getattr(message, "chat", None), "type", None) == "private":
-        direct_reply = await asyncio.to_thread(handle_direct_measurement_entry, canonical_user_id, platform="telegram", payload=payload)
-        if direct_reply is not None:
-            if direct_reply:
-                await message.answer(direct_reply)
-            return
+    # Only the confirmed private human sender's resolved account can close
+    # or open a measurement interval. Keep the menu functional without it.
+    if not canonical_user_id or not _private_entry(message):
+        return
+    direct_reply = await asyncio.to_thread(handle_direct_measurement_entry, canonical_user_id, platform="telegram", payload=payload)
+    if direct_reply is not None:
+        if direct_reply:
+            await message.answer(direct_reply)
+        return
     if payload.casefold().startswith("acq_"):
         await _timed_start_stage("funnel_log", asyncio.to_thread(
             record_measured_start_safe, canonical_user_id, platform="telegram", payload=payload))
     else:
         await _timed_start_stage(
             "funnel_log",
-            asyncio.to_thread(_log_safe, canonical_user_id or _user_id(message), "funnel_start_command", unmeasured_start_meta(payload, platform="telegram")),
+            asyncio.to_thread(log_runtime_event, canonical_user_id, event_type="funnel_start_command",
+                              payload=unmeasured_start_meta(payload, platform="telegram"), source="telegram"),
         )
 
 

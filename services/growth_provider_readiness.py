@@ -133,6 +133,20 @@ def build_provider_readiness_snapshot(staff_id: int, probe: str = "") -> dict[st
             "writes_authorized": False}
 
 
+def format_passive_conversion_configuration(snapshot: dict[str, Any]) -> str:
+    """Present local settings separately from externally verified readiness."""
+    direct, oauth, metrika, vk = (snapshot[key] for key in ("direct", "oauth", "metrika", "vk"))
+    ready = bool(direct["account_configured"] and oauth["configured"])
+    return "\n".join([
+        "Подключения для конверсий · только локальная конфигурация",
+        f"— Директ: {'кабинет и OAuth настроены' if ready else 'кабинет или OAuth не настроены'}; OAuth: {oauth['state']}.",
+        f"— Метрика: {'счётчик и OAuth настроены' if metrika['configured'] else 'чтение не настроено'}.",
+        f"— VK Реклама: {vk['state']}.",
+        "Кабинеты, права и цели внешней отправки здесь не проверялись. Отправка запрещена даже при наличии реквизитов.",
+        "Для отдельной проверки чтения: /adconnect direct · /adconnect metrika · /adconnect vk.",
+    ])
+
+
 def format_provider_readiness(snapshot: dict[str, Any]) -> str:
     def yes(v: object) -> str:
         return "да" if v else "нет"

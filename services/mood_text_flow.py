@@ -11,6 +11,7 @@ from services.auto_audio_recovery import acquire_delivery_lock
 from services.db import mark_delivery_once, unmark_delivery, was_delivered
 from services.idempotency_keys import for_demo_click, for_session
 from services.messenger.audio_progress import get_pending_audio_item
+from services.messenger.outbound import UnsupportedMessengerDelivery, require_current_telegram_delivery
 from services.mood_text_flow_core import *  # noqa: F403
 
 MoodTextFlowResult = _core.MoodTextFlowResult
@@ -99,8 +100,13 @@ async def complete_pre_score_and_send(
     senders: Any,
     telegram_bot: Any | None = None,
     session_id: int | None = None,
+    expected_external_user_id: str | None = None,
 ) -> MoodTextFlowResult:
     _sync_core_hooks()
+    if expected_external_user_id is not None:
+        if platform != "telegram":
+            raise UnsupportedMessengerDelivery("Telegram actor requires Telegram delivery")
+        await asyncio.to_thread(require_current_telegram_delivery, int(user_id), expected_external_user_id)
     resolved_session_id = (
         int(session_id)
         if session_id is not None
@@ -174,6 +180,7 @@ async def complete_pre_score_and_send(
             senders=senders,
             telegram_bot=telegram_bot,
             session_id=int(resolved_session_id),
+            expected_external_user_id=expected_external_user_id,
         )
         session_after = _core.get_session(int(resolved_session_id))
         if session_after is not None and int(getattr(session_after, "audio_sent", 0) or 0) == 1:

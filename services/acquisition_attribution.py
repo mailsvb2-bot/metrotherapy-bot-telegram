@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from urllib.parse import parse_qs, unquote_plus
 
 _ALLOWED_KEYS = {
@@ -234,3 +235,54 @@ def registered_acquisition_dimensions(meta: dict, *, actual_messenger: str,
         "creative_id": identifier(meta.get("creative_id")),
         "plan_id": identifier(verified_plan_id),
     }
+
+
+def current_operational_attribution(conn: Any, account_ids: set[int], *, as_of: str) -> dict[int, dict[str, str]]:
+    """Current local entry labels for operational views, not proof of purchase.
+
+    Functional referrals come from the existing referral owner, independently of
+    optional advertising measurement. A missing, stale or revoked measurement is
+    unknown, never a paid (or inferred organic) source. Batch latest markers so
+    a capped activity list cannot hide a withdrawal, even across messengers.
+    """
+    from services.growth_conversion_event_bridge import verified_registered_entry
+    from services.growth_conversion_event_bridge_core import bounded_start_attribution, canonical_evidence_time, parse_event_meta
+    from services.migrations._helpers import table_exists
+    from services.probe_ledger import is_synthetic_user_id
+
+    ids = sorted(uid for uid in account_ids if uid != 0 and not is_synthetic_user_id(uid))
+    result = {uid: {"source": "unknown", "campaign": "", "creative": ""} for uid in ids}
+    if not ids:
+        return result
+    now = canonical_evidence_time(as_of)
+    columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    can_verify = {"id", "user_id", "name", "meta", "source", "correlation_id", "created_at"} <= columns
+    can_verify = can_verify and now is not None and table_exists(conn, "admin_ad_links")
+    has_referrals = table_exists(conn, "referrals")
+    for offset in range(0, len(ids), 300):
+        chunk = ids[offset:offset+300]
+        marks = ",".join("?" for _ in chunk)
+        if has_referrals:
+            for row in conn.execute(f"SELECT referred_id FROM referrals WHERE referred_id IN ({marks}) "
+                                    "AND referred_id<>referrer_id AND referrer_id>0", chunk).fetchall():  # nosec B608 - bound integer keys
+                result[int(row[0])]["source"] = "referral"
+        if not can_verify:
+            continue
+        latest = conn.execute(f"""SELECT e.id,e.user_id,e.name,e.source,e.meta,e.correlation_id,e.created_at
+            FROM events e JOIN (SELECT user_id,MAX(id) AS id FROM events
+              WHERE name IN ('funnel_start_command','growth_measurement_withdrawn') AND user_id IN ({marks})
+              GROUP BY user_id) candidate ON candidate.id=e.id""", chunk).fetchall()  # nosec B608 - bound integer keys
+        for row in latest:
+            entry = dict(row)
+            if entry["name"] != "funnel_start_command" or parse_event_meta(entry["meta"]).get("measurement_declined", False) is not False:
+                continue
+            created = canonical_evidence_time(entry["created_at"])
+            if now is None or created is None or not bounded_start_attribution(
+                entry["meta"], source=entry["source"], correlation_id=entry["correlation_id"],
+                created_at=created, platform=entry["source"], observed_at=now, require_consent=True,
+            ):
+                continue
+            proof = verified_registered_entry(conn, entry)
+            if proof:
+                result[int(entry["user_id"])] = {key: str(proof[key]) for key in ("source", "campaign", "creative")}
+    return result

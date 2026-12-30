@@ -861,6 +861,11 @@ def _exercise_direct_campaign_measurement() -> None:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED 24h inclusive boundary")
         if week["items"][0]["mature_demo_ack"] != 1:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED 7d late engagement")
+        cutoff = old+timedelta(days=11)
+        dated = _verified_acquisition_snapshot("month", link=link, horizon_hours=24, as_of_utc=cutoff)
+        assert dated["complete"] and dated["items"][0]["mature_choices"] == 1
+        assert dated["period_start_utc"] == (cutoff-timedelta(days=30)).isoformat()
+        assert dated["observed_through_utc"] == cutoff.isoformat()
         report, _ = format_local_creative_review(day, period="all", page=0)
         if "Равное окно первых 24 ч" not in report or receipt in report:
             raise SystemExit("POSTGRES_CI_SMOKE_FAILED fixed-horizon privacy")
@@ -1388,6 +1393,15 @@ def _exercise_native_direct_measurement() -> None:
     actor = 8_000_000_000+uuid.uuid4().int % 1_000_000_000
     grant_role(actor, "marketing")
     try:
+        import csv
+        import io
+        cutoff = now+timedelta(days=1)
+        with patch("services.growth_autopilot._utc_now", return_value=cutoff) as clock:
+            dated = build_local_conversion_export("month", staff_id=actor, horizon_hours=168, entry_kind="direct")
+        assert clock.call_count == 1
+        row, = csv.DictReader(io.StringIO(dated.decode("utf-8-sig")))
+        assert row["period_start_utc"] == (cutoff-timedelta(days=30)).isoformat()
+        assert row["observed_through_utc"] == cutoff.isoformat() and row["period"] == "month"
         raw = build_local_conversion_export("all", staff_id=actor, horizon_hours=168, entry_kind="direct")
         assert b"local_direct_first_party_only" in raw and b"first_hours_from_start" in raw
         assert b"choices" not in raw and str(uid).encode() not in raw
@@ -1395,6 +1409,40 @@ def _exercise_native_direct_measurement() -> None:
         assert not next_page and "Прямые входы без сайта" in text
     finally:
         revoke_role(actor, "marketing")
+    # An existing measured path must not inherit campaign evidence after a
+    # native friend's invitation. Read legacy Telegram NULL-source markers
+    # only as vetoes and preserve channel scoping on the real Postgres engine.
+    from services.events import log_event
+    from services.growth_conversion_hub import _measurement_declined_since
+    from services.referrals import get_referrer
+    from runtime import messenger_ingress, messenger_payloads
+
+    uid_tg, _ = accounts[0]
+    uid_vk, _ = accounts[1]
+    with db() as conn:
+        prior_tg = conn.execute("SELECT MAX(id) FROM events WHERE user_id=?", (uid_tg,)).fetchone()[0]
+        prior_vk = conn.execute("SELECT MAX(id) FROM events WHERE user_id=?", (uid_vk,)).fetchone()[0]
+    issued = datetime.now(timezone.utc)
+    log_event(uid_tg, "funnel_start_command", {"platform": "telegram", "measurement_declined": True})
+    with db() as conn:
+        assert _measurement_declined_since(conn, user_id=uid_tg, platform="telegram", after_event_id=prior_tg)
+        assert _measurement_declined_since(conn, user_id=uid_tg, platform="telegram", issued=issued)
+        assert not _measurement_declined_since(conn, user_id=uid_tg, platform="vk", after_event_id=prior_tg)
+        vk_external = conn.execute("SELECT external_user_id FROM user_channel_identities WHERE user_id=? AND platform='vk'",
+                                   (uid_vk,)).fetchone()[0]
+    event = {"object": {"message": {"from_id": int(vk_external), "peer_id": int(vk_external),
+                                    "text": "pay", "ref": f"ref_v2_{uid_tg}", "ref_source": "metrotherapy"}}}
+    extracted = messenger_payloads.extract_vk_message(event)
+    assert extracted["referral_ref"] == f"ref_v2_{uid_tg}"
+    ok, account, count = messenger_ingress._process_and_persist(
+        platform="vk", event_key="pg-referral-" + uuid.uuid4().hex,
+        payload=event, extracted=extracted, normalized_text="pay", event_type="message")
+    assert ok and account == uid_vk and count > 0
+    assert get_referrer(uid_vk) == uid_tg
+    with db() as conn:
+        assert _measurement_declined_since(conn, user_id=uid_vk, platform="vk", after_event_id=prior_vk)
+        assert not _measurement_declined_since(conn, user_id=uid_vk, platform="telegram", after_event_id=prior_vk)
+    print("POSTGRES_CI_NATIVE_REFERRAL_MEASUREMENT_RESET_OK")
     print("POSTGRES_CI_NATIVE_DIRECT_MEASUREMENT_OK")
 
 
@@ -2243,18 +2291,22 @@ def _exercise_growth_activity_observation() -> None:
     actor = 9000000000 + uuid.uuid4().int % 1000000000
     meta = json.dumps({"source":"vk", "campaign":"isolated-ci", "creative":"fixture"})
     event_ids, demo_ids = [], []
+    prior_demo_id, previous_stamp = None, None
     try:
         with db() as conn:
             for uid in (actor, SYNTHETIC_USER_ID_MIN):
                 event_ids.append(conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?) RETURNING id", ("funnel_start_command",uid,meta,stamp)).fetchone()[0])
                 demo_ids.append(conn.execute("INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc) VALUES(?,?,?,?,?) RETURNING id", (uid,"morning",1,stamp,stamp)).fetchone()[0])
             event_ids.append(conn.execute("INSERT INTO events(name,user_id,meta,created_at) VALUES(?,?,?,?) RETURNING id", ("ad_click_redirect",0,meta,stamp)).fetchone()[0])
+            previous_stamp = "2099-11-30" + stamp[10:]
+            prior_demo_id = conn.execute("INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc) VALUES(?,?,?,?,?) RETURNING id",
+                                        (actor+1,"morning",1,previous_stamp,stamp)).fetchone()[0]
         with patch.object(growth,"_period_start",return_value=stamp):
             events = growth._event_counts("today")
             demo = growth._demo_counts("today")
             creatives = growth._creative_event_rows("today")
             assert events["funnel_start_command"] == events["ad_click_redirect"] == 1, events
-            assert demo == {"sent_users":1,"sent_total":1,"ack_users":1,"ack_total":1}, demo
+            assert demo == {"sent_users":1,"sent_total":1,"ack_users":2,"ack_total":2}, demo
             assert creatives is not None and [row["name"] for row in creatives] == ["ad_click_redirect","funnel_start_command"]
     finally:
         with db() as conn:
@@ -2262,13 +2314,439 @@ def _exercise_growth_activity_observation() -> None:
                 conn.execute("DELETE FROM events WHERE id=? AND created_at=?", (rowid,stamp))
             for rowid in demo_ids:
                 conn.execute("DELETE FROM demo_events WHERE id=? AND sent_at_utc=?", (rowid,stamp))
+            if prior_demo_id is not None:
+                conn.execute("DELETE FROM demo_events WHERE id=? AND sent_at_utc=?", (prior_demo_id,previous_stamp))
     print("POSTGRES_CI_GROWTH_ACTIVITY_OBSERVATION_OK")
+
+
+def _exercise_commercial_report_probe_exclusion() -> None:
+    """Real PostgreSQL: reserved actor exclusion and independent demo event clocks."""
+    from services.demo_analytics import demo_summary_for_range, demo_user_breakdown, ordered_demo_evidence
+    from services.funnel_analytics import conversion_report
+    from services.trial_analytics import trial_conversion_summary, trial_outcome_summary
+    from services.probe_ledger import SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX
+
+    start, end = "2099-12-10T10:00:00+00:00", "2099-12-10T10:08:00+00:00"
+    actors = (8100000000 + uuid.uuid4().int % 1000000000, SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX, 0)
+    event_ids, demo_ids, grants, mood_ids = [], [], [], []
+    try:
+        with db() as conn:
+            for uid in actors:
+                for minute, name in enumerate(("demo_sent", "demo_ack", "view_tariffs", "payment_started")):
+                    stamp = f"2099-12-10T10:0{minute}:00+00:00"
+                    event_ids.append(conn.execute("INSERT INTO events(user_id,name,meta,created_at) VALUES(?,?,?,?) RETURNING id",
+                                                  (uid, name, "{}", stamp)).fetchone()[0])
+                mood_ids.append(conn.execute("""INSERT INTO mood_sessions(user_id,kind,source,day,pre_score,post_score,created_at_utc,updated_at_utc)
+                    VALUES(?,?,?,?,?,?,?,?) RETURNING id""", (uid,"work","demo","2099-12-10",0,3,start,"2099-12-10T10:02:00+00:00")).fetchone()[0])
+                grant = "isolated-report-" + uuid.uuid4().hex
+                conn.execute("""INSERT INTO payment_token_grants(provider,provider_payment_id,user_id,package_id,tokens_granted,ledger_id,created_at)
+                    VALUES(?,?,?,?,?,?,?)""", ("yookassa", grant, uid, "practice_60", 60, None, "2099-12-10T10:05:00+00:00"))
+                grants.append(grant)
+                for kind, sent, ack, delay, duration in (
+                    ("work", "2099-12-10T09:59:00+00:00", "2099-12-10T10:01:00+00:00", 120, 71),
+                    ("home", "2099-12-10T10:02:00+00:00", "2099-12-10T10:09:00+00:00", 420, 83),
+                ):
+                    demo_ids.append(conn.execute("""INSERT INTO demo_events(user_id,kind,message_id,sent_at_utc,ack_at_utc,ack_delay_sec,voice_duration_sec)
+                        VALUES(?,?,?,?,?,?,?) RETURNING id""", (uid,kind,uuid.uuid4().int % 1000000000,sent,ack,delay,duration)).fetchone()[0])
+        report = conversion_report(start, end)
+        assert [row["users"] for row in report["money_chain"]] == [1, 1, 1, 1, 1], report["money_chain"]
+        assert report["paid_users"] == report["strict_paid_users"] == 1
+        assert demo_summary_for_range(start, end) == dict(uniq_users=1,sent_work=0,sent_home=1,ack_work=1,ack_home=0,duration_sum_sec=83)
+        assert ordered_demo_evidence(start,end) == dict(first_delivered=0,first_confirmed=1,second_delivered=1,second_confirmed=0)
+        top = demo_user_breakdown(100)
+        assert all(row["user_id"] not in actors[1:] for row in top)
+        conv = trial_conversion_summary()
+        assert conv["demo_users"] == conv["paid_users"] == conv["outcome_users"] == 1, conv
+        assert trial_outcome_summary()["total_sessions"] == 1
+        row = next(row for row in top if row["user_id"] == actors[0])
+        assert row["dur_sec"] == 154 and row["avg_ack_delay_sec"] == 270
+    finally:
+        with db() as conn:
+            for rowid in event_ids:
+                conn.execute("DELETE FROM events WHERE id=?", (rowid,))
+            for rowid in demo_ids:
+                conn.execute("DELETE FROM demo_events WHERE id=?", (rowid,))
+            for rowid in mood_ids:
+                conn.execute("DELETE FROM mood_sessions WHERE id=?", (rowid,))
+            for grant in grants:
+                conn.execute("DELETE FROM payment_token_grants WHERE provider=? AND provider_payment_id=?", ("yookassa", grant))
+    print("POSTGRES_CI_COMMERCIAL_REPORT_PROBE_EXCLUSION_OK")
+
+
+async def _exercise_private_commercial_entry_journey() -> None:
+    """Actual TG/VK/MAX direct handlers and canonical PostgreSQL attribution."""
+    import re
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from handlers import start
+    from runtime import messenger_ingress as ingress, messenger_payloads as envelopes
+    from services.admin_ad_links import create_ad_link
+    from services.growth_conversion_event_bridge import run_event_conversion_bridge_once
+    from services.messenger import delivery_outbox, reply_dispatcher
+    from services.payments import subscription
+
+    campaign = "pg-private-entry-" + uuid.uuid4().hex[:12]
+    link = create_ad_link("organic", campaign=campaign, creative="native")
+    marker = "acq_" + link["payload"]
+    accounts = []
+    route_id = "pg-private-" + uuid.uuid4().hex[:12]
+
+    def native(platform, external, payload, step):
+        extract = envelopes.extract_vk_message if platform == "vk" else envelopes.extract_max_message
+        extracted = extract(payload)
+        assert extracted and extracted["private_entry"] is True, (platform, step)
+        key = f"{route_id}-{platform}-{step}"
+        processed, uid, _ = ingress._process_and_persist(
+            platform=platform, event_key=key, payload=payload, extracted=extracted,
+            normalized_text=ingress._entry_start_text(extracted["text"]), event_type="message")
+        assert processed
+        with db() as conn:
+            raw = conn.execute("SELECT replies_json FROM messenger_delivery_outbox WHERE platform=? AND event_key=?",
+                               (platform, key)).fetchone()[0]
+        return uid, raw
+
+    def native_message(platform, external, text, *, group=False, back=False):
+        if platform == "vk":
+            msg = {"from_id": external, "peer_id": 2000001000 if group else external, "text": text}
+            if back:
+                msg["payload"] = {"command":"start"}
+            return {"object": {"message": msg}}
+        body = {"text": text}
+        if back:
+            body["payload"] = {"command":"start"}
+        return {"message": {"sender":{"user_id":external}, "recipient":{"chat_type":"chat" if group else "dialog"}, "body":body}}
+
+    # Telegram real /start and tariff callback, ordinary menu navigation.
+    external = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    user = SimpleNamespace(id=external, is_bot=False, username=None, first_name=None, full_name=None)
+    message = SimpleNamespace(chat=SimpleNamespace(type="private", id=external), from_user=user,
+                              text="/start "+marker, answer=AsyncMock())
+    from datetime import datetime, timezone
+    from aiogram.types import Chat, Message, User
+
+    tariff_message = Message(
+        message_id=1, date=datetime.now(timezone.utc),
+        chat=Chat(id=external, type="private"),
+        from_user=User(id=external, is_bot=False, first_name="Synthetic"),
+        text="Тарифы",
+    )
+
+    async def edit_tariff_text(text, **kwargs):
+        assert "Выберите пакет практик" in text
+        return tariff_message
+
+    with patch.object(start, "_open_main_menu_fail_open", AsyncMock()), patch.object(Message, "edit_text", new=AsyncMock(side_effect=edit_tariff_text)):
+        await start.start_cmd(message)
+        token = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", message.answer.await_args.args[0]).group(1)
+        message.text = "/start "+token
+        message.chat = SimpleNamespace(type="group", id=-100)
+        await start.start_cmd(message)
+        message.chat = SimpleNamespace(type="private", id=external)
+        await start.start_cmd(message)
+        assert "включён" in message.answer.await_args.args[0]
+        message.text = "меню"
+        await start.safe_start_text_fallback(message)
+        await subscription.sub_menu(SimpleNamespace(message=tariff_message, from_user=tariff_message.from_user))
+    accounts.append((external, "telegram"))
+
+    for platform in ("vk", "max"):
+        external = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+        # The provider's actual private native-link shapes, not a website chooser.
+        if platform == "vk":
+            payload = {"object":{"message":{"from_id":external,"peer_id":external,"text":"Начать",
+                                                    "ref":marker,"ref_source":"metrotherapy"}}}
+        else:
+            payload = {"update_type":"bot_started","user":{"user_id":external},"chat_id":external+1,"payload":marker}
+        uid, raw = native(platform, external, payload, "entry")
+        token = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", raw).group(1)
+        extract = envelopes.extract_vk_message if platform == "vk" else envelopes.extract_max_message
+        assert extract(native_message(platform, external, "/start "+token, group=True)) is None
+        same, _ = native(platform, external, native_message(platform,external,"/start "+token),"confirm")
+        assert same == uid
+        native(platform, external, native_message(platform,external,"demo_work"),"demo")
+        native(platform, external, native_message(platform,external,"⬅️ Назад",back=True),"back")
+        same, raw = native(platform, external, native_message(platform,external,"pay"),"tariff")
+        assert same == uid
+        # Only the external messenger reply is replaced. Existing transport
+        # owner emits canonical tariff evidence after the success receipt.
+        response = 99 if platform == "vk" else {"body":{"mid":"pg-private-fixture"}}
+        sender = SimpleNamespace(send_text=AsyncMock(return_value=response))
+        with patch.object(reply_dispatcher, "VkBotSender", return_value=sender), patch.object(reply_dispatcher,"MaxBotSender",return_value=sender):
+            await reply_dispatcher.send_reply_bundle(platform, str(external), uid, delivery_outbox.deserialize_replies(raw))
+        accounts.append((uid, platform))
+
+    for _ in range(20):
+        result = run_event_conversion_bridge_once(batch_size=500)
+        assert not result.error
+        if not result.processed:
+            break
+    with db() as conn:
+        for uid, platform in accounts:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'", (uid,)).fetchone()[0] == 2
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='growth_direct_consent'", (uid,)).fetchone()[0] == 1
+            row = conn.execute("SELECT attribution_json,dispatch_allowed FROM growth_conversion_outbox "
+                               "WHERE user_id=? AND conversion_type='tariff_open'", (uid,)).fetchone()
+            assert row and json.loads(row["attribution_json"])["campaign"] == campaign and row["dispatch_allowed"] == 0, platform
+    from services import sales_desk
+    from services.growth_click_tracking import withdraw_local_measurement
+
+    sales_desk.sync_sales_leads(limit=20000)
+    with db() as conn:
+        for uid, platform in accounts:
+            row = conn.execute("SELECT id,source,campaign FROM sales_leads WHERE user_id=?", (uid,)).fetchone()
+            assert row and row["source"] == "organic" and row["campaign"] == campaign, platform
+            lead_id = row["id"]
+            assert sales_desk.get_lead(lead_id)["source"] == "organic"
+            # Revoke from another account channel and read before the next sync.
+            withdraw_local_measurement(uid, platform="max" if platform != "max" else "telegram")
+            assert sales_desk.get_lead(lead_id)["source"] == "unknown"
+            assert not sales_desk.get_lead(lead_id)["campaign"]
+    sales_desk.sync_sales_leads(limit=20000)
+    with db() as conn:
+        for uid, platform in accounts:
+            assert conn.execute("SELECT source FROM sales_leads WHERE user_id=?", (uid,)).fetchone()[0] == "unknown", platform
+    print("POSTGRES_CI_PRIVATE_DIRECT_ENTRY_MENU_ATTRIBUTION_OK")
+    print("POSTGRES_CI_SALES_ENTRY_CURRENT_CONSENT_OK")
+
+
+
+def _exercise_conversion_sources_readiness() -> None:
+    """Synthetic verified payments in both native entry lanes; no provider calls."""
+    import re
+    from datetime import datetime, timedelta, timezone
+
+    from services import admin
+    from services.admin_ad_links import create_ad_link
+    from services.growth_click_tracking import (
+        handle_direct_measurement_entry, issue_measurement_ticket,
+        redeem_measurement_ticket, withdraw_local_measurement,
+    )
+    from services.growth_conversion_hub import external_conversion_readiness
+    from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
+    from services.messenger.entrypoints import register_user_entry
+    from services.payments import verified_reconciliation
+
+    before = external_conversion_readiness("all")
+    assert before["complete"]
+    created = datetime.now(timezone.utc).replace(microsecond=0)
+    expected: dict[str, dict[str, int]] = {}
+    accounts = []
+    with patch.dict(os.environ, {"GROWTH_CLICK_BASE_URL": "https://local-fixture.invalid"}):
+        for lane in ("direct", "chooser"):
+            for channel, source in (("telegram", "yandex_direct"), ("vk", "vk_ads"), ("max", "organic")):
+                fixture = f"pg-sources-{uuid.uuid4().hex}"
+                link = create_ad_link(source, campaign=fixture, creative="one")
+                external = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+                uid = register_user_entry(external, platform=channel, external_user_id=str(external)).user_id
+                if lane == "direct":
+                    prompt = handle_direct_measurement_entry(uid, platform=channel, payload="acq_"+link["payload"])
+                    token = re.search(r"/start (acq_d_[A-Za-z0-9_-]+)", prompt).group(1)
+                    assert "включён" in handle_direct_measurement_entry(uid, platform=channel, payload=token)
+                else:
+                    ticket = issue_measurement_ticket(link["payload"], platform=channel)
+                    assert ticket and redeem_measurement_ticket(uid, platform=channel, token=ticket)
+                # Same canonical chronology as real issued quotes; the fixed
+                # fixture times avoid same-second attribution ambiguity.
+                with db() as conn:
+                    receipt = conn.execute("SELECT correlation_id FROM events WHERE user_id=? "
+                                           "AND name='funnel_start_command' AND correlation_id IS NOT NULL", (uid,)).fetchone()[0]
+                    conn.execute("UPDATE events SET created_at=? WHERE user_id=? "
+                                 "AND name='funnel_start_command' AND correlation_id IS NULL",
+                                 ((created-timedelta(seconds=15)).isoformat(), uid))
+                    conn.execute("UPDATE events SET created_at=? WHERE correlation_id=?",
+                                 ((created-timedelta(seconds=10)).isoformat(), receipt))
+                quote = CheckoutQuote(fixture, uid, "practice_start_7", 12300, "RUB", channel, "")
+                assert reserve_checkout_quote(quote)
+                provider = {"id": fixture+"-paid", "status":"succeeded", "paid":True,
+                            "amount":{"value":"123.00","currency":"RUB"},
+                            "metadata":{"quote_version":QUOTE_VERSION,"intent_id":quote.intent_id,"kind":"tokens",
+                                        "user_id":str(uid),"external_user_id":str(uid),
+                                        "package_id":quote.package_id,"source":channel}}
+                assert bind_checkout_payment(quote, provider)
+                with db() as conn:
+                    conn.execute("UPDATE yookassa_checkout_quotes SET created_at=? WHERE intent_id=?",
+                                 ((created-timedelta(seconds=5)).isoformat(), quote.intent_id))
+                with patch.object(verified_reconciliation, "verify_yookassa_webhook_with_provider", return_value=provider):
+                    paid = verified_reconciliation.record_verified_yookassa_webhook({"event":"payment.succeeded","object":provider})
+                assert paid.ok and paid.side_effects_done
+                key = f"{lane}:{channel}"
+                expected.setdefault(source,{})[key] = before["sources"].get(source,{}).get("lanes",{}).get(key,0)+1
+                accounts.append((uid, source, key))
+
+    result = external_conversion_readiness("all")
+    assert result["complete"] and result["dispatch_allowed"] is False
+    assert result["counts"].get("verified_local_only",0) == before["counts"].get("verified_local_only",0)+6
+    for source, lanes in expected.items():
+        for key, n in lanes.items():
+            assert result["sources"][source]["lanes"][key] == n, (source,key)
+
+    # Revocation in a second channel removes the current source proof only,
+    # never the purchase, and the passive report cannot call an ad API.
+    uid, source, key = accounts[-1]
+    withdraw_local_measurement(uid,platform="telegram")
+    after = external_conversion_readiness("all")
+    assert after["sources"].get(source,{}).get("lanes",{}).get(key,0) == expected[source][key]-1
+    assert after["counts"].get("local_withdrawn",0) == result["counts"].get("local_withdrawn",0)+1
+    actor = 8_000_000_000+uuid.uuid4().int % 1_000_000_000
+    with patch.object(admin, "ADMIN_IDS", [actor]), patch.dict(os.environ, {
+            "GROWTH_YANDEX_TOKEN":"private-fixture-token",
+            "GROWTH_YANDEX_CLIENT_LOGIN":"private-fixture-account",
+            "GROWTH_YANDEX_OAUTH_TOKEN_FILE":"",
+            "GROWTH_METRIKA_ENABLED":"1","GROWTH_METRIKA_COUNTER_ID":"198765432",
+            "GROWTH_METRIKA_OAUTH_TOKEN":"private-metrika-token",
+            "GROWTH_VK_ADS_ENABLED":"1","GROWTH_VK_ADS_ACCESS_TOKEN":"private-vk-token",
+            "GROWTH_VK_ADS_ACCOUNT_ID":"private-vk-account","GROWTH_VK_ADS_OAUTH_TOKEN_FILE":"",
+    }), patch("requests.get",side_effect=AssertionError("external read")), patch("requests.post",side_effect=AssertionError("external read/write")):
+        report = build_owner_conversion_hub_report("all", staff_id=actor)
+    assert "Подключения для конверсий · только локальная конфигурация" in report
+    assert "Источники зарегистрированных ссылок" in report
+    assert "private-fixture" not in report and "private-vk" not in report and "198765432" not in report
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0 OR target_provider<>'none'").fetchone()[0] == 0
+    print("POSTGRES_CI_SOURCE_CONVERSION_READINESS_OK")
+
+
+def _exercise_native_gift_claim_actor_and_reset() -> None:
+    """Synthetic gift only: the real PostgreSQL admission locks identity and reset together."""
+    import sqlite3
+    from services import events
+    from services.accounts.identity import lock_verified_account_identity, link_channel_to_account
+    from services.gift_claims import create_gift_checkout_token, mark_gift_paid, claim_gift_token
+    from services.messenger.entrypoints import register_user_entry
+
+    base = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    buyer = register_user_entry(base, platform="telegram", external_user_id=str(base)).user_id
+    package = "practice_start_7"
+
+    def new_paid_fixture() -> str:
+        token = create_gift_checkout_token(buyer_user_id=buyer, package_id=package)
+        mark_gift_paid(gift_token=token, buyer_user_id=buyer, package_id=package,
+                       provider="telegram_stars", provider_payment_id="pg-synthetic-gift-"+uuid.uuid4().hex,
+                       source_platform="telegram")
+        return token
+
+    def assert_unclaimed(token: str) -> None:
+        with db() as conn:
+            row = conn.execute("SELECT status,recipient_user_id FROM gift_claims WHERE gift_token=?", (token,)).fetchone()
+            assert row[0] == "paid" and row[1] is None
+            assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='gift_claim' AND provider_payment_id=?",
+                                (token,)).fetchone()[0] == 0
+
+    for offset, platform in enumerate(("telegram", "vk", "max"), 1):
+        raw = base + offset
+        uid = register_user_entry(raw, platform=platform, external_user_id=str(raw)).user_id
+        with db() as conn:
+            assert not lock_verified_account_identity(conn, account_id=uid, platform=platform, external_user_id=str(raw))
+            assert lock_verified_account_identity(conn, account_id=uid, platform=platform, external_user_id=str(raw),
+                                                  allow_ordinary=True)
+        token = new_paid_fixture()
+        original = events.log_runtime_event
+
+        def fail_after_write(*args, **kwargs):
+            original(*args, **kwargs)
+            raise sqlite3.OperationalError("synthetic event failure")
+
+        with patch.object(events, "log_runtime_event", side_effect=fail_after_write):
+            retry = claim_gift_token(gift_token=token, recipient_user_id=uid, platform=platform,
+                                     recipient_external_user_id=str(raw))
+            assert not retry.ok and retry.status == "entry_retry"
+        assert_unclaimed(token)
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='funnel_start_command'",
+                                (uid,)).fetchone()[0] == 0
+        for expected in ("claimed", "already_claimed"):
+            claim = claim_gift_token(gift_token=token, recipient_user_id=uid, platform=platform,
+                                     recipient_external_user_id=str(raw))
+            assert claim.ok and claim.status == expected
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM payment_token_grants WHERE provider='gift_claim' AND provider_payment_id=? AND user_id=?",
+                                (token,uid)).fetchone()[0] == 1
+            reset = conn.execute("SELECT source,meta FROM events WHERE user_id=? AND name='funnel_start_command' ORDER BY id DESC LIMIT 1",
+                                 (uid,)).fetchone()
+            assert reset[0] == platform and json.loads(reset[1]) == {"platform": platform, "measurement_declined": True}
+    for offset, platform in enumerate(("vk", "max"), 4):
+        raw = base + offset
+        bridge = issue_bridge_token(buyer, target_platform=platform, created_from_platform="telegram",
+                                    created_from_external_user_id=str(base))
+        assert register_user_entry(raw, platform=platform, external_user_id=str(raw), start_payload="bridge_"+bridge).user_id == buyer
+        token = new_paid_fixture()
+        with db() as conn:
+            conn.execute("UPDATE account_channel_identities SET verified_at=NULL WHERE account_id=? AND platform=?",
+                         (buyer,platform))
+        result = claim_gift_token(gift_token=token, recipient_user_id=buyer, platform=platform,
+                                  recipient_external_user_id=str(raw))
+        assert not result.ok and result.status == "recipient_unverified"
+        assert_unclaimed(token)
+        foreign = register_user_entry(raw+500, platform="telegram", external_user_id=str(raw+500)).user_id
+        link_channel_to_account(foreign, platform, str(raw), verified=True, replace_existing=True)
+        result = claim_gift_token(gift_token=token, recipient_user_id=buyer, platform=platform,
+                                  recipient_external_user_id=str(raw))
+        assert not result.ok and result.status == "recipient_unverified"
+        assert_unclaimed(token)
+        assert claim_gift_token(gift_token=token, recipient_user_id=foreign, platform=platform,
+                                recipient_external_user_id=str(raw)).ok
+    print("POSTGRES_CI_NATIVE_PRIVATE_GIFT_ADMISSION_RESET_OK")
+
+
+def _exercise_legacy_duration_gift() -> None:
+    import sqlite3
+    from services import subscription
+    from services.gifts import legacy_gift_for_private_actor
+    from services.messenger.entrypoints import register_user_entry
+
+    base = 985000000 + int(uuid.uuid4().hex[:5], 16)
+    actor = register_user_entry(base, platform="telegram", external_user_id=str(base)).user_id
+    owner = register_user_entry(base+1, platform="vk", external_user_id=str(base+1)).user_id
+    with db() as conn:
+        conn.execute("UPDATE account_channel_identities SET account_id=?,verified_at=? WHERE platform='telegram' AND external_user_id=?",
+                     (owner, "2026-01-01T00:00:00+00:00", str(base)))
+    code = uuid.uuid4().hex[:18]
+    with db() as conn:
+        conn.execute("INSERT INTO gift_codes(code,scope,days,created_by,created_at,paid,status) VALUES(?,?,?,?,?,?,?)",
+                     (code, "both", 5, owner, "2026-01-01T00:00:00+00:00", 1, "created"))
+    from services.migrations.postgres_legacy_gift_identity_width_v1 import GIFT_REFERENCES
+    with db() as conn:
+        refs = conn.execute("SELECT column_name,data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='gift_codes'").fetchall()
+        types = {row["column_name"]: row["data_type"] for row in refs}
+        assert all(types[column] == "bigint" for column in GIFT_REFERENCES["gift_codes"])
+    original = subscription.grant_tx
+
+    def fail_after_grant(*args, **kwargs):
+        original(*args, **kwargs)
+        raise sqlite3.OperationalError("synthetic grant failure")
+
+    with patch.dict(os.environ, {"TOKEN_ENFORCEMENT_MODE": "off"}):
+        subscription.grant(owner, "both", 2)
+        with patch.object(subscription, "grant_tx", side_effect=fail_after_grant):
+            assert not legacy_gift_for_private_actor(code, base, activate=True).ok
+        with db() as conn:
+            assert conn.execute("SELECT status FROM gift_codes WHERE code=?", (code,)).fetchone()[0] == "created"
+            row = conn.execute("SELECT total_morning,total_evening FROM subscriptions WHERE user_id=?", (owner,)).fetchone()
+            assert (row[0], row[1]) == (2, 2)
+        barrier = Barrier(4)
+
+        def redeem(_index):
+            barrier.wait(timeout=10)
+            return legacy_gift_for_private_actor(code, base, activate=True)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert all(result.ok for result in pool.map(redeem, range(4)))
+        with db() as conn:
+            row = conn.execute("SELECT total_morning,total_evening FROM subscriptions WHERE user_id=?", (owner,)).fetchone()
+            assert (row[0], row[1]) == (7, 7)
+            assert conn.execute("SELECT COUNT(*) FROM subscriptions WHERE user_id=?", (actor,)).fetchone()[0] == 0
+            row = conn.execute("SELECT status,redeemed_by FROM gift_codes WHERE code=?", (code,)).fetchone()
+            assert (row[0], row[1]) == ("activated", owner)
+            assert conn.execute("SELECT COUNT(*) FROM events WHERE user_id=? AND name='gift_accepted'", (owner,)).fetchone()[0] == 1
+    print("POSTGRES_CI_LEGACY_DURATION_GIFT_ATOMIC_OWNER_OK")
 
 
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
     _exercise_growth_activity_observation()
+    _exercise_commercial_report_probe_exclusion()
     _exercise_weekly_budget_observation_identity()
     _exercise_weekly_budget_warning_notifications()
     _exercise_nested_postgres_scope()
@@ -2301,6 +2779,10 @@ def main() -> int:
     _exercise_advertising_reconciliation_backlog()
     _exercise_gift_payment_claim_and_refund_ltv()
     _exercise_conversion_hub_canonical_money()
+    _exercise_native_gift_claim_actor_and_reset()
+    _exercise_legacy_duration_gift()
+    asyncio.run(_exercise_private_commercial_entry_journey())
+    _exercise_conversion_sources_readiness()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

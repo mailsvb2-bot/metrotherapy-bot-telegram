@@ -11,6 +11,8 @@ from services.db import db
 
 SYNTHETIC_USER_ID_MIN = -999_999_999
 SYNTHETIC_USER_ID_MAX = -900_000_000
+# Commercial user reporting excludes anonymous chooser and reserved QA actors.
+SYNTHETIC_USER_ID_RANGE = (SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX)
 
 
 @dataclass(frozen=True)

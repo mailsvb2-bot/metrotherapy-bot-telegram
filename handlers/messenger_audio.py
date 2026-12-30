@@ -3,6 +3,7 @@ from __future__ import annotations
 from aiogram import Bot, F, Router
 from aiogram.types import Message
 
+from handlers.telegram_actor import private_telegram_account
 from keyboards.inline import kb_mood_scale
 from runtime.messenger_senders import MaxBotSender, TelegramBotSender, VkBotSender
 from services.messenger.audio_delivery import send_next_audio_to_user
@@ -24,11 +25,6 @@ from services.practice_journey import start_or_resume_paid_practice
 router = Router()
 
 
-def _message_user_id(message: Message) -> int | None:
-    user = message.from_user
-    return user.id if user is not None else None
-
-
 def _registry(bot: Bot) -> SenderRegistry:
     return SenderRegistry(
         telegram=TelegramBotSender(bot),
@@ -39,9 +35,11 @@ def _registry(bot: Bot) -> SenderRegistry:
 
 @router.message(F.text.in_({"/continue", "continue", "/next", "next", "/audio", "audio", "следующее аудио"}))
 async def continue_audio(message: Message) -> None:
-    uid = _message_user_id(message)
     bot = message.bot
-    if uid is None or bot is None:
+    if bot is None:
+        return
+    uid = await private_telegram_account(message, message.from_user)
+    if uid is None:
         return
 
     start = start_or_resume_paid_practice(uid)
@@ -67,6 +65,7 @@ async def continue_audio(message: Message) -> None:
             telegram_bot=bot,
             target_platform="telegram",
             fallback="telegram",
+            expected_external_user_id=str(message.from_user.id) if message.from_user is not None else None,
         )
         await message.answer(result.message)
     except UnsupportedMessengerDelivery:
@@ -75,7 +74,7 @@ async def continue_audio(message: Message) -> None:
 
 @router.message(F.text.in_({"/done", "done", "готово", "прослушал", "дослушал"}))
 async def confirm_audio(message: Message) -> None:
-    uid = _message_user_id(message)
+    uid = await private_telegram_account(message, message.from_user)
     if uid is None:
         return
 
@@ -114,7 +113,7 @@ async def confirm_audio(message: Message) -> None:
 
 @router.message(F.text.in_({"/progress", "progress", "прогресс", "где остановился"}))
 async def audio_progress(message: Message) -> None:
-    uid = _message_user_id(message)
+    uid = await private_telegram_account(message, message.from_user)
     if uid is None:
         return
     snap = get_progress_snapshot(uid)
@@ -150,7 +149,7 @@ async def audio_progress(message: Message) -> None:
 
 @router.message(F.text.in_({"/history", "history", "/timeline", "timeline", "история"}))
 async def audio_history(message: Message) -> None:
-    uid = _message_user_id(message)
+    uid = await private_telegram_account(message, message.from_user)
     if uid is None:
         return
     events = get_recent_audio_timeline(uid, sequence_key=SEQUENCE_FULL_SERIES, limit=8)
@@ -184,10 +183,13 @@ async def audio_history(message: Message) -> None:
 
 @router.message(F.text.in_({"/switch", "switch", "другой мессенджер", "сменить канал"}))
 async def switch_channel(message: Message) -> None:
-    uid = _message_user_id(message)
+    uid = await private_telegram_account(message, message.from_user)
     if uid is None:
         return
-    token = issue_bridge_token(uid)
+    actor = message.from_user
+    if actor is None:
+        return
+    token = issue_bridge_token(uid, created_from_platform="telegram", created_from_external_user_id=str(actor.id))
     targets = build_switch_targets(token)
     if not targets:
         await message.answer(

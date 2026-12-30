@@ -8,7 +8,9 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
+from handlers.telegram_actor import private_telegram_account
 from keyboards.inline import kb_menu_only
+from services.messenger.outbound import current_telegram_external_user_id
 from services.messenger.progress_charts import build_vk_mood_progress_chart_snapshot
 from services.mood import get_session
 
@@ -47,7 +49,9 @@ async def post_score_chart(cb: CallbackQuery) -> None:
     except (TypeError, ValueError, IndexError):
         return
 
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     session = await asyncio.to_thread(get_session, session_id)
     if session is None or int(session.user_id) != user_id:
         await message.answer("⚠️ Не нашёл вашу сессию для построения графика.", reply_markup=kb_menu_only())
@@ -59,6 +63,9 @@ async def post_score_chart(cb: CallbackQuery) -> None:
                 "📈 Пока недостаточно данных для графика. Пройдите цикл: шкала ДО → аудио → Прослушал → шкала ПОСЛЕ.",
                 reply_markup=kb_menu_only(),
             )
+            return
+        if await asyncio.to_thread(current_telegram_external_user_id, user_id) != str(cb.from_user.id):
+            await message.answer("Не удалось подтвердить Ваш профиль. Откройте личный чат и отправьте /start.")
             return
         await message.answer_photo(
             BufferedInputFile(chart.data, filename=chart.filename),

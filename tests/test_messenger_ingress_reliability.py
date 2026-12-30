@@ -33,7 +33,7 @@ def _failure(*, attempts: int, retryable: bool, dead_lettered: bool) -> InboundF
 async def test_vk_extraction_failure_returns_503_before_dead_letter(monkeypatch) -> None:
     payload = {"type": "message_new", "object": {"message": {"id": 1}}}
     monkeypatch.setattr(reliability.legacy, "_vk_secret_ok", lambda _payload: True)
-    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload: None)
+    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload, **_kwargs: None)
     monkeypatch.setattr(
         reliability,
         "record_inbound_failure",
@@ -50,7 +50,7 @@ async def test_vk_extraction_failure_returns_503_before_dead_letter(monkeypatch)
 async def test_vk_dead_letter_is_acknowledged(monkeypatch) -> None:
     payload = {"type": "message_new", "object": {"message": {"id": 2}}}
     monkeypatch.setattr(reliability.legacy, "_vk_secret_ok", lambda _payload: True)
-    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload: None)
+    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload, **_kwargs: None)
     monkeypatch.setattr(
         reliability,
         "record_inbound_failure",
@@ -67,7 +67,7 @@ async def test_vk_dead_letter_is_acknowledged(monkeypatch) -> None:
 async def test_max_extraction_failure_exposes_retry_state(monkeypatch) -> None:
     payload = {"update_type": "message_created", "message": {"message_id": "m1"}}
     monkeypatch.setattr(reliability.legacy, "_max_secret_ok", lambda _request, _payload: True)
-    monkeypatch.setattr(reliability, "extract_max_message", lambda _payload: None)
+    monkeypatch.setattr(reliability, "extract_max_message", lambda _payload, **_kwargs: None)
     monkeypatch.setattr(
         reliability,
         "record_inbound_failure",
@@ -85,7 +85,7 @@ async def test_max_extraction_failure_exposes_retry_state(monkeypatch) -> None:
 async def test_max_dead_letter_is_acknowledged(monkeypatch) -> None:
     payload = {"update_type": "message_created", "message": {"message_id": "m2"}}
     monkeypatch.setattr(reliability.legacy, "_max_secret_ok", lambda _request, _payload: True)
-    monkeypatch.setattr(reliability, "extract_max_message", lambda _payload: None)
+    monkeypatch.setattr(reliability, "extract_max_message", lambda _payload, **_kwargs: None)
     monkeypatch.setattr(
         reliability,
         "record_inbound_failure",
@@ -110,7 +110,7 @@ async def test_valid_vk_payload_delegates_to_existing_business_handler(monkeypat
         return web.Response(text="ok")
 
     monkeypatch.setattr(reliability.legacy, "_vk_secret_ok", lambda _payload: True)
-    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload: {"user_id": 42})
+    monkeypatch.setattr(reliability, "extract_vk_message", lambda _payload, **_kwargs: {"user_id": 42})
     monkeypatch.setattr(reliability.legacy, "vk_webhook", fake_legacy)
 
     response = await reliability.vk_webhook(FakeRequest(payload))

@@ -10,7 +10,8 @@ from handlers import gift_flow
 
 class FakeMessage:
     def __init__(self, user_id: int | None = 7, *, edit_exc: BaseException | None = None) -> None:
-        self.from_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        self.from_user = SimpleNamespace(id=user_id,is_bot=False) if user_id is not None else None
+        self.chat = SimpleNamespace(type="private", id=user_id)
         self.answers: list[tuple[str, dict[str, Any]]] = []
         self.edits: list[tuple[str, dict[str, Any]]] = []
         self.edit_exc = edit_exc
@@ -28,7 +29,7 @@ class FakeCallback:
     def __init__(self, data: str | None, message: Any, user_id: int = 7) -> None:
         self.data = data
         self.message = message
-        self.from_user = SimpleNamespace(id=user_id)
+        self.from_user = SimpleNamespace(id=user_id,is_bot=False)
         self.answers: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
 
@@ -69,66 +70,15 @@ def test_gift_callback_helpers_and_keyboards(monkeypatch: pytest.MonkeyPatch) ->
     assert to_time.inline_keyboard[1][0].callback_data == "menu:main"
 
 
-def test_gift_intro_state_success_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    events: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(gift_flow, "log_event", lambda *args: events.append(args))
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (True, "ok", {"scope": "both"}))
-    assert gift_flow._gift_intro_state("abc", 7) == (True, "ok")
-    assert events[-1][1] == "gift_intro_shown"
-
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (False, "invalid", None))
-    assert gift_flow._gift_intro_state("abc", 7) == (False, "invalid")
-    assert len(events) == 1
-
-
-def test_accept_gift_state_all_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (False, "missing", None))
-    assert gift_flow._accept_gift_state("abc", 7) == (False, "missing", False)
-
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (True, "known", {"scope": "both"}))
-    monkeypatch.setattr(gift_flow, "redeem_gift", lambda *_args: (False, "used", None))
-    assert gift_flow._accept_gift_state("abc", 7) == (False, "used", True)
-
-    grants: list[tuple[Any, ...]] = []
-    events: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(
-        gift_flow,
-        "redeem_gift",
-        lambda *_args: (True, "accepted", {"scope": "both", "days": 30}),
-    )
-    monkeypatch.setattr(gift_flow, "grant", lambda *args: grants.append(args))
-    monkeypatch.setattr(gift_flow, "log_event", lambda *args: events.append(args))
-    assert gift_flow._accept_gift_state("abc", 7) == (True, "accepted", True)
-    assert grants == [(7, "both", 30)]
-    assert events[-1][1] == "gift_accepted"
-
-
-def test_accept_gift_for_time_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
-    grants: list[tuple[Any, ...]] = []
-    activations: list[tuple[Any, ...]] = []
-    events: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(gift_flow, "grant", lambda *args: grants.append(args))
-    monkeypatch.setattr(gift_flow, "activate_gift", lambda *args: activations.append(args))
-    monkeypatch.setattr(gift_flow, "log_event", lambda *args: events.append(args))
-
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (False, "missing", None))
-    gift_flow._accept_gift_for_time_state("abc", 7)
-    assert grants == []
-
-    monkeypatch.setattr(gift_flow, "get_gift_status", lambda _code: (True, "known", {"scope": "both"}))
-    monkeypatch.setattr(gift_flow, "redeem_gift", lambda *_args: (False, "used", None))
-    gift_flow._accept_gift_for_time_state("abc", 7)
-    assert grants == []
-
-    monkeypatch.setattr(
-        gift_flow,
-        "redeem_gift",
-        lambda *_args: (True, "ok", {"scope": "morning", "days": 7}),
-    )
-    gift_flow._accept_gift_for_time_state("abc", 7)
-    assert grants == [(7, "morning", 7)]
-    assert activations == [("abc", 7)]
-    assert events[-1][1] == "gift_redeemed"
+def test_gift_states_use_one_authoritative_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    def owner(code, uid, *, activate):
+        calls.append((code, uid, activate))
+        return gift_flow.LegacyGiftResult(activate, "result", uid)
+    monkeypatch.setattr(gift_flow, "legacy_gift_for_private_actor", owner)
+    assert not gift_flow._gift_intro_state("abc", 7).ok
+    assert gift_flow._accept_gift_state("abc", 7).ok
+    assert calls == [("abc", 7, False), ("abc", 7, True)]
 
 
 @pytest.mark.asyncio
@@ -138,12 +88,12 @@ async def test_send_gift_intro_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     await gift_flow.send_gift_intro(missing, "abc")
     assert missing.answers == []
 
-    monkeypatch.setattr(gift_flow, "_gift_intro_state", lambda *_args: (False, "invalid"))
+    monkeypatch.setattr(gift_flow, "_gift_intro_state", lambda *_args: gift_flow.LegacyGiftResult(False, "invalid"))
     invalid = FakeMessage(7)
     await gift_flow.send_gift_intro(invalid, "abc")
     assert invalid.answers == [("invalid", {})]
 
-    monkeypatch.setattr(gift_flow, "_gift_intro_state", lambda *_args: (True, "ok"))
+    monkeypatch.setattr(gift_flow, "_gift_intro_state", lambda *_args: gift_flow.LegacyGiftResult(True, "ok", 7))
     valid = FakeMessage(7)
     await gift_flow.send_gift_intro(valid, "abc")
     text, kwargs = valid.answers[0]
@@ -187,10 +137,10 @@ async def test_gift_accept_success_fallback_and_failure(monkeypatch: pytest.Monk
     await gift_flow.gift_accept(invalid_callback)
     assert invalid_callback.message.answers == []
 
-    monkeypatch.setattr(gift_flow, "_accept_gift_state", lambda *_args: (True, "ok", True))
+    monkeypatch.setattr(gift_flow, "_accept_gift_state", lambda *_args: gift_flow.LegacyGiftResult(True, "ok", 7))
     edited = FakeMessage()
     await gift_flow.gift_accept(FakeCallback("gift:accept:abc", edited))
-    assert edited.edits[0][0] == gift_flow.GIFT_EXPLAIN
+    assert edited.edits[0][0] == "ok\n\n" + gift_flow.GIFT_EXPLAIN
     assert edited.answers == []
 
     class BadRequest(Exception):
@@ -199,9 +149,9 @@ async def test_gift_accept_success_fallback_and_failure(monkeypatch: pytest.Monk
     monkeypatch.setattr(gift_flow, "TelegramBadRequest", BadRequest)
     fallback = FakeMessage(edit_exc=BadRequest("not modified"))
     await gift_flow.gift_accept(FakeCallback("gift:accept:abc", fallback))
-    assert fallback.answers[0][0] == gift_flow.GIFT_EXPLAIN
+    assert fallback.answers[0][0] == "ok\n\n" + gift_flow.GIFT_EXPLAIN
 
-    monkeypatch.setattr(gift_flow, "_accept_gift_state", lambda *_args: (False, "already used", True))
+    monkeypatch.setattr(gift_flow, "_accept_gift_state", lambda *_args: gift_flow.LegacyGiftResult(False, "already used"))
     failed = FakeMessage()
     await gift_flow.gift_accept(FakeCallback("gift:accept:abc", failed))
     assert failed.answers == [("already used", {})]
@@ -213,14 +163,14 @@ async def test_gift_time_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gift_flow, "safe_answer_callback", safe_callback)
     monkeypatch.setattr(gift_flow.asyncio, "to_thread", direct_to_thread)
     calls: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(gift_flow, "_accept_gift_for_time_state", lambda *args: calls.append(args))
+    monkeypatch.setattr(gift_flow, "_accept_gift_state", lambda *args: calls.append(args) or gift_flow.LegacyGiftResult(True, "Подарок активирован", 9))
     monkeypatch.setattr(gift_flow, "kb_after_paid", lambda: "after-paid")
 
     invalid = FakeCallback("bad", FakeMessage())
     await gift_flow.gift_time(invalid)
     assert calls == []
 
-    message = FakeMessage()
+    message = FakeMessage(9)
     await gift_flow.gift_time(FakeCallback("gift:time:abc", message, user_id=9))
     assert calls == [("abc", 9)]
     assert "Подарок активирован" in message.answers[0][0]

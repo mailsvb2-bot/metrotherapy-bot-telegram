@@ -67,6 +67,7 @@ from services.migrations.postgres_identity_bigint_v1 import apply as _apply_post
 from services.migrations.postgres_account_width_v1 import apply as _apply_postgres_account_width_v1
 from services.migrations.postgres_referral_identity_width_v1 import apply as _apply_postgres_referral_identity_width_v1
 from services.migrations.postgres_growth_identity_width_v1 import apply as _apply_postgres_growth_identity_width_v1
+from services.migrations.postgres_legacy_gift_identity_width_v1 import apply as _apply_postgres_legacy_gift_identity_width_v1
 
 
 def apply_all_migrations(conn: sqlite3.Connection) -> None:
@@ -124,6 +125,7 @@ def apply_all_migrations(conn: sqlite3.Connection) -> None:
     _apply_postgres_account_width_v1(conn)
     _apply_postgres_referral_identity_width_v1(conn)
     _apply_postgres_growth_identity_width_v1(conn)
+    _apply_postgres_legacy_gift_identity_width_v1(conn)
     _apply_growth_budget_reservations_v1(conn)
     _apply_growth_budget_weekly_v2(conn)
     _apply_growth_budget_observation_identity_v1(conn)

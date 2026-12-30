@@ -99,7 +99,22 @@ def test_direct_registered_entry_without_site_consent_and_no_fictitious_click(ch
     with db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events WHERE name IN ('ad_click_redirect','messenger_choice')").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0] == 0
-    growth.withdraw_local_measurement(uid, platform=channel)
+    from services import sales_desk
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == uid)
+    assert (lead["source"], lead["campaign"], lead["stage"]) == ("yandex_direct", "native_route", "qualified")
+    from datetime import datetime, timedelta, timezone
+    from services.acquisition_attribution import current_operational_attribution
+    with db() as conn:
+        future = (datetime.now(timezone.utc) + timedelta(days=31)).isoformat()
+        assert current_operational_attribution(conn, {uid}, as_of=future)[uid]["source"] == "unknown"
+    growth.withdraw_local_measurement(uid, platform=other)
+    # A direct read after a cross-platform withdrawal must not await sync.
+    assert sales_desk.get_lead(lead["id"])["source"] == "unknown"
+    assert not sales_desk.get_lead(lead["id"])["campaign"]
+    sales_desk.sync_sales_leads()
+    with db() as conn:
+        assert conn.execute("SELECT source FROM sales_leads WHERE user_id=?", (uid,)).fetchone()[0] == "unknown"
     assert direct_entry_breakdown()["platforms"][channel]["starts"] == 0
 
 
@@ -150,15 +165,41 @@ def test_vkontakte_native_ref_is_separate_from_message_and_rejects_group(direct_
     assert "measurement_ref" not in messenger_payloads.extract_vk_message(event)
 
 
-def test_native_ingress_direct_consent_calls_real_owner_for_vk_and_max(direct_settings):
+@pytest.mark.asyncio
+async def test_native_ingress_direct_consent_calls_real_owner_for_vk_and_max(direct_settings, monkeypatch):
+    from runtime.messenger_senders import VkBotSender, MaxBotSender
+    from services.messenger import delivery_outbox, reply_dispatcher
+
+    async def vk_send(self, method, params):
+        assert method == "messages.send"
+        return {"response": 99}
+
+    def max_send(url, *, method, headers, payload, **kwargs):
+        assert method == "POST"
+        return {"message": {"body": {"mid": "test-native-direct"}}}
+
+    monkeypatch.setattr(VkBotSender, "_vk_method", vk_send)
+    monkeypatch.setattr("runtime.messenger_max_sender.json_request", max_send)
+    monkeypatch.setattr(reply_dispatcher, "VkBotSender", lambda: VkBotSender(token="test-token"))
+    monkeypatch.setattr(reply_dispatcher, "MaxBotSender", lambda: MaxBotSender(token="test-token"))
+    monkeypatch.setattr("requests.get", lambda *a, **k: pytest.fail("unexpected provider call"))
+    monkeypatch.setattr("requests.post", lambda *a, **k: pytest.fail("unexpected provider call"))
     link = create_ad_link("vk_ads", campaign="route_ingress", creative="one")
     for n, platform in enumerate(("vk", "max"), 1):
         external = 873800+n
         text = "/start acq_" + link["payload"]
-        extracted = {"user_id": external, "external_user_id": str(external), "username": None,
-                     "display_name": None, "first_name": None, "text": text}
+        def envelope(command, group=False):
+            if platform == "vk":
+                return {"object": {"message": {"from_id": external, "peer_id": 2000001000 if group else external, "text": command}}}
+            return {"message": {"sender": {"user_id": external}, "recipient": {"chat_type": "chat" if group else "dialog"},
+                                "body": {"text": command}}}
+        extract = messenger_payloads.extract_vk_message if platform == "vk" else messenger_payloads.extract_max_message
+        assert extract(envelope(text, group=True)) is None
+        payload = envelope(text)
+        extracted = extract(payload)
+        assert extracted["private_entry"] is True
         ok, uid, count = messenger_ingress._process_and_persist(platform=platform, event_key=f"test-native-{n}",
-            payload={"native": n}, extracted=extracted, normalized_text=text, event_type="message")
+            payload=payload, extracted=extracted, normalized_text=text, event_type="message")
         assert ok and count >= 2
         # The same exact user-specific, expiring prompt delivered through the
         # common outbox is confirmed with a synthetic authenticated ingress.
@@ -167,11 +208,45 @@ def test_native_ingress_direct_consent_calls_real_owner_for_vk_and_max(direct_se
                                (platform, f"test-native-{n}")).fetchone()[0]
         token = _token(next(item["text"] for item in json.loads(raw) if "/start acq_d_" in item["text"]))
         command = "/start " + token
+        assert extract(envelope(command, group=True)) is None
+        confirm_payload = envelope(command)
         valid, uid2, count2 = messenger_ingress._process_and_persist(platform=platform, event_key=f"test-native-confirm-{n}",
-            payload={"native_confirm": n}, extracted={**extracted, "text": command},
+            payload=confirm_payload, extracted=extract(confirm_payload),
             normalized_text=command, event_type="message")
         assert valid and uid2 == uid and count2 >= 2
         assert any(row["name"] == "growth_direct_consent" for row in _evidence(uid))
+
+        # Enter a real demo route, navigate back, then receive the available
+        # paid practice packages (no website, provider spend or checkout).
+        for step, text in enumerate(("demo_work", "⬅️ Главное меню", "pay"), 1):
+            payload = envelope(text)
+            extracted = extract(payload)
+            action = messenger_ingress._entry_start_text(extracted["text"])
+            accepted, canonical, _ = messenger_ingress._process_and_persist(
+                platform=platform, event_key=f"test-native-direct-step-{n}-{step}",
+                payload=payload, extracted=extracted, normalized_text=action, event_type="message")
+            assert accepted and canonical == uid
+        with db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM mood_sessions WHERE user_id=? AND source='demo' AND kind='work'", (uid,)).fetchone()[0] == 1
+            assert len(_evidence(uid)) == 3
+        # Run the existing durable transport owner with only the external
+        # messenger response replaced by a synthetic success receipt.
+        for _ in range(10):
+            claimed = delivery_outbox.claim_due_deliveries(limit=20)
+            if not claimed:
+                break
+            for item in claimed:
+                await delivery_outbox._deliver_one(item)
+        assert not run_event_conversion_bridge_once(batch_size=500).error
+        with db() as conn:
+            row = conn.execute("SELECT attribution_json,dispatch_allowed FROM growth_conversion_outbox "
+                               "WHERE user_id=? AND conversion_type='tariff_open'", (uid,)).fetchone()
+            assert row and json.loads(row["attribution_json"])["campaign"] == "route_ingress"
+            assert row["dispatch_allowed"] == 0
+        from services import sales_desk
+        sales_desk.sync_sales_leads()
+        lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == uid)
+        assert (lead["source"], lead["campaign"], lead["stage"]) == ("vk_ads", "route_ingress", "qualified")
 
 
 @pytest.mark.asyncio
@@ -179,16 +254,23 @@ async def test_telegram_direct_native_start_and_consent_use_existing_menu(direct
     uid = _account("telegram", 895101)
     link = create_ad_link("organic", campaign="organic_native", creative="ref")
     monkeypatch.setattr(start, "_open_main_menu_fail_open", AsyncMock())
-    message = SimpleNamespace(chat=SimpleNamespace(type="private"), from_user=SimpleNamespace(id=895101, username=None,
+    message = SimpleNamespace(chat=SimpleNamespace(type="private", id=895101), from_user=SimpleNamespace(id=895101, is_bot=False, username=None,
         first_name=None, full_name=None), text="/start acq_"+link["payload"], answer=AsyncMock())
     monkeypatch.setattr(start, "_register_user_entry_safe", lambda *args: uid)
     await start.start_cmd(message)
     token = _token(message.answer.await_args.args[0])
     message.text = "/start "+token
+    message.chat = SimpleNamespace(type="group", id=-100)
+    await start.start_cmd(message)
+    assert len(_evidence(uid)) == 1
+    message.chat = SimpleNamespace(type="private", id=895101)
     await start.start_cmd(message)
     assert "включён" in message.answer.await_args.args[0]
     assert len(_evidence(uid)) == 3
-
+    from services import sales_desk
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == uid)
+    assert (lead["source"], lead["campaign"], lead["stage"]) == ("organic", "organic_native", "new")
 
 
 @pytest.mark.parametrize("channel", ["telegram", "vk", "max"])
@@ -213,6 +295,10 @@ def test_functional_friend_referral_does_not_depend_on_analytics(channel, direct
                                       start_payload=f"ref_{referrer}").user_id
     assert get_referrer(account) == referrer
     assert direct_entry_breakdown()["platforms"][channel]["starts"] == 0
+    from services import sales_desk
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == account)
+    assert (lead["source"], lead["campaign"]) == ("referral", "")
 
 
 def test_direct_telegram_stars_purchase_is_fulfilled_and_attributed_without_site(direct_settings, monkeypatch):
@@ -397,3 +483,153 @@ async def test_specific_direct_campaign_admin_selects_verified_native_with_no_si
         create_selected_direct_campaign_link(17, "telegram", actor_id=actor)
     assert len(list_ad_links()) == 2
     assert all(url.endswith(("/clients", "/campaigns")) for url in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["telegram", "vk-start", "vk-pay", "max"])
+async def test_friend_referral_after_measured_entry_resets_same_channel_commercial_attribution(route, direct_settings, monkeypatch):
+    """Functional invitations never carry an earlier ad receipt into the new path."""
+    from datetime import datetime, timezone
+    from aiogram.types import Chat, Message, User
+    from services.growth_conversion_hub import reserve_stars_invoice_measurement, _stars_invoice_attribution
+    from services.referrals import get_referrer
+    from services import sales_desk
+
+    monkeypatch.setattr("requests.sessions.Session.request", lambda *a, **k: pytest.fail("external HTTP"))
+    monkeypatch.setattr("aiohttp.ClientSession._request", lambda *a, **k: pytest.fail("external HTTP"))
+    channel = "vk" if route.startswith("vk-") else route
+    external = 895900
+    owner = _account("telegram", 895901)
+    buyer = _account(channel, external)
+    link = create_ad_link("yandex_direct", campaign="prior_campaign", creative="prior_creative")
+    prompt = growth.handle_direct_measurement_entry(buyer, platform=channel, payload="acq_"+link["payload"])
+    assert "включён" in growth.handle_direct_measurement_entry(buyer, platform=channel, payload=_token(prompt))
+    assert direct_entry_breakdown()["platforms"][channel]["starts"] == 1
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == buyer)
+    assert (lead["source"], lead["campaign"]) == ("yandex_direct", "prior_campaign")
+    invoice_reference = "f" * 64
+    if channel == "telegram":
+        reserve_stars_invoice_measurement(user_id=buyer, invoice_reference=invoice_reference)
+        with db() as conn:
+            assert _stars_invoice_attribution(conn, user_id=buyer, invoice_reference=invoice_reference)["campaign"] == "prior_campaign"
+    token = f"ref_{owner}"
+    if channel == "telegram":
+        monkeypatch.setattr(start, "_open_main_menu_fail_open", AsyncMock())
+        monkeypatch.setattr(Message, "answer", AsyncMock())
+        await start.start_cmd(Message(message_id=7, date=datetime.now(timezone.utc),
+            chat=Chat(id=external, type="private"), from_user=User(id=external,is_bot=False,first_name="Synthetic"),
+            text="/start "+token))
+        assert start._open_main_menu_fail_open.await_count == 1
+    else:
+        if channel == "vk":
+            event = {"object":{"message":{"from_id":external,"peer_id":external,
+                       "text": "Начать" if route == "vk-start" else "pay", "ref":token,"ref_source":"metrotherapy"}}}
+            extracted = messenger_payloads.extract_vk_message(event)
+            assert extracted["referral_ref"] == token
+        else:
+            event = {"update_type":"bot_started","user":{"user_id":external},"chat_id":external+500,"payload":token}
+            extracted = messenger_payloads.extract_max_message(event)
+        valid, account, count = messenger_ingress._process_and_persist(platform=channel,event_key="new-friend-referral",
+            payload=event,extracted=extracted,normalized_text=messenger_ingress._entry_start_text(extracted["text"]),
+            event_type="message" if channel=="vk" else "bot_started")
+        assert valid and account == buyer and count > 0
+    assert get_referrer(buyer) == owner
+    # The operational staff view uses the same canonical attribution owner and
+    # must immediately drop the earlier measured campaign, before any sync.
+    lead_after = sales_desk.get_lead(lead["id"])
+    assert (lead_after["source"], lead_after["campaign"]) == ("referral", "")
+    sales_desk.sync_sales_leads()
+    with db() as conn:
+        stored = conn.execute("SELECT source,campaign FROM sales_leads WHERE user_id=?", (buyer,)).fetchone()
+        assert stored[0] == "referral" and not stored[1]
+    # The previously agreed measurement does not authorize later referral activity.
+    assert direct_entry_breakdown()["platforms"][channel]["starts"] == 0
+    assert measured_entry_breakdown()[channel] == {"choices": 0, "starts": 0}
+    resets = [row for row in _evidence(buyer) if json.loads(row["meta"]).get("measurement_declined") is True]
+    assert len(resets) == 2  # initial pre-consent entry and exactly one new functional-entry reset
+    assert resets[-1]["source"] == channel and resets[-1]["correlation_id"] is None
+    assert json.loads(resets[-1]["meta"]) == {"platform": channel, "measurement_declined": True}
+    assert token not in str(_evidence(buyer))
+    if channel == "telegram":
+        with db() as conn:
+            assert _stars_invoice_attribution(conn, user_id=buyer, invoice_reference=invoice_reference) == {}
+    if route == "vk-pay":
+        from services.messenger import delivery_outbox, reply_dispatcher
+
+        sent = []
+
+        class FakeSender:
+            async def send_text(self, external_user_id, text, **kwargs):
+                assert external_user_id == str(external)
+                sent.append(text)
+                return 42  # synthetic positive provider receipt, no external HTTP
+
+        monkeypatch.setattr(reply_dispatcher, "VkBotSender", FakeSender)
+        monkeypatch.setattr(reply_dispatcher, "MaxBotSender", FakeSender)
+        deliveries = delivery_outbox.claim_due_deliveries(limit=20)
+        assert len(deliveries) == 1
+        await delivery_outbox._deliver_one(deliveries[0])
+        assert sent and any("пакет" in text.casefold() for text in sent)
+    assert not run_event_conversion_bridge_once().error
+    with db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM growth_conversion_outbox WHERE dispatch_allowed<>0").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE name IN ('ad_click_redirect','messenger_choice')").fetchone()[0] == 0
+        if route == "vk-pay":
+            row = conn.execute("SELECT measurement_scope,attribution_json FROM growth_conversion_outbox "
+                               "WHERE user_id=? AND conversion_type='tariff_open'", (buyer,)).fetchone()
+            assert row and row[0] == "" and not json.loads(row[1])
+
+
+def test_legacy_telegram_reset_marker_is_recognized_only_for_its_recorded_channel(direct_settings):
+    from datetime import datetime, timedelta, timezone
+    from services.events import log_event
+    from services.growth_conversion_hub import _measurement_declined_since
+
+    buyer = _account("telegram", 895902)
+    link = create_ad_link("organic",campaign="older_local",creative="one")
+    prompt = growth.handle_direct_measurement_entry(buyer,platform="telegram",payload="acq_"+link["payload"])
+    assert "включён" in growth.handle_direct_measurement_entry(buyer,platform="telegram",payload=_token(prompt))
+    with db() as conn:
+        marker = conn.execute("SELECT MAX(id) FROM events WHERE user_id=?",(buyer,)).fetchone()[0]
+    # Pin only earlier entry evidence behind the quote's issue second. A
+    # positive result must come from the newly inserted legacy reset itself.
+    issued = datetime.now(timezone.utc).replace(microsecond=0)
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=?", ((issued-timedelta(seconds=2)).isoformat(), buyer))
+        assert not _measurement_declined_since(conn,user_id=buyer,platform="telegram",issued=issued)
+    # Previous Telegram handler wrote source=NULL and the exact platform in meta.
+    log_event(buyer,"funnel_start_command",{"platform":"telegram","measurement_declined":True})
+    with db() as conn:
+        conn.execute("UPDATE events SET created_at=? WHERE user_id=? AND id>?", (issued.isoformat(), buyer, marker))
+        assert _measurement_declined_since(conn,user_id=buyer,platform="telegram",after_event_id=marker)
+        assert not _measurement_declined_since(conn,user_id=buyer,platform="max",after_event_id=marker)
+        assert _measurement_declined_since(conn,user_id=buyer,platform="telegram",issued=issued)
+        assert not _measurement_declined_since(conn,user_id=buyer,platform="max",issued=issued)
+        assert not _measurement_declined_since(conn,user_id=buyer,platform="telegram",issued=issued+timedelta(seconds=1))
+    assert direct_entry_breakdown()["platforms"]["telegram"]["starts"] == 0
+
+
+def test_legacy_reset_history_is_veto_only_and_bounded(direct_settings):
+    from services.events import log_event
+    from services.growth_conversion_hub import _measurement_declined_since
+
+    uid = _account("telegram", 895903)
+    with db() as conn:
+        marker = conn.execute("SELECT MAX(id) FROM events WHERE user_id=?", (uid,)).fetchone()[0]
+        assert _measurement_declined_since(conn, user_id=uid, platform="telegram")  # no ordering proof
+    log_event(uid, "funnel_start_command", {"platform": "telegram", "measurement_declined": False})
+    with db() as conn:
+        assert not _measurement_declined_since(conn, user_id=uid, platform="telegram", after_event_id=marker)
+    # Corrupted historical explicit reset evidence is ambiguous: do not infer
+    # consent from it. Neither this row nor a false marker is campaign proof.
+    with db() as conn:
+        conn.execute("INSERT INTO events(user_id,name,meta,created_at) VALUES(?,?,?,?)",
+                     (uid, "funnel_start_command", '{"measurement_declined":', "2026-12-30T00:00:00+00:00"))
+        assert _measurement_declined_since(conn, user_id=uid, platform="telegram", after_event_id=marker)
+        conn.execute("DELETE FROM events WHERE user_id=? AND id>?", (uid, marker))
+        rows = [(uid, "funnel_start_command", '{"platform":"telegram","measurement_declined":false}',
+                 "2026-12-30T00:00:00+00:00")] * 1001
+        conn.executemany("INSERT INTO events(user_id,name,meta,created_at) VALUES(?,?,?,?)", rows)
+        assert _measurement_declined_since(conn, user_id=uid, platform="telegram", after_event_id=marker)
+    assert direct_entry_breakdown()["platforms"]["telegram"]["starts"] == 0

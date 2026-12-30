@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 from services.commercial_funnel_contract import COMMERCIAL_STEP_EVENT_NAMES
 from services.db import db
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
 from services.funnel_analytics_indexes import (
     COMMERCIAL_FUNNEL_EVENT_NAMES,
     COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL,
@@ -50,49 +51,49 @@ def _sql_literals(values: tuple[str, ...]) -> str:
 def _event_count_sql(start_utc: str | None, end_utc: str | None) -> tuple[str, str]:
     if start_utc and end_utc:
         return (
-            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND created_at >= ? AND created_at < ?",
+            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at >= ? AND created_at < ?",
             "both",
         )
     if start_utc:
         return (
-            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND created_at >= ?",
+            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at >= ?",
             "start",
         )
     if end_utc:
         return (
-            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND created_at < ?",
+            "SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at < ?",
             "end",
         )
-    return ("SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=?", "none")
+    return ("SELECT COUNT(DISTINCT user_id) AS cnt FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ?", "none")
 
 
 def _event_rows_sql(start_utc: str | None, end_utc: str | None) -> tuple[str, str]:
     if start_utc and end_utc:
         return (
-            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND created_at >= ? AND created_at < ? ORDER BY created_at ASC",
+            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at >= ? AND created_at < ? ORDER BY created_at ASC",
             "both",
         )
     if start_utc:
         return (
-            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND created_at >= ? ORDER BY created_at ASC",
+            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at >= ? ORDER BY created_at ASC",
             "start",
         )
     if end_utc:
         return (
-            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND created_at < ? ORDER BY created_at ASC",
+            "SELECT user_id, name, meta, created_at FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? AND created_at < ? ORDER BY created_at ASC",
             "end",
         )
-    return ("SELECT user_id, name, meta, created_at FROM events WHERE name=? ORDER BY created_at ASC", "none")
+    return ("SELECT user_id, name, meta, created_at FROM events WHERE name=? AND user_id<>0 AND user_id NOT BETWEEN ? AND ? ORDER BY created_at ASC", "none")
 
 
 def _date_params(mode: str, name: str, start_utc: str | None, end_utc: str | None) -> tuple[Any, ...]:
     if mode == "both":
-        return (name, start_utc, end_utc)
+        return (name, *SYNTHETIC_USER_ID_RANGE, start_utc, end_utc)
     if mode == "start":
-        return (name, start_utc)
+        return (name, *SYNTHETIC_USER_ID_RANGE, start_utc)
     if mode == "end":
-        return (name, end_utc)
-    return (name,)
+        return (name, *SYNTHETIC_USER_ID_RANGE, end_utc)
+    return (name, *SYNTHETIC_USER_ID_RANGE)
 
 
 def _row_value(row: Any, key: str, index: int) -> Any:
@@ -115,9 +116,10 @@ def _commercial_counts(
         "SELECT name, COUNT(DISTINCT user_id) AS cnt "
         "FROM events "
         f"WHERE name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL}) "
-        f"AND name IN ({placeholders})"
+        f"AND name IN ({placeholders}) "
+        "AND user_id<>0 AND user_id NOT BETWEEN ? AND ?"
     )
-    params: list[Any] = list(names)
+    params: list[Any] = [*names, *SYNTHETIC_USER_ID_RANGE]
     if start_utc:
         sql += " AND created_at >= ?"
         params.append(start_utc)
@@ -161,8 +163,8 @@ def _counts(names: list[str], start_utc: str | None = None, end_utc: str | None 
 
 
 def _paid_user_count(start_utc: str | None = None, end_utc: str | None = None) -> int:
-    sql = "SELECT COUNT(DISTINCT user_id) AS cnt FROM payment_token_grants WHERE 1=1"
-    params: list[Any] = []
+    sql = "SELECT COUNT(DISTINCT user_id) AS cnt FROM payment_token_grants WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?"
+    params: list[Any] = list(SYNTHETIC_USER_ID_RANGE)
     if start_utc:
         sql += " AND created_at >= ?"
         params.append(start_utc)
@@ -198,10 +200,11 @@ def _strict_money_counts(
     checkout_names = _sql_literals(COMMERCIAL_STEP_EVENT_NAMES["checkout"])
 
     demo_where = [
+        "user_id<>0 AND user_id NOT BETWEEN ? AND ?",
         f"name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL})",
         f"name IN ({demo_names})",
     ]
-    demo_params: list[Any] = []
+    demo_params: list[Any] = list(SYNTHETIC_USER_ID_RANGE)
     if start_utc:
         demo_where.append("created_at >= ?")
         demo_params.append(start_utc)
@@ -219,7 +222,8 @@ def _strict_money_counts(
         checkout_upper = " AND e.created_at < ?"
         ordered_params.extend([end_utc, end_utc, end_utc])
 
-    paid_where = ["1=1"]
+    paid_where = ["user_id<>0 AND user_id NOT BETWEEN ? AND ?"]
+    ordered_params.extend(SYNTHETIC_USER_ID_RANGE)
     if start_utc:
         paid_where.append("created_at >= ?")
         ordered_params.append(start_utc)
@@ -313,11 +317,11 @@ def _rate_chain(points: list[tuple[str, int]]) -> list[dict[str, Any]]:
     rates: list[dict[str, Any]] = []
     prev: int | None = None
     for name, value in points:
-        if prev is None:
+        if prev is None or prev == 0:
             pct = None
             dropped = None
         else:
-            pct = (value / prev * 100.0) if prev > 0 else 0.0
+            pct = value / prev * 100.0
             dropped = max(prev - value, 0)
         rates.append(
             {
@@ -634,8 +638,11 @@ def format_conversion_report(report: dict[str, Any], *, title: str = "за 30 д
                 ),
             ]
         )
-    elif chain:
+    elif chain and int(chain[0].get("users") or 0) > 0:
         lines.extend(["", "🎯 Явной точки потери в строгой демо-цепочке пока нет."])
+
+    elif chain:
+        lines.extend(["", "🎯 Недостаточно наблюдений для оценки потерь в строгой демо-цепочке."])
 
     if "ordered_demo_evidence" in report:
         evidence = report["ordered_demo_evidence"]
@@ -715,9 +722,10 @@ def _commercial_event_rows(
     sql = (
         "SELECT user_id, name, meta, created_at FROM events "
         f"WHERE name IN ({COMMERCIAL_FUNNEL_EVENT_PREDICATE_SQL}) "
-        f"AND name IN ({placeholders})"
+        f"AND name IN ({placeholders}) "
+        "AND user_id<>0 AND user_id NOT BETWEEN ? AND ?"
     )
-    params: list[Any] = list(steps)
+    params: list[Any] = [*steps, *SYNTHETIC_USER_ID_RANGE]
     if start_utc:
         sql += " AND created_at >= ?"
         params.append(start_utc)

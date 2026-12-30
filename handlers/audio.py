@@ -6,6 +6,7 @@ from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
+from handlers.telegram_actor import private_telegram_account
 from keyboards.inline import kb_mood_scale, kb_practice_rhythm
 from runtime.messenger_senders import TelegramBotSender
 from services.messenger.audio_delivery import send_next_audio_to_user
@@ -45,7 +46,9 @@ async def full_access(cb: CallbackQuery) -> None:
     if message is None:
         return
 
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     await message.answer(
         paid_route_summary(user_id),
         reply_markup=_route_keyboard(),
@@ -58,7 +61,9 @@ async def practice_rhythm(cb: CallbackQuery) -> None:
     message = _callback_message(cb)
     if message is None:
         return
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     rhythm_text = await asyncio.to_thread(render_rhythm_text, user_id)
     await message.answer(
         rhythm_text,
@@ -77,7 +82,9 @@ async def practice_rhythm_set(cb: CallbackQuery) -> None:
     if mode not in VALID_DELIVERY_MODES:
         await message.answer("Не удалось распознать ритм практик.", reply_markup=kb_practice_rhythm())
         return
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     await asyncio.to_thread(set_delivery_mode, user_id, mode)
     rhythm_text = await asyncio.to_thread(render_rhythm_text, user_id)
     await message.answer(
@@ -94,7 +101,9 @@ async def continue_paid_practice(cb: CallbackQuery) -> None:
     if message is None or bot is None:
         return
 
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     start = start_or_resume_paid_practice(user_id)
 
     if start.ready_for_pre_score:
@@ -112,6 +121,7 @@ async def continue_paid_practice(cb: CallbackQuery) -> None:
                 telegram_bot=bot,
                 target_platform="telegram",
                 fallback="telegram",
+                expected_external_user_id=str(cb.from_user.id),
             )
         except UnsupportedMessengerDelivery:
             await message.answer("⚠️ Не удалось повторно отправить текущее аудио. Попробуйте ещё раз.")

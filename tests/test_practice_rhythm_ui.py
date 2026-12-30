@@ -90,6 +90,7 @@ def test_cross_messenger_rhythm_rejects_unknown_mode(monkeypatch: pytest.MonkeyP
 class _FakeTelegramMessage:
     def __init__(self) -> None:
         self.answers: list[tuple[str, dict[str, object]]] = []
+        self.chat = SimpleNamespace(type="private", id=77)
 
     async def answer(self, text: str, **kwargs: object) -> None:
         self.answers.append((text, kwargs))
@@ -102,7 +103,7 @@ async def _noop_answer_callback(_cb: object) -> None:
 @pytest.mark.asyncio
 async def test_telegram_rhythm_callback_renders_existing_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     message = _FakeTelegramMessage()
-    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm")
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77,is_bot=False,username=None,first_name="Synthetic"), data="practice:rhythm")
     monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
     monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
     monkeypatch.setattr(telegram_audio, "render_rhythm_text", lambda uid: f"rhythm:{uid}")
@@ -115,7 +116,7 @@ async def test_telegram_rhythm_callback_renders_existing_mode(monkeypatch: pytes
 
 @pytest.mark.asyncio
 async def test_telegram_rhythm_callback_without_message_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm")
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77,is_bot=False,username=None,first_name="Synthetic"), data="practice:rhythm")
     monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
     monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: None)
     monkeypatch.setattr(
@@ -130,7 +131,7 @@ async def test_telegram_rhythm_callback_without_message_is_noop(monkeypatch: pyt
 @pytest.mark.asyncio
 async def test_telegram_rhythm_set_rejects_unknown_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     message = _FakeTelegramMessage()
-    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm:set:teleport")
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77,is_bot=False,username=None,first_name="Synthetic"), data="practice:rhythm:set:teleport")
     writes: list[tuple[int, str]] = []
     monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
     monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
@@ -147,7 +148,7 @@ async def test_telegram_rhythm_set_rejects_unknown_mode(monkeypatch: pytest.Monk
 @pytest.mark.asyncio
 async def test_telegram_rhythm_set_persists_canonical_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     message = _FakeTelegramMessage()
-    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data="practice:rhythm:set:both")
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77,is_bot=False,username=None,first_name="Synthetic"), data="practice:rhythm:set:both")
     writes: list[tuple[int, str]] = []
     monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
     monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: message)
@@ -165,7 +166,7 @@ async def test_telegram_rhythm_set_persists_canonical_mode(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_telegram_rhythm_set_without_message_does_not_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    callback = SimpleNamespace(from_user=SimpleNamespace(id=77), data=None)
+    callback = SimpleNamespace(from_user=SimpleNamespace(id=77,is_bot=False,username=None,first_name="Synthetic"), data=None)
     writes: list[tuple[int, str]] = []
     monkeypatch.setattr(telegram_audio, "safe_answer_callback", _noop_answer_callback)
     monkeypatch.setattr(telegram_audio, "_callback_message", lambda _cb: None)

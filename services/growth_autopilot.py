@@ -58,15 +58,15 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def _period_start(period: str) -> str | None:
+def _period_start(period: str, *, now: datetime | None = None) -> str | None:
     normalized = normalize_period(period)
+    now = now or _utc_now()
     if normalized == "today":
-        now = _utc_now()
         return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).isoformat()
     days = _PERIOD_DAYS.get(normalized)
     if days is None:
         return None
-    return (_utc_now() - timedelta(days=int(days))).isoformat()
+    return (now - timedelta(days=int(days))).isoformat()
 
 
 def normalize_period(period: str | None) -> str:
@@ -113,8 +113,8 @@ def _fetch_rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]] 
         return None
 
 
-def _event_counts(period: str) -> dict[str, int | None]:
-    start = _period_start(period)
+def _event_counts(period: str, *, now: datetime | None = None) -> dict[str, int | None]:
+    start = _period_start(period, now=now)
     names = ("funnel_start_command", "demo_sent", "demo_ack", "sub_menu_open",
              "funnel_tariffs_command", "payment_started", "payment_success", "gift_paid",
              "gift_redeemed", "ad_click_redirect")
@@ -136,8 +136,8 @@ def _event_counts(period: str) -> dict[str, int | None]:
     return out
 
 
-def _creative_event_rows(period: str, *, limit: int = 500) -> list[dict[str, Any]] | None:
-    start = _period_start(period)
+def _creative_event_rows(period: str, *, limit: int = 500, now: datetime | None = None) -> list[dict[str, Any]] | None:
+    start = _period_start(period, now=now)
     try:
         with db() as conn:
             cols = _table_columns(conn, "events")
@@ -339,44 +339,55 @@ def _verified_acquisition_snapshot(period: str, *, start_utc: datetime | None = 
                                    horizon_hours: int | None = None,
                                    studio_scope: StudioExperimentScope | None = None,
                                    as_of_utc: datetime | None = None) -> dict[str, Any]:
-    return _verified_acquisition_window(
-        start=start_utc.isoformat() if start_utc else _period_start(period),
+    # Freeze the relative period and its evidence cut-off at one UTC instant.
+    # A midnight rollover or a long read must not silently change its range.
+    as_of = as_of_utc or _utc_now()
+    start = start_utc.isoformat() if start_utc else _period_start(period, now=as_of)
+    result = _verified_acquisition_window(
+        start=start,
         end=end_utc.isoformat() if end_utc else None, tracking_payload=link["payload"] if link else None,
         attribution={key: link[key] for key in ("source", "campaign", "creative")} if link else None,
-        horizon_hours=horizon_hours, studio_scope=studio_scope, as_of_utc=as_of_utc,
+        horizon_hours=horizon_hours, studio_scope=studio_scope, as_of_utc=as_of,
     )
+    return {**result, "period_start_utc": start, "period_end_exclusive_utc": end_utc.isoformat() if end_utc else None,
+            "observed_through_utc": as_of.isoformat()}
 
 
-def _demo_counts(period: str) -> dict[str, int | None]:
-    start = _period_start(period)
+def _demo_counts(period: str, *, now: datetime | None = None) -> dict[str, int | None]:
+    start = _period_start(period, now=now)
     names = ("sent_users", "sent_total", "ack_users", "ack_total")
-    params = (SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX)
-    where = "user_id NOT BETWEEN ? AND ?"
-    if start:
-        where += " AND COALESCE(sent_at_utc, '') >= ?"
-        params += (start,)
-    rows = _fetch_rows(f"""SELECT COUNT(DISTINCT user_id) AS sent_users, COUNT(*) AS sent_total,
-        COUNT(DISTINCT CASE WHEN ack_at_utc IS NOT NULL THEN user_id END) AS ack_users,
-        COUNT(ack_at_utc) AS ack_total FROM demo_events WHERE {where}""", params)
+    # Sends and acknowledgements are independent activity observations.
+    # A user can finish yesterday's demo today.
+    params = (start or "", start or "", SYNTHETIC_USER_ID_MIN, SYNTHETIC_USER_ID_MAX)
+    rows = _fetch_rows("""WITH observed AS (
+        SELECT user_id,
+          CASE WHEN COALESCE(sent_at_utc, '') <> '' AND sent_at_utc >= ? THEN 1 ELSE 0 END AS sent,
+          CASE WHEN COALESCE(ack_at_utc, '') <> '' AND ack_at_utc >= ?
+                    AND ack_at_utc >= sent_at_utc THEN 1 ELSE 0 END AS ack
+        FROM demo_events WHERE user_id NOT BETWEEN ? AND ?
+    ) SELECT COUNT(DISTINCT CASE WHEN sent=1 THEN user_id END) AS sent_users,
+        COUNT(CASE WHEN sent=1 THEN 1 END) AS sent_total,
+        COUNT(DISTINCT CASE WHEN ack=1 THEN user_id END) AS ack_users,
+        COUNT(CASE WHEN ack=1 THEN 1 END) AS ack_total FROM observed""", params)
     if rows is None or len(rows) != 1 or any(type(rows[0].get(k)) is not int or rows[0][k] < 0 for k in names):
         return dict.fromkeys(names)
     return {k: rows[0][k] for k in names}
 
 
-def _payment_evidence(period: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _payment_evidence(period: str, *, now: datetime | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     from services.admin_growth_ops import read_payment_evidence_in_conn
 
     try:
         with db() as conn:
-            return read_payment_evidence_in_conn(conn, start=_period_start(period))
+            return read_payment_evidence_in_conn(conn, start=_period_start(period, now=now))
     except (sqlite3.Error, OSError):
         log.warning("growth payment evidence unavailable", exc_info=True)
         return {"payments": 0, "paid_users": 0, "revenue_minor": 0,
                 "status_source": "error", "evidence_available": False}, []
 
 
-def _ad_link_summary(period: str, *, limit: int = 50) -> dict[str, Any]:
-    start = _period_start(period)
+def _ad_link_summary(period: str, *, limit: int = 50, now: datetime | None = None) -> dict[str, Any]:
+    start = _period_start(period, now=now)
     where = "WHERE COALESCE(created_at, '') >= ?" if start else ""
     params: tuple[Any, ...] = (start, int(limit)+1) if start else (int(limit)+1,)
     rows = _fetch_rows(
@@ -456,19 +467,23 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
     from services.growth_autopilot_policy import read_policy, recommendations_allowed
     policy_at_start = read_policy()
     period = normalize_period(period)
-    events = _event_counts(period)
-    demo = _demo_counts(period)
-    payments, access_alert_rows = _payment_evidence(period)
-    ad_links = _ad_link_summary(period)
-    creative_event_rows = _creative_event_rows(period)
+    # Use one relative-period reference instant for every projection. These
+    # are separate reads of current state, not a transaction-wide snapshot.
+    period_reference = _utc_now()
+    start = _period_start(period, now=period_reference)
+    events = _event_counts(period, now=period_reference)
+    demo = _demo_counts(period, now=period_reference)
+    payments, access_alert_rows = _payment_evidence(period, now=period_reference)
+    ad_links = _ad_link_summary(period, now=period_reference)
+    creative_event_rows = _creative_event_rows(period, now=period_reference)
     creative_diagnostics = build_creative_diagnostics(ad_links=ad_links, event_rows=(creative_event_rows or [])[:500])
     creative_diagnostics["evidence_available"] = creative_event_rows is not None and ad_links["evidence_available"]
     creative_diagnostics["complete"] = creative_diagnostics["evidence_available"] and len(creative_event_rows or []) <= 500 and ad_links["complete"] and len(ad_links["latest"]) == ad_links["links"]
-    acquisition = _verified_acquisition_snapshot(period, horizon_hours=24)
+    acquisition = _verified_acquisition_snapshot(period, horizon_hours=24, as_of_utc=period_reference)
     from services.funnel_analytics import direct_entry_breakdown
 
     try:
-        direct = direct_entry_breakdown(_period_start(period), now=_utc_now())
+        direct = direct_entry_breakdown(start, now=period_reference)
     except (sqlite3.Error, OSError):
         direct = {"complete": False, "platforms": {}}
     segments = _safe_segments()
@@ -524,6 +539,9 @@ def build_growth_autopilot_snapshot(period: str = "today") -> dict[str, Any]:
         "ok": True,
         "period": period,
         "generated_at_utc": _utc_now().isoformat(),
+        "period_start_utc": start,
+        "period_reference_utc": period_reference.isoformat(),
+        "period_read_basis": "independent_current_state_reads",
         "autopilot_mode": SAFE_AUTOPILOT_MODE,
         "data_quality": quality,
         "ad_links": ad_links,

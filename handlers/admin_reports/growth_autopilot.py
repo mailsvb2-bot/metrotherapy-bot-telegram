@@ -110,10 +110,10 @@ def _card_builder() -> Callable[[str, str | None], str]:
     return build_growth_action_card_report
 
 
-def _conversion_builder() -> Callable[[str], str]:
-    from services.growth_conversion_runtime_report import build_growth_conversion_runtime_report
+def _conversion_builder() -> Callable[..., str]:
+    from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
 
-    return build_growth_conversion_runtime_report
+    return build_owner_conversion_hub_report
 
 
 def _apply_gateway_builder() -> Callable[..., str]:
@@ -1274,7 +1274,21 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
         return True
 
     if data.startswith("admin:growth:autopilot:conversions"):
-        text = await asyncio.to_thread(_conversion_builder(), period)
+        if (not _private_callback(cb) or getattr(getattr(cb, "from_user", None), "id", None) != ctx.uid
+                or getattr(getattr(cb.message, "chat", None), "id", None) != ctx.uid):
+            await safe_answer_callback(cb, "Рекламные данные доступны только в личном чате с ботом.", show_alert=True)
+            return True
+        try:
+            text = await asyncio.to_thread(_conversion_builder(), period, staff_id=ctx.uid)
+        except PermissionError:
+            await safe_answer_callback(cb, "Нет доступа к рекламным отчётам.", show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Данные конверсий недоступны.", show_alert=True)
+            return True
+        except (ValueError, RuntimeError):
+            await safe_answer_callback(cb, "Данные конверсий недоступны.", show_alert=True)
+            return True
         await safe_edit_report(cb, text, reply_markup=_conversion_kb(period))
         return True
 

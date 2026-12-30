@@ -9,6 +9,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.callback_utils import safe_answer_callback
+from handlers.telegram_actor import private_telegram_account
 from keyboards.inline import kb_mood_done, kb_post_show_chart
 from runtime.messenger_senders import TelegramBotSender
 from services.demo_analytics import demo_sent_kinds
@@ -101,7 +102,9 @@ async def mood_answer(cb: CallbackQuery) -> None:
     except ValueError:
         return
 
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     session = await asyncio.to_thread(get_session, session_id)
     if session is None:
         await message.answer("ℹ️ Эта кнопка устарела. Откройте текущий маршрут заново.")
@@ -142,6 +145,7 @@ async def mood_answer(cb: CallbackQuery) -> None:
                 senders=registry,
                 telegram_bot=bot,
                 session_id=session_id,
+                expected_external_user_id=str(cb.from_user.id),
             )
         except TelegramAPIError as exc:
             await _send_pre_failure(message, exc)
@@ -173,6 +177,7 @@ async def mood_answer(cb: CallbackQuery) -> None:
         senders=registry,
         telegram_bot=cb.bot,
         session_id=session_id,
+        expected_external_user_id=str(cb.from_user.id),
     )
     if not result.ok:
         await message.answer(result.message or "⚠️ Не удалось сохранить оценку.")

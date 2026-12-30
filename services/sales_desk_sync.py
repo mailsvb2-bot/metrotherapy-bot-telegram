@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from services.acquisition_attribution import current_operational_attribution
 from services.db import db, tx
+from services.growth_conversion_event_bridge_core import map_event_to_conversion
+from services.probe_ledger import SYNTHETIC_USER_ID_RANGE, is_synthetic_user_id
 from services.migrations._helpers import table_exists
 from services.sales_desk_core import (
     compact_display_name,
-    extract_attribution,
     lead_key,
     normalize_stage,
     should_auto_advance,
@@ -31,6 +33,8 @@ _SALES_EVENT_NAMES = (
     "funnel_start_command",
     "demo_sent",
     "demo_ack",
+    "audio_listened",
+    "ref_joined",
     "sub_menu_open",
     "funnel_tariffs_command",
     "payment_started",
@@ -84,19 +88,19 @@ def _event_rows(conn: Any, *, limit: int) -> list[dict[str, Any]]:
     # The four SELECT prefixes above are fixed project SQL. Appending one of two
     # fixed order clauses avoids interpolating schema identifiers or user input.
     if "created_at" in event_columns:
-        order_sql = " ORDER BY e.created_at DESC LIMIT ?"
+        order_sql = " ORDER BY e.created_at DESC, e.id DESC LIMIT ?" if "id" in event_columns else " ORDER BY e.created_at DESC LIMIT ?"
     else:
         order_sql = " ORDER BY e.user_id DESC LIMIT ?"
     query = (
         select_sql
-        + " WHERE e.user_id IS NOT NULL "
-        + "AND e.name IN (?,?,?,?,?,?,?,?)"
+        + " WHERE e.user_id<>0 AND e.user_id NOT BETWEEN ? AND ? "
+        + "AND e.name IN (?,?,?,?,?,?,?,?,?,?)"
         + order_sql
     )
     result = rows(
         conn.execute(
             query,
-            (*_SALES_EVENT_NAMES, max(1, min(int(limit), 20000))),
+            (*SYNTHETIC_USER_ID_RANGE, *_SALES_EVENT_NAMES, max(1, min(int(limit), 20000))),
         ).fetchall()
     )
     for item in result:
@@ -122,18 +126,18 @@ def _payment_rows(conn: Any) -> list[dict[str, Any]]:
                        UPPER(COALESCE(currency, 'RUB')) AS currency,
                        MAX(created_at) AS paid_at
                 FROM payments
-                WHERE user_id IS NOT NULL
+                WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
                   AND COALESCE(provider_status, 'succeeded')
                       IN ('succeeded','paid','success','captured')
                 GROUP BY user_id, UPPER(COALESCE(currency, 'RUB'))
-                """.strip()
+                """.strip(), SYNTHETIC_USER_ID_RANGE
             ).fetchall()
         )
 
     # Compatibility path for historical/minimal schemas. Aggregation happens in
     # Python so no column identifiers are interpolated into SQL.
     raw_rows = rows(
-        conn.execute("SELECT * FROM payments WHERE user_id IS NOT NULL").fetchall()
+        conn.execute("SELECT * FROM payments WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?", SYNTHETIC_USER_ID_RANGE).fetchall()
     )
     status_column = "provider_status" if "provider_status" in columns else ("status" if "status" in columns else "")
     amount_column = "amount" if "amount" in columns else ("amount_minor" if "amount_minor" in columns else "")
@@ -166,7 +170,7 @@ def _new_candidate(user_id: int, activity_at: Any, *, now_iso: str) -> dict[str,
         "event_names": [],
         "first_name": None,
         "username": None,
-        "source": "organic",
+        "source": "unknown",
         "campaign": "",
         "creative": "",
         "first_activity_at": timestamp,
@@ -188,11 +192,22 @@ def _candidate_map(
         except (TypeError, ValueError):
             continue
 
+        name = str(row.get("name") or "")
+        if user_id == 0 or is_synthetic_user_id(user_id):
+            continue
+        # Native listening telemetry also covers paid/scheduled audio. Only the
+        # exact demo acknowledgement recognized by the shared conversion owner
+        # advances the operational lead (same stage as Telegram demo_ack).
+        if name in {"audio_listened", "demo_ack"}:
+            mapped = map_event_to_conversion(row)
+            if mapped is None or mapped["source_platform"] not in {"telegram", "vk", "max"}:
+                continue
+            name = "demo_ack"
         item = candidates.setdefault(
             user_id,
             _new_candidate(user_id, row.get("created_at"), now_iso=now_iso),
         )
-        item["event_names"].append(str(row.get("name") or ""))
+        item["event_names"].append(name)
         if row.get("first_name") and not item.get("first_name"):
             item["first_name"] = row.get("first_name")
         if row.get("username") and not item.get("username"):
@@ -209,14 +224,12 @@ def _candidate_map(
                 created_at,
             )
 
-        attribution = extract_attribution(row.get("meta"), row.get("payload"))
-        if item.get("source") == "organic" and attribution["source"] != "organic":
-            item.update(attribution)
-
     for payment in _payment_rows(conn):
         try:
             user_id = int(payment.get("user_id") or 0)
         except (TypeError, ValueError):
+            continue
+        if user_id == 0 or is_synthetic_user_id(user_id):
             continue
         item = candidates.setdefault(
             user_id,
@@ -267,25 +280,9 @@ def _candidate_projection(
             limit=100,
             fallback=clean_text(existing.get("username"), limit=100),
         ),
-        "source": clean_text(
-            candidate.get("source"),
-            limit=100,
-            fallback=clean_text(
-                existing.get("source"),
-                limit=100,
-                fallback="organic",
-            ),
-        ),
-        "campaign": clean_text(
-            candidate.get("campaign"),
-            limit=160,
-            fallback=clean_text(existing.get("campaign"), limit=160),
-        ),
-        "creative": clean_text(
-            candidate.get("creative"),
-            limit=160,
-            fallback=clean_text(existing.get("creative"), limit=160),
-        ),
+        "source": clean_text(candidate.get("source"), limit=100, fallback="unknown"),
+        "campaign": clean_text(candidate.get("campaign"), limit=160),
+        "creative": clean_text(candidate.get("creative"), limit=160),
         "stage": target_stage,
         "stage_source": target_stage_source,
         "last_activity_at": max(
@@ -343,7 +340,7 @@ def _insert_candidate(
             clean_text(
                 candidate.get("source"),
                 limit=100,
-                fallback="organic",
+                fallback="unknown",
             ),
             clean_text(candidate.get("campaign"), limit=160),
             clean_text(candidate.get("creative"), limit=160),
@@ -405,11 +402,16 @@ def sync_sales_leads(
         existing_user_ids = {
             int(row["user_id"] if hasattr(row, "keys") else row[0])
             for row in conn.execute(
-                "SELECT user_id FROM sales_leads WHERE user_id IS NOT NULL"
+                "SELECT user_id FROM sales_leads WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?",
+                SYNTHETIC_USER_ID_RANGE
             ).fetchall()
         }
         with tx(conn):
+            # Re-evaluate the exact current entry even for leads outside the
+            # activity limit: withdrawal does not depend on new payment/activity.
+            attribution = current_operational_attribution(conn, set(candidates) | existing_user_ids, as_of=now_iso)
             for user_id, candidate in candidates.items():
+                candidate.update(attribution[user_id])
                 key = lead_key(user_id)
                 existing = rowdict(
                     conn.execute(
@@ -485,8 +487,8 @@ def sync_sales_leads(
 
             # Leads with no current successful payment still need their revenue
             # projection cleared after a refund/cancellation. Do not synthesize a
-            # candidate for them: that would overwrite attribution or manual stage
-            # fields with default values.
+            # candidate for them: preserve manual stage fields. Reevaluate current
+            # entry separately, never retain an unverified stale campaign.
             for user_id in sorted(existing_user_ids - set(candidates)):
                 _replace_revenue_rows(
                     conn,
@@ -494,12 +496,14 @@ def sync_sales_leads(
                     revenue_by_currency={},
                     now_iso=now_iso,
                 )
+                current = attribution[user_id]
                 conn.execute(
                     """
                     UPDATE sales_leads
-                    SET revenue_minor=0, currency='RUB', updated_at=?
-                    WHERE user_id=? AND revenue_minor<>0
+                    SET revenue_minor=0, currency='RUB', source=?, campaign=?, creative=?, updated_at=?, version=version+1
+                    WHERE user_id=? AND (revenue_minor<>0 OR source<>? OR COALESCE(campaign,'')<>? OR COALESCE(creative,'')<>?)
                     """.strip(),
-                    (now_iso, user_id),
+                    (current["source"], current["campaign"] or None, current["creative"] or None, now_iso, user_id,
+                     current["source"], current["campaign"], current["creative"]),
                 )
     return {"inserted": inserted, "updated": updated, "promoted": promoted}

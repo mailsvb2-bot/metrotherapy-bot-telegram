@@ -384,9 +384,9 @@ def test_recommendation_mode_change_during_snapshot_invalidates_cards(creative_o
     from services.admin_permissions import GROWTH_AD_BUDGET_PERMISSION, set_perm
     set_perm(ACTOR,GROWTH_AD_BUDGET_PERMISSION,True)
     original=growth_autopilot._event_counts
-    def changed(period):
+    def changed(period, **kwargs):
         policy.change_policy(ACTOR,mode="OFF",expected_version=0)
-        return original(period)
+        return original(period, **kwargs)
     monkeypatch.setattr(growth_autopilot,"_event_counts",changed)
     snapshot=growth_autopilot.build_growth_autopilot_snapshot("today")
     assert snapshot["recommendation_policy"]["mode"]=="OFF"
@@ -418,3 +418,17 @@ def test_recommendation_policy_read_fails_closed_at_storage_and_decode_boundarie
         m.setattr(policy, "_raw", programming_error)
         with pytest.raises(TypeError, match="adapter defect"):
             policy.read_policy()
+
+
+def test_studio_today_keeps_first_utc_day_across_midnight(creative_owner, monkeypatch):
+    experiment, _variants, links = _links()
+    current = datetime.now(timezone.utc).replace(microsecond=0)
+    cutoff = current.replace(hour=23, minute=59, second=59)
+    next_day = cutoff + timedelta(seconds=2)
+    _direct_receipt(links[0], "telegram", ACTOR+1900, current)
+    run_event_conversion_bridge_once(batch_size=500)
+    times = iter((cutoff, next_day))
+    monkeypatch.setattr("services.growth_autopilot._utc_now", lambda: next(times, next_day))
+    report = build_studio_experiment_report(staff_id=ACTOR, parameters=(experiment, "today", 24, 0))
+    assert "Доказательства неполны" not in report
+    assert "незрелых: 1." in report

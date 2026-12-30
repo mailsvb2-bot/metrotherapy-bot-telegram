@@ -8,6 +8,7 @@ from aiogram import F, Router
 from aiogram.types import CallbackQuery, Message
 
 from core.callback_utils import safe_answer_callback
+from handlers.telegram_actor import private_telegram_account
 from core.time_utils import utc_now
 from services.events import log_event
 from services.jobs import enqueue_post_prompt
@@ -37,7 +38,9 @@ async def mood_done(cb: CallbackQuery) -> None:
     except ValueError:
         return
 
-    user_id = int(cb.from_user.id)
+    user_id = await private_telegram_account(message, cb.from_user)
+    if user_id is None:
+        return
     session = await asyncio.to_thread(get_session, session_id)
     if session is None:
         if message is not None:

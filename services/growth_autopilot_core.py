@@ -293,24 +293,28 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                     confidence="medium"))
     raw_complete = funnel.get("evidence_available") is not False
     start_to_demo = pct(demo_sent, start_users)
+    # Independent volumes are useful for triage, never proof that the same
+    # people dropped out or that an offer, creative or payment provider failed.
+    raw_notice = "Счётчики относятся к разным группам пользователей; переход и причина потери не доказаны."
+    raw_confidence = "medium" if confidence == "high" else confidence
     if raw_complete and start_users >= 20 and start_to_demo is not None and start_to_demo < 35:
         recs.append(recommendation(
             priority="yellow",
             kind="start_to_demo_drop",
-            title="Много входов, мало демо",
-            evidence=[f"/start: {start_users}", f"demo_sent: {demo_sent}", f"start→demo: {start_to_demo}%"],
+            title="Проверить соотношение входов и демо",
+            evidence=[f"/start: {start_users}", f"demo_sent: {demo_sent}", f"Отношение объёмов: {start_to_demo}%", raw_notice],
             action="Проверить первый экран и кнопку демо; общие события не доказывают проблему конкретного креатива.",
-            confidence=confidence,
+            confidence=raw_confidence,
         ))
 
     if raw_complete and demo_ack >= 10 and paid == 0 and payment_truth:
         recs.append(recommendation(
-            priority="red",
+            priority="yellow",
             kind="creative_offer_mismatch",
-            title="Демо слушают, но оплат нет",
-            evidence=[f"demo_ack: {demo_ack}", f"paid_users: {paid}"],
+            title="Сверить подтверждения демо и оплаты",
+            evidence=[f"demo_ack: {demo_ack}", f"paid_users: {paid}", raw_notice],
             action="Не увеличивать бюджет. Проверить post-demo оффер и когорты до изменения креативов.",
-            confidence=confidence,
+            confidence=raw_confidence,
             risk="medium",
         ))
 
@@ -319,31 +323,31 @@ def diagnose_growth_snapshot(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     # invoice/confirmation surface has been created.
     if raw_complete and tariff_open >= 5 and checkout_started == 0:
         recs.append(recommendation(
-            priority="red",
+            priority="yellow",
             kind="tariff_to_checkout_drop",
-            title="Тарифы открывают, но оплату не начинают",
+            title="Сверить просмотры тарифов и checkout",
             evidence=[
                 f"tariff_open: {tariff_open}",
                 f"checkout_started: {checkout_started}",
-                f"tariff→checkout: {pct(checkout_started, tariff_open) or 0}%",
+                f"Отношение объёмов: {pct(checkout_started, tariff_open) or 0}%", raw_notice,
             ],
             action="Проверить упаковку тарифов, ценность пакетов, доверие и CTA до платёжного экрана. Платёжный провайдер пока не считать виноватым.",
-            confidence=confidence,
+            confidence=raw_confidence,
             risk="medium",
         ))
 
     if raw_complete and checkout_started >= 3 and paid == 0 and payment_truth:
         recs.append(recommendation(
-            priority="red",
+            priority="yellow",
             kind="checkout_to_payment_drop",
-            title="Оплату начинают, но не завершают",
+            title="Сверить начатые checkout и подтверждённые оплаты",
             evidence=[
                 f"checkout_started: {checkout_started}",
                 f"paid_users: {paid}",
-                f"checkout→payment: {pct(paid, checkout_started) or 0}%",
+                f"Отношение объёмов: {pct(paid, checkout_started) or 0}%", raw_notice,
             ],
             action="Проверить конкретный платёжный UX: Stars/top-up возврат, YooKassa redirect, ошибки pre-checkout и доверие на финальном подтверждении. Не менять рекламу до проверки checkout.",
-            confidence=confidence,
+            confidence=raw_confidence,
             risk="medium",
         ))
 
@@ -587,6 +591,9 @@ def format_growth_autopilot_report(snapshot: dict[str, Any]) -> str:
         "read-only: анализ → рекомендации → доказательства",
         "",
         f"Период: {snapshot.get('period')}",
+        *([f"Начало периода (UTC): {snapshot.get('period_start_utc') or 'вся история'}",
+           "Единая граница периода; текущие состояния прочитаны отдельно, не атомарный снимок."]
+          if snapshot.get("period_read_basis") == "independent_current_state_reads" else []),
         f"Режим: {snapshot.get('autopilot_mode')}",
         "Режим рекомендаций: "+str((snapshot.get("recommendation_policy") or {}).get("mode","RECOMMEND"))+". /adfunding autopilot-mode",
         f"Достоверность данных: {dq.get('confidence', 'low')}",

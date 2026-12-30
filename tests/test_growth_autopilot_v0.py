@@ -39,6 +39,10 @@ def test_growth_autopilot_recommendations_are_read_only_and_guarded():
     assert any(r["kind"] == "data_quality" for r in recs)
     assert all(r["autopilot_can_apply_now"] is False for r in recs)
     assert all(r["apply_mode"] == "manual_review_required" for r in recs)
+    raw = [r for r in recs if r["kind"] in {"creative_offer_mismatch", "tariff_to_checkout_drop"}]
+    assert len(raw) == 2
+    assert all(r["priority"] == "yellow" and r["confidence"] != "high" for r in raw)
+    assert all(any("причина потери не доказаны" in evidence for evidence in r["evidence"]) for r in raw)
 
 
 def test_growth_autopilot_separates_checkout_friction_from_offer_friction():

@@ -13,10 +13,12 @@ class FakeMessage:
     def __init__(self, user_id: int = 7, *, text: str = "/start") -> None:
         self.from_user = SimpleNamespace(
             id=user_id,
+            is_bot=False,
             username="user",
             full_name="User Name",
             first_name="User",
         )
+        self.chat = SimpleNamespace(type="private", id=user_id)
         self.text = text
         self.answers: list[tuple[str, dict[str, Any]]] = []
 
@@ -35,7 +37,7 @@ async def test_legacy_gift_import_failure_answers_and_opens_menu(
     monkeypatch.setattr(start.asyncio, "to_thread", direct_to_thread)
     monkeypatch.setattr(start, "normalize_gift_token", lambda payload: payload)
     monkeypatch.setattr(start, "is_gift_token", lambda _token: False)
-    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *_args: None)
+    monkeypatch.setattr(start, "_register_user_entry_safe", lambda *_args: 7)
     opened: list[Any] = []
 
     async def open_menu(message: Any, **_kwargs: Any) -> None:

@@ -446,7 +446,13 @@ async def test_double_listened_delivers_post_scale_once_in_scoped_lease(exclusiv
     monkeypatch.setattr(done, "utc_now", lambda: datetime.fromtimestamp(1200, timezone.utc))
     monkeypatch.setattr(engine_module, "utc_now_iso", lambda: "1970-01-01T00:20:02+00:00")
     monkeypatch.setenv("ENGINE_TICK_MIN_INTERVAL", "0")
-    cb = SimpleNamespace(data=f"mood:done:{sid}", message=None, from_user=SimpleNamespace(id=11))
+    from aiogram.types import CallbackQuery, Chat, Message, User
+    from services.messenger.entrypoints import register_user_entry
+    register_user_entry(11, platform="telegram", external_user_id="11")
+    user=User(id=11,is_bot=False,first_name="Synthetic")
+    message=Message(message_id=1,date=datetime.now(timezone.utc),chat=Chat(id=11,type="private"),from_user=user)
+    monkeypatch.setattr(Message, "answer", AsyncMock())
+    cb=CallbackQuery(id="test",from_user=user,message=message,chat_instance="test",data=f"mood:done:{sid}")
     await done.mood_done(cb)
     await done.mood_done(cb)
     with db() as conn:

@@ -11,7 +11,7 @@ from aiohttp import web
 from core.candidate_access import CandidateAccessBlocked, exclusive_candidate_enabled, require_candidate_actor, require_candidate_lease
 
 from runtime import messenger_ingress as legacy
-from runtime.messenger_payloads import extract_max_message, extract_vk_message, max_event_key
+from runtime.messenger_payloads import PrivateEntryRejected, extract_max_message, extract_vk_message, max_event_key
 from services.messenger.webhook_dedupe import InboundFailureResult, record_inbound_failure
 
 log = logging.getLogger(__name__)
@@ -119,7 +119,15 @@ async def vk_webhook(request: web.Request) -> web.Response:
     if event_type not in legacy.VK_PROCESSABLE_EVENT_TYPES:
         return await legacy.vk_webhook(request)
 
-    extracted = extract_vk_message(payload)
+    try:
+        extracted = extract_vk_message(payload, report_private_rejection=True)
+    except PrivateEntryRejected:
+        # A recognized command rejected by the private-entry policy cannot
+        # succeed on retry. Acknowledge it without storing a bearer or contact
+        # message in the extraction dead-letter queue.
+        if event_type == "message_event":
+            await legacy._ack_vk_message_event(payload)
+        return web.Response(text="ok")
     if extracted is not None:
         return await legacy.vk_webhook(request)
 
@@ -159,7 +167,10 @@ async def max_webhook(request: web.Request) -> web.Response:
     if update_type not in legacy._MAX_PROCESSABLE_UPDATE_TYPES:
         return await legacy.max_webhook(request)
 
-    extracted = extract_max_message(payload)
+    try:
+        extracted = extract_max_message(payload, report_private_rejection=True)
+    except PrivateEntryRejected:
+        return web.json_response({"ok": True})
     if extracted is not None:
         return await legacy.max_webhook(request)
 

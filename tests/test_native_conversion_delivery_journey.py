@@ -91,7 +91,7 @@ def test_tariff_telemetry_never_counts_failed_transport_or_retries_success(monke
     def telemetry_fail(*args, **kwargs):
         raise OSError("isolated telemetry outage")
     monkeypatch.setattr(VkBotSender, "_vk_method", transport_ok)
-    monkeypatch.setattr(reply_dispatcher, "log_runtime_event", telemetry_fail)
+    monkeypatch.setattr("services.events.log_runtime_event", telemetry_fail)
     before = len(calls)
     asyncio.run(reply_dispatcher.send_reply_bundle("vk", recipient, canonical, replies))
     assert len(calls) == before + 1
@@ -105,3 +105,30 @@ def test_tariff_telemetry_never_counts_failed_transport_or_retries_success(monke
 ])
 def test_tariff_receipt_requires_concrete_provider_message_id(platform,receipt,expected):
     assert reply_dispatcher._confirmed_text_receipt(platform,receipt) is expected
+
+
+@pytest.mark.parametrize("channel", ["telegram", "vk", "max"])
+def test_real_demo_confirmation_advances_operational_lead_without_measurement(channel):
+    from services import sales_desk
+    from services.events import log_runtime_event
+
+    uid = 89217751
+    item = AudioProgressItem(ordinal=1, anchor=17, title="Private demo", path=Path("audio/demo/test.opus"))
+    log_runtime_event(uid, event_type="audio_listened", source=channel,
+                      payload={"sequence_key": "full_series", "source": "manual_confirmed"})
+    # Paid listening and a technician's event label cannot create an operational
+    # demo lead, unlike the actual demo confirmation facade.
+    log_runtime_event(uid, event_type="audio_listened", source=channel,
+                      payload={"sequence_key": "demo", "source": "scheduled"})
+    sales_desk.sync_sales_leads()
+    with db() as conn:
+        assert not conn.execute("SELECT id FROM sales_leads WHERE user_id=?", (uid,)).fetchone()
+    mark_pending_audio_delivery(uid, item=item, platform=channel, token=None, sequence_key="demo")
+    assert confirm_pending_audio_delivery(uid, platform=channel, sequence_key="demo") is not None
+    sales_desk.sync_sales_leads()
+    with db() as conn:
+        lead_id = conn.execute("SELECT id FROM sales_leads WHERE user_id=?", (uid,)).fetchone()[0]
+    lead = sales_desk.get_lead(lead_id)
+    assert lead["stage"] == "contacted"
+    assert lead["source"] == "unknown"
+    assert not lead["campaign"]

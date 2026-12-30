@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import uuid
@@ -14,6 +15,7 @@ from services.premium_entitlements import grant_premium_entitlements_for_payment
 
 _GIFT_TOKEN_RE = re.compile(r"^gift_[a-f0-9]{32}$")
 _PROTECTED_CLAIM_STATUSES = {"claiming", "claimed"}
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -165,10 +167,30 @@ def _gift_row_in_conn(conn: Any, token: str) -> dict[str, Any]:
     return _row_to_dict(row)
 
 
-def _acquire_gift_claim(*, token: str, recipient_user_id: int) -> GiftClaimResult | dict[str, Any]:
+def _acquire_gift_claim(*, token: str, recipient_user_id: int,
+                        platform: str, recipient_external_user_id: str | None = None) -> GiftClaimResult | dict[str, Any]:
     recipient_id = int(recipient_user_id)
     with db() as conn:
         with tx(conn):
+            if recipient_external_user_id is not None:
+                # The native boundary supplies the provider identity. Fence its
+                # active ordinary/verified canonical route in the SAME transaction
+                # that pins a bearer gift; a stale snapshot cannot claim it.
+                from services.accounts.identity import lock_verified_account_identity
+
+                if not lock_verified_account_identity(conn, account_id=recipient_id, platform=platform,
+                                                       external_user_id=recipient_external_user_id, allow_ordinary=True):
+                    return GiftClaimResult(False, "recipient_unverified",
+                                           "Не удалось подтвердить Ваш профиль. Откройте подарочную ссылку позже.")
+                # This is local acquisition state, not optional external
+                # advertising telemetry. Commit its content-free reset with the
+                # same gift admission; an interrupted write must not pin the
+                # gift or let an old advertising receipt claim later actions.
+                from services.acquisition_attribution import unmeasured_start_meta
+                from services.events import log_runtime_event
+
+                log_runtime_event(recipient_id, event_type="funnel_start_command", source=platform,
+                                  payload=unmeasured_start_meta(token, platform=platform), conn=conn, strict=True)
             data = _gift_row_in_conn(conn, token)
             if not data:
                 return GiftClaimResult(False, "not_paid", "Подарок пока не найден как оплаченный. Проверьте ссылку после успешной оплаты.")
@@ -231,12 +253,33 @@ def _linked_stars_gift_requires_canonical_route(gift: dict[str, Any]) -> bool:
     return True
 
 
-def claim_gift_token(*, gift_token: str, recipient_user_id: int, platform: str) -> GiftClaimResult:
+def claim_gift_token(*, gift_token: str, recipient_user_id: int, platform: str,
+                     recipient_external_user_id: str | None = None) -> GiftClaimResult:
+    """Trusted internal claims remain compatible; every native ingress supplies its private actor."""
     token = normalize_gift_token(gift_token)
     if not is_gift_token(token):
         return GiftClaimResult(False, "invalid", "Подарочная ссылка повреждена или неполная.")
 
-    acquired = _acquire_gift_claim(token=token, recipient_user_id=int(recipient_user_id))
+    acquired: GiftClaimResult | dict[str, Any] | None
+    try:
+        acquired = _acquire_gift_claim(token=token, recipient_user_id=int(recipient_user_id),
+                                       platform=platform, recipient_external_user_id=recipient_external_user_id)
+    except (sqlite3.Error, OSError):
+        if recipient_external_user_id is None:
+            raise  # Internal callers keep their established failure contract.
+        acquired = None
+    except RuntimeError as exc:
+        # Only the event owner's explicit missing-receipt-schema signal is
+        # retryable here. Unexpected programming/runtime errors must surface.
+        if recipient_external_user_id is None or str(exc) != "event_receipt_schema_unavailable":
+            raise
+        acquired = None
+    if acquired is None:
+        # The local admission transaction rolled back, so the gift remains
+        # retryable. Neither provider access nor advertising spend is involved.
+        log.warning("Gift entry admission unavailable")
+        return GiftClaimResult(False, "entry_retry",
+                               "Не удалось подтвердить вход по подарочной ссылке. Попробуйте ещё раз позже.")
     if isinstance(acquired, GiftClaimResult):
         return acquired
 

@@ -116,6 +116,8 @@ async def test_paid_prompt_expiry_and_funnel2(monkeypatch: pytest.MonkeyPatch) -
     assert len(bot.messages) == before
 
     await engine._post_prompt(bot, 1, {})
+    from services.messenger.entrypoints import register_user_entry
+    register_user_entry(1, platform="telegram", external_user_id="1")
     monkeypatch.setattr(engine_module, "get_session", lambda sid: SimpleNamespace(id=sid,user_id=1,kind="work",source="demo",audio_sent=1,pre_score=0,post_score=None))
     monkeypatch.setattr(engine_module, "for_session", lambda sid: f"sid:{sid}")
     monkeypatch.setattr(engine_module, "was_delivered", lambda *args: False)
