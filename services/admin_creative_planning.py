@@ -79,6 +79,7 @@ def format_local_concept_report(variants: tuple[MetrotherapyStudioVariant, ...],
         "Источники: organic, telegram_post, vk_post, max_post, email, partner. Назначение: telegram, vk, max или site.",
         "Ссылка не является подтверждением публикации или внешней рекламной кампании.",
         f"Отчёт по точному эксперименту: /adfunding experiment {campaign['experiment_id']} week 24 0.",
+        "Все зарегистрированные эксперименты: /adfunding experiments.",
     ))
     status = status if status is not None else visual_creative_configuration_snapshot()
     if html_mode and status.get("visual_creative_ready") and status.get("visual_creative_studio_enabled") and not status.get("visual_creative_budget_blocked"):
@@ -194,4 +195,4 @@ def execute_local_creative_command(actor: int, text: str, *, html_mode: bool = F
             + "\nЗаявленный источник / площадка: " + item["source"] + " / " + item["placement"]
             + "\nНазначение: " + item["destination"] + "\n" + clean(item["url"])
             + "\nУчёт лишь после явного согласия. Публикация, внешний рекламный ID, расходы и победитель не подтверждены."
-            + "\nАнализ: /adfunding experiment " + item["experiment_id"] + " week 24 0.")
+            + "\nАнализ: /adfunding experiment " + item["experiment_id"] + " week 24 0.\nВсе эксперименты: /adfunding experiments.")

@@ -127,6 +127,7 @@ async def open_panel(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, _log) 
              "актуальная цена из тарифов, текст, форматы и требования к макету.",
              "Своя идея: /creative_concepts image <идея> или /creative_concepts video <идея>.",
              "После выбора ID варианта /creative_link создаёт только локальную ссылку собственной публикации.",
+             "Ранее зарегистрированные эксперименты: /adfunding experiments.",
              "Цена в идее: [[price:practice_start_7:rub]] либо [[price:practice_start_7:xtr]].",
              "Это текстовые задания дизайнеру, а не готовые изображения или видео. "
              "Своё изображение JPEG/PNG можно проверить локально. "

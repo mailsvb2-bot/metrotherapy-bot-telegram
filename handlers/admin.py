@@ -78,7 +78,7 @@ async def users(message: Message):
 @router.message(Command("adfunding"))
 async def ad_funding_cmd(message: Message) -> None:
     """The same private funding intent owner as VK/MAX."""
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_experiment_catalog_cursor, funding_funnel_period
     from services.admin_growth_funding_ui import read_funding_view, format_funding_view
     from services.growth_funding_requests import FundingRequestBlocked
 
@@ -113,12 +113,23 @@ async def ad_funding_cmd(message: Message) -> None:
     creative_review = funding_creative_review_parameters(text)
     experiment_review = funding_experiment_parameters(text)
     experiment_action = funding_experiment_action_parameters(text)
+    experiment_catalog = funding_experiment_catalog_cursor(text)
+    studio_read = experiment_catalog is not None or bool(experiment_review) or bool(experiment_action)
+    if studio_read and not await asyncio.to_thread(_active_funding_telegram_actor, message, uid):
+        return
     hub_period = funding_conversion_hub_period(text)
     if hub_period:
         from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
         try:
             result = await asyncio.to_thread(build_owner_conversion_hub_report, hub_period, staff_id=uid)
         except (ValueError, PermissionError, OSError):
+            result = "Данные недоступны, никаких изменений."
+    elif experiment_catalog is not None:
+        from sqlite3 import Error as DatabaseError
+        from services.growth_conversion_runtime_report import build_studio_experiment_catalog
+        try:
+            result, _ = await asyncio.to_thread(build_studio_experiment_catalog, staff_id=uid, before=experiment_catalog)
+        except (ValueError, PermissionError, OSError, DatabaseError):
             result = "Данные недоступны, никаких изменений."
     elif experiment_action:
         from services.growth_conversion_runtime_report import build_studio_experiment_report
@@ -176,6 +187,15 @@ async def ad_funding_cmd(message: Message) -> None:
             from services.growth_funding_requests import _actor as require_funding_owner
             try:
                 await asyncio.to_thread(require_funding_owner, uid)
+            except PermissionError:
+                await message.answer("Нет права на это действие.")
+                return
+        if studio_read:
+            if not await asyncio.to_thread(_active_funding_telegram_actor, message, uid):
+                return
+            from services.growth_conversion_runtime_report import authorize_studio_experiment
+            try:
+                await asyncio.to_thread(authorize_studio_experiment, uid)
             except PermissionError:
                 await message.answer("Нет права на это действие.")
                 return

@@ -51,6 +51,11 @@ def funding_creative_review_parameters(text: str) -> tuple[str, int, int] | None
     return (match.group(1), int(match.group(2)), page) if page < 2000 else None
 
 
+def funding_experiment_catalog_cursor(text: str) -> int | None:
+    match = re.fullmatch(r"/adfunding experiments(?: ([1-9][0-9]{0,17}))?", text)
+    return int(match.group(1) or "0") if match else None
+
+
 def funding_experiment_parameters(text: str) -> tuple[str,str,int,int] | None:
     match=re.fullmatch(r"/adfunding experiment (mtexp_[a-f0-9]{20}) (today|week|month|all) (24|168)(?: ([0-9]{1,4}))?",text)
     if not match:

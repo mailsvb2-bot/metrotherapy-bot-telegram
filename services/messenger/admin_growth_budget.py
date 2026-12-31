@@ -72,7 +72,7 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
                                  text: str) -> tuple[int, list[MessengerReply]] | None:
     """Only specific authenticated private commands; no profile linking writes."""
     budget_command = text == "/adbudget" or text.startswith("/adbudget ")
-    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_funnel_period
+    from services.admin_growth_funding_intent import execute_intent, is_intent_command, is_owner_funding_read, native_source_id, funding_autopilot_period, funding_direct_review_parameters, funding_conversion_hub_period, funding_creative_review_parameters, funding_experiment_parameters, funding_experiment_action_parameters, funding_experiment_catalog_cursor, funding_funnel_period
 
     from services.admin_creative_planning import is_local_creative_command, execute_local_creative_command
     from services.admin_growth_materials import is_materials_command, execute_materials_command
@@ -84,6 +84,8 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     creative_review = funding_creative_review_parameters(text)
     experiment_review = funding_experiment_parameters(text)
     experiment_action = funding_experiment_action_parameters(text)
+    experiment_catalog = funding_experiment_catalog_cursor(text)
+    studio_read = experiment_catalog is not None or bool(experiment_review) or bool(experiment_action)
     hub_period = funding_conversion_hub_period(text)
     funnel_period = funding_funnel_period(text)
     ad_probe = None
@@ -91,7 +93,7 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
         from services.growth_provider_readiness import connection_probe
 
         ad_probe = connection_probe(text)
-    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or bool(creative_review) or bool(experiment_review) or bool(experiment_action)
+    shared_command = (bool(autopilot_period) or bool(direct_review) or bool(hub_period) or bool(creative_review) or studio_read
                       or text in {"/adfunding", "/adfunding balance", "/adfunding forecast", "/adfunding vk"}
                       or ad_probe is not None or funding_intent)
     if not (budget_command or shared_command or creative_command or materials_command or funnel_period):
@@ -100,7 +102,7 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
     if external is None:
         return None
     owner_funding_read = is_owner_funding_read(text)
-    actor = (_staff_actor(platform, external, require_active=True) if owner_funding_read else
+    actor = (_staff_actor(platform, external, require_active=True) if owner_funding_read or studio_read else
              _staff_actor(platform, external, admin_only=not (creative_command or materials_command or funnel_period)))
     if actor is None:
         return None
@@ -148,6 +150,13 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             if hub_period:
                 from services.growth_conversion_runtime_report import build_owner_conversion_hub_report
                 result = build_owner_conversion_hub_report(hub_period, staff_id=actor)
+            elif experiment_catalog is not None:
+                from services.growth_conversion_runtime_report import build_studio_experiment_catalog
+                from sqlite3 import Error as DatabaseError
+                try:
+                    result, _ = build_studio_experiment_catalog(staff_id=actor, before=experiment_catalog)
+                except DatabaseError:
+                    result = "Данные недоступны, никаких изменений."
             elif experiment_action:
                 from services.growth_conversion_runtime_report import build_studio_experiment_report
                 parameters, card_id = experiment_action
@@ -180,6 +189,14 @@ def handle_native_budget_command(*, platform: str, payload: dict[str, Any], extr
             if checked is None:
                 return None
             result = checked
+        if studio_read:
+            if _staff_actor(platform, external, require_active=True) != actor:
+                return None
+            from services.growth_conversion_runtime_report import authorize_studio_experiment
+            try:
+                authorize_studio_experiment(actor)
+            except PermissionError:
+                result = "Нет права на это действие."
         if text.startswith("/adfunding"):
             return actor, [MessengerReply(text=page, meta={"commercial_surface": "advertising_funding"}) for page in telegram_report_pages(result)]
         return actor, [MessengerReply(text=page) for page in telegram_report_pages(result)]
