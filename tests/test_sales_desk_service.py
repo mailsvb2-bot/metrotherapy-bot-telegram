@@ -63,7 +63,7 @@ def _patch_db(monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection) -> None
     monkeypatch.setattr(sync, "db", fake_db)
 
 
-def test_sync_discovers_lead_and_verified_payment_promotes_to_won(
+def test_legacy_payment_without_fulfillment_schema_does_not_promote(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import services.sales_desk as sales_desk
@@ -108,13 +108,12 @@ def test_sync_discovers_lead_and_verified_payment_promotes_to_won(
     conn.commit()
 
     sales_desk.sync_sales_leads()
-    won = sales_desk.get_lead(int(lead["id"]))
-    assert won["stage"] == "won"
-    assert won["revenue_minor"] == 12900
-    assert any(
-        item["event_type"] == "stage_auto_advanced"
-        for item in won["audit"]
-    )
+    after = sales_desk.get_lead(int(lead["id"]))
+    assert after["stage"] == "qualified"
+    assert after["revenue_minor"] is None
+    assert after["revenue_by_currency"] == {}
+    assert after["revenue_evidence_complete"] is False
+    assert not any(item["event_type"] == "stage_auto_advanced" for item in after["audit"])
 
 
 def test_assignment_stage_follow_up_and_notes_are_audited(
@@ -244,7 +243,7 @@ def test_migration_is_idempotent_and_locks_stage_values() -> None:
         )
 
 
-def test_mixed_rub_and_stars_revenue_is_kept_in_separate_currencies(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_mixed_currency_amounts_remain_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     import services.sales_desk as sales_desk
 
     conn = _connection()
@@ -256,14 +255,16 @@ def test_mixed_rub_and_stars_revenue_is_kept_in_separate_currencies(monkeypatch:
     conn.commit()
 
     sales_desk.sync_sales_leads()
-    lead = sales_desk.sales_desk_snapshot(filter_name="won", sync=False)["leads"][0]
-    assert lead["revenue_by_currency"] == {"RUB": 190000, "XTR": 1226}
+    lead = sales_desk.sales_desk_snapshot(sync=False)["leads"][0]
+    assert lead["stage"] != "won"
+    assert lead["revenue_by_currency"] == {}
+    assert lead["revenue_evidence_complete"] is False
     card = sales_desk.format_lead_card(lead)
-    assert "1 900.00 ₽" in card
-    assert "1226 ⭐" in card
+    assert "Не подтверждено полностью" in card
+    assert "1 900.00 ₽" not in card and "1226 ⭐" not in card
 
 
-def test_refund_reduces_sales_revenue_instead_of_preserving_historical_max(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_refund_status_without_receipt_never_proves_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     import services.sales_desk as sales_desk
 
     conn = _connection()
@@ -273,14 +274,15 @@ def test_refund_reduces_sales_revenue_instead_of_preserving_historical_max(monke
     conn.execute("INSERT INTO payments(user_id, amount, currency, provider_status, created_at) VALUES(?,?,?,?,?)", (505, 790000, "RUB", "succeeded", "2026-07-14T11:00:00+00:00"))
     conn.commit()
     sales_desk.sync_sales_leads()
-    assert sales_desk.get_lead(1)["revenue_by_currency"] == {"RUB": 790000}
+    assert sales_desk.get_lead(1)["revenue_minor"] is None
 
     conn.execute("UPDATE payments SET provider_status='refunded' WHERE user_id=505")
     conn.commit()
     sales_desk.sync_sales_leads()
     lead = sales_desk.get_lead(1)
     assert lead["revenue_by_currency"] == {}
-    assert int(lead["revenue_minor"]) == 0
+    assert lead["revenue_minor"] is None
+    assert lead["revenue_evidence_complete"] is False
 
 
 def test_revenue_reset_preserves_manual_stage_but_not_unverified_attribution(
@@ -331,7 +333,8 @@ def test_revenue_reset_preserves_manual_stage_but_not_unverified_attribution(
     sales_desk.sync_sales_leads()
     lead = sales_desk.get_lead(1)
     assert lead["revenue_by_currency"] == {}
-    assert int(lead["revenue_minor"]) == 0
+    assert lead["revenue_minor"] is None
+    assert lead["revenue_evidence_complete"] is False
     assert lead["source"] == "unknown"
     assert not lead["campaign"]
     assert lead["stage"] == "contacted"
@@ -361,3 +364,97 @@ def test_anonymous_and_probe_actors_never_appear_in_operational_sales(monkeypatc
     for lead_id in (1, 2):
         with pytest.raises(ValueError, match="sales_lead_not_found"):
             sales_desk.get_lead(lead_id)
+
+
+def test_canonical_sales_desk_pending_fulfillment_then_confirmed_net_and_refunds(monkeypatch):
+    from services import sales_desk
+    from services.events import log_event
+    from services.payments import reconciliation
+    from services.payments.telegram_stars import build_stars_payload, record_successful_stars_payment
+    from services.practice_package_prices import telegram_stars_price
+    from test_growth_unit_economics import _pay, _refund
+
+    uid = 885141
+    log_event(uid, "sub_menu_open")
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == uid)
+    lead_id = lead["id"]
+    assert lead["stage"] == "qualified"
+    sales_desk.set_lead_stage(lead_id=lead_id, target_stage="checkout", actor_id=9001)
+    sales_desk.add_note(lead_id=lead_id, actor_id=9001, note_text="Ожидаем подтверждения")
+
+    # A legitimate provider capture whose local grant temporarily fails is not
+    # a confirmed sale. The exact same synthetic receipt is retried normally.
+    def temporary_grant_failure(**kwargs):
+        raise RuntimeError("local grant temporarily unavailable")
+
+    with monkeypatch.context() as transient:
+        transient.setattr(reconciliation, "grant_tokens_for_payment", temporary_grant_failure)
+        assert not _pay("sales-desk-canonical-rub", uid).side_effects_done
+    sales_desk.sync_sales_leads()
+    pending = sales_desk.get_lead(lead_id)
+    assert pending["stage"] == "checkout" and pending["stage_source"] == "manual"
+    assert pending["revenue_minor"] is None and not pending["revenue_evidence_complete"]
+    assert pending["verified_purchases"] == 0
+    assert "Не подтверждено полностью" in sales_desk.format_lead_card(pending)
+
+    assert _pay("sales-desk-canonical-rub", uid).side_effects_done
+    sales_desk.sync_sales_leads()
+    paid = sales_desk.get_lead(lead_id)
+    assert paid["stage"] == "won" and paid["stage_source"] == "auto"
+    assert paid["assigned_to"] == 9001 and paid["notes"][0]["note_text"] == "Ожидаем подтверждения"
+    assert paid["revenue_by_currency"] == {"RUB": 249900}
+    assert paid["verified_purchases"] == 1 and paid["revenue_evidence_complete"]
+    assert any(item["event_type"] == "stage_auto_advanced" for item in paid["audit"])
+
+    stars_price = telegram_stars_price("practice_start_7")
+    accepted = record_successful_stars_payment(
+        user_id=uid, payload=build_stars_payload(buyer_user_id=uid, package_id="practice_start_7"),
+        total_amount=stars_price, currency="XTR", telegram_charge_id="sales-desk-canonical-stars",
+    )
+    assert accepted.completed
+    # Readbacks must reflect current canonical evidence even before next sync.
+    mixed = sales_desk.get_lead(lead_id)
+    assert mixed["revenue_by_currency"] == {"RUB": 249900, "XTR": stars_price}
+    assert mixed["verified_purchases"] == 2 and mixed["revenue_evidence_complete"]
+    assert "2 499.00 ₽" in sales_desk.format_lead_card(mixed)
+    assert f"{stars_price} ⭐" in sales_desk.format_lead_card(mixed)
+    report = sales_desk.sales_desk_snapshot(filter_name="won", sync=False)
+    assert report["won_revenue_by_currency"] == {"RUB": 249900, "XTR": stars_price}
+    assert report["won_revenue_evidence_complete"]
+    assert "2 499.00 ₽" in sales_desk.format_sales_overview(report)
+
+    assert _refund("sales-desk-canonical-rub", "sales-desk-canonical-partial", "499.00").ok
+    partial = sales_desk.get_lead(lead_id)
+    assert partial["revenue_by_currency"] == {"RUB": 200000, "XTR": stars_price}
+    assert partial["revenue_evidence_complete"] and partial["stage"] == "won"
+    assert "2 000.00 ₽" in sales_desk.format_lead_card(partial)
+    partial_report = sales_desk.sales_desk_snapshot(filter_name="won", sync=False)
+    assert partial_report["won_revenue_by_currency"] == {"RUB": 200000, "XTR": stars_price}
+
+    assert _refund("sales-desk-canonical-rub", "sales-desk-canonical-full", "2000.00").ok
+    final = sales_desk.get_lead(lead_id)
+    assert final["revenue_minor"] == 0 and final["revenue_evidence_complete"]
+    assert final["revenue_by_currency"] == {"XTR": stars_price}
+    assert final["verified_purchases"] == 2 and final["stage"] == "won"
+    sales_desk.sync_sales_leads()
+    final_report = sales_desk.sales_desk_snapshot(filter_name="won", sync=False)
+    assert final_report["won_revenue_by_currency"] == {"XTR": stars_price}
+    assert final_report["won_revenue_evidence_complete"]
+
+
+def test_manual_won_stage_is_not_payment_evidence():
+    from services import sales_desk
+    from services.events import log_event
+
+    uid = 885142
+    log_event(uid, "sub_menu_open")
+    sales_desk.sync_sales_leads()
+    lead = next(row for row in sales_desk.sales_desk_snapshot(sync=False)["leads"] if row["user_id"] == uid)
+    won = sales_desk.set_lead_stage(lead_id=lead["id"], target_stage="won", actor_id=9001)
+    assert won["stage"] == "won" and won["stage_source"] == "manual"
+    assert won["verified_purchases"] == 0 and won["revenue_evidence_complete"]
+    assert won["revenue_minor"] == 0 and won["revenue_by_currency"] == {}
+    overview = sales_desk.format_sales_overview(sales_desk.sales_desk_snapshot(filter_name="won", sync=False))
+    assert "Этап «Оплатили»: 1" in overview
+    assert "Подтверждённые чистые поступления" in overview

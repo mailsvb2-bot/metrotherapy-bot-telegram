@@ -102,6 +102,14 @@ def format_money(amount_minor: int, currency: str = "RUB") -> str:
     return f"{amount} {normalized_currency}".strip()
 
 
+def _format_verified_net(amounts: dict[str, int], *, complete: bool) -> str:
+    known = ", ".join(format_money(int(amount), str(currency)) for currency, amount in sorted(amounts.items()))
+    if not complete:
+        return (f"Подтверждённая часть: {known}. Полная сумма неизвестна." if known
+                else "Не подтверждено полностью (сумма неизвестна).")
+    return known or "Нет подтверждённых чистых поступлений."
+
+
 def format_sales_overview(snapshot: dict[str, Any]) -> str:
     counts = dict(snapshot.get("counts") or {})
     return "\n".join(
@@ -114,19 +122,14 @@ def format_sales_overview(snapshot: dict[str, Any]) -> str:
             f"Связались: {int(counts.get('contacted') or 0)}",
             f"Заинтересованы: {int(counts.get('qualified') or 0)}",
             f"Начали оплату: {int(counts.get('checkout') or 0)}",
-            f"Оплатили: {int(counts.get('won') or 0)}",
+            f"Этап «Оплатили»: {int(counts.get('won') or 0)}",
             f"Отказы: {int(counts.get('lost') or 0)}",
             "",
             f"Без ответственного: {int(snapshot.get('unassigned') or 0)}",
             f"Просрочен следующий контакт: {int(snapshot.get('overdue') or 0)}",
-            "Выручка выигранных лидов: "
-            + (
-                ", ".join(
-                    format_money(int(amount), str(currency))
-                    for currency, amount in sorted(dict(snapshot.get("won_revenue_by_currency") or {}).items())
-                )
-                or format_money(0)
-            ),
+            "Подтверждённые чистые поступления выигранных лидов до комиссий: "
+            + _format_verified_net(dict(snapshot.get("won_revenue_by_currency") or {}),
+                                   complete=snapshot.get("won_revenue_evidence_complete") is True),
         ]
     )
 
@@ -139,18 +142,14 @@ def format_lead_card(lead: dict[str, Any]) -> str:
         f"Клиент: {str(lead.get('display_name') or 'Пользователь')}",
         f"User ID: {lead.get('user_id') or '—'}",
         f"Этап: {stage_title(str(lead.get('stage') or 'new'))}",
+        "Подтверждённые покупки: " + (str(lead["verified_purchases"]) if lead.get("verified_purchases") is not None else "нет данных"),
         f"Ответственный: {owner if owner is not None else 'не назначен'}",
         f"Источник текущего входа: {lead.get('source') if lead.get('source') not in (None, '', 'unknown') else 'не подтверждён'}",
         f"Кампания: {str(lead.get('campaign') or '—')}",
         f"Креатив: {str(lead.get('creative') or '—')}",
-        "Выручка: "
-        + (
-            ", ".join(
-                format_money(int(amount), str(currency))
-                for currency, amount in sorted(dict(lead.get("revenue_by_currency") or {}).items())
-            )
-            or format_money(0)
-        ),
+        "Подтверждённые чистые поступления до комиссий: "
+        + _format_verified_net(dict(lead.get("revenue_by_currency") or {}),
+                               complete=lead.get("revenue_evidence_complete") is True),
         f"Последняя активность: {str(lead.get('last_activity_at') or '—')}",
         f"Следующий контакт: {str(lead.get('next_contact_at') or 'не назначен')}",
     ]

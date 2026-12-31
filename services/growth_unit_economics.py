@@ -289,6 +289,55 @@ def _net_capture(row: dict[str, Any], now: datetime) -> int | None:
     return amount - refunded
 
 
+def read_sales_payment_evidence_in_conn(
+    conn: Any, *, now: datetime, user_id: int | None = None,
+) -> dict[int, dict[str, Any]] | None:
+    """Current verified fulfilled receipts by payer for the operational Sales Desk.
+
+    No advertising attribution required. Return None if the payment schema is
+    unavailable. A missing buyer in a readable ledger has no observed receipts;
+    an uncertain receipt or refund is not a zero amount in its currency.
+    """
+    if now.utcoffset() != timedelta(0):
+        raise ValueError("sales payment evidence requires UTC")
+    facts = _base_rows(conn, user_id, cohort=True)
+    if facts is None:
+        return None
+    buyers: dict[int, dict[str, Any]] = {}
+    for row in facts:
+        uid = row["user_id"]
+        if type(uid) is not int or uid <= 0 or SYNTHETIC_USER_ID_MIN <= uid <= SYNTHETIC_USER_ID_MAX:
+            continue
+        status = str(row.get("provider_status") or "").lower()
+        if status in _EXCLUDED and not any((row.get("granted_at_utc"), row.get("side_effects_done_at_utc"),
+                                             row.get("gift_count"), row.get("payment_lot_count"), row.get("ltv_refunds"))):
+            continue
+        buyer = buyers.setdefault(uid, {
+            "verified_purchases": 0, "paid_at": None,
+            "net_by_currency": dict.fromkeys(_CURRENCIES, 0),
+        })
+        currency = str(row.get("currency") or "").upper()
+        nets = buyer["net_by_currency"]
+        if currency not in nets:
+            for known_currency in nets:
+                nets[known_currency] = None
+            continue
+        if not _capture_is_verified(row, now):
+            nets[currency] = None
+            continue
+        buyer["verified_purchases"] += 1
+        completed = _ledger_timestamp(row["side_effects_done_at_utc"])
+        # _capture_is_verified already established this timestamp.
+        if completed is not None:
+            buyer["paid_at"] = max(buyer["paid_at"] or completed.isoformat(), completed.isoformat())
+        net = _net_capture(row, now)
+        if net is None:
+            nets[currency] = None
+        elif nets[currency] is not None:
+            nets[currency] += net
+    return buyers
+
+
 @dataclass(frozen=True)
 class VerifiedReceiptMoney:
     """Local canonical fulfillment; never includes payer, invoice or charge identity."""

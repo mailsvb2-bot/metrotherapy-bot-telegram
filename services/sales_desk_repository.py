@@ -5,6 +5,7 @@ from typing import Any
 
 from services.acquisition_attribution import current_operational_attribution
 from services.db import db, tx
+from services.growth_unit_economics import read_sales_payment_evidence_in_conn
 from services.probe_ledger import SYNTHETIC_USER_ID_RANGE
 from services.sales_desk_core import (
     SALES_STAGES,
@@ -53,17 +54,16 @@ def _sales_filter_parameters(
     )
 
 
-def _revenue_map(conn: Any, user_ids: list[int] | None = None) -> dict[int, dict[str, int]]:
-    sql = "SELECT user_id, currency, amount_units FROM sales_lead_revenue"
-    params: tuple[Any, ...] = ()
-    if user_ids:
-        placeholders = ",".join("?" for _ in user_ids)
-        sql += f" WHERE user_id IN ({placeholders})"
-        params = tuple(int(item) for item in user_ids)
-    result: dict[int, dict[str, int]] = {}
-    for row in rows(conn.execute(sql, params).fetchall()):
-        result.setdefault(int(row.get("user_id") or 0), {})[str(row.get("currency") or "RUB").upper()] = int(row.get("amount_units") or 0)
-    return result
+def _money_view(evidence: dict[int, dict[str, Any]] | None, user_id: int) -> dict[str, Any]:
+    buyer = evidence.get(user_id, {}) if evidence is not None else {}
+    nets = buyer.get("net_by_currency", {})
+    complete = evidence is not None and all(amount is not None for amount in nets.values())
+    return {
+        "revenue_by_currency": {currency: amount for currency, amount in nets.items() if amount is not None and amount > 0},
+        "revenue_minor": int(nets.get("RUB") or 0) if complete else None,
+        "revenue_evidence_complete": complete,
+        "verified_purchases": buyer.get("verified_purchases", 0) if evidence is not None else None,
+    }
 
 
 def read_sales_snapshot(
@@ -159,8 +159,7 @@ def read_sales_snapshot(
                              AND stage IN ('new','contacted','qualified','checkout') THEN 1
                             ELSE 0
                         END
-                    ) AS overdue,
-                    SUM(CASE WHEN stage='won' THEN revenue_minor ELSE 0 END) AS won_revenue_minor
+                    ) AS overdue
                 FROM sales_leads WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
                 """.strip(),
                 (now_iso, *SYNTHETIC_USER_ID_RANGE),
@@ -168,23 +167,25 @@ def read_sales_snapshot(
         )
         user_ids = [int(item.get("user_id") or 0) for item in lead_rows]
         entry_attribution = current_operational_attribution(conn, set(user_ids), as_of=now_iso)
-        lead_revenue = _revenue_map(conn, user_ids)
-        won_currency_rows = rows(
-            conn.execute(
-                """
-                SELECT r.currency, SUM(r.amount_units) AS amount_units
-                FROM sales_lead_revenue r
-                JOIN sales_leads l ON l.user_id=r.user_id
-                WHERE l.stage='won' AND l.user_id<>0 AND l.user_id NOT BETWEEN ? AND ?
-                GROUP BY r.currency
-                """, SYNTHETIC_USER_ID_RANGE
+        evidence = read_sales_payment_evidence_in_conn(conn, now=datetime.fromisoformat(now_iso))
+        won_ids = [
+            int(row[0]) for row in conn.execute(
+                "SELECT user_id FROM sales_leads WHERE stage='won' AND user_id<>0 AND user_id NOT BETWEEN ? AND ?",
+                SYNTHETIC_USER_ID_RANGE,
             ).fetchall()
-        )
+        ]
 
     for lead in lead_rows:
-        lead.update(entry_attribution.get(int(lead.get("user_id") or 0), {}))
-        lead["revenue_by_currency"] = lead_revenue.get(int(lead.get("user_id") or 0), {})
-    won_revenue_by_currency = {str(item.get("currency") or "RUB"): int(item.get("amount_units") or 0) for item in won_currency_rows}
+        user_id = int(lead.get("user_id") or 0)
+        lead.update(entry_attribution.get(user_id, {}))
+        lead.update(_money_view(evidence, user_id))
+    won_revenue_by_currency: dict[str, int] = {}
+    won_revenue_complete = evidence is not None
+    for user_id in won_ids:
+        money = _money_view(evidence, user_id)
+        won_revenue_complete &= money["revenue_evidence_complete"]
+        for currency, amount in money["revenue_by_currency"].items():
+            won_revenue_by_currency[currency] = won_revenue_by_currency.get(currency, 0) + amount
     counts = {stage: 0 for stage in SALES_STAGES}
     for item in count_rows:
         counts[normalize_stage(str(item.get("stage") or "new"))] = int(
@@ -196,8 +197,9 @@ def read_sales_snapshot(
         "counts": counts,
         "unassigned": int(operational.get("unassigned") or 0),
         "overdue": int(operational.get("overdue") or 0),
-        "won_revenue_minor": int(won_revenue_by_currency.get("RUB") or 0),
+        "won_revenue_minor": int(won_revenue_by_currency.get("RUB") or 0) if won_revenue_complete else None,
         "won_revenue_by_currency": won_revenue_by_currency,
+        "won_revenue_evidence_complete": won_revenue_complete,
         "leads": lead_rows,
     }
 
@@ -209,8 +211,10 @@ def get_lead(lead_id: int) -> dict[str, Any]:
         if not lead:
             raise ValueError("sales_lead_not_found")
         user_id = int(lead.get("user_id") or 0)
-        lead.update(current_operational_attribution(conn, {user_id}, as_of=iso_now()).get(user_id, {}))
-        lead["revenue_by_currency"] = _revenue_map(conn, [user_id]).get(user_id, {})
+        now = utc_now()
+        lead.update(current_operational_attribution(conn, {user_id}, as_of=now.isoformat()).get(user_id, {}))
+        evidence = read_sales_payment_evidence_in_conn(conn, now=now, user_id=user_id)
+        lead.update(_money_view(evidence, user_id))
         lead["notes"] = rows(
             conn.execute(
                 """

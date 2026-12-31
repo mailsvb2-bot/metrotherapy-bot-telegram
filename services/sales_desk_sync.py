@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from services.acquisition_attribution import current_operational_attribution
 from services.db import db, tx
 from services.growth_conversion_event_bridge_core import map_event_to_conversion
+from services.growth_unit_economics import read_sales_payment_evidence_in_conn
 from services.probe_ledger import SYNTHETIC_USER_ID_RANGE, is_synthetic_user_id
 from services.migrations._helpers import table_exists
 from services.sales_desk_core import (
@@ -109,60 +111,6 @@ def _event_rows(conn: Any, *, limit: int) -> list[dict[str, Any]]:
     return result
 
 
-def _payment_rows(conn: Any) -> list[dict[str, Any]]:
-    if not table_exists(conn, "payments"):
-        return []
-    columns = table_columns(conn, "payments")
-    if "user_id" not in columns:
-        return []
-
-    canonical = {"provider_status", "amount", "currency", "created_at"}.issubset(columns)
-    if canonical:
-        return rows(
-            conn.execute(
-                """
-                SELECT user_id,
-                       SUM(COALESCE(amount, 0)) AS amount_units,
-                       UPPER(COALESCE(currency, 'RUB')) AS currency,
-                       MAX(created_at) AS paid_at
-                FROM payments
-                WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?
-                  AND COALESCE(provider_status, 'succeeded')
-                      IN ('succeeded','paid','success','captured')
-                GROUP BY user_id, UPPER(COALESCE(currency, 'RUB'))
-                """.strip(), SYNTHETIC_USER_ID_RANGE
-            ).fetchall()
-        )
-
-    # Compatibility path for historical/minimal schemas. Aggregation happens in
-    # Python so no column identifiers are interpolated into SQL.
-    raw_rows = rows(
-        conn.execute("SELECT * FROM payments WHERE user_id<>0 AND user_id NOT BETWEEN ? AND ?", SYNTHETIC_USER_ID_RANGE).fetchall()
-    )
-    status_column = "provider_status" if "provider_status" in columns else ("status" if "status" in columns else "")
-    amount_column = "amount" if "amount" in columns else ("amount_minor" if "amount_minor" in columns else "")
-    currency_column = "currency" if "currency" in columns else ""
-    created_column = "created_at" if "created_at" in columns else ("paid_at" if "paid_at" in columns else "")
-    successful = {"succeeded", "paid", "success", "captured"}
-    aggregated: dict[tuple[int, str], dict[str, Any]] = {}
-    for row in raw_rows:
-        status = str(row.get(status_column) or "succeeded").strip().lower() if status_column else "succeeded"
-        if status not in successful:
-            continue
-        user_id = int(row.get("user_id") or 0)
-        currency = str(row.get(currency_column) or "RUB").strip().upper() if currency_column else "RUB"
-        key = (user_id, currency)
-        item = aggregated.setdefault(
-            key,
-            {"user_id": user_id, "amount_units": 0, "currency": currency, "paid_at": None},
-        )
-        item["amount_units"] += int(row.get(amount_column) or 0) if amount_column else 0
-        paid_at = str(row.get(created_column) or "") if created_column else ""
-        if paid_at:
-            item["paid_at"] = max(str(item.get("paid_at") or ""), paid_at)
-    return list(aggregated.values())
-
-
 def _new_candidate(user_id: int, activity_at: Any, *, now_iso: str) -> dict[str, Any]:
     timestamp = str(activity_at or now_iso)
     return {
@@ -207,7 +155,10 @@ def _candidate_map(
             user_id,
             _new_candidate(user_id, row.get("created_at"), now_iso=now_iso),
         )
-        item["event_names"].append(name)
+        # Payment telemetry alone is not proof of fulfilled money. The
+        # canonical ledger below supplies the only automatic paid transition.
+        if name not in {"payment_success", "gift_paid"}:
+            item["event_names"].append(name)
         if row.get("first_name") and not item.get("first_name"):
             item["first_name"] = row.get("first_name")
         if row.get("username") and not item.get("username"):
@@ -224,24 +175,23 @@ def _candidate_map(
                 created_at,
             )
 
-    for payment in _payment_rows(conn):
-        try:
-            user_id = int(payment.get("user_id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if user_id == 0 or is_synthetic_user_id(user_id):
+    payment_evidence = read_sales_payment_evidence_in_conn(conn, now=datetime.fromisoformat(now_iso))
+    for user_id, evidence in (payment_evidence or {}).items():
+        if not evidence["verified_purchases"] and user_id not in candidates:
             continue
         item = candidates.setdefault(
             user_id,
-            _new_candidate(user_id, payment.get("paid_at"), now_iso=now_iso),
+            _new_candidate(user_id, evidence["paid_at"], now_iso=now_iso),
         )
-        item["event_names"].append("payment_success")
-        currency = str(clean_text(payment.get("currency"), limit=12, fallback="RUB") or "RUB").upper()
-        item["revenue_by_currency"][currency] = max(0, int(payment.get("amount_units") or 0))
-        if payment.get("paid_at"):
+        if evidence["verified_purchases"]:
+            item["event_names"].append("payment_success")
+        item["revenue_by_currency"] = {
+            currency: amount for currency, amount in evidence["net_by_currency"].items()
+            if amount is not None and amount > 0
+        }
+        if evidence["paid_at"]:
             item["last_activity_at"] = max(
-                str(item.get("last_activity_at") or ""),
-                str(payment.get("paid_at") or ""),
+                str(item.get("last_activity_at") or ""), evidence["paid_at"],
             )
     return candidates
 
@@ -263,8 +213,8 @@ def _candidate_projection(
     )
 
     revenue_by_currency = dict(candidate.get("revenue_by_currency") or {})
-    # Keep the legacy columns as a RUB-only compatibility mirror.  All real
-    # multi-currency reporting reads sales_lead_revenue.
+    # Keep legacy columns as a RUB-only compatibility mirror. Current
+    # commercial readback comes from the canonical receipt owner.
     revenue_minor = max(0, int(revenue_by_currency.get("RUB") or 0))
     currency = "RUB"
 
