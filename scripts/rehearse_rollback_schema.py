@@ -46,6 +46,25 @@ if os.environ["METRO_ROLLBACK_VALIDATE_STARTUP"] == "1":
 """
 
 
+def _privacy_failure_reason(output: str) -> str:
+    """Expose only validated schema identifiers, never arbitrary child output."""
+    marker = "privacy_manifest_invalid"
+    if marker not in output:
+        return "strict_schema_startup_failed"
+    for line in output.splitlines():
+        if marker + ":" not in line:
+            continue
+        detail = line.split(marker + ":", 1)[1].strip()
+        # The manifest emits only these structured fields and SQL identifiers.
+        if len(detail) <= 2048 and re.fullmatch(
+            r"(?:unknown|invalid|missing_required)=[a-zA-Z0-9_,:;=]+"
+            r"(?:\|(?:unknown|invalid|missing_required)=[a-zA-Z0-9_,:;=]+)*",
+            detail,
+        ):
+            return marker + ":" + detail
+    return marker
+
+
 def _run_release(release: Path, env: dict[str, str], *, validate: bool, stage: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", release.name) or not (release / ".release.json").is_file():
         raise RuntimeError("rollback rehearsal requires exact sealed release directory")
@@ -58,7 +77,7 @@ def _run_release(release: Path, env: dict[str, str], *, validate: bool, stage: s
     )
     if completed.returncode:
         # Keep only safe stage name and machine-readable privacy failure class.
-        reason = "privacy_manifest_invalid" if "privacy_manifest_invalid" in (completed.stdout + completed.stderr) else "strict_schema_startup_failed"
+        reason = _privacy_failure_reason(completed.stdout + "\n" + completed.stderr)
         raise RuntimeError(f"rollback rehearsal {stage}: {reason}")
     print(f"ROLLBACK_REHEARSAL_STAGE_OK stage={stage}", flush=True)
 
