@@ -293,28 +293,60 @@ def build_metrika_admin_report(period: str = "today", *, staff_id: int) -> str:
     return "\n".join(lines)
 
 
+def authorize_studio_experiment(staff_id: int) -> bool:
+    """The same exact local Studio report permissions for discovery/readback."""
+    from services.admin import is_platform_admin
+    from services.admin_ad_links import _require_link_actor
+    from services.admin_creative_planning import require_workspace
+    from services.growth_autopilot import _require_provider_report
+
+    if not is_platform_admin(staff_id):
+        raise PermissionError("Нет доступа к денежному отчёту эксперимента.")
+    require_workspace(staff_id)
+    _require_link_actor(staff_id)
+    return _require_provider_report(staff_id)
+
+
+def build_studio_experiment_catalog(*, staff_id: int, before: int = 0) -> tuple[str, int | None]:
+    from services.admin_ad_links import read_studio_experiment_catalog
+
+    owner = authorize_studio_experiment(staff_id)
+    inventory, next_before, skipped = read_studio_experiment_catalog(before)
+    if authorize_studio_experiment(staff_id) != owner:
+        raise PermissionError("Права изменились во время проверки.")
+    lines = ["📚 Локальные эксперименты · подтверждённые регистрации",
+             "Здесь доступны ранее созданные ссылки Studio, даже если исходная команда потеряна."]
+    for item in inventory:
+        experiment = item["experiment_id"]
+        lines.extend((f"• {experiment}: связок {item['links']}, вариантов {item['variants']}.",
+                      f"/adfunding experiment {experiment} all 24 0",
+                      f"/adfunding experiment {experiment} all 168 0"))
+    if not inventory:
+        lines.append("На этой странице нет подтверждённых регистраций.")
+    if skipped:
+        lines.append(f"Пропущенных меток/регистраций: {skipped}; не подтверждены как эксперименты Studio.")
+    if next_before is not None:
+        lines.append(f"Далее: /adfunding experiments {next_before}")
+    if before:
+        lines.append("К началу: /adfunding experiments")
+    lines.append("Только локальные записи, не подтверждение показа или затрат. Без запуска, изменения бюджета и отправки конверсий.")
+    return "\n".join(lines), next_before
+
+
 def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,int,int],
                                    action_view: bool = False, card_id: str | None = None) -> str:
     """Exact local experiment read through the existing report and cohort owners."""
     import sqlite3
     from datetime import datetime
-    from services.admin import is_platform_admin
-    from services.admin_ad_links import _require_link_actor, read_studio_experiment_inventory
-    from services.admin_creative_planning import require_workspace
+    from services.admin_ad_links import read_studio_experiment_inventory
     from services.funnel_analytics import direct_entry_breakdown
-    from services.growth_autopilot import _require_provider_report, _verified_acquisition_snapshot, normalize_period, _period_start, _utc_now
+    from services.growth_autopilot import _verified_acquisition_snapshot, normalize_period, _period_start, _utc_now
     from services.growth_creative_diagnostics import format_studio_experiment_comparison, studio_experiment_entries
 
     experiment_id,period,horizon,page=parameters
     if period!=normalize_period(period) or horizon not in (24,168) or type(page) is not int or not 0<=page<2000:
         raise ValueError("Некорректный диапазон эксперимента.")
-    def authorize() -> bool:
-        if not is_platform_admin(staff_id):
-            raise PermissionError("Нет доступа к денежному отчёту эксперимента.")
-        require_workspace(staff_id)
-        _require_link_actor(staff_id)
-        return _require_provider_report(staff_id)
-    owner=authorize()
+    owner=authorize_studio_experiment(staff_id)
     try:
         scope,inventory=read_studio_experiment_inventory(experiment_id)
         now=_utc_now()
@@ -328,13 +360,13 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
         raise
     except (sqlite3.Error,OSError):
         return "Данные недоступны, никаких изменений."
-    if authorize()!=owner:
+    if authorize_studio_experiment(staff_id)!=owner:
         raise PermissionError("Права изменились во время проверки.")
     maturity = direct.get("maturity" if horizon == 24 else "maturity_168h", {"complete": False})
     if not action_view:
         text = format_studio_experiment_comparison(inventory, chooser, maturity, experiment_id=experiment_id,
                                                    period=period, horizon_hours=horizon, page=page)
-        return text + f"\nРучная проверка автопилота: /adfunding experiment-actions {experiment_id} {period} {horizon} 0"
+        return text + f"\nРучная проверка автопилота: /adfunding experiment-actions {experiment_id} {period} {horizon} 0\nВсе зарегистрированные эксперименты: /adfunding experiments"
     from services.growth_autopilot_core import (build_growth_action_cards, find_growth_action_card,
         format_growth_action_card, format_growth_action_inbox, studio_experiment_recommendations)
     from services.growth_autopilot_policy import read_policy, recommendations_allowed
@@ -352,7 +384,7 @@ def build_studio_experiment_report(*, staff_id: int, parameters: tuple[str,str,i
         latest_inventory = read_studio_experiment_inventory(experiment_id)
     except (sqlite3.Error, OSError):
         return "Доказательства недоступны. Рекомендации и оптимизация заблокированы.\n" + disabled
-    if latest_inventory != (scope, inventory) or authorize() != owner:
+    if latest_inventory != (scope, inventory) or authorize_studio_experiment(staff_id) != owner:
         raise PermissionError("Права или регистрации изменились во время проверки.")
     if read_policy() != policy:
         return "Режим рекомендаций изменился; откройте свежий отчёт. Ни одно действие не выполнено."

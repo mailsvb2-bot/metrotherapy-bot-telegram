@@ -29,7 +29,7 @@ IDEA = "Небольшая аудиопрактика в спокойном ри
 
 
 def _message(text, actor=ACTOR, group=False):
-    return SimpleNamespace(text=text, from_user=SimpleNamespace(id=actor),
+    return SimpleNamespace(text=text, from_user=SimpleNamespace(id=actor, is_bot=False),
                            chat=SimpleNamespace(type="supergroup" if group else "private", id=actor),
                            message_id=1, answer=AsyncMock())
 

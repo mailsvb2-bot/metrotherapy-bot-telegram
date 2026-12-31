@@ -148,6 +148,59 @@ def token_scheduled_user_ids(slot: str, *, user_id: int | None = None) -> list[i
         return []
 
 
+def _slot_time_from_row(row, normalized_slot: str, *, token_mode: bool) -> str | None:
+    if row is None:
+        return None
+
+    work_time = str(row["work_time"] or "").strip()
+    home_time = str(row["home_time"] or "").strip()
+    requested = work_time if normalized_slot == "morning" else home_time
+    if not requested:
+        return None
+
+    if not token_mode:
+        return requested
+
+    mode = normalize_delivery_mode(str(row["delivery_mode"] or "single_daily"))
+    if mode == "paused":
+        return None
+    if mode == "morning_only":
+        return requested if normalized_slot == "morning" else None
+    if mode == "evening_only":
+        return requested if normalized_slot == "evening" else None
+    if mode == "both":
+        return requested
+    if normalized_slot == "morning":
+        return requested
+    return requested if not work_time else None
+
+
+
+def slot_times_for_users(user_ids: list[int], slot: str) -> dict[int, str]:
+    """Bulk reads for discovery only; point authorization remains at delivery."""
+    normalized_slot = "morning" if str(slot) == "morning" else "evening"
+    token_mode = token_economy_enabled() and enforcement_mode() != "off"
+    ids = list(dict.fromkeys(int(uid) for uid in user_ids))
+    result: dict[int, str] = {}
+    try:
+        with db() as conn:
+            for i in range(0, len(ids), 400):
+                batch = ids[i:i+400]
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT u.user_id,u.work_time,u.home_time,p.delivery_mode "
+                    "FROM users AS u LEFT JOIN user_practice_preferences AS p ON p.user_id=u.user_id "
+                    f"WHERE u.user_id IN ({marks})", tuple(batch),
+                ).fetchall()
+                for row in rows:
+                    hm = _slot_time_from_row(row, normalized_slot, token_mode=token_mode)
+                    if hm:
+                        result[int(row["user_id"])] = hm
+    except sqlite3.Error:
+        log.exception("auto-audio bulk slot schedule lookup failed")
+        return {}
+    return result
+
 def slot_time_for_user(user_id: int, slot: str) -> str | None:
     """Return an explicitly consented automatic-delivery time, never a global default."""
 
@@ -166,30 +219,8 @@ def slot_time_for_user(user_id: int, slot: str) -> str | None:
     except sqlite3.Error:
         log.exception("auto-audio slot schedule lookup failed")
         return None
-    if row is None:
-        return None
+    return _slot_time_from_row(row, normalized_slot, token_mode=token_economy_enabled() and enforcement_mode() != "off")
 
-    work_time = str(row["work_time"] or "").strip()
-    home_time = str(row["home_time"] or "").strip()
-    requested = work_time if normalized_slot == "morning" else home_time
-    if not requested:
-        return None
-
-    if not token_economy_enabled() or enforcement_mode() == "off":
-        return requested
-
-    mode = normalize_delivery_mode(str(row["delivery_mode"] or "single_daily"))
-    if mode == "paused":
-        return None
-    if mode == "morning_only":
-        return requested if normalized_slot == "morning" else None
-    if mode == "evening_only":
-        return requested if normalized_slot == "evening" else None
-    if mode == "both":
-        return requested
-    if normalized_slot == "morning":
-        return requested
-    return requested if not work_time else None
 
 
 def eligible_user_ids(slot: str) -> list[int]:

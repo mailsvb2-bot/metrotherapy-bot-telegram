@@ -125,6 +125,33 @@ class LiveQueueRecoveryTest(unittest.TestCase):
                 queue._cancel(10)
             transport.assert_not_called()
 
+    def test_safe_queue_http_diagnostic_retains_phase_without_provider_data(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        path = queue._ROOT + "/actions/concurrency_groups/test?ahead_of_run=100"
+        err = urllib.error.HTTPError("https://api.github.com/secret-query", 403,
+                                     "secret-provider-message", {}, io.BytesIO(b"secret-body"))
+        with patch.object(queue.urllib.request, "build_opener") as transport:
+            transport.return_value.open.side_effect = err
+            with self.assertRaises(gate.LiveReleaseBlocked) as caught:
+                queue._get(path)
+            self.assertEqual(str(caught.exception), "queue_api_unavailable phase=queue_order http_status=403")
+            self.assertNotIn("secret", str(caught.exception))
+            self.assertEqual(transport.return_value.open.call_count, 1)
+
+    def test_safe_queue_transport_diagnostic_retains_phase_without_retry(self):
+        from unittest.mock import patch
+
+        path = queue._ROOT + "/actions/runs/10/jobs?per_page=100"
+        with patch.object(queue.urllib.request, "build_opener") as transport:
+            transport.return_value.open.side_effect = OSError("private host details")
+            with self.assertRaises(gate.LiveReleaseBlocked) as caught:
+                queue._get(path)
+            self.assertEqual(str(caught.exception), "queue_api_unavailable phase=run_jobs")
+            self.assertEqual(transport.return_value.open.call_count, 1)
+
     def test_fork_and_wrong_workflow_cannot_be_cancelled(self):
         self.runs[10]["head_repository"]["full_name"] = "fork/metrotherapy"
         self.runs[11]["path"] = ".github/workflows/CI.yml"

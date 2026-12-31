@@ -269,6 +269,12 @@ def _measurement_declined_since(
     conn: Any, *, user_id: int, platform: str,
     after_event_id: int | None = None, issued: datetime | None = None,
 ) -> bool:
+    from services.accounts.identity import is_known_retired_account_in_conn
+
+    # Once the account owner has retired a source, its receipts no longer
+    # establish current marketing consent. Historical purchase facts remain.
+    if is_known_retired_account_in_conn(conn, user_id):
+        return True
     # Canonical acquisition resets are explicitly marked in the start event.
     # Previous Telegram entry used the legacy event writer (source=NULL), but
     # retained platform and explicit decline in metadata. Read those veto-only
@@ -352,11 +358,13 @@ def _stars_payment_account_matches(conn: Any, user_id: int) -> bool:
     # Stars currently grants to the Telegram buyer ID; do not attach another
     # canonical account's campaign if its Telegram identity was linked elsewhere.
     # This is read-only and does not create, relink or merge payment accounts.
+    from services.accounts.identity import is_known_retired_account_in_conn
+
     row = conn.execute(
         "SELECT account_id FROM account_channel_identities WHERE platform='telegram' AND external_user_id=?",
         (str(user_id),),
     ).fetchone()
-    return row is not None and int(row[0]) == user_id
+    return row is not None and int(row[0]) == user_id and not is_known_retired_account_in_conn(conn, user_id)
 
 
 def reserve_stars_invoice_measurement(*, user_id: int, invoice_reference: str) -> None:

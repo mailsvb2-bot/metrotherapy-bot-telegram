@@ -114,7 +114,9 @@ def _event_rows(conn: Any, *, batch_size: int) -> list[dict[str, Any]]:
 def _latest_start_attribution(
     conn: Any, *, user_id: int, event_id: int, platform: str, occurred_at: Any,
 ) -> dict[str, Any]:
-    if int(user_id) <= 0:
+    from services.accounts.identity import is_known_retired_account_in_conn
+
+    if int(user_id) <= 0 or is_known_retired_account_in_conn(conn, int(user_id)):
         return {}
     columns = {str(r[1]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
     source_column = "source" if "source" in columns else "NULL AS source"
@@ -185,12 +187,14 @@ def verified_registered_entry(conn: Any, entry: dict[str, Any]) -> dict[str, Any
     This is only local evidence of the recorded entry. The caller still owns
     expiry/withdrawal and any subsequent action or payment verification.
     """
+    from services.accounts.identity import is_known_retired_account_in_conn
     from services.admin_ad_links import resolve_ad_link_payload
     from services.growth_conversion_event_bridge_core import trusted_start_attribution
 
     platform, receipt = entry.get("source"), entry.get("correlation_id")
     proof = trusted_start_attribution(entry.get("meta"), source=platform, correlation_id=receipt)
-    if not proof.get("measurement_receipt") or not _unique_entry_choice(conn, entry):
+    if (not proof.get("measurement_receipt") or is_known_retired_account_in_conn(conn, int(entry["user_id"]))
+            or not _unique_entry_choice(conn, entry)):
         return {}
     meta = parse_event_meta(entry["meta"])
     registered = resolve_ad_link_payload(str(meta.get("payload") or ""), conn=conn)

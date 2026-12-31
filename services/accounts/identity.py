@@ -116,6 +116,26 @@ def read_account_identity_binding(
 
 
 
+def is_known_retired_account_in_conn(conn: Any, account_id: int) -> bool:
+    """Deny-only identity evidence: a retired source never owns new consent.
+
+    The existing merge owner marks its source non-active and records an applied
+    merge atomically. Either durable signal is sufficient to retire marketing
+    attribution; neither moves consent to the target. Missing legacy evidence
+    is not affirmative account verification and does not invent a retirement.
+    """
+    from services.migrations._helpers import table_exists
+
+    if table_exists(conn, "accounts"):
+        row = conn.execute("SELECT status FROM accounts WHERE account_id=?", (int(account_id),)).fetchone()
+        if row is not None and row[0] != "active":
+            return True
+    return table_exists(conn, "account_merge_log") and conn.execute(
+        "SELECT 1 FROM account_merge_log WHERE source_account_id=? AND status='applied' LIMIT 1",
+        (int(account_id),),
+    ).fetchone() is not None
+
+
 def lock_verified_account_identity(
     conn: Any, *, account_id: int, platform: str, external_user_id: str, allow_ordinary: bool = False,
 ) -> bool:

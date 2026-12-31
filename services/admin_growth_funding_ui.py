@@ -333,7 +333,7 @@ def format_funding_view(snapshot: dict[str, Any], *, include_urls: bool = True) 
 
     lines += ["", "MAX: отдельный рекламный баланс не создаётся.", "Автопополнение выключено.",
               "Автоматическое выставление счёта и зачисление недоступны до подтверждения финансового API.",
-              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding vk — номинальный баланс VK; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
+              "Доступно: /adfunding balance — проверка баланса Директа; /adfunding vk — номинальный баланс VK; /adfunding forecast — прогноз; /adfunding autopilot — неделя; /adfunding autopilot month — месяц (окна 24/168 ч); /adfunding experiments — зарегистрированные эксперименты; /adfunding direct-review month 168 — анализ прямых входов; /adfunding conversion-hub month — подготовленные события и реальные покупки отдельно; /adbudget — лимиты; /adfunding budget-notify — отдельное согласие на пороги бюджета.",
               "История запросов (последние 10): все записи — /adfunding history."]
     attention = snapshot.get("attention")
     if attention and attention["count"]:

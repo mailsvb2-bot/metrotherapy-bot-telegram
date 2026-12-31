@@ -199,6 +199,7 @@ def _kb(active: str) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="🎨 Creative Studio", callback_data=VISUAL_CREATIVE_PERMISSION)])
     rows.append([InlineKeyboardButton(text="🧲 Коммерческая воронка", callback_data="admin:funnel2")])
     rows.append([InlineKeyboardButton(text="🎯 Эксперименты · равные окна", callback_data=f"admin:growth:autopilot:creativewindow:{active}:0:24")])
+    rows.append([InlineKeyboardButton(text="📚 Зарегистрированные эксперименты", callback_data="admin:growth:autopilot:studio-catalog:0")])
     rows.append([InlineKeyboardButton(text="🛑 Заявка на остановку рекламы", callback_data="admin:growth:autopilot:pause:list:0")])
     rows.append([InlineKeyboardButton(text="🔌 Подключения рекламы", callback_data="admin:growth:autopilot:connect:setup")])
     rows.append([InlineKeyboardButton(text="💳 Баланс и пополнение", callback_data="admin:growth:autopilot:funding")])
@@ -1175,6 +1176,46 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
     if data.startswith("admin:growth:autopilot:action:"):
         text = await asyncio.to_thread(_card_builder(), period, _card_id_from_callback(data))
         await safe_edit_report(cb, text, reply_markup=_card_kb(period))
+        return True
+
+    if data.startswith("admin:growth:autopilot:studio-catalog:"):
+        from handlers.admin import _active_funding_telegram_actor
+        from services.growth_conversion_runtime_report import authorize_studio_experiment, build_studio_experiment_catalog
+        from types import SimpleNamespace
+
+        # A callback's Message.from_user is the bot; use the actual private
+        # callback sender and original chat for the canonical recipient check.
+        recipient = SimpleNamespace(from_user=cb.from_user, chat=getattr(cb.message, "chat", None))
+        def active_recipient() -> bool:
+            return bool(_private_callback(cb) and cb.from_user.id == ctx.uid
+                        and _active_funding_telegram_actor(recipient, ctx.uid))
+        if not await asyncio.to_thread(active_recipient):
+            await safe_answer_callback(cb, "Только личный чат владельца.", show_alert=True)
+            return True
+        cursor = data.removeprefix("admin:growth:autopilot:studio-catalog:")
+        if not cursor.isascii() or not cursor.isdigit() or len(cursor) > 18:
+            await safe_answer_callback(cb, "Некорректная страница экспериментов.", show_alert=True)
+            return True
+        before = int(cursor)
+        try:
+            text, next_before = await asyncio.to_thread(build_studio_experiment_catalog, staff_id=ctx.uid, before=before)
+            if not await asyncio.to_thread(active_recipient):
+                return True
+            await asyncio.to_thread(authorize_studio_experiment, ctx.uid)
+        except (ValueError, PermissionError):
+            await safe_answer_callback(cb, "Данные недоступны, никаких изменений.", show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
+            await safe_answer_callback(cb, "Данные недоступны, никаких изменений.", show_alert=True)
+            return True
+        rows = []
+        if next_before is not None:
+            rows.append([InlineKeyboardButton(text="Далее →", callback_data=f"admin:growth:autopilot:studio-catalog:{next_before}")])
+        if before:
+            rows.append([InlineKeyboardButton(text="К началу", callback_data="admin:growth:autopilot:studio-catalog:0")])
+        rows.append([InlineKeyboardButton(text="⬅️ Growth Autopilot", callback_data="admin:growth:autopilot")])
+        # Eight bounded entries and fixed text fit one Telegram message.
+        await safe_edit_report(cb, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return True
 
     if data.startswith(("admin:growth:autopilot:creativereview:", "admin:growth:autopilot:creativewindow:", "admin:growth:autopilot:directwindow:")):

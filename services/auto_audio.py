@@ -23,11 +23,11 @@ from core.runtime_env import env_int
 from runtime.messenger_senders import MaxBotSender, TelegramBotSender, VkBotSender
 from services.audio_anchor import pick_for_slot
 from services.auto_audio_entitlement import (
-    eligible_user_ids, has_current_auto_entitlement, has_entitlement, slot_time_for_user,
+    eligible_user_ids, has_current_auto_entitlement, has_entitlement, slot_time_for_user, slot_times_for_users,
 )
 from services.auto_audio_recovery import acquire_delivery_lock
 from services.db import db, mark_delivery_once, unmark_delivery, was_delivered
-from services.delivery_preferences import DeliveryPolicyDecision, build_delivery_policy_decision
+from services.delivery_preferences import (DeliveryPolicyDecision, build_delivery_policy_decision, build_delivery_policy_decisions)
 from services.events import log_event
 from services.idempotency_keys import for_pre_score
 from services.messenger.outbound import SenderRegistry, build_delivery_plan
@@ -156,10 +156,13 @@ def _collect_due_candidates(now_utc: datetime) -> list[DueCandidate]:
         # eligible_user_ids() already applies the canonical practice-wallet or
         # subscription entitlement in bulk. Do not repeat has_entitlement() here:
         # that would recreate the old per-user DB query storm.
-        for uid in eligible_user_ids(slot):
-            policy = build_delivery_policy_decision(uid, slot, now_utc=now_utc)
-            hm = _slot_time_for_user(uid, slot)
-            if not hm:
+        eligible = eligible_user_ids(slot)
+        times = slot_times_for_users(eligible, slot)
+        policies = build_delivery_policy_decisions(list(times), slot, now_utc=now_utc)
+        for uid in eligible:
+            hm = times.get(uid)
+            policy = policies.get(uid)
+            if not hm or policy is None:
                 continue
             local_now = now_utc.astimezone(ZoneInfo(policy.timezone))
             scheduled_now = _is_due_local_day(local_now, hm)

@@ -118,6 +118,58 @@ def read_studio_experiment_inventory(experiment_id: str) -> tuple[StudioExperime
     return StudioExperimentScope(experiment_id, tuple(item["payload"] for item in output)), output
 
 
+_STUDIO_CATALOG_PAGE_SIZE = 8
+
+
+def read_studio_experiment_catalog(before: int = 0) -> tuple[list[dict[str, Any]], int | None, int]:
+    """Bounded keyset of canonical registrations, newest experiment first.
+
+    The first registration ID is immutable across adding another variant.
+    Candidate labels are not evidence: the exact existing inventory owner
+    decides which ones are Studio registrations. Skip unverified labels but
+    keep the continuation even when the page contains no valid experiments.
+    """
+    if type(before) is not int or not 0 <= before < 10**18:
+        raise ValueError("Некорректная страница экспериментов.")
+
+    def candidates() -> tuple[tuple[str, int], ...]:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT campaign, MIN(id) AS first_id FROM admin_ad_links "
+                "WHERE campaign LIKE ? ESCAPE '!' GROUP BY campaign "
+                "HAVING (?=0 OR MIN(id)<?) ORDER BY MIN(id) DESC LIMIT ?",
+                ("mtexp!_%", before, before, _STUDIO_CATALOG_PAGE_SIZE + 1),
+            ).fetchall()
+        return tuple((str(row["campaign"]), int(row["first_id"])) for row in rows)
+
+    selected = candidates()
+    verified: list[dict[str, Any]] = []
+    skipped = 0
+    for experiment_id, first_id in selected[:_STUDIO_CATALOG_PAGE_SIZE]:
+        if not _STUDIO_EXPERIMENT.fullmatch(experiment_id) or not 0 < first_id < 10**18:
+            skipped += 1
+            continue
+        try:
+            scope, inventory = read_studio_experiment_inventory(experiment_id)
+        except ValueError:
+            skipped += 1
+            continue
+        if not inventory:
+            skipped += 1
+            continue
+        # The complete inventory must remain valid at the second exact read.
+        if read_studio_experiment_inventory(experiment_id) != (scope, inventory):
+            raise ValueError("Регистрации изменились. Откройте свежий список.")
+        verified.append({"experiment_id": experiment_id, "links": len(inventory),
+                         "variants": len({row["variant_id"] for row in inventory})})
+    if selected != candidates():
+        raise ValueError("Регистрации изменились. Откройте свежий список.")
+    next_before = selected[_STUDIO_CATALOG_PAGE_SIZE-1][1] if len(selected) > _STUDIO_CATALOG_PAGE_SIZE else None
+    if next_before is not None and not 0 < next_before < 10**18:
+        raise ValueError("Регистрации не подтверждены.")
+    return verified, next_before, skipped
+
+
 def _unique_dimension_pairs(pairs: list[tuple[str,Any]]) -> dict[str,Any]:
     result={}
     for key,value in pairs:
