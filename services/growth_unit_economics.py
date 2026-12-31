@@ -41,6 +41,9 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
     cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(payments)').fetchall()}
     if not {'processing_status', 'side_effects_done_at_utc', 'granted_at_utc', 'provider_status', 'problem'} <= cols:
         return None
+    # Only nonempty provider payment references can prove a package purchase.
+    # State the partial-index predicate explicitly in both lot lookups so
+    # SQLite/PostgreSQL need not rescan all issued lots for each receipt.
     query = """
         WITH facts AS (
             SELECT p.id,p.user_id,p.amount,p.currency,p.telegram_charge_id,p.provider_charge_id,
@@ -58,7 +61,7 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
             EXISTS(SELECT 1 FROM gift_claims g WHERE g.provider=f.provider AND g.provider_payment_id=f.purchase_id
                     AND g.buyer_user_id=f.user_id AND COALESCE(g.paid_at,'')<>'') AS gift,
             EXISTS(SELECT 1 FROM practice_token_lots l WHERE l.provider=f.provider AND l.provider_payment_id=f.purchase_id
-                    AND l.user_id=f.user_id AND l.granted_tokens>0) AS own_package,
+                    AND l.provider_payment_id<>'' AND l.user_id=f.user_id AND l.granted_tokens>0) AS own_package,
             (SELECT COALESCE(SUM(r.amount_minor),0) FROM yookassa_refunds r WHERE f.provider='yookassa'
                     AND r.payment_id=f.purchase_id AND r.user_id=f.user_id AND r.currency='RUB'
                     AND r.payment_amount_minor=f.amount AND r.amount_minor>0
@@ -90,7 +93,7 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
             ,(SELECT MIN(g.paid_at) FROM gift_claims g WHERE g.provider=f.provider
                 AND g.provider_payment_id=f.purchase_id AND g.buyer_user_id=f.user_id) AS gift_paid_at
             ,(SELECT COUNT(*) FROM practice_token_lots l WHERE l.provider=f.provider
-                AND l.provider_payment_id=f.purchase_id AND l.granted_tokens>0) AS payment_lot_count
+                AND l.provider_payment_id=f.purchase_id AND l.provider_payment_id<>'' AND l.granted_tokens>0) AS payment_lot_count
             ,EXISTS(SELECT 1 FROM practice_token_lots l WHERE l.user_id=f.user_id
                 AND l.provider='legacy' AND l.granted_tokens>0) AS legacy_history
             ,COHORT_IDENTITY_AMBIGUITY AS identity_merge_ambiguous
