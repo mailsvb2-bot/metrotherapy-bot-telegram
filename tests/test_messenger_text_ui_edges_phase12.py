@@ -30,16 +30,15 @@ def test_reminder_tuple_row_and_default_time(monkeypatch: pytest.MonkeyPatch) ->
     def fake_db() -> Iterator[Conn]:
         yield Conn(("07:15",))
 
-    jobs: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(ui, "db", fake_db)
-    monkeypatch.setattr(ui.settings, "TIMEZONE", "Europe/Amsterdam")
-    monkeypatch.setattr(ui.settings, "MORNING_TIME", "bad")
-    monkeypatch.setattr(ui, "cancel_jobs", lambda *args, **kwargs: jobs.append(("cancel", args, kwargs)))
-    monkeypatch.setattr(ui, "add_job", lambda *args, **kwargs: jobs.append(("add", args, kwargs)))
+    from services import delivery_preferences as delivery, jobs
+    enqueued: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(delivery, "db", fake_db)
+    monkeypatch.setattr(delivery, "get_user_timezone", lambda _uid: "Europe/Amsterdam")
+    monkeypatch.setattr(delivery.settings, "MORNING_TIME", "bad")
+    monkeypatch.setattr(jobs, "replace_continue_reminder", lambda *args: enqueued.append(args) or True)
     text = ui._schedule_continue_tomorrow_text(3)
     assert "08:30" in text
-    add = next(call for call in jobs if call[0] == "add")
-    assert add[1][3]["hhmm"] == "08:30"
+    assert enqueued[0][2]["hhmm"] == "08:30"
 
 
 @pytest.mark.parametrize(

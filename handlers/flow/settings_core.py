@@ -34,6 +34,7 @@ from services.messenger.preferences import get_channel_snapshot, set_preferred_p
 from services.delivery_preferences import (
     describe_delivery_preferences,
     set_user_timezone,
+    set_commute_time,
     set_quiet_hours,
     clear_quiet_hours,
     set_slot_channel,
@@ -327,19 +328,7 @@ def _parse_hhmm(s: str) -> str | None:
 
 
 def _persist_user_time(uid: int, slot: str, hhmm: str) -> None:
-    if slot == "work":
-        update_sql = "UPDATE users SET work_time=? WHERE user_id=?"
-    elif slot == "home":
-        update_sql = "UPDATE users SET home_time=? WHERE user_id=?"
-    else:
-        raise ValueError(f"unsupported time slot: {slot}")
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO users(user_id, joined_at) VALUES(?, COALESCE((SELECT joined_at FROM users WHERE user_id=?), datetime('now'))) "
-            "ON CONFLICT(user_id) DO NOTHING",
-            (int(uid), int(uid)),
-        )
-        conn.execute(update_sql, (str(hhmm), int(uid)))
+    set_commute_time(uid, slot, hhmm)
 
 
 def _load_user_times(uid: int):

@@ -142,18 +142,15 @@ def test_schedule_continue_tomorrow(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_db() -> Iterator[Conn]:
         yield Conn()
 
-    jobs: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(ui, "db", fake_db)
-    monkeypatch.setattr(ui.settings, "TIMEZONE", "Europe/Amsterdam")
-    monkeypatch.setattr(ui.settings, "MORNING_TIME", "08:30")
-    monkeypatch.setattr(ui, "cancel_jobs", lambda *args, **kwargs: jobs.append(("cancel", args, kwargs)))
-    monkeypatch.setattr(ui, "add_job", lambda *args, **kwargs: jobs.append(("add", args, kwargs)))
+    from services import delivery_preferences as delivery, jobs
+    enqueued: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(delivery, "db", fake_db)
+    monkeypatch.setattr(delivery, "get_user_timezone", lambda _uid: "Europe/Amsterdam")
+    monkeypatch.setattr(delivery.settings, "MORNING_TIME", "08:30")
+    monkeypatch.setattr(jobs, "replace_continue_reminder", lambda *args: enqueued.append(args) or True)
     text = ui._schedule_continue_tomorrow_text(3)
-    assert "07:15" in text
-    assert any(call[0] == "cancel" for call in jobs)
-    add = next(call for call in jobs if call[0] == "add")
-    assert add[1][1] == "remind_continue"
-    assert add[1][3]["hhmm"] == "07:15"
+    assert "07:15" in text and "Europe/Amsterdam" in text
+    assert len(enqueued) == 1 and enqueued[0][2]["hhmm"] == "07:15"
 
 
 def test_handle_payment_and_telegram_shortcuts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,8 +177,12 @@ def test_handle_pending_input_flows(monkeypatch: pytest.MonkeyPatch) -> None:
     pending: list[Pending | None] = [Pending("set_time", {"slot": "home"})]
     monkeypatch.setattr(ui, "peek_pending", lambda _uid: pending[0])
     monkeypatch.setattr(ui, "pop_pending", lambda _uid: pending.pop(0))
+    monkeypatch.setattr(ui, "consume_pending", lambda _uid, _kind, *, expected_pending: pending.pop(0) if pending[0] is expected_pending else None)
     monkeypatch.setattr(ui, "_save_text_time", lambda uid, slot, value: f"{uid}:{slot}:{value}")
+    assert "HH:MM" in replies_for(monkeypatch, "25:90")[0].text
+    assert len(pending) == 1
     assert replies_for(monkeypatch, "19:30")[0].text == "91:home:19:30"
+    assert pending == []
 
     pending[:] = [Pending("weather_city")]
     reply = replies_for(monkeypatch, "Amsterdam")[0]

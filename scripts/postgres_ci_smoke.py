@@ -2742,6 +2742,116 @@ def _exercise_legacy_duration_gift() -> None:
     print("POSTGRES_CI_LEGACY_DURATION_GIFT_ATOMIC_OWNER_OK")
 
 
+
+def _exercise_sales_desk_net_receipt_readback() -> None:
+    """Ordinary isolated commercial lifecycle; no external provider operation."""
+    from services import sales_desk
+    from services.events import log_event
+    from services.payments import reconciliation
+    from services.payments.yookassa_refunds import record_yookassa_refund
+    from unittest.mock import patch
+
+    suffix = uuid.uuid4().hex
+    buyer = 8_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    sku = "practice_start_7"
+    price = current_price(sku).rub
+    payment_id = "sales-desk-net-" + suffix
+    log_event(buyer, "sub_menu_open")
+    sales_desk.sync_sales_leads(limit=20000)
+    with db() as conn:
+        lead_id = conn.execute("SELECT id FROM sales_leads WHERE user_id=?", (buyer,)).fetchone()[0]
+    assert sales_desk.get_lead(lead_id)["stage"] == "qualified"
+    event = {"event": "payment.succeeded", "object": {
+        "id": payment_id, "status": "succeeded", "amount": {"value": f"{price}.00", "currency": "RUB"},
+        "metadata": {"project": "metrotherapy", "kind": "tokens", "user_id": str(buyer),
+                     "external_user_id": str(buyer), "source": "telegram", "package_id": sku},
+    }}
+    with patch.object(reconciliation, "grant_tokens_for_payment", side_effect=RuntimeError("local grant temporarily unavailable")):
+        assert not record_yookassa_webhook(event).side_effects_done
+    sales_desk.sync_sales_leads(limit=20000)
+    pending = sales_desk.get_lead(lead_id)
+    assert pending["stage"] == "qualified" and pending["revenue_minor"] is None
+    assert pending["verified_purchases"] == 0 and not pending["revenue_evidence_complete"]
+    assert record_yookassa_webhook(event).side_effects_done
+    sales_desk.sync_sales_leads(limit=20000)
+    paid = sales_desk.get_lead(lead_id)
+    assert paid["stage"] == "won" and paid["verified_purchases"] == 1
+    assert paid["revenue_by_currency"] == {"RUB": price * 100} and paid["revenue_evidence_complete"]
+
+    stars_price = telegram_stars_price(sku)
+    assert record_successful_stars_payment(user_id=buyer, payload=build_stars_payload(buyer_user_id=buyer, package_id=sku),
+                                          total_amount=stars_price, currency="XTR", telegram_charge_id="sales-desk-stars-" + suffix).completed
+    assert sales_desk.get_lead(lead_id)["revenue_by_currency"] == {"RUB": price * 100, "XTR": stars_price}
+    for number, amount, remaining in ((1, 1, (price - 1) * 100), (2, price - 1, 0)):
+        refund = record_yookassa_refund({"event": "refund.succeeded", "object": {
+            "id": f"sales-desk-refund-{suffix}-{number}", "status": "succeeded", "payment_id": payment_id,
+            "amount": {"value": f"{amount}.00", "currency": "RUB"},
+        }})
+        assert refund.ok
+        current = sales_desk.get_lead(lead_id)
+        assert current["revenue_minor"] == remaining and current["revenue_evidence_complete"]
+        assert current["revenue_by_currency"] == ({"RUB": remaining, "XTR": stars_price} if remaining else {"XTR": stars_price})
+        assert current["stage"] == "won" and current["verified_purchases"] == 2
+        report = sales_desk.sales_desk_snapshot(filter_name="won", limit=50, sync=False)
+        card = next(lead for lead in report["leads"] if lead["id"] == lead_id)
+        assert card["revenue_by_currency"] == current["revenue_by_currency"]
+        assert card["revenue_evidence_complete"] and card["verified_purchases"] == 2
+        assert f"{stars_price} ⭐" in sales_desk.format_lead_card(card)
+        assert "Подтверждённые чистые поступления" in sales_desk.format_sales_overview(report)
+    print("POSTGRES_CI_SALES_DESK_NET_RECEIPT_OK")
+
+
+
+def _exercise_continue_reminder_preferences() -> None:
+    """Ordinary isolated messenger preferences and canonical queue readback."""
+    from datetime import datetime, timezone
+    from core.time_utils import normalize_utc_iso
+    from services import delivery_preferences as delivery
+    from services.jobs import add_job, replace_continue_reminder
+    from services.messenger.text_ui import handle_incoming_text
+    from services.pending import peek_pending
+
+    base = 7_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    from handlers.flow.settings_core import _persist_user_time
+    telegram_user = base + 2
+    _persist_user_time(telegram_user, "work", "08:30")
+    _persist_user_time(telegram_user, "home", "19:15")
+    with db() as conn:
+        assert tuple(conn.execute("SELECT work_time, home_time FROM users WHERE user_id=?", (telegram_user,)).fetchone().values()) == ("08:30", "19:15")
+    for offset, platform in enumerate(("vk", "max")):
+        external = base + offset
+
+        def send(text: str):
+            return handle_incoming_text(external, platform=platform, external_user_id=str(external), text=text)
+
+        uid, _ = send("settings:time:work")
+        pending = peek_pending(uid)
+        assert pending is not None and pending.kind == "set_time"
+        assert "HH:MM" in send("25:15")[1][0].text
+        assert peek_pending(uid) is pending
+        assert "02:30" in send("02:30")[1][0].text and peek_pending(uid) is None
+        assert "Europe/Amsterdam" in send("timezone Europe/Amsterdam")[1][0].text
+        assert add_job(uid, "remind_other", "2099-12-24T11:00:00+00:00", {"fixture": True})
+        with patch.object(delivery, "utc_now", return_value=datetime(2027, 3, 27, 12, tzinfo=timezone.utc)):
+            reply = send("remind_continue_tomorrow")[1][0].text
+        assert "03:30" in reply and "Europe/Amsterdam" in reply
+        with db() as conn:
+            assert conn.execute("SELECT work_time FROM users WHERE user_id=?", (uid,)).fetchone()[0] == "02:30"
+            rows = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+            assert len(rows) == 1 and normalize_utc_iso(rows[0][1]) == "2027-03-28T01:30:00+00:00"
+        assert "02:30" in delivery.schedule_continue_tomorrow(uid, now_utc=datetime(2027, 10, 30, 12, tzinfo=timezone.utc))
+        with db() as conn:
+            rows = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+            assert len(rows) == 1 and normalize_utc_iso(rows[0][1]) == "2027-10-31T00:30:00+00:00"
+            prior = rows[0][0]
+            conn.execute("UPDATE jobs SET locked_at=? WHERE id=?", ("2027-10-31T00:30:00+00:00", prior))
+        assert not replace_continue_reminder(uid, "2099-12-25T01:30:00+00:00", {"src": "full_access", "hhmm": "02:30"})
+        with db() as conn:
+            assert conn.execute("SELECT id FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchone()[0] == prior
+            assert conn.execute("SELECT COUNT(*) FROM jobs WHERE user_id=? AND job_type='remind_other'", (uid,)).fetchone()[0] == 1
+    print("POSTGRES_CI_CONTINUE_REMINDER_PREFERENCES_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -2783,6 +2893,8 @@ def main() -> int:
     _exercise_legacy_duration_gift()
     asyncio.run(_exercise_private_commercial_entry_journey())
     _exercise_conversion_sources_readiness()
+    _exercise_sales_desk_net_receipt_readback()
+    _exercise_continue_reminder_preferences()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

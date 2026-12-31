@@ -210,7 +210,9 @@ def test_persist_and_load_user_times(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_db() -> Iterator[Conn]:
         yield Conn()
 
+    from services import delivery_preferences as delivery
     monkeypatch.setattr(sc, "db", fake_db)
+    monkeypatch.setattr(delivery, "db", fake_db)
     sc._persist_user_time(42, "work", "08:00")
     sc._persist_user_time(42, "home", "19:00")
     assert sc._load_user_times(42) == ("08:00", "19:00")
@@ -218,3 +220,28 @@ def test_persist_and_load_user_times(monkeypatch: pytest.MonkeyPatch) -> None:
         sc._persist_user_time(42, "other", "10:00")
     assert any("work_time" in sql for sql, _ in calls)
     assert any("home_time" in sql for sql, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_real_telegram_time_settings_retry_and_both_commute_fields(monkeypatch):
+    from services.db import db
+    from services.pending import peek_pending, set_pending
+
+    monkeypatch.setattr(sc, "_to_thread", direct_to_thread)
+    monkeypatch.setattr(sc, "kb_main_async", AsyncMock(return_value="main"))
+    uid = 42
+    set_pending(uid, "set_time", {"slot": "work"})
+    original = peek_pending(uid)
+    invalid = FakeMessage(text="25:15")
+    await sc.settings_time_input(invalid)
+    assert "HH:MM" in invalid.answers[-1][0] and peek_pending(uid) is original
+    work = FakeMessage(text="08:30")
+    await sc.settings_time_input(work)
+    assert "08:30" in work.answers[-1][0] and peek_pending(uid) is None
+    set_pending(uid, "set_time", {"slot": "home"})
+    home = FakeMessage(text="19:15")
+    await sc.settings_time_input(home)
+    assert "19:15" in home.answers[-1][0] and peek_pending(uid) is None
+    with db() as conn:
+        row = conn.execute("SELECT work_time, home_time FROM users WHERE user_id=?", (uid,)).fetchone()
+        assert tuple(row) == ("08:30", "19:15")

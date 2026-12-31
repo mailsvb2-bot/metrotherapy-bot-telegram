@@ -41,6 +41,9 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
     cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(payments)').fetchall()}
     if not {'processing_status', 'side_effects_done_at_utc', 'granted_at_utc', 'provider_status', 'problem'} <= cols:
         return None
+    # Only nonempty provider payment references can prove a package purchase.
+    # State the partial-index predicate explicitly in both lot lookups so
+    # SQLite/PostgreSQL need not rescan all issued lots for each receipt.
     query = """
         WITH facts AS (
             SELECT p.id,p.user_id,p.amount,p.currency,p.telegram_charge_id,p.provider_charge_id,
@@ -58,7 +61,7 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
             EXISTS(SELECT 1 FROM gift_claims g WHERE g.provider=f.provider AND g.provider_payment_id=f.purchase_id
                     AND g.buyer_user_id=f.user_id AND COALESCE(g.paid_at,'')<>'') AS gift,
             EXISTS(SELECT 1 FROM practice_token_lots l WHERE l.provider=f.provider AND l.provider_payment_id=f.purchase_id
-                    AND l.user_id=f.user_id AND l.granted_tokens>0) AS own_package,
+                    AND l.provider_payment_id<>'' AND l.user_id=f.user_id AND l.granted_tokens>0) AS own_package,
             (SELECT COALESCE(SUM(r.amount_minor),0) FROM yookassa_refunds r WHERE f.provider='yookassa'
                     AND r.payment_id=f.purchase_id AND r.user_id=f.user_id AND r.currency='RUB'
                     AND r.payment_amount_minor=f.amount AND r.amount_minor>0
@@ -90,7 +93,7 @@ def _base_rows(conn: Any, user_id: int | None = None, *, cohort: bool = False) -
             ,(SELECT MIN(g.paid_at) FROM gift_claims g WHERE g.provider=f.provider
                 AND g.provider_payment_id=f.purchase_id AND g.buyer_user_id=f.user_id) AS gift_paid_at
             ,(SELECT COUNT(*) FROM practice_token_lots l WHERE l.provider=f.provider
-                AND l.provider_payment_id=f.purchase_id AND l.granted_tokens>0) AS payment_lot_count
+                AND l.provider_payment_id=f.purchase_id AND l.provider_payment_id<>'' AND l.granted_tokens>0) AS payment_lot_count
             ,EXISTS(SELECT 1 FROM practice_token_lots l WHERE l.user_id=f.user_id
                 AND l.provider='legacy' AND l.granted_tokens>0) AS legacy_history
             ,COHORT_IDENTITY_AMBIGUITY AS identity_merge_ambiguous
@@ -287,6 +290,55 @@ def _net_capture(row: dict[str, Any], now: datetime) -> int | None:
             or (row.get("processing_status") == "refund_action_required")):
         return None
     return amount - refunded
+
+
+def read_sales_payment_evidence_in_conn(
+    conn: Any, *, now: datetime, user_id: int | None = None,
+) -> dict[int, dict[str, Any]] | None:
+    """Current verified fulfilled receipts by payer for the operational Sales Desk.
+
+    No advertising attribution required. Return None if the payment schema is
+    unavailable. A missing buyer in a readable ledger has no observed receipts;
+    an uncertain receipt or refund is not a zero amount in its currency.
+    """
+    if now.utcoffset() != timedelta(0):
+        raise ValueError("sales payment evidence requires UTC")
+    facts = _base_rows(conn, user_id, cohort=True)
+    if facts is None:
+        return None
+    buyers: dict[int, dict[str, Any]] = {}
+    for row in facts:
+        uid = row["user_id"]
+        if type(uid) is not int or uid <= 0 or SYNTHETIC_USER_ID_MIN <= uid <= SYNTHETIC_USER_ID_MAX:
+            continue
+        status = str(row.get("provider_status") or "").lower()
+        if status in _EXCLUDED and not any((row.get("granted_at_utc"), row.get("side_effects_done_at_utc"),
+                                             row.get("gift_count"), row.get("payment_lot_count"), row.get("ltv_refunds"))):
+            continue
+        buyer = buyers.setdefault(uid, {
+            "verified_purchases": 0, "paid_at": None,
+            "net_by_currency": dict.fromkeys(_CURRENCIES, 0),
+        })
+        currency = str(row.get("currency") or "").upper()
+        nets = buyer["net_by_currency"]
+        if currency not in nets:
+            for known_currency in nets:
+                nets[known_currency] = None
+            continue
+        if not _capture_is_verified(row, now):
+            nets[currency] = None
+            continue
+        buyer["verified_purchases"] += 1
+        completed = _ledger_timestamp(row["side_effects_done_at_utc"])
+        # _capture_is_verified already established this timestamp.
+        if completed is not None:
+            buyer["paid_at"] = max(buyer["paid_at"] or completed.isoformat(), completed.isoformat())
+        net = _net_capture(row, now)
+        if net is None:
+            nets[currency] = None
+        elif nets[currency] is not None:
+            nets[currency] += net
+    return buyers
 
 
 @dataclass(frozen=True)

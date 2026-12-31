@@ -5,22 +5,17 @@ import copy
 import logging
 import time
 import sqlite3
-from datetime import datetime, timedelta
-from typing import Any
-from zoneinfo import ZoneInfo
 
 from aiogram import Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 
-from config.settings import settings
 from core.callback_utils import safe_answer_callback
 from keyboards.inline import kb_back_main, kb_demo_kind, kb_main_async
 from services.demo_scheduling import describe_demo_schedule
-from services.db import db
+from services.delivery_preferences import schedule_continue_tomorrow
 from services.events import log_event
-from services.jobs import add_job, cancel_jobs
 from services.personalization import get_preface, set_funnel_stage
 
 router = Router()
@@ -46,28 +41,6 @@ def _log_funnel_safe(user_id: int, event: str, payload: dict | None = None) -> N
         log_event(int(user_id), event, payload or {})
     except (sqlite3.Error, RuntimeError, OSError, TypeError, ValueError):
         logging.getLogger(__name__).debug("funnel event skipped", exc_info=True)
-
-
-def _tz() -> ZoneInfo:
-    return ZoneInfo(getattr(settings, "TIMEZONE", "Europe/Moscow"))
-
-
-def _parse_hhmm(s: str) -> tuple[int, int] | None:
-    s = (s or "").strip()
-    if ":" not in s:
-        return None
-    hh, mm = s.split(":", 1)
-    if not (hh.isdigit() and mm.isdigit()):
-        return None
-    h, m = int(hh), int(mm)
-    if h < 0 or h > 23 or m < 0 or m > 59:
-        return None
-    return h, m
-
-
-def _load_work_time_row(user_id: int) -> Any:
-    with db() as conn:
-        return conn.execute("SELECT work_time FROM users WHERE user_id=?", (int(user_id),)).fetchone()
 
 
 async def safe_edit(message: Message, text: str, reply_markup=None, parse_mode=None):
@@ -244,28 +217,5 @@ async def cb_remind_continue_tomorrow(cb: CallbackQuery):
         return
 
     user_id = _callback_user_id(cb)
-    tz = _tz()
-
-    row = await asyncio.to_thread(_load_work_time_row, user_id)
-    hhmm = (row["work_time"] if row and row["work_time"] else "") or getattr(settings, "MORNING_TIME", "08:30")
-    parsed = _parse_hhmm(str(hhmm)) or _parse_hhmm(getattr(settings, "MORNING_TIME", "08:30"))
-    h, m = parsed if parsed else (8, 30)
-
-    now_local = datetime.now(tz)
-    run_local = (now_local + timedelta(days=1)).replace(hour=h, minute=m, second=0, microsecond=0)
-    run_utc = run_local.astimezone(ZoneInfo("UTC")).replace(microsecond=0).isoformat()
-
-    await asyncio.to_thread(cancel_jobs, user_id, prefix="remind_")
-    await asyncio.to_thread(
-        add_job,
-        user_id,
-        "remind_continue",
-        run_utc,
-        {"src": "full_access", "hhmm": f"{h:02d}:{m:02d}"},
-    )
-
-    tz_name = getattr(settings, "TIMEZONE", "Europe/Moscow")
-    await message.answer(
-        f"✅ Хорошо. Я напомню Вам завтра в {run_local.strftime('%H:%M')} ({tz_name}).",
-        reply_markup=kb_back_main(),
-    )
+    text = await asyncio.to_thread(schedule_continue_tomorrow, user_id)
+    await message.answer(text, reply_markup=kb_back_main())
