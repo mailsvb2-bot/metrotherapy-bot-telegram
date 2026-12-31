@@ -129,7 +129,9 @@ async def ad_funding_cmd(message: Message) -> None:
         from services.growth_conversion_runtime_report import build_studio_experiment_catalog
         try:
             result, _ = await asyncio.to_thread(build_studio_experiment_catalog, staff_id=uid, before=experiment_catalog)
-        except (ValueError, PermissionError, OSError, DatabaseError):
+        except (ValueError, PermissionError):
+            result = "Данные недоступны, никаких изменений."
+        except (DatabaseError, OSError):
             result = "Данные недоступны, никаких изменений."
     elif experiment_action:
         from services.growth_conversion_runtime_report import build_studio_experiment_report

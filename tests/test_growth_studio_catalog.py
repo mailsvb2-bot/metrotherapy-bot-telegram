@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 
 import pytest
 
@@ -143,3 +144,41 @@ async def test_catalog_callback_keyset_and_stale_owner_delivery(creative_owner, 
     message = _message("/adfunding experiments")
     await admin.ad_funding_cmd(message)
     assert not message.answer.await_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_factory", [ValueError, PermissionError, OSError, sqlite3.OperationalError, RuntimeError])
+async def test_catalog_read_failure_boundary(creative_owner, monkeypatch, error_factory):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from handlers.admin_inline_common import AdminCtx
+    from handlers.admin_reports import growth_autopilot as ui
+    from services import growth_conversion_runtime_report as reports
+
+    def broken_catalog(**kwargs):
+        raise error_factory("synthetic read failure")
+
+    monkeypatch.setattr(reports, "build_studio_experiment_catalog", broken_catalog)
+    message = _message("/adfunding experiments")
+    message.from_user.is_bot = False
+    ctx = AdminCtx(uid=ACTOR, roles={"admin"}, staff_kb=None, is_superadmin=False,
+                   allowed_perms={"admin:growth:autopilot", "admin:adlinks"})
+    cb = SimpleNamespace(data="admin:growth:autopilot:studio-catalog:0",
+                         from_user=SimpleNamespace(id=ACTOR, is_bot=False),
+                         message=SimpleNamespace(chat=SimpleNamespace(id=ACTOR, type="private")))
+    captured, alert = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(ui, "safe_edit_report", captured)
+    monkeypatch.setattr(ui, "safe_answer_callback", alert)
+    if error_factory is RuntimeError:
+        with pytest.raises(RuntimeError, match="synthetic read failure"):
+            await admin.ad_funding_cmd(message)
+        with pytest.raises(RuntimeError, match="synthetic read failure"):
+            await ui.run(cb, None, ctx, None)
+        message.answer.assert_not_awaited()
+        alert.assert_not_awaited()
+    else:
+        await admin.ad_funding_cmd(message)
+        message.answer.assert_awaited_once_with("Данные недоступны, никаких изменений.")
+        assert await ui.run(cb, None, ctx, None)
+        alert.assert_awaited_once_with(cb, "Данные недоступны, никаких изменений.", show_alert=True)
+    captured.assert_not_awaited()

@@ -1202,7 +1202,10 @@ async def run(cb: CallbackQuery, state: FSMContext, ctx: AdminCtx, log) -> bool:
             if not await asyncio.to_thread(active_recipient):
                 return True
             await asyncio.to_thread(authorize_studio_experiment, ctx.uid)
-        except (ValueError, PermissionError, sqlite3.Error, OSError):
+        except (ValueError, PermissionError):
+            await safe_answer_callback(cb, "Данные недоступны, никаких изменений.", show_alert=True)
+            return True
+        except (sqlite3.Error, OSError):
             await safe_answer_callback(cb, "Данные недоступны, никаких изменений.", show_alert=True)
             return True
         rows = []
