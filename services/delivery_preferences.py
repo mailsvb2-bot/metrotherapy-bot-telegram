@@ -198,6 +198,51 @@ def get_user_timezone(user_id: int) -> str | None:
     return get_delivery_preferences(int(user_id)).timezone
 
 
+def set_commute_time(user_id: int, slot: str, hhmm: str) -> str:
+    """Persist one commute field through the shared delivery preference owner."""
+    value = _normalize_hhmm(hhmm)
+    if value is None or slot not in {"work", "home"}:
+        raise ValueError(f"unsupported commute time or slot: {slot}")
+    uid = int(user_id)
+    sql = "UPDATE users SET work_time=? WHERE user_id=?" if slot == "work" else "UPDATE users SET home_time=? WHERE user_id=?"
+    with db() as conn:
+        with tx(conn):
+            conn.execute("INSERT INTO users(user_id, joined_at) VALUES(?,?) ON CONFLICT(user_id) DO NOTHING", (uid, _iso_now()))
+            conn.execute(sql, (value, uid))
+    return value
+
+
+def schedule_continue_tomorrow(user_id: int, *, now_utc: datetime | None = None) -> str:
+    """One canonical next-morning reminder for all three messaging adapters."""
+    from services.jobs import replace_continue_reminder
+
+    uid = int(user_id)
+    current = now_utc if now_utc is not None else utc_now()
+    if current.utcoffset() != timedelta(0):
+        raise ValueError("continuation reminder requires UTC")
+    tz_name = _resolved_timezone(get_user_timezone(uid))
+    tz = ZoneInfo(tz_name)
+    with db() as conn:
+        row = conn.execute("SELECT work_time FROM users WHERE user_id=?", (uid,)).fetchone()
+    try:
+        stored_time = row["work_time"] if row else None
+    except (KeyError, TypeError, IndexError):
+        stored_time = None
+    configured = _normalize_hhmm(stored_time)
+    hhmm = configured or _normalize_hhmm(getattr(settings, "MORNING_TIME", "08:30")) or "08:30"
+    hour, minute = map(int, hhmm.split(":"))
+    tomorrow = current.astimezone(tz).date() + timedelta(days=1)
+    # Choose the first occurrence of a repeated local time; round-trip a spring
+    # gap to the real local delivery time so the acknowledgement never lies.
+    requested = datetime(tomorrow.year, tomorrow.month, tomorrow.day, hour, minute, tzinfo=tz)
+    run_utc = requested.astimezone(ZoneInfo("UTC")).replace(microsecond=0)
+    run_local = run_utc.astimezone(tz)
+    if not replace_continue_reminder(uid, run_utc.isoformat(), {"src": "full_access", "hhmm": hhmm}):
+        return "Не удалось подтвердить новое напоминание. Прежнее расписание не изменено. Попробуйте позже."
+    day_text = "завтра" if run_local.date() == tomorrow else run_local.strftime("%d.%m.%Y")
+    return f"✅ Хорошо. Я напомню Вам {day_text} в {run_local.strftime('%H:%M')} ({tz_name})."
+
+
 def set_quiet_hours(user_id: int, start_hhmm: str, end_hhmm: str) -> tuple[str, str]:
     start = _normalize_hhmm(start_hhmm)
     end = _normalize_hhmm(end_hhmm)

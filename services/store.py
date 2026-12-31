@@ -70,14 +70,9 @@ class Store:
                     )
 
     def set_time(self, user_id: int, kind: str, hhmm: str):
-        sql = (
-            "UPDATE users SET work_time=? WHERE user_id=?"
-            if kind == "work"
-            else "UPDATE users SET home_time=? WHERE user_id=?"
-        )
-        with db() as conn:
-            with tx(conn):
-                conn.execute(sql, (hhmm, int(user_id)))
+        from services.delivery_preferences import set_commute_time
+
+        hhmm = set_commute_time(user_id, kind, hhmm)
         log_event(user_id, "time_set", {"kind": kind, "time": hhmm})
         _log(f"time_set {user_id} {kind} {hhmm}")
 

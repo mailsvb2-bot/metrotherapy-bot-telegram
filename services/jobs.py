@@ -337,6 +337,39 @@ def replace_demo_schedule(user_id: int, run_at_utc: str, payload: dict, *, remin
     return True
 
 
+class _ContinueReminderConflict(Exception):
+    """The previous reminder is active or the replacement could not be committed."""
+
+
+def replace_continue_reminder(user_id: int, run_at_utc: str, payload: dict) -> bool:
+    """Replace only the continuation reminder, atomically and without deleting a claimed job."""
+    uid = int(user_id)
+    when = normalize_utc_iso(run_at_utc)
+    job_type = "remind_continue"
+    encoded = json.dumps(payload, ensure_ascii=False)
+    try:
+        with db() as conn:
+            with tx(conn):
+                select = "SELECT id,locked_at FROM jobs WHERE user_id=? AND job_type=? AND done_at IS NULL"
+                if CONFIG.uses_postgres:
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtext(?)::bigint)", (f"continue_reminder:{uid}",))
+                    pending = conn.execute(select + " FOR UPDATE", (uid, job_type)).fetchall()
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                    pending = conn.execute(select, (uid, job_type)).fetchall()
+                if any(_row_get(row, "locked_at", 1) is not None for row in pending):
+                    raise _ContinueReminderConflict
+                conn.execute("DELETE FROM jobs WHERE user_id=? AND job_type=? AND done_at IS NULL", (uid, job_type))
+                if not _insert_job_row(
+                    conn, user_id=uid, job_type=job_type, run_at_utc=when, encoded_payload=encoded,
+                    job_key=default_job_key(uid, job_type, when, payload), postgres=CONFIG.uses_postgres,
+                ):
+                    raise _ContinueReminderConflict
+    except _ContinueReminderConflict:
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class DemoJobStatus:
     kind: str

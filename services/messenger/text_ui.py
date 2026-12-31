@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from config.settings import settings
 from services.db import db
-from services.jobs import add_job, cancel_jobs
 from services.personalization import get_preface
 from services.delivery_preferences import (
     describe_delivery_preferences,
+    schedule_continue_tomorrow,
+    set_commute_time,
     set_user_timezone,
     set_quiet_hours,
     clear_quiet_hours,
@@ -34,12 +34,11 @@ from services.mood_text_flow import (
     implicit_mood_context_cutoff_iso,
 )
 from services.mood import create_session
-from services.pending import set_pending, peek_pending, pop_pending
+from services.pending import set_pending, peek_pending, pop_pending, consume_pending
 from services.demo_scheduling import describe_demo_schedule, handle_native_demo_schedule_input
 from services.bonuses import compute_bonus_stats, paid_referrals_count, gift_grants_count, gift_days_granted
 from services.state_ratings import add_rating
-from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
 
 @dataclass(frozen=True)
@@ -346,32 +345,7 @@ def _parse_hhmm_for_reminder(value: str) -> tuple[int, int] | None:
 
 
 def _schedule_continue_tomorrow_text(user_id: int) -> str:
-    uid = int(user_id)
-    tz_name = getattr(settings, "TIMEZONE", "Europe/Moscow")
-    tz = ZoneInfo(tz_name)
-
-    with db() as conn:
-        row = conn.execute("SELECT work_time FROM users WHERE user_id=?", (uid,)).fetchone()
-
-    hhmm = ""
-    if row is not None:
-        try:
-            hhmm = row["work_time"] or ""
-        except (KeyError, TypeError, IndexError):
-            hhmm = ""
-
-    hhmm = hhmm or getattr(settings, "MORNING_TIME", "08:30")
-    parsed = _parse_hhmm_for_reminder(str(hhmm)) or _parse_hhmm_for_reminder(getattr(settings, "MORNING_TIME", "08:30"))
-    h, m = parsed if parsed else (8, 30)
-
-    now_local = datetime.now(tz)
-    run_local = (now_local + timedelta(days=1)).replace(hour=h, minute=m, second=0, microsecond=0)
-    run_utc = run_local.astimezone(ZoneInfo("UTC")).replace(microsecond=0).isoformat()
-
-    cancel_jobs(uid, prefix="remind_")
-    add_job(uid, "remind_continue", run_utc, {"src": "full_access", "hhmm": f"{h:02d}:{m:02d}"})
-
-    return f"✅ Хорошо. Я напомню Вам завтра в {run_local.strftime('%H:%M')} ({tz_name})."
+    return schedule_continue_tomorrow(int(user_id))
 
 
 def _rhythm_text(user_id: int) -> str:
@@ -395,23 +369,10 @@ def _save_text_time(user_id: int, slot: str, raw_value: str) -> str:
     if hhmm is None:
         return "Пожалуйста, время в формате HH:MM, например 08:30."
     h, m = hhmm
-    if slot == "work":
-        update_sql = "UPDATE users SET work_time=? WHERE user_id=?"
-        title = "Дорога на работу"
-    elif slot == "home":
-        update_sql = "UPDATE users SET home_time=? WHERE user_id=?"
-        title = "Дорога домой"
-    else:
+    if slot not in {"work", "home"}:
         return "Не понял, для какой дороги сохранить время."
-    value = f"{h:02d}:{m:02d}"
-    uid = int(user_id)
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO users(user_id, joined_at) VALUES(?, COALESCE((SELECT joined_at FROM users WHERE user_id=?), datetime('now'))) "
-            "ON CONFLICT(user_id) DO NOTHING",
-            (uid, uid),
-        )
-        conn.execute(update_sql, (value, uid))
+    title = "Дорога на работу" if slot == "work" else "Дорога домой"
+    value = set_commute_time(int(user_id), slot, f"{h:02d}:{m:02d}")
     return f"✅ Сохранил время «{title}»: {value}"
 
 
@@ -849,10 +810,16 @@ def handle_incoming_text(
     pending = peek_pending(canonical_user_id)
     if pending and pending.kind == "set_time":
         if command_norm not in {"start", "menu", "/start", "/menu", "отмена", "cancel", "⬅️ меню", "⬅️ назад"}:
-            pending = pop_pending(canonical_user_id)
-            slot = ((pending.data or {}).get("slot") if pending else "work") or "work"
-            return canonical_user_id, [MessengerReply(text=_save_text_time(canonical_user_id, slot, command_text))]
-        pop_pending(canonical_user_id)
+            slot = str((pending.data or {}).get("slot") or "")
+            if slot not in {"work", "home"}:
+                consume_pending(canonical_user_id, "set_time", expected_pending=pending)
+                return canonical_user_id, [MessengerReply(text="Не понял, для какой дороги сохранить время.")]
+            if _parse_hhmm_for_reminder(command_text) is None:
+                return canonical_user_id, [MessengerReply(text="Пожалуйста, время в формате HH:MM, например 08:30.")]
+            result = _save_text_time(canonical_user_id, slot, command_text)
+            consume_pending(canonical_user_id, "set_time", expected_pending=pending)
+            return canonical_user_id, [MessengerReply(text=result)]
+        consume_pending(canonical_user_id, "set_time", expected_pending=pending)
 
     if pending and pending.kind == "weather_city":
         # Let explicit navigation commands still work instead of treating them as city names.

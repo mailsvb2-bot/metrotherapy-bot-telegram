@@ -225,7 +225,8 @@ def test_save_text_time_all_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_db() -> Iterator[Conn]:
         yield Conn()
 
-    monkeypatch.setattr(ui, "db", fake_db)
+    from services import delivery_preferences as delivery
+    monkeypatch.setattr(delivery, "db", fake_db)
     assert "формате HH:MM" in ui._save_text_time(7, "work", "bad")
     assert "Дорога на работу" in ui._save_text_time(7, "work", "8:05")
     assert "Дорога домой" in ui._save_text_time(7, "home", "19:30")

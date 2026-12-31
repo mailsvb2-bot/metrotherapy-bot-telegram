@@ -2801,6 +2801,57 @@ def _exercise_sales_desk_net_receipt_readback() -> None:
     print("POSTGRES_CI_SALES_DESK_NET_RECEIPT_OK")
 
 
+
+def _exercise_continue_reminder_preferences() -> None:
+    """Ordinary isolated messenger preferences and canonical queue readback."""
+    from datetime import datetime, timezone
+    from core.time_utils import normalize_utc_iso
+    from services import delivery_preferences as delivery
+    from services.jobs import add_job, replace_continue_reminder
+    from services.messenger.text_ui import handle_incoming_text
+    from services.pending import peek_pending
+
+    base = 7_000_000_000 + uuid.uuid4().int % 1_000_000_000
+    from handlers.flow.settings_core import _persist_user_time
+    telegram_user = base + 2
+    _persist_user_time(telegram_user, "work", "08:30")
+    _persist_user_time(telegram_user, "home", "19:15")
+    with db() as conn:
+        assert tuple(conn.execute("SELECT work_time, home_time FROM users WHERE user_id=?", (telegram_user,)).fetchone().values()) == ("08:30", "19:15")
+    for offset, platform in enumerate(("vk", "max")):
+        external = base + offset
+
+        def send(text: str):
+            return handle_incoming_text(external, platform=platform, external_user_id=str(external), text=text)
+
+        uid, _ = send("settings:time:work")
+        pending = peek_pending(uid)
+        assert pending is not None and pending.kind == "set_time"
+        assert "HH:MM" in send("25:15")[1][0].text
+        assert peek_pending(uid) is pending
+        assert "02:30" in send("02:30")[1][0].text and peek_pending(uid) is None
+        assert "Europe/Amsterdam" in send("timezone Europe/Amsterdam")[1][0].text
+        assert add_job(uid, "remind_other", "2099-12-24T11:00:00+00:00", {"fixture": True})
+        with patch.object(delivery, "utc_now", return_value=datetime(2027, 3, 27, 12, tzinfo=timezone.utc)):
+            reply = send("remind_continue_tomorrow")[1][0].text
+        assert "03:30" in reply and "Europe/Amsterdam" in reply
+        with db() as conn:
+            assert conn.execute("SELECT work_time FROM users WHERE user_id=?", (uid,)).fetchone()[0] == "02:30"
+            rows = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+            assert len(rows) == 1 and normalize_utc_iso(rows[0][1]) == "2027-03-28T01:30:00+00:00"
+        assert "02:30" in delivery.schedule_continue_tomorrow(uid, now_utc=datetime(2027, 10, 30, 12, tzinfo=timezone.utc))
+        with db() as conn:
+            rows = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+            assert len(rows) == 1 and normalize_utc_iso(rows[0][1]) == "2027-10-31T00:30:00+00:00"
+            prior = rows[0][0]
+            conn.execute("UPDATE jobs SET locked_at=? WHERE id=?", ("2027-10-31T00:30:00+00:00", prior))
+        assert not replace_continue_reminder(uid, "2099-12-25T01:30:00+00:00", {"src": "full_access", "hhmm": "02:30"})
+        with db() as conn:
+            assert conn.execute("SELECT id FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchone()[0] == prior
+            assert conn.execute("SELECT COUNT(*) FROM jobs WHERE user_id=? AND job_type='remind_other'", (uid,)).fetchone()[0] == 1
+    print("POSTGRES_CI_CONTINUE_REMINDER_PREFERENCES_OK")
+
+
 def main() -> int:
     _assert_ci_guardrails()
     init_db()
@@ -2843,6 +2894,7 @@ def main() -> int:
     asyncio.run(_exercise_private_commercial_entry_journey())
     _exercise_conversion_sources_readiness()
     _exercise_sales_desk_net_receipt_readback()
+    _exercise_continue_reminder_preferences()
     print("POSTGRES_CI_SMOKE_OK")
     return 0
 

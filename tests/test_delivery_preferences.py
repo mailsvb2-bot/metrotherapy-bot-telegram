@@ -90,3 +90,35 @@ def test_delivery_policy_decision_marks_fallback_and_quiet_hours():
     assert decision.fallback_used is True
     assert decision.blocked_by_quiet_hours is True
     assert decision.next_allowed_at == datetime(2026, 4, 17, 8, 0, tzinfo=timezone.utc)
+
+
+def test_continue_reminder_uses_saved_timezone_dst_and_atomic_queue(monkeypatch):
+    from services import delivery_preferences as delivery, jobs
+    from core.time_utils import normalize_utc_iso
+
+    _migrate()
+    uid = 885167
+    set_user_timezone(uid, "Europe/Amsterdam")
+    monkeypatch.setattr(delivery.settings, "TIMEZONE", "UTC")
+    with db() as conn:
+        conn.execute("INSERT INTO users(user_id,joined_at,work_time) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING",
+                     (uid, "2026-01-01T00:00:00+00:00", "02:30"))
+    text = delivery.schedule_continue_tomorrow(uid, now_utc=datetime(2027, 3, 27, 12, tzinfo=timezone.utc))
+    assert "03:30" in text and "Europe/Amsterdam" in text
+    with db() as conn:
+        row = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchone()
+        assert normalize_utc_iso(row["run_at_utc"]) == "2027-03-28T01:30:00+00:00"
+    text = delivery.schedule_continue_tomorrow(uid, now_utc=datetime(2027, 10, 30, 12, tzinfo=timezone.utc))
+    assert "02:30" in text
+    with db() as conn:
+        pending = conn.execute("SELECT id,run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+        assert len(pending) == 1
+        assert normalize_utc_iso(pending[0]["run_at_utc"]) == "2027-10-31T00:30:00+00:00"
+        previous_id = pending[0]["id"]
+        conn.execute("UPDATE jobs SET locked_at=? WHERE id=?", ("2027-10-31T00:30:00+00:00", previous_id))
+    denied = delivery.schedule_continue_tomorrow(uid, now_utc=datetime(2027, 11, 1, 12, tzinfo=timezone.utc))
+    assert "Прежнее расписание не изменено" in denied
+    with db() as conn:
+        row = conn.execute("SELECT id,locked_at FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchone()
+        assert row["id"] == previous_id and row["locked_at"] is not None
+    assert jobs.replace_continue_reminder(uid, "2027-11-02T01:30:00+00:00", {"src":"full_access","hhmm":"02:30"}) is False

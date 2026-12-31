@@ -110,14 +110,15 @@ def test_log_funnel_safe_success_and_failure(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_timezone_and_time_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(menu, "settings", SimpleNamespace(TIMEZONE="UTC"))
-    assert menu._tz().key == "UTC"
-    assert menu._parse_hhmm("") is None
-    assert menu._parse_hhmm("8") is None
-    assert menu._parse_hhmm("aa:10") is None
-    assert menu._parse_hhmm("24:00") is None
-    assert menu._parse_hhmm("23:60") is None
-    assert menu._parse_hhmm("08:05") == (8, 5)
+    from services import delivery_preferences as delivery
+    monkeypatch.setattr(delivery, "settings", SimpleNamespace(TIMEZONE="UTC"))
+    assert delivery._resolved_timezone(None) == "UTC"
+    assert delivery._normalize_hhmm("") is None
+    assert delivery._normalize_hhmm("8") is None
+    assert delivery._normalize_hhmm("aa:10") is None
+    assert delivery._normalize_hhmm("24:00") is None
+    assert delivery._normalize_hhmm("23:60") is None
+    assert delivery._normalize_hhmm("08:05") == "08:05"
 
 @contextmanager
 def fake_db(row: Any) -> Iterator[Any]:
@@ -128,10 +129,15 @@ def fake_db(row: Any) -> Iterator[Any]:
     yield Conn()
 
 
-def test_load_work_time_row(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_saved_work_time_used_by_shared_reminder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services import delivery_preferences as delivery, jobs
     row = {"work_time": "09:15"}
-    monkeypatch.setattr(menu, "db", lambda: fake_db(row))
-    assert menu._load_work_time_row(7) == row
+    monkeypatch.setattr(delivery, "db", lambda: fake_db(row))
+    monkeypatch.setattr(delivery, "get_user_timezone", lambda _uid: "UTC")
+    enqueued = []
+    monkeypatch.setattr(jobs, "replace_continue_reminder", lambda *args: enqueued.append(args) or True)
+    assert "09:15" in delivery.schedule_continue_tomorrow(7)
+    assert enqueued[0][2]["hhmm"] == "09:15"
 
 
 @pytest.mark.asyncio
@@ -305,19 +311,14 @@ async def test_continue_tomorrow_schedules_deterministically(
 ) -> None:
     install_types(monkeypatch)
     monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
-    monkeypatch.setattr(menu, "datetime", FixedDateTime)
-    monkeypatch.setattr(menu, "_tz", lambda: ZoneInfo("UTC"))
-    monkeypatch.setattr(
-        menu,
-        "settings",
-        SimpleNamespace(MORNING_TIME=morning, TIMEZONE="UTC", admin_id_list=[]),
-    )
-    monkeypatch.setattr(menu, "_load_work_time_row", lambda _uid: row)
+    from services import delivery_preferences as delivery, jobs
+    monkeypatch.setattr(delivery, "utc_now", lambda: FixedDateTime.now(ZoneInfo("UTC")))
+    monkeypatch.setattr(delivery, "get_user_timezone", lambda _uid: "UTC")
+    monkeypatch.setattr(delivery, "settings", SimpleNamespace(MORNING_TIME=morning, TIMEZONE="UTC"))
+    monkeypatch.setattr(delivery, "db", lambda: fake_db(row))
     monkeypatch.setattr(menu, "kb_back_main", lambda: "back-kb")
-    cancelled: list[tuple[Any, ...]] = []
-    jobs: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(menu, "cancel_jobs", lambda *args, **kwargs: cancelled.append((args, kwargs)))
-    monkeypatch.setattr(menu, "add_job", lambda *args, **kwargs: jobs.append((args, kwargs)))
+    enqueued: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(jobs, "replace_continue_reminder", lambda *args: enqueued.append(args) or True)
 
     async def safe_answer(_cb: Any) -> None:
         return None
@@ -326,10 +327,11 @@ async def test_continue_tomorrow_schedules_deterministically(
     callback = FakeCallback(7, message=FakeMessage(7), data="remind:continue_tomorrow")
     await menu.cb_remind_continue_tomorrow(callback)
 
-    assert cancelled == [((7,), {"prefix": "remind_"})]
-    args, _kwargs = jobs[0]
-    assert args[0:2] == (7, "remind_continue")
-    assert args[4 if len(args) > 4 else 3]["hhmm"] == expected_hhmm
+    assert len(enqueued) == 1
+    args = enqueued[0]
+    assert args[0] == 7
+    assert args[2]["hhmm"] == expected_hhmm
+    assert args[1].startswith(f"2026-07-22T{expected_hhmm}")
     assert expected_hhmm in callback.message.answers[-1][0]
     assert callback.message.answers[-1][1]["reply_markup"] == "back-kb"
 
@@ -448,3 +450,28 @@ async def test_demo_menu_shows_selected_messenger_and_resume_only_for_its_accoun
     text, keyboard = edits[-1]
     assert "MAX" not in text
     assert all(not str(btn.callback_data).startswith("demo:other:") for row in keyboard.inline_keyboard for btn in row)
+
+
+@pytest.mark.asyncio
+async def test_telegram_reminder_callback_uses_actual_saved_timezone_and_queue(monkeypatch):
+    from datetime import timezone
+    from core.time_utils import normalize_utc_iso
+    from services import delivery_preferences as delivery
+    from services.db import db
+
+    install_types(monkeypatch)
+    monkeypatch.setattr(menu.asyncio, "to_thread", direct_to_thread)
+    monkeypatch.setattr(menu, "safe_answer_callback", AsyncMock())
+    monkeypatch.setattr(delivery, "utc_now", lambda: datetime(2027, 3, 27, 12, tzinfo=timezone.utc))
+    monkeypatch.setattr(delivery.settings, "TIMEZONE", "UTC")
+    uid = 885168
+    delivery.set_user_timezone(uid, "Europe/Amsterdam")
+    with db() as conn:
+        conn.execute("INSERT INTO users(user_id,joined_at,work_time) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING",
+                     (uid, "2026-01-01T00:00:00+00:00", "02:30"))
+    cb = FakeCallback(uid, message=FakeMessage(uid), data="remind:continue_tomorrow")
+    await menu.cb_remind_continue_tomorrow(cb)
+    assert "03:30" in cb.message.answers[-1][0] and "Europe/Amsterdam" in cb.message.answers[-1][0]
+    with db() as conn:
+        rows = conn.execute("SELECT run_at_utc FROM jobs WHERE user_id=? AND job_type='remind_continue' AND done_at IS NULL", (uid,)).fetchall()
+        assert len(rows) == 1 and normalize_utc_iso(rows[0][0]) == "2027-03-28T01:30:00+00:00"
