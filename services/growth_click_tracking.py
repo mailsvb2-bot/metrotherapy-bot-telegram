@@ -320,6 +320,7 @@ def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_ep
     """Consume once and attach the canonical user's entry event atomically."""
     import json
     from time import time
+    from services.accounts.identity import is_known_retired_account_in_conn
     from services.db import db, tx
 
     if not is_measurement_ticket(token) or int(user_id) <= 0 or platform not in _PLATFORM_ORDER:
@@ -328,6 +329,10 @@ def redeem_measurement_ticket(user_id: int, *, platform: str, token: str, now_ep
     receipt = "growth-measurement:" + _ticket_hash(token)
     with db() as conn, tx(conn):
         conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=?", (int(user_id),))
+        # A merge may have retired the resolved source between entry and
+        # redemption. Check after the existing account lock, before consuming.
+        if is_known_retired_account_in_conn(conn, int(user_id)):
+            return False
         row = conn.execute(
             """DELETE FROM growth_measurement_tickets
                WHERE token_hash=? AND platform=? AND expires_at>?
@@ -447,6 +452,7 @@ def _direct_prompt(user_id: int, *, platform: str, link_id: str, now: int) -> st
 
 def _redeem_direct_consent(user_id: int, *, platform: str, payload: str, now: int) -> bool:
     import hmac
+    from services.accounts.identity import is_known_retired_account_in_conn
     from services.db import db, tx
 
     match = _DIRECT_CONFIRM_RE.fullmatch(payload)
@@ -465,7 +471,7 @@ def _redeem_direct_consent(user_id: int, *, platform: str, payload: str, now: in
     ad_payload = f"ad_{link_id}"
     with db() as conn, tx(conn):
         locked = conn.execute("UPDATE accounts SET account_id=account_id WHERE account_id=?", (user_id,))
-        if locked.rowcount != 1:
+        if locked.rowcount != 1 or is_known_retired_account_in_conn(conn, user_id):
             return False
         previous = conn.execute(
             "SELECT 1 FROM events WHERE user_id=? AND name='funnel_start_command' AND source=? AND correlation_id=? LIMIT 1",

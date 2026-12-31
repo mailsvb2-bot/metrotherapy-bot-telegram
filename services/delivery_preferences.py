@@ -106,6 +106,10 @@ def get_delivery_preferences(user_id: int) -> DeliveryPreferences:
             '''.strip(),
             (int(user_id),),
         ).fetchone()
+    return _preferences_from_row(user_id, row)
+
+
+def _preferences_from_row(user_id: int, row) -> DeliveryPreferences:
     if not row:
         return DeliveryPreferences(int(user_id), None, False, None, None, None, None, None)
     return DeliveryPreferences(
@@ -281,29 +285,64 @@ def resolve_slot_channel(user_id: int, slot: str, *, fallback: str | None = None
     return _resolve_available_channel(preferred, common, available)
 
 
-def build_delivery_policy_decision(user_id: int, slot: str, *, now_utc: datetime | None = None) -> DeliveryPolicyDecision:
-    # Channel preference, timezone and quiet window come from one row snapshot.
-    # Otherwise concurrent settings writes can produce a policy that never existed.
-    prefs = get_delivery_preferences(int(user_id))
+def _policy_from_snapshot(user_id: int, slot: str, prefs: DeliveryPreferences, common: str,
+                          available: list[str], current_utc: datetime) -> DeliveryPolicyDecision:
     if slot not in {'morning', 'evening'}:
         raise ValueError('invalid slot')
     tz_name = _resolved_timezone(prefs.timezone)
     configured = prefs.morning_channel if slot == 'morning' else prefs.evening_channel
-    common = _get_common_preferred_platform(int(user_id))
     preferred = configured or common
-    resolved = _resolve_available_channel(configured, common, _get_available_platforms(int(user_id)))
-    current_utc = now_utc or utc_now()
+    resolved = _resolve_available_channel(configured, common, available)
     blocked = _quiet_hours_at(prefs, current_utc)
     return DeliveryPolicyDecision(
-        user_id=int(user_id),
-        slot=slot,
-        timezone=tz_name,
-        preferred_channel=_normalize_platform(preferred),
-        resolved_channel=resolved,
-        fallback_used=_normalize_platform(preferred) != resolved,
-        blocked_by_quiet_hours=blocked,
+        user_id=int(user_id), slot=slot, timezone=tz_name,
+        preferred_channel=_normalize_platform(preferred), resolved_channel=resolved,
+        fallback_used=_normalize_platform(preferred) != resolved, blocked_by_quiet_hours=blocked,
         next_allowed_at=_next_allowed_at(prefs, current_utc) if blocked else None,
     )
+
+
+def build_delivery_policy_decision(user_id: int, slot: str, *, now_utc: datetime | None = None) -> DeliveryPolicyDecision:
+    # The final point read still rechecks the current private route before delivery.
+    prefs = get_delivery_preferences(int(user_id))
+    if slot not in {'morning', 'evening'}:
+        raise ValueError('invalid slot')
+    return _policy_from_snapshot(user_id, slot, prefs, _get_common_preferred_platform(int(user_id)),
+                                 _get_available_platforms(int(user_id)), now_utc or utc_now())
+
+
+def build_delivery_policy_decisions(user_ids: list[int], slot: str, *, now_utc: datetime) -> dict[int, DeliveryPolicyDecision]:
+    """Bounded initial discovery reads, not a delivery authorization or cache."""
+    if slot not in {'morning', 'evening'}:
+        raise ValueError('invalid slot')
+    ids = list(dict.fromkeys(int(uid) for uid in user_ids))
+    result: dict[int, DeliveryPolicyDecision] = {}
+    with db() as conn:
+        for i in range(0, len(ids), 400):
+            batch = ids[i:i+400]
+            marks = ','.join('?' for _ in batch)
+            prefs = {int(row['user_id']): row for row in conn.execute(
+                'SELECT user_id,timezone,quiet_hours_enabled,quiet_start,quiet_end,morning_channel,evening_channel,updated_at '
+                f'FROM user_delivery_preferences WHERE user_id IN ({marks})', tuple(batch)
+            ).fetchall()}
+            common = {int(row['user_id']): _normalize_platform(row['preferred_platform'] or row['last_seen_platform'])
+                      for row in conn.execute(
+                'SELECT user_id,preferred_platform,last_seen_platform '
+                f'FROM user_channel_preferences WHERE user_id IN ({marks})', tuple(batch)
+            ).fetchall()}
+            available: dict[int, list[str]] = {}
+            for row in conn.execute(
+                'SELECT user_id,platform FROM user_channel_identities '
+                f'WHERE user_id IN ({marks}) ORDER BY user_id,last_seen_at DESC', tuple(batch)
+            ).fetchall():
+                platforms = available.setdefault(int(row['user_id']), [])
+                platform = _normalize_platform(row['platform'])
+                if platform not in platforms:
+                    platforms.append(platform)
+            for uid in batch:
+                result[uid] = _policy_from_snapshot(uid, slot, _preferences_from_row(uid, prefs.get(uid)),
+                                                    common.get(uid, 'telegram'), available.get(uid, []), now_utc)
+    return result
 
 
 def describe_delivery_preferences(user_id: int) -> str:

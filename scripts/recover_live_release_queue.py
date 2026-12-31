@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import subprocess  # nosec B404 - fixed git executable and validated commit IDs
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -53,6 +54,21 @@ def _request(path: str, method: str) -> dict[str, Any]:
         headers=headers,
         method=method,
     )
+    # Report only a fixed operation class and numeric HTTP status. Never include a
+    # request URL, provider response body, token, or exception string.
+    route = urllib.parse.urlsplit(path).path
+    if route == _ROOT + "/git/ref/heads/main":
+        phase = "main_ref"
+    elif "/concurrency_groups/" in route:
+        phase = "queue_order"
+    elif "/workflows/" in route:
+        phase = "current_runs"
+    elif route.endswith("/jobs"):
+        phase = "run_jobs"
+    elif route.endswith("/cancel"):
+        phase = "cancel"
+    else:
+        phase = "run_detail"
     try:
         with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
             if method == "POST":
@@ -60,9 +76,12 @@ def _request(path: str, method: str) -> dict[str, Any]:
                     raise gate.LiveReleaseBlocked("queue_cancel_not_accepted")
                 return {}
             data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        code = exc.code if type(exc.code) is int and 300 <= exc.code <= 599 else 0
+        raise gate.LiveReleaseBlocked(f"queue_api_unavailable phase={phase} http_status={code}") from None
     except (OSError, ValueError):
         # Authentication and provider response bodies must never be logged.
-        raise gate.LiveReleaseBlocked("queue_api_unavailable") from None
+        raise gate.LiveReleaseBlocked(f"queue_api_unavailable phase={phase}") from None
     if not isinstance(data, dict):
         raise gate.LiveReleaseBlocked("queue_api_invalid_response")
     return data
